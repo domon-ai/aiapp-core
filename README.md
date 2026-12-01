@@ -7,7 +7,7 @@ contributions on demand. The design spec lives outside this repository.
 ## Prerequisites
 
 - Node.js >= 22.5 (uses the built-in `node:sqlite`; no native addons)
-- pnpm >= 9
+- pnpm >= 11 (the esbuild build-script approval in `pnpm-workspace.yaml` requires pnpm 11)
 
 ## Commands
 
@@ -18,6 +18,7 @@ pnpm build:hello      # assemble hello artifacts + composition lock into .local/
 pnpm db:init:hello    # migrate + verify + register the hello release (idempotent, never resets)
 pnpm dev:hello        # serve the registered release at http://127.0.0.1:8787 (read-only runtime)
 pnpm test:e2e         # black-box acceptance: full hello and shell-only declarations
+pnpm typecheck        # tsc --noEmit over src, scripts and tests
 ```
 
 All commands share one explicit sample working directory (default `.local/hello`).

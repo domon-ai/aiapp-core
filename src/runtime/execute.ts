@@ -8,6 +8,23 @@
 // against the HostModule contract (default export exposing `services`) right
 // after import — a malformed envelope is a contract violation (500-class),
 // never a "service not found" (404).
+//
+// Loading is environment-independent by design: artifact files are named by
+// bare digest with no extension, and some runners (e.g. Playwright worker
+// module hooks) judge extensionless files as CJS and wrap them in an interop
+// envelope, so a plain file-URL import can yield a nested fake namespace. We
+// therefore import via a data: URL built from the artifact bytes (the pure
+// native ESM path; the bundle is a self-contained esbuild output with no
+// relative imports, so data: URL semantics are safe). If the data: import
+// fails to yield a valid HostModule — scheme blocked, hook interference, or a
+// genuinely malformed artifact — we retry once from a digest-named `.mjs`
+// copy under os.tmpdir() (also extension-based, hook-safe ESM; same digest
+// reuses the same file, tmpdir self-cleans). Only when both paths fail do we
+// surface the data:-path error.
+import { createHash } from 'node:crypto';
+import { readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import * as os from 'node:os';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import type { HostModule } from '../contracts/index.js';
@@ -67,6 +84,39 @@ function validateHostBundle(mod: unknown, artifactPath: string): ValidatedHostBu
   return mod as ValidatedHostBundle;
 }
 
+/** Import the artifact bytes as ESM via a data: URL (no file system round trip). */
+async function importViaDataUrl(bytes: Buffer): Promise<unknown> {
+  return await import(`data:text/javascript;base64,${bytes.toString('base64')}`);
+}
+
+/**
+ * Publish the artifact bytes once under os.tmpdir() as `<sha256>.mjs` and
+ * import that. Same digest reuses the same file (content-addressed, like the
+ * artifacts directory); publish is atomic (unique staging name + rename) so a
+ * concurrent importer never sees a half-written copy. Entries are left for
+ * tmpdir reclamation.
+ */
+async function importViaTmpMjs(bytes: Buffer): Promise<unknown> {
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const target = path.join(os.tmpdir(), `aiapp-core-host-${digest}.mjs`);
+  const staging = `${target}.${process.pid}.${Math.random().toString(36).slice(2)}.staging`;
+  let published = false;
+  try {
+    await writeFile(staging, bytes);
+    await rename(staging, target);
+    published = true;
+  } catch {
+    // Rename can fail if the target already exists (platform-dependent) or on
+    // other races; any pre-existing target with the same digest is fine.
+    await unlink(staging).catch(() => {});
+  }
+  if (!published) {
+    // Import anyway: the target either already holds these exact bytes or the
+    // import itself will fail with the real diagnosis.
+  }
+  return await import(pathToFileURL(target).href);
+}
+
 export class HostExecutor {
   readonly #artifactPath: string;
   #modulePromise: Promise<ValidatedHostBundle> | undefined;
@@ -109,21 +159,41 @@ export class HostExecutor {
    * Import and validate the artifact exactly once; concurrent callers share one
    * attempt. A failed import or validation is not cached (the next dispatch
    * retries), but `loads` only ever counts successfully validated loads.
+   *
+   * Loading order: data: URL import of the artifact bytes first (environment-
+   * independent ESM path), then a digest-named `.mjs` copy under os.tmpdir()
+   * if the data: path did not yield a valid HostModule. If both attempts fail,
+   * the data:-path error is surfaced.
    */
   #module(): Promise<ValidatedHostBundle> {
     if (this.#modulePromise === undefined) {
-      const attempt: Promise<ValidatedHostBundle> = import(pathToFileURL(this.#artifactPath).href)
-        .then((mod: unknown) => {
-          const validated = validateHostBundle(mod, this.#artifactPath);
-          this.#loads += 1;
-          return validated;
-        })
-        .catch((err: unknown) => {
-          this.#modulePromise = undefined;
-          throw err;
-        });
+      const attempt: Promise<ValidatedHostBundle> = this.#loadAndValidate().catch((err: unknown) => {
+        this.#modulePromise = undefined;
+        throw err;
+      });
       this.#modulePromise = attempt;
     }
     return this.#modulePromise;
+  }
+
+  async #loadAndValidate(): Promise<ValidatedHostBundle> {
+    const bytes = await readFile(this.#artifactPath);
+    let primaryError: unknown;
+    try {
+      return this.#accept(await importViaDataUrl(bytes));
+    } catch (err) {
+      primaryError = err;
+    }
+    try {
+      return this.#accept(await importViaTmpMjs(bytes));
+    } catch {
+      throw primaryError;
+    }
+  }
+
+  #accept(mod: unknown): ValidatedHostBundle {
+    const validated = validateHostBundle(mod, this.#artifactPath);
+    this.#loads += 1;
+    return validated;
   }
 }
