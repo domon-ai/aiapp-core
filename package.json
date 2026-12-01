@@ -21,7 +21,8 @@
     "distill:dsh": "tsx tools/dsh-distill/cli.ts",
     "release:admin": "tsx scripts/release-admin.ts .local/hello/db.sqlite .local/hello",
     "test:e2e": "playwright test",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:live:official": "playwright test -c tests/official-web-live-r10/playwright.live.config.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.57.0",
