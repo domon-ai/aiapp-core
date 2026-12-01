@@ -6,7 +6,9 @@
 // unminified output) against its working-dir assumption — never against the
 // process cwd — so bundles are byte-identical no matter which directory the
 // build was started from. The metafile is not requested at all.
+import { stat } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { build } from 'esbuild';
 import type { Plugin } from 'esbuild';
@@ -40,6 +42,7 @@ interface BundleFlavor {
 
 const MAX_ESBUILD_ERRORS = 5;
 const DEP_SPECIFIER_RE = /^aiapp:dep\/([^/]+)\/(.+)$/;
+const KERNEL_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 /** Format the canonical index key for a published export. */
 export function publishedExportKey(packageId: string, version: string, exportName: string): string {
@@ -120,12 +123,75 @@ export function bundleLibrary(pluginDir: string, ctx: BundleContext): Promise<Ui
   return runBundle(pluginDir, ctx, { format: 'esm', platform: 'neutral', target: 'es2022' });
 }
 
+async function isRegularFile(filePath: string): Promise<boolean> {
+  const st = await stat(filePath).catch(() => undefined);
+  return st !== undefined && st.isFile();
+}
+
+/**
+ * Resolve the plugin's own declared `tsconfig.json` without inheriting an
+ * unrelated upper host or workspace `tsconfig.json`.
+ *
+ * Passing an explicit `tsconfig` ensures esbuild honors declared compiler
+ * options (notably `jsx: "react-jsx"` / `"react-jsxdev"` / `"react"`) across
+ * both plugin sources and `.tsx`/`.jsx` dependencies resolved inside
+ * `node_modules/`. When no plugin-scoped `tsconfig.json` exists, `runBundle`
+ * passes `tsconfigRaw: '{}'` so esbuild never walks up into host directories
+ * and retains its standard defaults without forcing global automatic JSX.
+ */
+async function resolvePluginTsconfig(pluginDir: string): Promise<string | undefined> {
+  const absPluginDir = path.resolve(pluginDir);
+
+  const directTsconfig = path.join(absPluginDir, 'tsconfig.json');
+  if (await isRegularFile(directTsconfig)) {
+    return directTsconfig;
+  }
+
+  // Stop at a self-contained plugin package that deliberately omits tsconfig.json.
+  if (await isRegularFile(path.join(absPluginDir, 'package.json'))) {
+    return undefined;
+  }
+
+  // Walk upward to the nearest enclosing non-kernel package boundary (e.g. an
+  // app/example package containing multiple plugin subdirectories alongside its
+  // package.json and tsconfig.json), never crossing into node_modules, the
+  // kernel repository root, or a monorepo workspace root.
+  let nearestTsconfig: string | undefined;
+  let dir = path.dirname(absPluginDir);
+  while (true) {
+    if (
+      path.basename(dir) === 'node_modules' ||
+      dir === KERNEL_REPO_ROOT ||
+      (await isRegularFile(path.join(dir, 'pnpm-workspace.yaml')))
+    ) {
+      return undefined;
+    }
+
+    const candidateTsconfig = path.join(dir, 'tsconfig.json');
+    if (nearestTsconfig === undefined && (await isRegularFile(candidateTsconfig))) {
+      nearestTsconfig = candidateTsconfig;
+    }
+
+    if (await isRegularFile(path.join(dir, 'package.json'))) {
+      return nearestTsconfig;
+    }
+
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      return undefined;
+    }
+    dir = parent;
+  }
+}
+
 async function runBundle(
   pluginDir: string,
   ctx: BundleContext,
   flavor: BundleFlavor,
 ): Promise<Uint8Array> {
-  const entryRel = path.relative(pluginDir, ctx.entryAbs).split(path.sep).join('/');
+  const absPluginDir = path.resolve(pluginDir);
+  const entryRel = path.relative(absPluginDir, ctx.entryAbs).split(path.sep).join('/');
+  const pluginTsconfig = await resolvePluginTsconfig(absPluginDir);
   let pluginError: ContractError | undefined;
   const depPlugin = createPublishedDepsPlugin(ctx, (err) => {
     pluginError ??= err;
@@ -137,7 +203,7 @@ async function runBundle(
   let result;
   try {
     result = await build({
-      absWorkingDir: pluginDir,
+      absWorkingDir: absPluginDir,
       entryPoints: [entryRel],
       outfile: 'bundle.js',
       bundle: true,
@@ -150,6 +216,7 @@ async function runBundle(
       platform: flavor.platform,
       plugins,
       ...(flavor.target !== undefined ? { target: flavor.target } : {}),
+      ...(pluginTsconfig !== undefined ? { tsconfig: pluginTsconfig } : { tsconfigRaw: '{}' }),
     });
   } catch (error) {
     if (pluginError !== undefined) {
