@@ -81,11 +81,13 @@ import type {
   WorkerdModuleRole,
 } from './module-map.js';
 import {
-  assembleShellStylesheets,
+  assembleShellAssets,
   injectClientScript,
   injectServicesManifest,
   injectViewsManifest,
   insertAssembledMarker,
+  insertExportedShellPngMarker,
+  validateAssembledShellHtml,
   validateShellHtml,
 } from './shell.js';
 import type { PublicViewManifest, ShellSourceContext } from './shell.js';
@@ -310,11 +312,17 @@ export async function buildPackageExport(
       pluginDir,
     };
     if (decl.kind === 'shell') {
-      const assembled = await assembleShellStylesheets(rawBytes.toString('utf8'), validationCtx);
-      bytes =
-        assembled.inlinedStylesheets.length > 0
-          ? Buffer.from(assembled.html, 'utf8')
-          : rawBytes;
+      const assembled = await assembleShellAssets(rawBytes.toString('utf8'), validationCtx);
+      if (assembled.inlinedPngs.length > 0) {
+        bytes = Buffer.from(
+          insertExportedShellPngMarker(assembled.html, digestOf(rawBytes), assembled.inlinedPngs),
+          'utf8',
+        );
+      } else if (assembled.inlinedStylesheets.length > 0) {
+        bytes = Buffer.from(assembled.html, 'utf8');
+      } else {
+        bytes = rawBytes;
+      }
     } else {
       await validateShellHtml(rawBytes.toString('utf8'), validationCtx);
       bytes = rawBytes;
@@ -432,7 +440,8 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   enforceSlotConstraints(app, selection, plugins, assembled);
 
   // 2. Shell: read raw bytes (or reuse assembled shell), enforce static HTML
-  //    constraints, and inline any validated local static `.css` stylesheets.
+  //    constraints, and inline any validated local static `.css` stylesheets
+  //    and small local `.png` brand icons.
   const localShell = selection.shells[0];
   const assembledShell = assembled.find((a) => a.ref.asRole === 'shell');
   let shellBytes: Buffer;
@@ -441,7 +450,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   if (localShell !== undefined) {
     shellBytes = await readFile(localShell.entryAbs);
     const shellText = Buffer.from(shellBytes).toString('utf8');
-    const inlined = await assembleShellStylesheets(shellText, {
+    const inlined = await assembleShellAssets(shellText, {
       pluginId: localShell.ref.id,
       pluginVersion: localShell.ref.version,
       exportName: localShell.name,
@@ -468,6 +477,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
         assembledShell.pub.exportName,
       )}`,
     };
+    validateAssembledShellHtml(shellAssembledInputText, shellCtx);
   } else {
     // Unreachable: enforceSlotConstraints guarantees exactly one shell.
     throw new ContractError(`app "${app.id}": internal error, shell slot empty after validation`);
