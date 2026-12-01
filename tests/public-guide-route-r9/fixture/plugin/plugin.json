@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "public-guide-r9-plugin",
+  "version": "1.0.0",
+  "exports": {
+    "shell": { "kind": "shell", "entry": "./shell.html" },
+    "start": { "kind": "public-page", "entry": "./start.html" },
+    "faq": { "kind": "public-page", "entry": "./faq.html" }
+  }
+}

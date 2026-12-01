@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Guide Start — R9 Fixture</title>
+    <style>
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, sans-serif;
+        color: #1c2430;
+        background: #f6f7f9;
+        line-height: 1.65;
+      }
+      main {
+        max-width: 44rem;
+        margin: 2rem auto;
+        padding: 2rem;
+        background: #ffffff;
+        border: 1px solid #d7dce3;
+        border-radius: 10px;
+      }
+    </style>
+  </head>
+  <body>
+    <main data-public-page="/guide/start">
+      <h1>Getting Started Guide</h1>
+      <p>
+        Author-selected static public page mapped explicitly to /guide/start. This body is readable
+        with JavaScript disabled and served byte-identically across both loopback entries.
+      </p>
+      <section>
+        <h2>Publishing Checklist</h2>
+        <p>
+          Declare the static export in plugin.json, map /guide/start in app.json publicPages, build
+          content-addressed artifacts, and serve from the read-only release catalog without waking
+          any host worker.
+        </p>
+      </section>
+    </main>
+  </body>
+</html>
