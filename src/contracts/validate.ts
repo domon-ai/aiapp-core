@@ -114,9 +114,9 @@ export function expectNonNegativeInt(value: unknown, where: string): number {
  * `path.posix.normalize`, still resolves inside the plugin directory.
  *
  * Segment discipline (no empty segments, no dot-prefixed segments such as
- * `..`, `.git`, `.env` or hidden files; 200-char cap) is adapted from
- * `/home/whc/pnpm_repos/laimon-comfy` `published-apps/source-tree.ts`
- * (`appSourcePath`; source repo carries no LICENSE file — internal reference
+ * `..`, `.git`, `.env` or hidden files; 200-char cap) is adapted from the
+ * laimon-comfy repository (same author), published-apps/source-tree.ts,
+ * `appSourcePath` (source repo carries no LICENSE file — internal reference
  * reuse within the same author's repositories).
  */
 export function expectSafePluginEntry(value: unknown, where: string): string {

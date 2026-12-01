@@ -1,8 +1,8 @@
 /**
  * Exact-match version pinning for cross-document consistency checks.
  *
- * Principle adapted from `/home/whc/pnpm_repos/laimon-comfy`
- * `experiments/dsh-versioned-workers/plugin-reference-resolution.ts`: a
+ * Principle adapted from the laimon-comfy repository (same author),
+ * experiments/dsh-versioned-workers/plugin-reference-resolution.ts: a
  * pinned identity is either matched exactly or refused — there is no
  * fallback commit, no HEAD guessing, and a neighbor release is simply a
  * different, unresolved identity. The aiapp-core analog: when the build

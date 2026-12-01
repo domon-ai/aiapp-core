@@ -6,12 +6,12 @@
  * The shape-level escape checks live in `validate.ts` (`expectSafePluginEntry`,
  * pure string logic). This module adds the "entry existence" half that the
  * laimon-comfy source-tree flow performed inline on file contents
- * (`/home/whc/pnpm_repos/laimon-comfy` `published-apps/source-tree.ts`,
- * `createAppSourceTree`/`appSourcePath`; source repo carries no LICENSE file
- * — internal reference reuse within the same author's repositories). Here the
- * manifest only stores paths, so existence is verified against disk at
- * assembly time. This is a build-time helper; the contract layer stays
- * fs-free everywhere else.
+ * (adapted from the laimon-comfy repository (same author),
+ * published-apps/source-tree.ts, createAppSourceTree/appSourcePath;
+ * source repo carries no LICENSE file — internal reference reuse within the
+ * same author's repositories). Here the manifest only stores paths, so
+ * existence is verified against disk at assembly time. This is a build-time
+ * helper; the contract layer stays fs-free everywhere else.
  */
 import { realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
