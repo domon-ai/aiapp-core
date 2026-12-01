@@ -16,6 +16,7 @@ import { listEntries, portOfOrigin, type RegisteredEntry } from '../../../src/la
 import { resolveActiveEntry, type EntryResolution } from '../../../src/runtime/catalog.js';
 import type { LoaderGateway } from '../../../src/runtime/execute.js';
 import { startDevServer } from '../../../src/runtime/server.js';
+import { assertDistinctStorePath } from '../backend/storage-path-selection.js';
 import { SqliteAppKvStore } from '../backend/sqlite-store.js';
 import { createAppStorageGateway, createUnconfiguredGateway } from '../binding/index.js';
 
@@ -526,7 +527,11 @@ export async function startAppStorageRestartServer(
     const environment = plan.resolution.environment;
 
     if (storageBound && storePath !== null) {
-      store = new SqliteAppKvStore(storePath);
+      // Z33 integration: reject --store == --db same-file collisions (including
+      // relative/symlink/hardlink spellings) before any business DB open or table
+      // creation, so the read-only catalog can never be mutated by app storage.
+      assertDistinctStorePath({ dbPath, storePath, ...(workDir !== undefined ? { workDir } : {}) });
+      store = new SqliteAppKvStore(storePath, { catalogDbPath: dbPath, workDir });
       gateway = await createAppStorageGateway({
         store,
         scopes: [{ appId, environment }],
