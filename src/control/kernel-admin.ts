@@ -1,24 +1,38 @@
-// DSH minimal kernel base administration:
+// DSH minimal kernel base & execution-target administration:
 // - prepareDshKernel: verify distilled vendor base.mjs (or explicit sourcePath)
 //   against pinned SHA-256 & byte size, reject SDK digest masquerading as
-//   runtime artifact, copy to <workDir>/kernels/<version>/base.mjs, and record
-//   in dsh_kernel_bases.
+//   runtime artifact, copy to <workDir>/kernels/<version>/base.mjs, record in
+//   dsh_kernel_bases, and (when using the in-repo distilled vendor manifest)
+//   register verified execution targets into kernel_execution_targets /
+//   kernel_execution_modules / kernel_target_pointers.
+// - registerExecutionTarget: verify every module's sha256 + byteSize before any
+//   DB write (rejecting SDK digest spoofing), copy verified bytes into
+//   <workDir>/kernels/<version>/targets/<targetHost>/<hex>, record target +
+//   modules, and atomically update kernel_target_pointers (failure leaves the
+//   old pointer completely untouched).
+// - verifyExecutionTarget: strictly read-only verification of registered DB
+//   execution targets & modules (and/or standalone cold-clone vendor manifest).
+// - getKernelStatus: strictly read-only snapshot of bases, pointers, and targets.
+// - readActiveExecutionTarget: strictly read-only verified loader for Z3/Z4.
 // - readDshKernelBase: strictly read-only lookup from dsh_kernel_bases + disk
 //   byte/SHA-256 verification.
 // - requireVerifiedDshKernelBaseForLock: gate for initHello, prepareActivation,
-//   and activateRelease when lock.dshKernel is present.
+//   and activateRelease when lock.dshKernel is present (also verifies active
+//   execution target modules when registered).
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
-import { ContractError, digestOf } from '../contracts/index.js';
+import { ContractError, canonicalJson, digestOf, digestOfJson } from '../contracts/index.js';
 import type { CompositionLock, Digest, DshKernelPin } from '../contracts/index.js';
 import { runMigrations } from './index.js';
-import { ReleaseLockTimeoutError } from './release-admin.js';
+import { ReleaseGenerationConflict, ReleaseLockTimeoutError } from './release-admin.js';
 
 const DEFAULT_BUSY_TIMEOUT_MS = 2000;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const TARGET_HOST_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const FORBIDDEN_PATH_MARKERS = ['/home/', '/Users/', 'laimon-comfy', 'dsh-release-probe.git'];
 
 export interface SupportedDshKernelEntry {
   upstreamTag: string;
@@ -44,6 +58,74 @@ export const SUPPORTED_DSH_KERNELS: readonly SupportedDshKernelEntry[] = [
   },
 ];
 
+export interface VendorManifestTarget {
+  targetHost: string;
+  moduleName: string;
+  outputPath: string;
+  transformId: string;
+  params: Record<string, unknown>;
+  derivedFromBaseSha256: Digest;
+  executionSha256: Digest;
+  byteSize: number;
+}
+
+export interface VendorKernelManifest {
+  schemaVersion: 1;
+  determinismScheme: string;
+  upstream: {
+    name: string;
+    repository: string;
+    license: string;
+    copyright: string;
+    tag: string;
+    commit: string;
+  };
+  version: string;
+  pluginInterfaceVersion: number;
+  sdkSha256: Digest;
+  kernelBase: {
+    outputPath: string;
+    sha256: Digest;
+    byteSize: number;
+    exports: string[];
+    includedUpstreamPaths: string[];
+    excludedCategories: string[];
+    generationParams: Record<string, unknown>;
+  };
+  targets: Record<string, VendorManifestTarget>;
+  storagePackage: {
+    packageName: string;
+    upstreamTag: string;
+    commit: string;
+    extractedVerbatim: boolean;
+    files: Array<{
+      upstreamPath: string;
+      outputPath: string;
+      gitBlob: string;
+      sha256: Digest;
+      byteSize: number;
+    }>;
+  };
+  licenses: Array<{
+    name: string;
+    upstreamPath: string;
+    outputPath: string;
+    gitBlob: string;
+    sha256: Digest;
+    byteSize: number;
+    appliesTo: string[];
+  }>;
+  artifacts: Array<{
+    kind: string;
+    outputPath: string;
+    sha256: Digest;
+    byteSize: number;
+    upstream: { tag: string; commit: string; paths: string[]; gitBlob?: string };
+    generationParams: Record<string, unknown>;
+    licenseFiles: string[];
+  }>;
+}
+
 export interface PrepareDshKernelOptions {
   dbPath: string;
   workDir: string;
@@ -62,6 +144,13 @@ export interface PrepareDshKernelResult {
   sdkSha256: Digest;
   byteSize: number;
   artifactPath: string;
+  executionTargets?: Array<{
+    targetHost: string;
+    targetId: Digest;
+    executionSha256: Digest;
+    moduleGraphDigest: Digest;
+    generation: number;
+  }>;
 }
 
 export interface ReadDshKernelBaseOptions {
@@ -85,6 +174,156 @@ export interface ListedDshKernelBase {
   byteSize: number;
   artifactPath: string;
   createdAt: string;
+}
+
+/** One module input supplied when registering an execution target (e.g. from Z3/Z4). */
+export interface ExecutionModuleInput {
+  moduleName: string;
+  role: string;
+  sourcePath: string;
+  expectedSha256: Digest;
+  expectedByteSize: number;
+}
+
+export interface ExecutionModuleRecord {
+  moduleName: string;
+  role: string;
+  sha256: Digest;
+  byteSize: number;
+  artifactPath: string;
+}
+
+export interface RegisterExecutionTargetOptions {
+  dbPath: string;
+  workDir: string;
+  version?: string;
+  targetHost: string;
+  /** Optional custom modules (e.g. full module graph from Z3). Defaults to vendor MANIFEST target module. */
+  modules?: ExecutionModuleInput[];
+  transformId?: string;
+  params?: Record<string, unknown>;
+  /** Override base.mjs path when verifying upstream base identity. */
+  baseSourcePath?: string;
+  /** Optional vendor version dir override for manifest lookup. */
+  vendorVersionDir?: string;
+  /** Whether to advance kernel_target_pointers to this target (default: true). */
+  activate?: boolean;
+  /** Optional CAS guard on kernel_target_pointers.generation when activating. */
+  expectedGeneration?: number;
+  busyTimeoutMs?: number;
+}
+
+export interface RegisterExecutionTargetResult {
+  targetId: Digest;
+  created: boolean;
+  activated: boolean;
+  generation: number | null;
+  kernelVersion: string;
+  upstreamTag: string;
+  commit: string;
+  pluginInterfaceVersion: number;
+  baseArtifactSha256: Digest;
+  sdkSha256: Digest;
+  targetHost: string;
+  transformId: string;
+  params: Record<string, unknown>;
+  moduleGraphDigest: Digest;
+  executionSha256: Digest;
+  totalByteSize: number;
+  manifestSha256: Digest;
+  modules: ExecutionModuleRecord[];
+}
+
+export interface VerifyExecutionTargetOptions {
+  dbPath?: string;
+  version?: string;
+  targetHost?: string;
+  targetId?: string;
+  /** When true, verify cold-clone vendor/dsh-kernel/<version>/MANIFEST.json without a database. */
+  vendorOnly?: boolean;
+  vendorVersionDir?: string;
+}
+
+export interface VerifyExecutionTargetResult {
+  ok: true;
+  mode: 'catalog' | 'vendor-only';
+  kernelVersion: string;
+  upstreamTag: string;
+  commit: string;
+  targetHost?: string;
+  targetId?: Digest;
+  activeTargetId?: Digest | null;
+  generation?: number | null;
+  baseArtifactSha256: Digest;
+  sdkSha256: Digest;
+  executionSha256?: Digest;
+  moduleGraphDigest?: Digest;
+  manifestSha256: Digest;
+  modulesVerified: Array<{
+    moduleName: string;
+    role: string;
+    sha256: Digest;
+    byteSize: number;
+    artifactPath: string;
+  }>;
+  storageFilesVerified?: number;
+  licensesVerified?: number;
+}
+
+export interface KernelTargetPointerRecord {
+  kernelVersion: string;
+  targetHost: string;
+  activeTargetId: Digest;
+  generation: number;
+  updatedAt: string;
+}
+
+export interface ListedExecutionTarget {
+  targetId: Digest;
+  kernelVersion: string;
+  upstreamTag: string;
+  commit: string;
+  pluginInterfaceVersion: number;
+  baseArtifactSha256: Digest;
+  sdkSha256: Digest;
+  targetHost: string;
+  transformId: string;
+  params: Record<string, unknown>;
+  moduleGraphDigest: Digest;
+  executionSha256: Digest;
+  totalByteSize: number;
+  manifestSha256: Digest;
+  status: string;
+  active: boolean;
+  createdAt: string;
+  modules: ExecutionModuleRecord[];
+}
+
+export interface KernelStatusSnapshot {
+  dbPath: string;
+  supportedVersions: string[];
+  bases: ListedDshKernelBase[];
+  pointers: KernelTargetPointerRecord[];
+  targets: ListedExecutionTarget[];
+}
+
+export interface VerifiedExecutionTargetBundle {
+  targetId: Digest;
+  kernelVersion: string;
+  upstreamTag: string;
+  commit: string;
+  pluginInterfaceVersion: number;
+  baseArtifactSha256: Digest;
+  sdkSha256: Digest;
+  targetHost: string;
+  transformId: string;
+  params: Record<string, unknown>;
+  moduleGraphDigest: Digest;
+  executionSha256: Digest;
+  totalByteSize: number;
+  manifestSha256: Digest;
+  generation: number;
+  modules: Array<ExecutionModuleRecord & { content: Buffer }>;
 }
 
 function errText(err: unknown): string {
@@ -142,6 +381,20 @@ function findSupportedKernel(version: string, operation: string): SupportedDshKe
   return entry;
 }
 
+function assertNotSdkDigest(digest: Digest, forbiddenSdkSha: Digest | undefined, label: string): void {
+  if (!DIGEST_RE.test(digest)) {
+    throw new ContractError(`${label}: invalid sha256 digest "${digest}"`);
+  }
+  if (
+    (forbiddenSdkSha !== undefined && digest === forbiddenSdkSha) ||
+    SUPPORTED_DSH_KERNELS.some((k) => k.sdkSha256 === digest)
+  ) {
+    throw new ContractError(
+      `${label}: digest ${digest} is an SDK digest and cannot be used as an execution artifact digest`,
+    );
+  }
+}
+
 function readAndVerifyKernelFile(
   filePath: string,
   expectedSha: Digest,
@@ -149,39 +402,437 @@ function readAndVerifyKernelFile(
   forbiddenSdkSha: Digest | undefined,
   operation: string,
 ): Buffer {
+  assertNotSdkDigest(expectedSha, forbiddenSdkSha, `${operation}: expectedSha`);
   if (!existsSync(filePath)) {
-    throw new ContractError(`${operation}: DSH kernel base file missing at ${filePath}`);
+    throw new ContractError(`${operation}: DSH kernel artifact file missing at ${filePath}`);
   }
   let stat: Stats;
   try {
     stat = statSync(filePath);
   } catch (err) {
-    throw new ContractError(`${operation}: cannot stat DSH kernel base at ${filePath}: ${errText(err)}`);
+    throw new ContractError(`${operation}: cannot stat DSH kernel artifact at ${filePath}: ${errText(err)}`);
   }
   if (!stat.isFile()) {
-    throw new ContractError(`${operation}: DSH kernel base path is not a regular file: ${filePath}`);
+    throw new ContractError(`${operation}: DSH kernel artifact path is not a regular file: ${filePath}`);
   }
   const bytes = readFileSync(filePath);
   const actualSha = digestOf(bytes);
-  if (
-    (forbiddenSdkSha !== undefined && actualSha === forbiddenSdkSha) ||
-    SUPPORTED_DSH_KERNELS.some((k) => k.sdkSha256 === actualSha)
-  ) {
-    throw new ContractError(
-      `${operation}: artifact at ${filePath} has SDK digest ${actualSha}; SDK artifact cannot be used as DSH runtime kernel base`,
-    );
-  }
+  assertNotSdkDigest(actualSha, forbiddenSdkSha, `${operation}: file(${filePath})`);
   if (stat.size !== expectedByteSize || bytes.byteLength !== expectedByteSize) {
     throw new ContractError(
-      `${operation}: DSH kernel base byte size mismatch at ${filePath}: expected ${expectedByteSize}, found ${bytes.byteLength}`,
+      `${operation}: DSH kernel artifact byte size mismatch at ${filePath}: expected ${expectedByteSize}, found ${bytes.byteLength}`,
     );
   }
   if (actualSha !== expectedSha) {
     throw new ContractError(
-      `${operation}: DSH kernel base digest mismatch at ${filePath}: expected ${expectedSha}, got ${actualSha}`,
+      `${operation}: DSH kernel artifact digest mismatch at ${filePath}: expected ${expectedSha}, got ${actualSha}`,
     );
   }
   return bytes;
+}
+
+function computeModuleGraphDigest(input: {
+  kernelVersion: string;
+  upstreamTag: string;
+  commit: string;
+  pluginInterfaceVersion: number;
+  baseArtifactSha256: Digest;
+  targetHost: string;
+  transformId: string;
+  params: Record<string, unknown>;
+  modules: ReadonlyArray<{ moduleName: string; role: string; sha256: Digest; byteSize: number }>;
+}): Digest {
+  const sortedModules = [...input.modules]
+    .map((m) => ({
+      moduleName: m.moduleName,
+      role: m.role,
+      sha256: m.sha256,
+      byteSize: m.byteSize,
+    }))
+    .sort((a, b) => (a.moduleName < b.moduleName ? -1 : a.moduleName > b.moduleName ? 1 : 0));
+
+  return digestOfJson({
+    schemaVersion: 1,
+    kernelVersion: input.kernelVersion,
+    upstreamTag: input.upstreamTag,
+    commit: input.commit,
+    pluginInterfaceVersion: input.pluginInterfaceVersion,
+    baseArtifactSha256: input.baseArtifactSha256,
+    targetHost: input.targetHost,
+    transformId: input.transformId,
+    params: input.params,
+    modules: sortedModules,
+  });
+}
+
+function applyManifestTargetTransform(
+  baseBytes: Buffer,
+  target: VendorManifestTarget,
+  sdkSha256: Digest,
+  operation: string,
+): Buffer {
+  let out: Buffer;
+  if (target.transformId === 'identity-v1') {
+    out = Buffer.from(baseBytes);
+  } else if (target.transformId === 'workerd-import-meta-url-fallback-v1') {
+    const match = target.params['match'];
+    const replacement = target.params['replacement'];
+    const expectedMatchCount = target.params['expectedMatchCount'];
+    if (
+      typeof match !== 'string' ||
+      match.length === 0 ||
+      typeof replacement !== 'string' ||
+      typeof expectedMatchCount !== 'number' ||
+      !Number.isSafeInteger(expectedMatchCount) ||
+      expectedMatchCount < 1
+    ) {
+      throw new ContractError(
+        `${operation}: invalid transform params for target "${target.targetHost}" (${target.transformId})`,
+      );
+    }
+    const text = baseBytes.toString('utf8');
+    const parts = text.split(match);
+    const actualCount = parts.length - 1;
+    if (actualCount !== expectedMatchCount) {
+      throw new ContractError(
+        `${operation}: target "${target.targetHost}" transform expected ${expectedMatchCount} match(es), found ${actualCount}`,
+      );
+    }
+    out = Buffer.from(parts.join(replacement), 'utf8');
+  } else {
+    throw new ContractError(
+      `${operation}: unsupported transformId "${target.transformId}" for target "${target.targetHost}"`,
+    );
+  }
+  const actualSha = digestOf(out);
+  assertNotSdkDigest(actualSha, sdkSha256, `${operation}: transform(${target.targetHost})`);
+  if (out.byteLength !== target.byteSize || actualSha !== target.executionSha256) {
+    throw new ContractError(
+      `${operation}: transform rebuild mismatch for target "${target.targetHost}": expected (${target.executionSha256}, ${target.byteSize} B), got (${actualSha}, ${out.byteLength} B)`,
+    );
+  }
+  return out;
+}
+
+/**
+ * Load and validate the in-repo distilled vendor MANIFEST.json for `version`.
+ * Strictly read-only, zero external repository paths allowed.
+ */
+export function readVendorKernelManifest(
+  version = SUPPORTED_DSH_KERNELS[0]!.version,
+  vendorVersionDir?: string,
+): { manifest: VendorKernelManifest; manifestSha256: Digest; dir: string } {
+  const entry = findSupportedKernel(version, 'readVendorKernelManifest');
+  const dir = resolve(vendorVersionDir ?? join(vendorKernelRoot(), entry.version));
+  const manifestPath = join(dir, 'MANIFEST.json');
+  if (!existsSync(manifestPath)) {
+    throw new ContractError(`readVendorKernelManifest: missing MANIFEST.json at ${manifestPath}`);
+  }
+  const raw = readFileSync(manifestPath, 'utf8');
+  for (const marker of FORBIDDEN_PATH_MARKERS) {
+    if (raw.includes(marker)) {
+      throw new ContractError(
+        `readVendorKernelManifest: MANIFEST.json at ${manifestPath} contains forbidden local path marker "${marker}"`,
+      );
+    }
+  }
+  let parsed: VendorKernelManifest;
+  try {
+    parsed = JSON.parse(raw) as VendorKernelManifest;
+  } catch (err) {
+    throw new ContractError(`readVendorKernelManifest: invalid JSON at ${manifestPath}: ${errText(err)}`);
+  }
+  if (
+    parsed.schemaVersion !== 1 ||
+    parsed.version !== entry.version ||
+    parsed.upstream?.tag !== entry.upstreamTag ||
+    parsed.upstream?.commit !== entry.commit ||
+    parsed.pluginInterfaceVersion !== entry.pluginInterfaceVersion ||
+    parsed.sdkSha256 !== entry.sdkSha256 ||
+    parsed.kernelBase?.sha256 !== entry.runtimeArtifactSha256 ||
+    parsed.kernelBase?.byteSize !== entry.byteSize
+  ) {
+    throw new ContractError(
+      `readVendorKernelManifest: MANIFEST.json at ${manifestPath} does not match pinned metadata for ${entry.version}`,
+    );
+  }
+  assertNotSdkDigest(parsed.kernelBase.sha256, entry.sdkSha256, 'readVendorKernelManifest:kernelBase');
+  for (const [host, target] of Object.entries(parsed.targets ?? {})) {
+    assertNotSdkDigest(target.executionSha256, entry.sdkSha256, `readVendorKernelManifest:target:${host}`);
+  }
+  return {
+    manifest: parsed,
+    manifestSha256: digestOf(Buffer.from(raw, 'utf8')),
+    dir,
+  };
+}
+
+function hasTable(db: DatabaseSync, tableName: string): boolean {
+  return (
+    db
+      .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`)
+      .get(tableName) !== undefined
+  );
+}
+
+function upsertBaseRowInTx(
+  db: DatabaseSync,
+  entry: SupportedDshKernelEntry,
+  destPath: string,
+  operation: string,
+): boolean {
+  const existing = db
+    .prepare(
+      `SELECT upstream_tag AS upstreamTag,
+              plugin_interface_version AS pluginInterfaceVersion,
+              sdk_sha256 AS sdkSha256,
+              byte_size AS byteSize,
+              artifact_path AS artifactPath
+       FROM dsh_kernel_bases
+       WHERE version = ? AND commit_sha = ? AND runtime_artifact_sha256 = ?`,
+    )
+    .get(entry.version, entry.commit, entry.runtimeArtifactSha256);
+
+  if (existing !== undefined) {
+    const matches =
+      existing['upstreamTag'] === entry.upstreamTag &&
+      Number(existing['pluginInterfaceVersion']) === entry.pluginInterfaceVersion &&
+      existing['sdkSha256'] === entry.sdkSha256 &&
+      Number(existing['byteSize']) === entry.byteSize;
+    if (!matches) {
+      throw new ContractError(
+        `${operation}: dsh_kernel_bases row for ${entry.version} (${entry.commit}) conflicts with expected metadata`,
+      );
+    }
+    if (existing['artifactPath'] !== destPath) {
+      db.prepare(
+        `UPDATE dsh_kernel_bases
+         SET artifact_path = ?
+         WHERE version = ? AND commit_sha = ? AND runtime_artifact_sha256 = ?`,
+      ).run(destPath, entry.version, entry.commit, entry.runtimeArtifactSha256);
+    }
+    return false;
+  }
+
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO dsh_kernel_bases(
+       version, upstream_tag, commit_sha, plugin_interface_version,
+       runtime_artifact_sha256, sdk_sha256, byte_size, artifact_path, created_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    entry.version,
+    entry.upstreamTag,
+    entry.commit,
+    entry.pluginInterfaceVersion,
+    entry.runtimeArtifactSha256,
+    entry.sdkSha256,
+    entry.byteSize,
+    destPath,
+    now,
+  );
+  return true;
+}
+
+function registerTargetInTx(
+  db: DatabaseSync,
+  params: {
+    targetId: Digest;
+    entry: SupportedDshKernelEntry;
+    targetHost: string;
+    transformId: string;
+    transformParams: Record<string, unknown>;
+    moduleGraphDigest: Digest;
+    executionSha256: Digest;
+    totalByteSize: number;
+    manifestSha256: Digest;
+    modules: ExecutionModuleRecord[];
+    activate: boolean;
+    expectedGeneration?: number;
+    operation: string;
+  },
+): { created: boolean; activated: boolean; generation: number | null } {
+  const {
+    targetId,
+    entry,
+    targetHost,
+    transformId,
+    transformParams,
+    moduleGraphDigest,
+    executionSha256,
+    totalByteSize,
+    manifestSha256,
+    modules,
+    activate,
+    expectedGeneration,
+    operation,
+  } = params;
+
+  const paramsJson = canonicalJson(transformParams);
+  const now = new Date().toISOString();
+
+  const existing = db
+    .prepare(
+      `SELECT kernel_version AS kernelVersion,
+              upstream_tag AS upstreamTag,
+              commit_sha AS commitSha,
+              plugin_interface_version AS pluginInterfaceVersion,
+              base_artifact_sha256 AS baseArtifactSha256,
+              sdk_sha256 AS sdkSha256,
+              target_host AS targetHost,
+              transform_id AS transformId,
+              params_json AS paramsJson,
+              module_graph_digest AS moduleGraphDigest,
+              execution_sha256 AS executionSha256,
+              total_byte_size AS totalByteSize,
+              manifest_sha256 AS manifestSha256
+       FROM kernel_execution_targets
+       WHERE id = ?`,
+    )
+    .get(targetId);
+
+  let created = false;
+  if (existing !== undefined) {
+    const matches =
+      existing['kernelVersion'] === entry.version &&
+      existing['upstreamTag'] === entry.upstreamTag &&
+      existing['commitSha'] === entry.commit &&
+      Number(existing['pluginInterfaceVersion']) === entry.pluginInterfaceVersion &&
+      existing['baseArtifactSha256'] === entry.runtimeArtifactSha256 &&
+      existing['sdkSha256'] === entry.sdkSha256 &&
+      existing['targetHost'] === targetHost &&
+      existing['transformId'] === transformId &&
+      existing['paramsJson'] === paramsJson &&
+      existing['moduleGraphDigest'] === moduleGraphDigest &&
+      existing['executionSha256'] === executionSha256 &&
+      Number(existing['totalByteSize']) === totalByteSize &&
+      existing['manifestSha256'] === manifestSha256;
+    if (!matches) {
+      throw new ContractError(
+        `${operation}: kernel_execution_targets row ${targetId} already exists with conflicting metadata`,
+      );
+    }
+    const existingMods = db
+      .prepare(
+        `SELECT module_name AS moduleName, role, sha256, byte_size AS byteSize, artifact_path AS artifactPath
+         FROM kernel_execution_modules
+         WHERE target_id = ?
+         ORDER BY module_name ASC`,
+      )
+      .all(targetId);
+    if (existingMods.length !== modules.length) {
+      throw new ContractError(
+        `${operation}: kernel_execution_modules count mismatch for existing target ${targetId}`,
+      );
+    }
+    const sorted = [...modules].sort((a, b) => (a.moduleName < b.moduleName ? -1 : a.moduleName > b.moduleName ? 1 : 0));
+    for (let i = 0; i < sorted.length; i++) {
+      const m = sorted[i]!;
+      const row = existingMods[i]!;
+      if (
+        row['moduleName'] !== m.moduleName ||
+        row['role'] !== m.role ||
+        row['sha256'] !== m.sha256 ||
+        Number(row['byteSize']) !== m.byteSize
+      ) {
+        throw new ContractError(
+          `${operation}: kernel_execution_modules metadata conflict for ${targetId} module ${m.moduleName}`,
+        );
+      }
+      if (row['artifactPath'] !== m.artifactPath) {
+        db.prepare(
+          `UPDATE kernel_execution_modules SET artifact_path = ? WHERE target_id = ? AND module_name = ?`,
+        ).run(m.artifactPath, targetId, m.moduleName);
+      }
+    }
+  } else {
+    db.prepare(
+      `INSERT INTO kernel_execution_targets(
+         id, kernel_version, upstream_tag, commit_sha, plugin_interface_version,
+         base_artifact_sha256, sdk_sha256, target_host, transform_id, params_json,
+         module_graph_digest, execution_sha256, total_byte_size, manifest_sha256,
+         status, created_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?)`,
+    ).run(
+      targetId,
+      entry.version,
+      entry.upstreamTag,
+      entry.commit,
+      entry.pluginInterfaceVersion,
+      entry.runtimeArtifactSha256,
+      entry.sdkSha256,
+      targetHost,
+      transformId,
+      paramsJson,
+      moduleGraphDigest,
+      executionSha256,
+      totalByteSize,
+      manifestSha256,
+      now,
+    );
+
+    const insertMod = db.prepare(
+      `INSERT INTO kernel_execution_modules(
+         target_id, module_name, role, sha256, byte_size, artifact_path
+       ) VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    for (const m of modules) {
+      insertMod.run(targetId, m.moduleName, m.role, m.sha256, m.byteSize, m.artifactPath);
+    }
+    created = true;
+  }
+
+  let activated = false;
+  let generation: number | null = null;
+  const pointerRow = db
+    .prepare(
+      `SELECT active_target_id AS activeTargetId, generation
+       FROM kernel_target_pointers
+       WHERE kernel_version = ? AND target_host = ?`,
+    )
+    .get(entry.version, targetHost);
+
+  if (activate) {
+    if (pointerRow === undefined) {
+      if (expectedGeneration !== undefined && expectedGeneration !== 0) {
+        throw new ReleaseGenerationConflict(0, null);
+      }
+      db.prepare(
+        `INSERT INTO kernel_target_pointers(
+           kernel_version, target_host, active_target_id, generation, updated_at
+         ) VALUES (?, ?, ?, 1, ?)`,
+      ).run(entry.version, targetHost, targetId, now);
+      activated = true;
+      generation = 1;
+    } else {
+      const currentGen = Number(pointerRow['generation']);
+      const currentTargetId = String(pointerRow['activeTargetId']);
+      if (expectedGeneration !== undefined && currentGen !== expectedGeneration) {
+        throw new ReleaseGenerationConflict(currentGen, currentTargetId);
+      }
+      if (currentTargetId === targetId) {
+        activated = false;
+        generation = currentGen;
+      } else {
+        const outcome = db
+          .prepare(
+            `UPDATE kernel_target_pointers
+             SET active_target_id = ?, generation = generation + 1, updated_at = ?
+             WHERE kernel_version = ? AND target_host = ? AND generation = ?`,
+          )
+          .run(targetId, now, entry.version, targetHost, currentGen);
+        if (Number(outcome.changes) !== 1) {
+          throw new ReleaseGenerationConflict(currentGen, currentTargetId);
+        }
+        activated = true;
+        generation = currentGen + 1;
+      }
+    }
+  } else if (pointerRow !== undefined) {
+    generation = Number(pointerRow['generation']);
+  }
+
+  return { created, activated, generation };
 }
 
 export function prepareDshKernel(opts: PrepareDshKernelOptions): PrepareDshKernelResult {
@@ -199,6 +850,90 @@ export function prepareDshKernel(opts: PrepareDshKernelOptions): PrepareDshKerne
     'prepareDshKernel',
   );
 
+  // If using the in-repo vendor directory and MANIFEST.json exists, also verify
+  // and prepare all distilled execution targets before writing anything to DB.
+  const vendorDir = join(vendorKernelRoot(), entry.version);
+  const hasVendorManifest = opts.sourcePath === undefined && existsSync(join(vendorDir, 'MANIFEST.json'));
+
+  const preparedTargets: Array<{
+    targetHost: string;
+    targetId: Digest;
+    transformId: string;
+    transformParams: Record<string, unknown>;
+    moduleGraphDigest: Digest;
+    executionSha256: Digest;
+    totalByteSize: number;
+    manifestSha256: Digest;
+    modules: Array<ExecutionModuleRecord & { bytes: Buffer }>;
+  }> = [];
+
+  if (hasVendorManifest) {
+    const { manifest, manifestSha256, dir } = readVendorKernelManifest(entry.version, vendorDir);
+    for (const targetHost of Object.keys(manifest.targets).sort()) {
+      const targetSpec = manifest.targets[targetHost]!;
+      const srcTargetPath = join(dir, targetSpec.outputPath);
+      const targetBytes = readAndVerifyKernelFile(
+        srcTargetPath,
+        targetSpec.executionSha256,
+        targetSpec.byteSize,
+        entry.sdkSha256,
+        `prepareDshKernel:target(${targetHost})`,
+      );
+      // Confirm target artifact reproduces byte-for-byte from base.mjs + params.
+      const rebuilt = applyManifestTargetTransform(bytes, targetSpec, entry.sdkSha256, 'prepareDshKernel');
+      if (!targetBytes.equals(rebuilt)) {
+        throw new ContractError(
+          `prepareDshKernel: vendor target "${targetHost}" does not match deterministic rebuild from base.mjs`,
+        );
+      }
+
+      const hex = targetSpec.executionSha256.slice('sha256:'.length);
+      const destTargetPath = join(workDir, 'kernels', entry.version, 'targets', targetHost, `${hex}.js`);
+      if (existsSync(destTargetPath)) {
+        readAndVerifyKernelFile(
+          destTargetPath,
+          targetSpec.executionSha256,
+          targetSpec.byteSize,
+          entry.sdkSha256,
+          `prepareDshKernel:existingTarget(${targetHost})`,
+        );
+      }
+
+      const modRecord: ExecutionModuleRecord & { bytes: Buffer } = {
+        moduleName: targetSpec.moduleName,
+        role: 'dsh-kernel-base',
+        sha256: targetSpec.executionSha256,
+        byteSize: targetSpec.byteSize,
+        artifactPath: destTargetPath,
+        bytes: targetBytes,
+      };
+      const moduleGraphDigest = computeModuleGraphDigest({
+        kernelVersion: entry.version,
+        upstreamTag: entry.upstreamTag,
+        commit: entry.commit,
+        pluginInterfaceVersion: entry.pluginInterfaceVersion,
+        baseArtifactSha256: entry.runtimeArtifactSha256,
+        targetHost,
+        transformId: targetSpec.transformId,
+        params: targetSpec.params,
+        modules: [modRecord],
+      });
+      assertNotSdkDigest(moduleGraphDigest, entry.sdkSha256, `prepareDshKernel:graph(${targetHost})`);
+
+      preparedTargets.push({
+        targetHost,
+        targetId: moduleGraphDigest,
+        transformId: targetSpec.transformId,
+        transformParams: targetSpec.params,
+        moduleGraphDigest,
+        executionSha256: targetSpec.executionSha256,
+        totalByteSize: targetSpec.byteSize,
+        manifestSha256,
+        modules: [modRecord],
+      });
+    }
+  }
+
   const destPath = join(workDir, 'kernels', entry.version, 'base.mjs');
   if (existsSync(destPath)) {
     readAndVerifyKernelFile(
@@ -211,6 +946,15 @@ export function prepareDshKernel(opts: PrepareDshKernelOptions): PrepareDshKerne
   } else {
     mkdirSync(dirname(destPath), { recursive: true });
     writeFileSync(destPath, bytes);
+  }
+
+  for (const target of preparedTargets) {
+    for (const mod of target.modules) {
+      if (!existsSync(mod.artifactPath)) {
+        mkdirSync(dirname(mod.artifactPath), { recursive: true });
+        writeFileSync(mod.artifactPath, mod.bytes);
+      }
+    }
   }
 
   try {
@@ -227,57 +971,33 @@ export function prepareDshKernel(opts: PrepareDshKernelOptions): PrepareDshKerne
     db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
     try {
       db.exec('BEGIN IMMEDIATE');
-      const existing = db
-        .prepare(
-          `SELECT upstream_tag AS upstreamTag,
-                  plugin_interface_version AS pluginInterfaceVersion,
-                  sdk_sha256 AS sdkSha256,
-                  byte_size AS byteSize,
-                  artifact_path AS artifactPath
-           FROM dsh_kernel_bases
-           WHERE version = ? AND commit_sha = ? AND runtime_artifact_sha256 = ?`,
-        )
-        .get(entry.version, entry.commit, entry.runtimeArtifactSha256);
+      const created = upsertBaseRowInTx(db, entry, destPath, 'prepareDshKernel');
 
-      let created = false;
-      if (existing !== undefined) {
-        const matches =
-          existing['upstreamTag'] === entry.upstreamTag &&
-          Number(existing['pluginInterfaceVersion']) === entry.pluginInterfaceVersion &&
-          existing['sdkSha256'] === entry.sdkSha256 &&
-          Number(existing['byteSize']) === entry.byteSize;
-        if (!matches) {
-          throw new ContractError(
-            `prepareDshKernel: dsh_kernel_bases row for ${entry.version} (${entry.commit}) conflicts with expected metadata`,
-          );
-        }
-        if (existing['artifactPath'] !== destPath) {
-          db.prepare(
-            `UPDATE dsh_kernel_bases
-             SET artifact_path = ?
-             WHERE version = ? AND commit_sha = ? AND runtime_artifact_sha256 = ?`,
-          ).run(destPath, entry.version, entry.commit, entry.runtimeArtifactSha256);
-        }
-      } else {
-        const now = new Date().toISOString();
-        db.prepare(
-          `INSERT INTO dsh_kernel_bases(
-             version, upstream_tag, commit_sha, plugin_interface_version,
-             runtime_artifact_sha256, sdk_sha256, byte_size, artifact_path, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(
-          entry.version,
-          entry.upstreamTag,
-          entry.commit,
-          entry.pluginInterfaceVersion,
-          entry.runtimeArtifactSha256,
-          entry.sdkSha256,
-          entry.byteSize,
-          destPath,
-          now,
-        );
-        created = true;
+      const registeredTargets: NonNullable<PrepareDshKernelResult['executionTargets']> = [];
+      for (const target of preparedTargets) {
+        const res = registerTargetInTx(db, {
+          targetId: target.targetId,
+          entry,
+          targetHost: target.targetHost,
+          transformId: target.transformId,
+          transformParams: target.transformParams,
+          moduleGraphDigest: target.moduleGraphDigest,
+          executionSha256: target.executionSha256,
+          totalByteSize: target.totalByteSize,
+          manifestSha256: target.manifestSha256,
+          modules: target.modules.map(({ bytes: _b, ...rest }) => rest),
+          activate: true,
+          operation: 'prepareDshKernel',
+        });
+        registeredTargets.push({
+          targetHost: target.targetHost,
+          targetId: target.targetId,
+          executionSha256: target.executionSha256,
+          moduleGraphDigest: target.moduleGraphDigest,
+          generation: res.generation ?? 1,
+        });
       }
+
       db.exec('COMMIT');
       return {
         created,
@@ -289,6 +1009,7 @@ export function prepareDshKernel(opts: PrepareDshKernelOptions): PrepareDshKerne
         sdkSha256: entry.sdkSha256,
         byteSize: entry.byteSize,
         artifactPath: destPath,
+        ...(registeredTargets.length > 0 ? { executionTargets: registeredTargets } : {}),
       };
     } catch (err) {
       rollbackQuietly(db);
@@ -297,6 +1018,801 @@ export function prepareDshKernel(opts: PrepareDshKernelOptions): PrepareDshKerne
       }
       throw err;
     }
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Verify and register an execution target (either from the in-repo vendor
+ * MANIFEST.json or from an explicit multi-module graph provided by Z3/Z4).
+ *
+ * Phase 1 (zero DB writes): verify base.mjs, verify every module's file bytes
+ * against expectedSha256 & expectedByteSize, reject any SDK digest spoofing,
+ * and compute deterministic moduleGraphDigest.
+ * Phase 2 (atomic transaction): record target + modules and optionally advance
+ * kernel_target_pointers. Any failure leaves existing pointers untouched.
+ */
+export function registerExecutionTarget(opts: RegisterExecutionTargetOptions): RegisterExecutionTargetResult {
+  const { dbPath, workDir, targetHost } = opts;
+  const version = opts.version ?? SUPPORTED_DSH_KERNELS[0]!.version;
+  const busyTimeoutMs = validateBusyTimeoutMs(opts.busyTimeoutMs, 'registerExecutionTarget');
+  const activate = opts.activate !== false;
+
+  if (!TARGET_HOST_RE.test(targetHost)) {
+    throw new ContractError(
+      `registerExecutionTarget: invalid targetHost "${targetHost}" (expected ${TARGET_HOST_RE.source})`,
+    );
+  }
+  if (
+    opts.expectedGeneration !== undefined &&
+    (!Number.isSafeInteger(opts.expectedGeneration) || opts.expectedGeneration < 0)
+  ) {
+    throw new ContractError(
+      `registerExecutionTarget: expectedGeneration must be a non-negative integer, got ${String(opts.expectedGeneration)}`,
+    );
+  }
+
+  const entry = findSupportedKernel(version, 'registerExecutionTarget');
+  const { manifest, manifestSha256, dir: vendorDir } = readVendorKernelManifest(
+    entry.version,
+    opts.vendorVersionDir,
+  );
+
+  // Verify upstream base.mjs first.
+  const baseSourcePath = opts.baseSourcePath ?? join(vendorDir, manifest.kernelBase.outputPath);
+  const baseBytes = readAndVerifyKernelFile(
+    baseSourcePath,
+    entry.runtimeArtifactSha256,
+    entry.byteSize,
+    entry.sdkSha256,
+    'registerExecutionTarget:base',
+  );
+
+  // Resolve and verify every module BEFORE touching workDir or SQLite.
+  let transformId: string;
+  let transformParams: Record<string, unknown>;
+  const verifiedModules: Array<ExecutionModuleRecord & { bytes: Buffer }> = [];
+
+  if (opts.modules !== undefined) {
+    if (opts.modules.length === 0) {
+      throw new ContractError('registerExecutionTarget: modules array must not be empty');
+    }
+    transformId = opts.transformId ?? 'custom-module-graph-v1';
+    transformParams = opts.params ?? {};
+    const seen = new Set<string>();
+    for (const mod of opts.modules) {
+      if (!mod.moduleName || mod.moduleName.includes('..') || mod.moduleName.includes('\\')) {
+        throw new ContractError(`registerExecutionTarget: invalid moduleName "${mod.moduleName}"`);
+      }
+      if (seen.has(mod.moduleName)) {
+        throw new ContractError(`registerExecutionTarget: duplicate moduleName "${mod.moduleName}"`);
+      }
+      seen.add(mod.moduleName);
+      if (!mod.role || typeof mod.role !== 'string') {
+        throw new ContractError(`registerExecutionTarget: module "${mod.moduleName}" requires a non-empty role`);
+      }
+      const modBytes = readAndVerifyKernelFile(
+        mod.sourcePath,
+        mod.expectedSha256,
+        mod.expectedByteSize,
+        entry.sdkSha256,
+        `registerExecutionTarget:module(${mod.moduleName})`,
+      );
+      const hex = mod.expectedSha256.slice('sha256:'.length);
+      const destModPath = join(workDir, 'kernels', entry.version, 'targets', targetHost, `${hex}.mjs`);
+      if (existsSync(destModPath)) {
+        readAndVerifyKernelFile(
+          destModPath,
+          mod.expectedSha256,
+          mod.expectedByteSize,
+          entry.sdkSha256,
+          `registerExecutionTarget:existingModule(${mod.moduleName})`,
+        );
+      }
+      verifiedModules.push({
+        moduleName: mod.moduleName,
+        role: mod.role,
+        sha256: mod.expectedSha256,
+        byteSize: mod.expectedByteSize,
+        artifactPath: destModPath,
+        bytes: modBytes,
+      });
+    }
+  } else {
+    const manifestTarget = manifest.targets[targetHost];
+    if (!manifestTarget) {
+      throw new ContractError(
+        `registerExecutionTarget: targetHost "${targetHost}" is not declared in MANIFEST.json for ${entry.version} (declared: ${Object.keys(manifest.targets).join(', ')})`,
+      );
+    }
+    transformId = opts.transformId ?? manifestTarget.transformId;
+    transformParams = opts.params ?? manifestTarget.params;
+    const srcTargetPath = join(vendorDir, manifestTarget.outputPath);
+    const targetBytes = readAndVerifyKernelFile(
+      srcTargetPath,
+      manifestTarget.executionSha256,
+      manifestTarget.byteSize,
+      entry.sdkSha256,
+      `registerExecutionTarget:target(${targetHost})`,
+    );
+    const rebuilt = applyManifestTargetTransform(
+      baseBytes,
+      manifestTarget,
+      entry.sdkSha256,
+      'registerExecutionTarget',
+    );
+    if (!targetBytes.equals(rebuilt)) {
+      throw new ContractError(
+        `registerExecutionTarget: target "${targetHost}" bytes on disk do not match deterministic rebuild`,
+      );
+    }
+    const hex = manifestTarget.executionSha256.slice('sha256:'.length);
+    const destTargetPath = join(workDir, 'kernels', entry.version, 'targets', targetHost, `${hex}.js`);
+    if (existsSync(destTargetPath)) {
+      readAndVerifyKernelFile(
+        destTargetPath,
+        manifestTarget.executionSha256,
+        manifestTarget.byteSize,
+        entry.sdkSha256,
+        `registerExecutionTarget:existingTarget(${targetHost})`,
+      );
+    }
+    verifiedModules.push({
+      moduleName: manifestTarget.moduleName,
+      role: 'dsh-kernel-base',
+      sha256: manifestTarget.executionSha256,
+      byteSize: manifestTarget.byteSize,
+      artifactPath: destTargetPath,
+      bytes: targetBytes,
+    });
+  }
+
+  verifiedModules.sort((a, b) => (a.moduleName < b.moduleName ? -1 : a.moduleName > b.moduleName ? 1 : 0));
+
+  const moduleGraphDigest = computeModuleGraphDigest({
+    kernelVersion: entry.version,
+    upstreamTag: entry.upstreamTag,
+    commit: entry.commit,
+    pluginInterfaceVersion: entry.pluginInterfaceVersion,
+    baseArtifactSha256: entry.runtimeArtifactSha256,
+    targetHost,
+    transformId,
+    params: transformParams,
+    modules: verifiedModules,
+  });
+  assertNotSdkDigest(moduleGraphDigest, entry.sdkSha256, 'registerExecutionTarget:moduleGraphDigest');
+
+  const primaryKernelMod =
+    verifiedModules.find((m) => m.role === 'dsh-kernel-base') ??
+    verifiedModules.find((m) => m.moduleName === 'dsh-kernel-base.js');
+  const executionSha256 = primaryKernelMod ? primaryKernelMod.sha256 : moduleGraphDigest;
+  assertNotSdkDigest(executionSha256, entry.sdkSha256, 'registerExecutionTarget:executionSha256');
+
+  const totalByteSize = verifiedModules.reduce((acc, m) => acc + m.byteSize, 0);
+  const targetId = moduleGraphDigest;
+
+  // Materialize verified files into workDir.
+  const destBasePath = join(workDir, 'kernels', entry.version, 'base.mjs');
+  if (existsSync(destBasePath)) {
+    readAndVerifyKernelFile(
+      destBasePath,
+      entry.runtimeArtifactSha256,
+      entry.byteSize,
+      entry.sdkSha256,
+      'registerExecutionTarget:destBase',
+    );
+  } else {
+    mkdirSync(dirname(destBasePath), { recursive: true });
+    writeFileSync(destBasePath, baseBytes);
+  }
+
+  for (const mod of verifiedModules) {
+    if (!existsSync(mod.artifactPath)) {
+      mkdirSync(dirname(mod.artifactPath), { recursive: true });
+      writeFileSync(mod.artifactPath, mod.bytes);
+    }
+  }
+
+  try {
+    runMigrations(dbPath, undefined, busyTimeoutMs);
+  } catch (err) {
+    if (isSqliteBusyError(err)) {
+      throw new ReleaseLockTimeoutError('registerExecutionTarget', busyTimeoutMs, err);
+    }
+    throw err;
+  }
+
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      upsertBaseRowInTx(db, entry, destBasePath, 'registerExecutionTarget');
+      const moduleRecords = verifiedModules.map(({ bytes: _b, ...rest }) => rest);
+      const outcome = registerTargetInTx(db, {
+        targetId,
+        entry,
+        targetHost,
+        transformId,
+        transformParams,
+        moduleGraphDigest,
+        executionSha256,
+        totalByteSize,
+        manifestSha256,
+        modules: moduleRecords,
+        activate,
+        expectedGeneration: opts.expectedGeneration,
+        operation: 'registerExecutionTarget',
+      });
+      db.exec('COMMIT');
+
+      return {
+        targetId,
+        created: outcome.created,
+        activated: outcome.activated,
+        generation: outcome.generation,
+        kernelVersion: entry.version,
+        upstreamTag: entry.upstreamTag,
+        commit: entry.commit,
+        pluginInterfaceVersion: entry.pluginInterfaceVersion,
+        baseArtifactSha256: entry.runtimeArtifactSha256,
+        sdkSha256: entry.sdkSha256,
+        targetHost,
+        transformId,
+        params: transformParams,
+        moduleGraphDigest,
+        executionSha256,
+        totalByteSize,
+        manifestSha256,
+        modules: moduleRecords,
+      };
+    } catch (err) {
+      rollbackQuietly(db);
+      if (isSqliteBusyError(err)) {
+        throw new ReleaseLockTimeoutError('registerExecutionTarget', busyTimeoutMs, err);
+      }
+      throw err;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+function verifyTargetRowWithDb(
+  db: DatabaseSync,
+  targetId: string,
+  operation: string,
+): {
+  row: Record<string, unknown>;
+  params: Record<string, unknown>;
+  modules: Array<ExecutionModuleRecord & { content: Buffer }>;
+} {
+  const row = db
+    .prepare(
+      `SELECT id,
+              kernel_version AS kernelVersion,
+              upstream_tag AS upstreamTag,
+              commit_sha AS commitSha,
+              plugin_interface_version AS pluginInterfaceVersion,
+              base_artifact_sha256 AS baseArtifactSha256,
+              sdk_sha256 AS sdkSha256,
+              target_host AS targetHost,
+              transform_id AS transformId,
+              params_json AS paramsJson,
+              module_graph_digest AS moduleGraphDigest,
+              execution_sha256 AS executionSha256,
+              total_byte_size AS totalByteSize,
+              manifest_sha256 AS manifestSha256,
+              status
+       FROM kernel_execution_targets
+       WHERE id = ?`,
+    )
+    .get(targetId);
+
+  if (row === undefined) {
+    throw new ContractError(`${operation}: execution target "${targetId}" is not registered`);
+  }
+
+  const kernelVersion = String(row['kernelVersion']);
+  const upstreamTag = String(row['upstreamTag']);
+  const commit = String(row['commitSha']);
+  const pluginInterfaceVersion = Number(row['pluginInterfaceVersion']);
+  const baseArtifactSha256 = String(row['baseArtifactSha256']) as Digest;
+  const sdkSha256 = String(row['sdkSha256']) as Digest;
+  const targetHost = String(row['targetHost']);
+  const transformId = String(row['transformId']);
+  const paramsJson = String(row['paramsJson']);
+  const expectedGraphDigest = String(row['moduleGraphDigest']) as Digest;
+  const executionSha256 = String(row['executionSha256']) as Digest;
+  const expectedTotalByteSize = Number(row['totalByteSize']);
+
+  assertNotSdkDigest(baseArtifactSha256, sdkSha256, `${operation}:baseArtifactSha256`);
+  assertNotSdkDigest(executionSha256, sdkSha256, `${operation}:executionSha256`);
+  assertNotSdkDigest(expectedGraphDigest, sdkSha256, `${operation}:moduleGraphDigest`);
+
+  let params: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(paramsJson) as unknown;
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('params_json is not an object');
+    }
+    params = parsed as Record<string, unknown>;
+  } catch (err) {
+    throw new ContractError(`${operation}: corrupt params_json on target ${targetId}: ${errText(err)}`);
+  }
+
+  // Verify corresponding dsh_kernel_bases row & disk file.
+  const baseRow = db
+    .prepare(
+      `SELECT byte_size AS byteSize, artifact_path AS artifactPath
+       FROM dsh_kernel_bases
+       WHERE version = ? AND commit_sha = ? AND runtime_artifact_sha256 = ?`,
+    )
+    .get(kernelVersion, commit, baseArtifactSha256);
+  if (baseRow === undefined) {
+    throw new ContractError(
+      `${operation}: dsh_kernel_bases row missing for ${kernelVersion} (${commit}, ${baseArtifactSha256})`,
+    );
+  }
+  readAndVerifyKernelFile(
+    String(baseRow['artifactPath']),
+    baseArtifactSha256,
+    Number(baseRow['byteSize']),
+    sdkSha256,
+    `${operation}:base`,
+  );
+
+  const modRows = db
+    .prepare(
+      `SELECT module_name AS moduleName,
+              role,
+              sha256,
+              byte_size AS byteSize,
+              artifact_path AS artifactPath
+       FROM kernel_execution_modules
+       WHERE target_id = ?
+       ORDER BY module_name ASC`,
+    )
+    .all(targetId);
+
+  if (modRows.length === 0) {
+    throw new ContractError(`${operation}: execution target "${targetId}" has zero registered modules`);
+  }
+
+  let actualTotalBytes = 0;
+  const modules: Array<ExecutionModuleRecord & { content: Buffer }> = [];
+  for (const modRow of modRows) {
+    const moduleName = String(modRow['moduleName']);
+    const role = String(modRow['role']);
+    const sha256 = String(modRow['sha256']) as Digest;
+    const byteSize = Number(modRow['byteSize']);
+    const artifactPath = String(modRow['artifactPath']);
+
+    const content = readAndVerifyKernelFile(
+      artifactPath,
+      sha256,
+      byteSize,
+      sdkSha256,
+      `${operation}:module(${moduleName})`,
+    );
+    actualTotalBytes += byteSize;
+    modules.push({ moduleName, role, sha256, byteSize, artifactPath, content });
+  }
+
+  if (actualTotalBytes !== expectedTotalByteSize) {
+    throw new ContractError(
+      `${operation}: total byte size mismatch for target "${targetId}": expected ${expectedTotalByteSize}, got ${actualTotalBytes}`,
+    );
+  }
+
+  const recomputedGraphDigest = computeModuleGraphDigest({
+    kernelVersion,
+    upstreamTag,
+    commit,
+    pluginInterfaceVersion,
+    baseArtifactSha256,
+    targetHost,
+    transformId,
+    params,
+    modules,
+  });
+  if (recomputedGraphDigest !== expectedGraphDigest) {
+    throw new ContractError(
+      `${operation}: moduleGraphDigest mismatch for target "${targetId}": expected ${expectedGraphDigest}, recomputed ${recomputedGraphDigest}`,
+    );
+  }
+
+  return { row, params, modules };
+}
+
+/**
+ * Strictly read-only verification of execution targets:
+ * - In `vendorOnly` mode: verifies cold-clone `vendor/dsh-kernel/<version>/MANIFEST.json`,
+ *   `base.mjs`, all declared target artifacts (re-applying transforms), all 4 storage files,
+ *   and all upstream license files without requiring any database or external repository.
+ * - In catalog mode: opens `dbPath` read-only and verifies every module file on disk
+ *   (sha256 + byteSize + non-SDK + recomputed moduleGraphDigest) and base artifact.
+ *   Never writes to the database or moves any pointer.
+ */
+export function verifyExecutionTarget(opts: VerifyExecutionTargetOptions): VerifyExecutionTargetResult {
+  const version = opts.version ?? SUPPORTED_DSH_KERNELS[0]!.version;
+
+  if (opts.vendorOnly === true || opts.dbPath === undefined) {
+    const { manifest, manifestSha256, dir } = readVendorKernelManifest(version, opts.vendorVersionDir);
+    const baseBytes = readAndVerifyKernelFile(
+      join(dir, manifest.kernelBase.outputPath),
+      manifest.kernelBase.sha256,
+      manifest.kernelBase.byteSize,
+      manifest.sdkSha256,
+      'verifyExecutionTarget:vendor:base',
+    );
+
+    const targetHosts = opts.targetHost
+      ? [opts.targetHost]
+      : Object.keys(manifest.targets).sort();
+    const modulesVerified: VerifyExecutionTargetResult['modulesVerified'] = [];
+    let selectedTarget: VendorManifestTarget | undefined;
+
+    for (const host of targetHosts) {
+      const targetSpec = manifest.targets[host];
+      if (!targetSpec) {
+        throw new ContractError(
+          `verifyExecutionTarget: targetHost "${host}" not found in vendor MANIFEST.json for ${version}`,
+        );
+      }
+      const absTarget = join(dir, targetSpec.outputPath);
+      const targetBytes = readAndVerifyKernelFile(
+        absTarget,
+        targetSpec.executionSha256,
+        targetSpec.byteSize,
+        manifest.sdkSha256,
+        `verifyExecutionTarget:vendor:target(${host})`,
+      );
+      const rebuilt = applyManifestTargetTransform(
+        baseBytes,
+        targetSpec,
+        manifest.sdkSha256,
+        'verifyExecutionTarget:vendor',
+      );
+      if (!targetBytes.equals(rebuilt)) {
+        throw new ContractError(
+          `verifyExecutionTarget: vendor target "${host}" bytes differ from deterministic rebuild`,
+        );
+      }
+      modulesVerified.push({
+        moduleName: targetSpec.moduleName,
+        role: `execution-target:${host}`,
+        sha256: targetSpec.executionSha256,
+        byteSize: targetSpec.byteSize,
+        artifactPath: absTarget,
+      });
+      if (opts.targetHost === host) selectedTarget = targetSpec;
+    }
+
+    for (const sf of manifest.storagePackage.files) {
+      readAndVerifyKernelFile(
+        join(dir, sf.outputPath),
+        sf.sha256,
+        sf.byteSize,
+        manifest.sdkSha256,
+        `verifyExecutionTarget:vendor:storage(${sf.outputPath})`,
+      );
+    }
+
+    for (const lic of manifest.licenses) {
+      readAndVerifyKernelFile(
+        join(dir, lic.outputPath),
+        lic.sha256,
+        lic.byteSize,
+        manifest.sdkSha256,
+        `verifyExecutionTarget:vendor:license(${lic.outputPath})`,
+      );
+    }
+
+    return {
+      ok: true,
+      mode: 'vendor-only',
+      kernelVersion: manifest.version,
+      upstreamTag: manifest.upstream.tag,
+      commit: manifest.upstream.commit,
+      ...(selectedTarget
+        ? {
+            targetHost: selectedTarget.targetHost,
+            executionSha256: selectedTarget.executionSha256,
+          }
+        : {}),
+      baseArtifactSha256: manifest.kernelBase.sha256,
+      sdkSha256: manifest.sdkSha256,
+      manifestSha256,
+      modulesVerified,
+      storageFilesVerified: manifest.storagePackage.files.length,
+      licensesVerified: manifest.licenses.length,
+    };
+  }
+
+  const dbPath = opts.dbPath;
+  if (!existsSync(dbPath)) {
+    throw new ContractError(`verifyExecutionTarget: catalog database does not exist at ${dbPath}`);
+  }
+
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    if (!hasTable(db, 'kernel_execution_targets') || !hasTable(db, 'kernel_execution_modules')) {
+      throw new ContractError(
+        `verifyExecutionTarget: catalog database at ${dbPath} has no execution target tables (run register or prepare first)`,
+      );
+    }
+
+    const targetHost = opts.targetHost ?? 'cloudflare-workers';
+    let targetId = opts.targetId;
+    let activeTargetId: Digest | null = null;
+    let generation: number | null = null;
+
+    if (hasTable(db, 'kernel_target_pointers')) {
+      const ptr = db
+        .prepare(
+          `SELECT active_target_id AS activeTargetId, generation
+           FROM kernel_target_pointers
+           WHERE kernel_version = ? AND target_host = ?`,
+        )
+        .get(version, targetHost);
+      if (ptr !== undefined) {
+        activeTargetId = String(ptr['activeTargetId']) as Digest;
+        generation = Number(ptr['generation']);
+        if (targetId === undefined) {
+          targetId = activeTargetId;
+        }
+      }
+    }
+
+    if (targetId === undefined) {
+      throw new ContractError(
+        `verifyExecutionTarget: no active execution target registered for version "${version}" target "${targetHost}"`,
+      );
+    }
+
+    const verified = verifyTargetRowWithDb(db, targetId, 'verifyExecutionTarget');
+    return {
+      ok: true,
+      mode: 'catalog',
+      kernelVersion: String(verified.row['kernelVersion']),
+      upstreamTag: String(verified.row['upstreamTag']),
+      commit: String(verified.row['commitSha']),
+      targetHost: String(verified.row['targetHost']),
+      targetId: String(verified.row['id']) as Digest,
+      activeTargetId,
+      generation,
+      baseArtifactSha256: String(verified.row['baseArtifactSha256']) as Digest,
+      sdkSha256: String(verified.row['sdkSha256']) as Digest,
+      executionSha256: String(verified.row['executionSha256']) as Digest,
+      moduleGraphDigest: String(verified.row['moduleGraphDigest']) as Digest,
+      manifestSha256: String(verified.row['manifestSha256']) as Digest,
+      modulesVerified: verified.modules.map(({ content: _c, ...rest }) => rest),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Read-only loader for Z3/Z4: reads and byte-verifies the active execution
+ * target bundle for `(version, targetHost)`.
+ */
+export function readActiveExecutionTarget(opts: {
+  dbPath: string;
+  version: string;
+  targetHost: string;
+}): VerifiedExecutionTargetBundle {
+  const { dbPath, version, targetHost } = opts;
+  if (!existsSync(dbPath)) {
+    throw new ContractError(`readActiveExecutionTarget: catalog database does not exist at ${dbPath}`);
+  }
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    if (!hasTable(db, 'kernel_target_pointers') || !hasTable(db, 'kernel_execution_targets')) {
+      throw new ContractError(
+        `readActiveExecutionTarget: execution target tables not initialized in ${dbPath}`,
+      );
+    }
+    const ptr = db
+      .prepare(
+        `SELECT active_target_id AS activeTargetId, generation
+         FROM kernel_target_pointers
+         WHERE kernel_version = ? AND target_host = ?`,
+      )
+      .get(version, targetHost);
+    if (ptr === undefined) {
+      throw new ContractError(
+        `readActiveExecutionTarget: no active execution target for ${version} (${targetHost})`,
+      );
+    }
+    const activeTargetId = String(ptr['activeTargetId']) as Digest;
+    const generation = Number(ptr['generation']);
+    const verified = verifyTargetRowWithDb(db, activeTargetId, 'readActiveExecutionTarget');
+    return {
+      targetId: activeTargetId,
+      kernelVersion: String(verified.row['kernelVersion']),
+      upstreamTag: String(verified.row['upstreamTag']),
+      commit: String(verified.row['commitSha']),
+      pluginInterfaceVersion: Number(verified.row['pluginInterfaceVersion']),
+      baseArtifactSha256: String(verified.row['baseArtifactSha256']) as Digest,
+      sdkSha256: String(verified.row['sdkSha256']) as Digest,
+      targetHost: String(verified.row['targetHost']),
+      transformId: String(verified.row['transformId']),
+      params: verified.params,
+      moduleGraphDigest: String(verified.row['moduleGraphDigest']) as Digest,
+      executionSha256: String(verified.row['executionSha256']) as Digest,
+      totalByteSize: Number(verified.row['totalByteSize']),
+      manifestSha256: String(verified.row['manifestSha256']) as Digest,
+      generation,
+      modules: verified.modules,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+/** Strictly read-only status snapshot of kernel bases, target pointers, and registered targets. */
+export function getKernelStatus(opts: {
+  dbPath: string;
+  version?: string;
+  targetHost?: string;
+}): KernelStatusSnapshot {
+  const { dbPath, version, targetHost } = opts;
+  if (!existsSync(dbPath)) {
+    throw new ContractError(`getKernelStatus: catalog database does not exist at ${dbPath}`);
+  }
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const bases: ListedDshKernelBase[] = hasTable(db, 'dsh_kernel_bases')
+      ? db
+          .prepare(
+            `SELECT version,
+                    upstream_tag AS upstreamTag,
+                    commit_sha AS commitSha,
+                    plugin_interface_version AS pluginInterfaceVersion,
+                    runtime_artifact_sha256 AS runtimeArtifactSha256,
+                    sdk_sha256 AS sdkSha256,
+                    byte_size AS byteSize,
+                    artifact_path AS artifactPath,
+                    created_at AS createdAt
+             FROM dsh_kernel_bases
+             ORDER BY created_at ASC, rowid ASC`,
+          )
+          .all()
+          .map((row) => ({
+            version: String(row['version']),
+            upstreamTag: String(row['upstreamTag']),
+            commit: String(row['commitSha']),
+            pluginInterfaceVersion: Number(row['pluginInterfaceVersion']),
+            runtimeArtifactSha256: String(row['runtimeArtifactSha256']) as Digest,
+            sdkSha256: String(row['sdkSha256']) as Digest,
+            byteSize: Number(row['byteSize']),
+            artifactPath: String(row['artifactPath']),
+            createdAt: String(row['createdAt']),
+          }))
+          .filter((b) => version === undefined || b.version === version)
+      : [];
+
+    const pointers: KernelTargetPointerRecord[] = hasTable(db, 'kernel_target_pointers')
+      ? db
+          .prepare(
+            `SELECT kernel_version AS kernelVersion,
+                    target_host AS targetHost,
+                    active_target_id AS activeTargetId,
+                    generation,
+                    updated_at AS updatedAt
+             FROM kernel_target_pointers
+             ORDER BY kernel_version ASC, target_host ASC`,
+          )
+          .all()
+          .map((row) => ({
+            kernelVersion: String(row['kernelVersion']),
+            targetHost: String(row['targetHost']),
+            activeTargetId: String(row['activeTargetId']) as Digest,
+            generation: Number(row['generation']),
+            updatedAt: String(row['updatedAt']),
+          }))
+          .filter(
+            (p) =>
+              (version === undefined || p.kernelVersion === version) &&
+              (targetHost === undefined || p.targetHost === targetHost),
+          )
+      : [];
+
+    const activeIds = new Set(pointers.map((p) => `${p.kernelVersion}:${p.targetHost}:${p.activeTargetId}`));
+
+    const targets: ListedExecutionTarget[] =
+      hasTable(db, 'kernel_execution_targets') && hasTable(db, 'kernel_execution_modules')
+        ? db
+            .prepare(
+              `SELECT id,
+                      kernel_version AS kernelVersion,
+                      upstream_tag AS upstreamTag,
+                      commit_sha AS commitSha,
+                      plugin_interface_version AS pluginInterfaceVersion,
+                      base_artifact_sha256 AS baseArtifactSha256,
+                      sdk_sha256 AS sdkSha256,
+                      target_host AS targetHost,
+                      transform_id AS transformId,
+                      params_json AS paramsJson,
+                      module_graph_digest AS moduleGraphDigest,
+                      execution_sha256 AS executionSha256,
+                      total_byte_size AS totalByteSize,
+                      manifest_sha256 AS manifestSha256,
+                      status,
+                      created_at AS createdAt
+               FROM kernel_execution_targets
+               ORDER BY created_at ASC, rowid ASC`,
+            )
+            .all()
+            .filter(
+              (row) =>
+                (version === undefined || String(row['kernelVersion']) === version) &&
+                (targetHost === undefined || String(row['targetHost']) === targetHost),
+            )
+            .map((row) => {
+              const id = String(row['id']) as Digest;
+              const kv = String(row['kernelVersion']);
+              const th = String(row['targetHost']);
+              const modules = db
+                .prepare(
+                  `SELECT module_name AS moduleName,
+                          role,
+                          sha256,
+                          byte_size AS byteSize,
+                          artifact_path AS artifactPath
+                   FROM kernel_execution_modules
+                   WHERE target_id = ?
+                   ORDER BY module_name ASC`,
+                )
+                .all(id)
+                .map((m) => ({
+                  moduleName: String(m['moduleName']),
+                  role: String(m['role']),
+                  sha256: String(m['sha256']) as Digest,
+                  byteSize: Number(m['byteSize']),
+                  artifactPath: String(m['artifactPath']),
+                }));
+
+              let parsedParams: Record<string, unknown> = {};
+              try {
+                parsedParams = JSON.parse(String(row['paramsJson'])) as Record<string, unknown>;
+              } catch {
+                parsedParams = {};
+              }
+
+              return {
+                targetId: id,
+                kernelVersion: kv,
+                upstreamTag: String(row['upstreamTag']),
+                commit: String(row['commitSha']),
+                pluginInterfaceVersion: Number(row['pluginInterfaceVersion']),
+                baseArtifactSha256: String(row['baseArtifactSha256']) as Digest,
+                sdkSha256: String(row['sdkSha256']) as Digest,
+                targetHost: th,
+                transformId: String(row['transformId']),
+                params: parsedParams,
+                moduleGraphDigest: String(row['moduleGraphDigest']) as Digest,
+                executionSha256: String(row['executionSha256']) as Digest,
+                totalByteSize: Number(row['totalByteSize']),
+                manifestSha256: String(row['manifestSha256']) as Digest,
+                status: String(row['status']),
+                active: activeIds.has(`${kv}:${th}:${id}`),
+                createdAt: String(row['createdAt']),
+                modules,
+              };
+            })
+        : [];
+
+    return {
+      dbPath,
+      supportedVersions: SUPPORTED_DSH_KERNELS.map((k) => k.version),
+      bases,
+      pointers,
+      targets,
+    };
   } finally {
     db.close();
   }
@@ -391,10 +1907,7 @@ export function listDshKernelBases(dbPath: string): ListedDshKernelBase[] {
   }
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
-    const hasTable = db
-      .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dsh_kernel_bases'`)
-      .get();
-    if (hasTable === undefined) return [];
+    if (!hasTable(db, 'dsh_kernel_bases')) return [];
     return db
       .prepare(
         `SELECT version,
@@ -507,4 +2020,72 @@ export function requireVerifiedDshKernelBaseForLock(
     sdkSha256 as Digest,
     operation,
   );
+
+  // If execution targets are registered in the catalog, verify the active
+  // execution target's module bytes on disk (and any extended Z1 pin fields
+  // if present on the lock) so tampering any execution module blocks activation
+  // and keeps the previous release pointer intact.
+  if (
+    hasTable(db, 'kernel_target_pointers') &&
+    hasTable(db, 'kernel_execution_targets') &&
+    hasTable(db, 'kernel_execution_modules')
+  ) {
+    const extPin = pin as unknown as Record<string, unknown>;
+    const requestedTargetHost =
+      typeof extPin['targetHost'] === 'string'
+        ? extPin['targetHost']
+        : typeof extPin['executionTarget'] === 'string'
+          ? extPin['executionTarget']
+          : 'cloudflare-workers';
+    const requestedExecSha =
+      typeof extPin['executionArtifactSha256'] === 'string'
+        ? extPin['executionArtifactSha256']
+        : typeof extPin['executionSha256'] === 'string'
+          ? extPin['executionSha256']
+          : undefined;
+    const requestedGraphDigest =
+      typeof extPin['moduleGraphDigest'] === 'string'
+        ? extPin['moduleGraphDigest']
+        : undefined;
+
+    if (requestedExecSha !== undefined) {
+      assertNotSdkDigest(requestedExecSha, sdkSha256 as Digest, `${operation}:lock.executionSha256`);
+    }
+    if (requestedGraphDigest !== undefined) {
+      assertNotSdkDigest(requestedGraphDigest, sdkSha256 as Digest, `${operation}:lock.moduleGraphDigest`);
+    }
+
+    const ptr = db
+      .prepare(
+        `SELECT active_target_id AS activeTargetId
+         FROM kernel_target_pointers
+         WHERE kernel_version = ? AND target_host = ?`,
+      )
+      .get(pin.version, requestedTargetHost);
+
+    if (ptr !== undefined) {
+      const activeTargetId = String(ptr['activeTargetId']);
+      const verified = verifyTargetRowWithDb(db, activeTargetId, `${operation}:executionTarget`);
+      if (
+        requestedExecSha !== undefined &&
+        String(verified.row['executionSha256']) !== requestedExecSha
+      ) {
+        throw new ContractError(
+          `${operation}: executionSha256 mismatch for ${pin.version} (${requestedTargetHost}): lock requires ${requestedExecSha}, active target has ${String(verified.row['executionSha256'])}`,
+        );
+      }
+      if (
+        requestedGraphDigest !== undefined &&
+        String(verified.row['moduleGraphDigest']) !== requestedGraphDigest
+      ) {
+        throw new ContractError(
+          `${operation}: moduleGraphDigest mismatch for ${pin.version} (${requestedTargetHost}): lock requires ${requestedGraphDigest}, active target has ${String(verified.row['moduleGraphDigest'])}`,
+        );
+      }
+    } else if (requestedExecSha !== undefined || requestedGraphDigest !== undefined) {
+      throw new ContractError(
+        `${operation}: lock pins execution target ${pin.version}/${requestedTargetHost}, but no verified execution target is registered in catalog`,
+      );
+    }
+  }
 }

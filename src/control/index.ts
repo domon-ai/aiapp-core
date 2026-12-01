@@ -459,17 +459,34 @@ export type {
 } from './exports-admin.js';
 
 export {
+  getKernelStatus,
   listDshKernelBases,
   prepareDshKernel,
+  readActiveExecutionTarget,
   readDshKernelBase,
+  readVendorKernelManifest,
+  registerExecutionTarget,
   requireVerifiedDshKernelBaseForLock,
   SUPPORTED_DSH_KERNELS,
+  verifyExecutionTarget,
 } from './kernel-admin.js';
 export type {
   DshKernelBaseRecord,
+  ExecutionModuleInput,
+  ExecutionModuleRecord,
+  KernelStatusSnapshot,
+  KernelTargetPointerRecord,
   ListedDshKernelBase,
+  ListedExecutionTarget,
   PrepareDshKernelOptions,
   PrepareDshKernelResult,
   ReadDshKernelBaseOptions,
+  RegisterExecutionTargetOptions,
+  RegisterExecutionTargetResult,
   SupportedDshKernelEntry,
+  VendorKernelManifest,
+  VendorManifestTarget,
+  VerifiedExecutionTargetBundle,
+  VerifyExecutionTargetOptions,
+  VerifyExecutionTargetResult,
 } from './kernel-admin.js';
