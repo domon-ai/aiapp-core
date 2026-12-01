@@ -194,18 +194,20 @@ function verifyBuiltArtifactsOnDisk(workDir: string): { lockPath: string; artifa
   if (!existsSync(lockPath)) {
     throw new Error(`missing build artifact: ${lockPath}`);
   }
+  // Lock artifacts are content-addressed by digest (no per-record path field);
+  // resolve each artifact to workDir/artifacts/<hex> and verify presence + size.
   const lock = JSON.parse(readFileSync(lockPath, 'utf8')) as {
-    artifacts?: Array<{ role?: string; path?: string; digest?: string }>;
+    artifacts?: Array<{ role?: string; digest?: string; byteSize?: number }>;
   };
   const artifacts = lock.artifacts ?? [];
   if (artifacts.length === 0) {
     throw new Error(`lock.json contains no built artifacts: ${lockPath}`);
   }
   for (const record of artifacts) {
-    if (!record.path) {
-      throw new Error(`artifact record missing path in ${lockPath}`);
+    if (!record.digest || !/^sha256:[0-9a-f]{64}$/.test(record.digest)) {
+      throw new Error(`artifact record missing valid digest in ${lockPath}`);
     }
-    const artifactAbs = join(workDir, record.path);
+    const artifactAbs = join(workDir, 'artifacts', record.digest.replace(/^sha256:/, ''));
     if (!existsSync(artifactAbs) || statSync(artifactAbs).size === 0) {
       throw new Error(`built artifact missing or empty on disk: ${artifactAbs}`);
     }
