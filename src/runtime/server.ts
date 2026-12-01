@@ -114,14 +114,18 @@ function originsOf(resolution: EntryResolution): { canonicalOrigin: string | nul
 }
 
 /**
- * RFC 6596 canonical Link header value for the entry's canonical origin
- * (`<https://origin/>; rel="canonical"`), or null when there is none. The
- * value is hardened to printable ASCII: a catalog value outside that range
- * skips the header (fail the header, never the page).
+ * RFC 6596 canonical Link header value for the entry's canonical origin and
+ * route pathname (`<https://origin/>; rel="canonical"` for `/` or
+ * `<https://origin/detail>; rel="canonical"` for `/detail`), or null when
+ * there is none. The value is hardened to printable ASCII: a catalog value
+ * outside that range skips the header (fail the header, never the page).
  */
-function canonicalLinkHeader(origins: { canonicalOrigin: string | null }): string | null {
+function canonicalLinkHeader(
+  origins: { canonicalOrigin: string | null },
+  pathname: '/' | '/detail' = '/',
+): string | null {
   if (origins.canonicalOrigin === null) return null;
-  const value = `<${origins.canonicalOrigin.replace(/\/+$/, '')}/>; rel="canonical"`;
+  const value = `<${origins.canonicalOrigin.replace(/\/+$/, '')}${pathname}>; rel="canonical"`;
   return /^[\x20-\x7E]+$/.test(value) ? value : null;
 }
 
@@ -660,7 +664,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         return;
       }
       const body = await loadVerifiedArtifact(state, artifact.digest);
-      const link = canonicalLinkHeader(originsOf(resolution));
+      const link = canonicalLinkHeader(originsOf(resolution), '/');
       const timing = serverTimingHeader(releaseId, hostInterfaceVersion);
       const extra: Record<string, string> = {};
       if (link !== null) extra['link'] = link;
@@ -678,7 +682,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         return;
       }
       const body = await loadVerifiedArtifact(state, artifact.digest);
-      const link = canonicalLinkHeader(originsOf(resolution));
+      const link = canonicalLinkHeader(originsOf(resolution), '/detail');
       const timing = serverTimingHeader(releaseId, hostInterfaceVersion);
       const extra: Record<string, string> = {};
       if (link !== null) extra['link'] = link;
