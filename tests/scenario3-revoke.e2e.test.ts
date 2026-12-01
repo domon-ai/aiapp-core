@@ -59,9 +59,11 @@ function parseCanonicalLink(header: string): URL | undefined {
 }
 
 /**
- * 本场景的计数对比（撤销后派发增量等）只能在进程内 stats 上进行：撤销后
- * 该入口的 /_aiapp/stats 自身也返回 410（入口校验先于路由）。因此本场景以
- * requireProcessStats 启动（startDevServer 循环），handles 必带 stats()。
+ * 本场景的计数对比（撤销后派发增量等）依赖进程内 stats：撤销后该入口的
+ * /_aiapp/stats 自身也返回 410（入口校验先于路由）。requireProcessStats 启动
+ * 保证每个句柄都带进程内 stats()——launcher 路径来自 LaunchedEntry.stats()
+ * （内部 server 的进程内透传，撤销后仍可观测），startDevServer 回退路径本就
+ * 自带。
  */
 function statsOf(server: ScenarioServer): ServerStats {
   if (server.stats === undefined) {
@@ -143,15 +145,23 @@ test.describe('场景三：双入口撤销（同声明 [PA, PB]，A=canonical）
     );
   });
 
-  test('3.2 launcher 双 server：端口一一对应', async () => {
+  test('3.2 launcher 双 server：端口一一对应（真实经由 launchDev）', async () => {
     expect(scenario, '前置：3.1 场景缺失').toBeTruthy();
     launched = await launchScenarioServers({
       dbPath: scenario!.dbPath,
       workDir: scenario!.workDir,
       ports: scenario!.ports,
       // 本场景撤销后需要进程内计数对比（撤销入口的 /_aiapp/stats 也是 410）。
+      // launcher 的 LaunchedEntry.stats() 即内部 server 的进程内透传，撤销后
+      // 仍可观测，因此 launcher 优先路径同样满足本要求。
       requireProcessStats: true,
     });
+    // 经由证据一：必须真实走 launchDev（launcher 开发者路径），不得静默回退
+    // startDevServer 循环——静默回退会让 launcher 本体失去 E2E 压测。
+    expect(launched.via, '场景三必须真实经由 launchDev（launcher），不得回退 startDevServer').toBe(
+      'launcher',
+    );
+    expect(launched.launcherNote, '经由 launcher 时不得携带回退诊断').toBeUndefined();
     serverA = launched.servers[0];
     serverB = launched.servers[1];
     expect(serverA, '入口 A 的 server 缺失').toBeTruthy();
@@ -160,9 +170,13 @@ test.describe('场景三：双入口撤销（同声明 [PA, PB]，A=canonical）
     expect(serverB!.port, '入口 B 应监听端口 PB').toBe(scenario!.ports[1]!);
     expect(serverA!.origin, '入口 A origin 应与场景一致').toBe(scenario!.origins[0]!);
     expect(serverB!.origin, '入口 B origin 应与场景一致').toBe(scenario!.origins[1]!);
-    if (launched.launcherNote !== undefined) {
-      test.info().annotations.push({ type: 'info', description: launched.launcherNote });
-    }
+    // 经由证据二（entries 结构特征）：LaunchedEntry 透传 port 与进程内 stats()。
+    expect(typeof serverA!.stats, '入口 A 句柄应透传进程内 stats()').toBe('function');
+    expect(typeof serverB!.stats, '入口 B 句柄应透传进程内 stats()').toBe('function');
+    // 经由证据三：launcher 从目录透传的 canonicalOrigin 应指向入口 A（撤销前）。
+    expect(launched.canonicalOrigin, 'launcher 透传的 canonicalOrigin 应为入口 A').toBe(
+      scenario!.origins[0]!,
+    );
     test.info().annotations.push({ type: 'info', description: `server 启动路径：${launched.via}` });
   });
 
