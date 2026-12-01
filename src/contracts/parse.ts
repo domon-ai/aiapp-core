@@ -12,6 +12,7 @@ import {
   parseAppKernelTargetDecl,
   parseKernelIdentity,
 } from './kernel.js';
+import { assertExactVersionMatch } from './versioning.js';
 import {
   COMMIT_SHA1_DESCRIPTION,
   COMMIT_SHA1_PATTERN,
@@ -54,6 +55,7 @@ import type {
   ParsedCompositionLockWithClassification,
   PluginExportDecl,
   PluginManifest,
+  SelectedPublicDetailExport,
 } from './types.js';
 
 const ID_DESCRIPTION = 'an id matching /^[a-z][a-z0-9-]*$/ (lowercase letters, digits, hyphens; starts with a letter)';
@@ -66,6 +68,7 @@ const KERNEL_MODULE_ROLE_PREFIX = 'kernel-module:';
 function isExportKind(value: unknown): value is ExportKind {
   return (
     value === 'shell' ||
+    value === 'public-detail' ||
     value === 'client' ||
     value === 'host' ||
     value === 'view' ||
@@ -77,6 +80,7 @@ function isArtifactRole(value: unknown): value is ArtifactRecord['role'] {
   if (
     value === 'shell-source' ||
     value === 'index-html' ||
+    value === 'public-detail' ||
     value === 'client-script' ||
     value === 'host-module' ||
     value === 'dsh-kernel-base' ||
@@ -122,7 +126,7 @@ export function parsePluginManifest(input: unknown): PluginManifest {
     const declRaw = expectObject(exportsRaw[name], where);
     if (!isExportKind(declRaw.kind)) {
       throw new ContractError(
-        `${where}.kind: expected one of "shell" | "client" | "host" | "view" | "library", got ${fmt(declRaw.kind)}`,
+        `${where}.kind: expected one of "shell" | "public-detail" | "client" | "host" | "view" | "library", got ${fmt(declRaw.kind)}`,
       );
     }
     const entry = expectSafePluginEntry(declRaw.entry, `${where}.entry`);
@@ -260,6 +264,92 @@ export function parseAppDeclaration(
   };
 }
 
+/**
+ * Resolve and enforce the single-slot `'public-detail'` selection contract
+ * across an `AppDeclaration` and its referenced `PluginManifest`s.
+ *
+ * Rules:
+ * - Public detail is selected through `app.plugins[].exports` (no new top-level
+ *   field on `app.json`).
+ * - At most one selected export across the entire app may have
+ *   `kind === 'public-detail'` (0 is valid; >= 2 throws `ContractError`,
+ *   mirroring the single-slot `'shell'` rule).
+ * - Each referenced plugin's manifest must exist with an exact version match
+ *   and declare every selected export name.
+ *
+ * Returns the single selected `public-detail` export, or `null` when none is
+ * selected.
+ */
+export function resolvePublicDetailSelection(
+  app: AppDeclaration,
+  manifests:
+    | ReadonlyMap<string, PluginManifest>
+    | Readonly<Record<string, PluginManifest>>
+    | readonly PluginManifest[],
+): SelectedPublicDetailExport | null {
+  const byId = new Map<string, PluginManifest>();
+  if (manifests instanceof Map) {
+    for (const [id, manifest] of manifests.entries()) {
+      byId.set(id, manifest);
+    }
+  } else if (Array.isArray(manifests)) {
+    for (const manifest of manifests) {
+      if (byId.has(manifest.id)) {
+        throw new ContractError(
+          `app "${app.id}": duplicate plugin manifest id ${JSON.stringify(manifest.id)}`,
+        );
+      }
+      byId.set(manifest.id, manifest);
+    }
+  } else {
+    for (const [id, manifest] of Object.entries(manifests)) {
+      byId.set(id, manifest);
+    }
+  }
+
+  const selected: SelectedPublicDetailExport[] = [];
+  for (const ref of app.plugins) {
+    const manifest = byId.get(ref.id);
+    if (manifest === undefined) {
+      throw new ContractError(
+        `app "${app.id}": missing plugin manifest for "${ref.id}" (version ${ref.version})`,
+      );
+    }
+    assertExactVersionMatch(ref.version, manifest.version, `app "${app.id}" plugin "${ref.id}"`);
+    for (const exportName of ref.exports) {
+      if (!Object.prototype.hasOwnProperty.call(manifest.exports, exportName)) {
+        throw new ContractError(
+          `app "${app.id}": plugin "${ref.id}" (version ${ref.version}) does not declare export "${exportName}"`,
+        );
+      }
+      const decl = manifest.exports[exportName]!;
+      if (decl.kind === 'public-detail') {
+        selected.push({
+          pluginId: ref.id,
+          pluginVersion: ref.version,
+          exportName,
+          entry: decl.entry,
+        });
+      }
+    }
+  }
+
+  if (selected.length > 1) {
+    const desc = selected
+      .map(
+        (s) =>
+          `plugin "${s.pluginId}" (version ${s.pluginVersion}) export "${s.exportName}" -> ${s.entry}`,
+      )
+      .join('; ');
+    throw new ContractError(
+      `public-detail slot conflict in app "${app.id}": ${selected.length} exports have kind "public-detail" ` +
+        `but each slot takes at most one — make an explicit choice in app.json. Selected: ${desc}`,
+    );
+  }
+
+  return selected[0] ?? null;
+}
+
 function parseAppViews(input: unknown, where: string): AppViewsDecl {
   const raw = expectObject(input, where);
   const itemsRaw = expectArray(raw.items, `${where}.items`);
@@ -369,7 +459,7 @@ export function parseCompositionLock(
     const artifactRaw = expectObject(raw, where);
     if (!isArtifactRole(artifactRaw.role)) {
       throw new ContractError(
-        `${where}.role: expected one of "shell-source" | "index-html" | "client-script" | "host-module" | "dsh-kernel-base" | "dsh-kernel-upstream" | "kernel-module:<name>" | "view-module:<id>", got ${fmt(artifactRaw.role)}`,
+        `${where}.role: expected one of "shell-source" | "index-html" | "public-detail" | "client-script" | "host-module" | "dsh-kernel-base" | "dsh-kernel-upstream" | "kernel-module:<name>" | "view-module:<id>", got ${fmt(artifactRaw.role)}`,
       );
     }
     const role = artifactRaw.role;
@@ -783,7 +873,7 @@ function parseLockExportDeps(input: unknown, where: string): CompositionLockExpo
     const exportName = expectNonEmptyString(obj.exportName, `${itemWhere}.exportName`);
     if (!isExportKind(obj.exportKind)) {
       throw new ContractError(
-        `${itemWhere}.exportKind: expected one of "shell" | "client" | "host" | "view" | "library", got ${fmt(obj.exportKind)}`,
+        `${itemWhere}.exportKind: expected one of "shell" | "public-detail" | "client" | "host" | "view" | "library", got ${fmt(obj.exportKind)}`,
       );
     }
     if (obj.scope !== 'static' && obj.scope !== 'host') {

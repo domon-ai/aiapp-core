@@ -2,14 +2,16 @@
  * aiapp-core contract layer: the shared interface for all kernel modules.
  *
  * Public surface:
- * - Types: Digest, ExportKind, PluginExportDecl, PluginManifest, AppPluginRef,
- *   AppDeclaration, ArtifactRole, ArtifactRecord, CompositionLock, HostModule,
- *   KernelIdentity (`kernel-v1`), KernelUpstreamIdentity, KernelExecutionTarget,
- *   KernelExecutionModule, KernelAbiIdentity, KernelSdkMetadata,
- *   AppKernelTargetDecl, CompositionLockClassification
+ * - Types: Digest, ExportKind (incl. `'public-detail'`), PluginExportDecl,
+ *   PluginManifest, AppPluginRef, SelectedPublicDetailExport, AppDeclaration,
+ *   ArtifactRole (incl. `'public-detail'`), ArtifactRecord, CompositionLock,
+ *   HostModule, KernelIdentity (`kernel-v1`), KernelUpstreamIdentity,
+ *   KernelExecutionTarget, KernelExecutionModule, KernelAbiIdentity,
+ *   KernelSdkMetadata, AppKernelTargetDecl, CompositionLockClassification
  * - Errors: ContractError
  * - Hashing: sha256Hex, canonicalJson, digestOf, digestOfJson
- * - Parsers: parsePluginManifest, parseAppDeclaration, parseCompositionLock,
+ * - Parsers & slot checks: parsePluginManifest, parseAppDeclaration,
+ *   resolvePublicDetailSelection, parseCompositionLock,
  *   parseCompositionLockWithMigration, parseBuildInfo (trace-only
  *   `build-info.json`, outside the release identity), parseKernelIdentity,
  *   parseAppKernelTargetDecl

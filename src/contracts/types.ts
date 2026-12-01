@@ -13,8 +13,34 @@
 /** Content digest: `"sha256:"` followed by 64 lowercase hex characters. */
 export type Digest = string;
 
-/** Kind of an exported plugin artifact. */
-export type ExportKind = 'shell' | 'client' | 'host' | 'view' | 'library';
+/**
+ * Kind of an exported plugin artifact.
+ *
+ * - `'shell'`: static root HTML shell contributed at publish time (no scripts,
+ *   no inline event handlers, no undeclared external resources).
+ * - `'public-detail'`: static public-facing app detail HTML contributed at
+ *   publish time under the same static constraints as `'shell'` (no scripts, no
+ *   inline event handlers, no undeclared external resources — enforced by the
+ *   build layer; the contract layer validates `kind` and safe relative `entry`
+ *   containment).
+ *
+ *   Publicity contract for `'public-detail'`: strictly public-facing detail
+ *   body content (e.g. brand, description, contact/public overview). MUST NOT
+ *   contain login/session state, private workspace data, credentials, or
+ *   private/sensitive fields. Excluded from `sitemap.xml` (sitemap lists only
+ *   the canonical public primary entry).
+ * - `'client'`: browser module script injected on the root page when selected.
+ * - `'host'`: server/host execution module dispatched on demand.
+ * - `'view'`: switchable browser view module.
+ * - `'library'`: internal shared module referenced via `dependencies` only.
+ */
+export type ExportKind =
+  | 'shell'
+  | 'public-detail'
+  | 'client'
+  | 'host'
+  | 'view'
+  | 'library';
 
 /** Cross-package export dependency declared by a plugin export. */
 export interface ExportDependencyDecl {
@@ -24,9 +50,16 @@ export interface ExportDependencyDecl {
 }
 
 /**
- * One export declared by a plugin. `entry` is a module path relative to the
- * directory containing `plugin.json`; it must start with `./` and must not
+ * One export declared by a plugin. `entry` is a module/file path relative to
+ * the directory containing `plugin.json`; it must start with `./` and must not
  * escape the plugin directory.
+ *
+ * When `kind === 'public-detail'`, `entry` points to a static HTML file subject
+ * to the same static constraints as `'shell'` (no scripts, no inline event
+ * handlers, no undeclared external resources — checked by the build layer).
+ * Its content is strictly public-facing detail copy (brand, description,
+ * contact); it MUST NOT contain login state, workspace data, or private fields,
+ * and is not listed in `sitemap.xml`.
  */
 export interface PluginExportDecl {
   kind: ExportKind;
@@ -52,8 +85,31 @@ export interface PluginManifest {
 export interface AppPluginRef {
   id: string;
   version: string;
-  /** Export names selected from the plugin's manifest. */
+  /**
+   * Export names selected from the plugin's manifest (including optional
+   * `'public-detail'` exports such as `"detail"` — `app.json` adds no new
+   * top-level field for public detail). Across all `plugins[].exports` of an
+   * app, at most one selected export may have `kind === 'public-detail'`
+   * (selecting more than one is a slot conflict throwing `ContractError`,
+   * mirroring the single-slot `'shell'` rule).
+   */
   exports: string[];
+}
+
+/**
+ * One resolved `'public-detail'` export selected by an `AppDeclaration` from a
+ * `PluginManifest`.
+ *
+ * Public-facing detail body only (brand, description, contact); MUST NOT
+ * contain login/session state, workspace data, or private fields, and is
+ * excluded from `sitemap.xml` (sitemap lists only the canonical public primary
+ * entry).
+ */
+export interface SelectedPublicDetailExport {
+  pluginId: string;
+  pluginVersion: string;
+  exportName: string;
+  entry: string;
 }
 
 /** One switchable view entry declared in `app.json`. */
@@ -386,10 +442,21 @@ export interface AppDeclaration {
   kernelTarget?: AppKernelTargetDecl;
 }
 
-/** Role of a produced build artifact. Each role appears at most once per lock. */
+/**
+ * Role of a produced build artifact. Each role appears at most once per lock.
+ *
+ * - `'public-detail'`: locked static HTML artifact of the optional
+ *   public-facing app detail page (at most one per `CompositionLock.artifacts`;
+ *   absent in historical locks and apps that do not select a `public-detail`
+ *   export). Contains strictly public-facing detail copy (e.g. brand,
+ *   description, contact); MUST NOT contain login/session state, private
+ *   workspace data, or private/sensitive fields, and is NOT listed in
+ *   `sitemap.xml` (sitemap lists only the canonical public primary entry).
+ */
 export type ArtifactRole =
   | 'shell-source'
   | 'index-html'
+  | 'public-detail'
   | 'client-script'
   | 'host-module'
   | 'dsh-kernel-base'
