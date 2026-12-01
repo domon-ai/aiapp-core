@@ -1437,8 +1437,7 @@ export async function runOfficialWebReference(
         .map((r) => `${r.source}: ${r.reason} (${r.detail})`)
         .join('; ');
       const hasUnmaterializedTarball =
-        toolchainResult.available &&
-        !toolchainResult.toolchain &&
+        (toolchainResult as { materialStatus?: string }).materialStatus === 'identified-tarball' &&
         toolchainResult.verifiedTarball !== null;
       const reason = hasUnmaterializedTarball
         ? `Verified ${OFFICIAL_WEB_ENTRY_CONTRACT.requiredPackageManager} tarball was found at ${toolchainResult.verifiedTarball!.path}, but no executable materialized package directory was provided.`
