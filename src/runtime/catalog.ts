@@ -156,57 +156,6 @@ function closeQuietly(db: DatabaseSync): void {
   }
 }
 
-const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
-
-/**
- * Validate and extract a single `public-detail` artifact record from a raw
- * lock object when `parseCompositionLock` does not yet recognize the role.
- * Returns null if no `public-detail` entry is present; throws on malformed
- * or duplicate `public-detail` entries.
- */
-function extractPublicDetailBridge(
-  parsed: unknown,
-): { stripped: Record<string, unknown>; publicDetail: CompositionLock['artifacts'][number] } | null {
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
-  const obj = parsed as Record<string, unknown>;
-  if (!Array.isArray(obj['artifacts'])) return null;
-  const rest: unknown[] = [];
-  let found: CompositionLock['artifacts'][number] | null = null;
-  for (const item of obj['artifacts']) {
-    if (typeof item === 'object' && item !== null && !Array.isArray(item) && (item as Record<string, unknown>)['role'] === 'public-detail') {
-      if (found !== null) {
-        throw new Error('duplicate public-detail artifact role');
-      }
-      const rec = item as Record<string, unknown>;
-      const digest = rec['digest'];
-      const mediaType = rec['mediaType'];
-      const byteSize = rec['byteSize'];
-      if (typeof digest !== 'string' || !SHA256_DIGEST_RE.test(digest)) {
-        throw new Error('invalid public-detail artifact digest');
-      }
-      if (typeof mediaType !== 'string' || mediaType.length === 0) {
-        throw new Error('invalid public-detail artifact mediaType');
-      }
-      if (typeof byteSize !== 'number' || !Number.isSafeInteger(byteSize) || byteSize < 0) {
-        throw new Error('invalid public-detail artifact byteSize');
-      }
-      found = {
-        role: 'public-detail' as CompositionLock['artifacts'][number]['role'],
-        digest,
-        mediaType,
-        byteSize,
-      };
-    } else {
-      rest.push(item);
-    }
-  }
-  if (found === null) return null;
-  return {
-    stripped: { ...obj, artifacts: rest },
-    publicDetail: found,
-  };
-}
-
 function parseLockJson(lockJson: string, releaseId: string): CompositionLock {
   let parsed: unknown;
   try {
@@ -217,15 +166,6 @@ function parseLockJson(lockJson: string, releaseId: string): CompositionLock {
   try {
     return parseCompositionLock(parsed);
   } catch (err) {
-    try {
-      const bridge = extractPublicDetailBridge(parsed);
-      if (bridge !== null) {
-        const base = parseCompositionLock(bridge.stripped);
-        return { ...base, artifacts: [...base.artifacts, bridge.publicDetail] };
-      }
-    } catch {
-      // Fall through to report the contract violation below.
-    }
     throw new CatalogUnavailableError(`catalog inconsistent: lock_json of release ${releaseId} violates the composition lock contract`, { cause: err });
   }
 }
