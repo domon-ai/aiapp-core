@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "react-first-screen-deferred",
+  "version": "1.0.0",
+  "exports": {
+    "autoOutline": { "kind": "view", "entry": "./auto-outline.ts" },
+    "autoShortcuts": { "kind": "view", "entry": "./auto-shortcuts.ts" },
+    "onDemandInspector": { "kind": "view", "entry": "./ondemand-inspector.ts" }
+  }
+}

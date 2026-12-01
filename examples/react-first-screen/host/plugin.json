@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "react-first-screen-host",
+  "version": "1.0.0",
+  "exports": {
+    "host": { "kind": "host", "entry": "./host.ts", "interfaceVersion": 1 }
+  }
+}

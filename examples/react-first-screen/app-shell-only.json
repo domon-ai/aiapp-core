@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "react-first-screen",
+  "name": "react-first-screen-shell-only",
+  "environment": "local",
+  "domains": ["http://127.0.0.1:8787"],
+  "plugins": [
+    { "id": "react-first-screen-shell", "version": "1.0.0", "exports": ["shell"] }
+  ]
+}

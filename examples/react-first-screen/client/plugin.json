@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "react-first-screen-client",
+  "version": "1.0.0",
+  "exports": {
+    "client": { "kind": "client", "entry": "./client.ts" },
+    "reactApp": { "kind": "view", "entry": "./react-app.tsx" }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "aiapp-example-react-first-screen",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated React 19 first-screen handoff example for aiapp-core.",
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

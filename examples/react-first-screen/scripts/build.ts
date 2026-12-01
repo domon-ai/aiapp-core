@@ -1,0 +1,111 @@
+// Build & register CLI for the isolated React first-screen example.
+// Usage:
+//   tsx examples/react-first-screen/scripts/build.ts [--shell-only] [--work-dir <dir>] [--db <db.sqlite>] [--origin <url>]
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { buildApp } from '../../../src/build/index.js';
+import type { BuildOptions } from '../../../src/build/index.js';
+import { parseAppDeclaration } from '../../../src/contracts/index.js';
+import { initHello, prepareDshKernel, readDshKernelBase } from '../../../src/control/index.js';
+
+interface ParsedArgs {
+  shellOnly: boolean;
+  workDir?: string;
+  dbPath?: string;
+  origins: string[];
+}
+
+function parseArgs(argv: string[]): ParsedArgs {
+  let shellOnly = false;
+  let workDir: string | undefined;
+  let dbPath: string | undefined;
+  const origins: string[] = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === '--shell-only') {
+      shellOnly = true;
+    } else if (arg === '--work-dir') {
+      const value = argv[++i];
+      if (!value) throw new Error('--work-dir expects a directory path');
+      workDir = resolve(value);
+    } else if (arg === '--db') {
+      const value = argv[++i];
+      if (!value) throw new Error('--db expects a sqlite file path');
+      dbPath = resolve(value);
+    } else if (arg === '--origin') {
+      const value = argv[++i];
+      if (!value) throw new Error('--origin expects an origin URL');
+      origins.push(value);
+    } else {
+      throw new Error(`unknown option: ${arg}`);
+    }
+  }
+
+  return { shellOnly, workDir, dbPath, origins };
+}
+
+async function main(): Promise<void> {
+  const args = parseArgs(process.argv.slice(2));
+  const exampleDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+  const repoRoot = resolve(exampleDir, '..', '..');
+
+  const workDir =
+    args.workDir ??
+    join(repoRoot, '.local', args.shellOnly ? 'react-first-screen-shell-only' : 'react-first-screen');
+  const dbPath = args.dbPath ?? join(workDir, 'db.sqlite');
+  mkdirSync(workDir, { recursive: true });
+
+  const baseAppJsonPath = join(exampleDir, args.shellOnly ? 'app-shell-only.json' : 'app.json');
+  const rawApp = JSON.parse(readFileSync(baseAppJsonPath, 'utf8')) as Record<string, unknown>;
+
+  let effectiveAppJsonPath = baseAppJsonPath;
+  if (args.origins.length > 0) {
+    rawApp.domains = args.origins;
+    effectiveAppJsonPath = join(workDir, 'app.resolved.json');
+    writeFileSync(effectiveAppJsonPath, JSON.stringify(rawApp, null, 2) + '\n', 'utf8');
+  }
+
+  const app = parseAppDeclaration(rawApp);
+  const allowedOrigins = args.origins.length > 0 ? args.origins : [...app.domains];
+
+  let dshKernelBase: BuildOptions['dshKernelBase'];
+  if (app.dshKernel !== undefined) {
+    prepareDshKernel({ dbPath, workDir, version: app.dshKernel.version });
+    const kernelRecord = readDshKernelBase({ dbPath, pin: app.dshKernel });
+    dshKernelBase = { pin: kernelRecord.pin, content: kernelRecord.content };
+  }
+
+  const pluginDirs: Record<string, string> = {
+    'react-first-screen-shell': join(exampleDir, 'shell'),
+  };
+  if (!args.shellOnly) {
+    pluginDirs['react-first-screen-client'] = join(exampleDir, 'client');
+    pluginDirs['react-first-screen-deferred'] = join(exampleDir, 'deferred');
+    pluginDirs['react-first-screen-host'] = join(exampleDir, 'host');
+  }
+
+  const built = await buildApp({
+    appJsonPath: effectiveAppJsonPath,
+    workDir,
+    pluginDirs,
+    dshKernelBase,
+  });
+
+  const registered = initHello({ dbPath, workDir, allowedOrigins });
+
+  console.log(`build ok`);
+  console.log(`  mode:              ${args.shellOnly ? 'shell-only' : 'react-first-screen'}`);
+  console.log(`  app:               ${built.lock.app.id} (${built.lock.app.environment})`);
+  console.log(`  releaseId:         ${built.releaseId}`);
+  console.log(`  workDir:           ${built.workDir}`);
+  console.log(`  dbPath:            ${dbPath}`);
+  console.log(`  artifacts:         ${built.lock.artifacts.map((a) => a.role).join(', ')}`);
+  console.log(`  entriesRegistered: ${registered.entriesRegistered.length ? registered.entriesRegistered.join(', ') : '(none new)'}`);
+}
+
+main().catch((err: unknown) => {
+  console.error(`build failed: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+});

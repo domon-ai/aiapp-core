@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>React First-Screen Workspace</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --text: #0f172a;
+        --muted: #475569;
+        --border: #cbd5e1;
+        --accent: #2563eb;
+        --disabled-bg: #e2e8f0;
+        --disabled-text: #475569;
+        --status-bg: #eff6ff;
+        --status-border: #bfdbfe;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f172a;
+          --surface: #1e293b;
+          --text: #f8fafc;
+          --muted: #cbd5e1;
+          --border: #334155;
+          --accent: #60a5fa;
+          --disabled-bg: #334155;
+          --disabled-text: #94a3b8;
+          --status-bg: #172554;
+          --status-border: #1d4ed8;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 2rem 1rem;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        line-height: 1.5;
+        background-color: var(--bg);
+        color: var(--text);
+      }
+
+      #app-shell {
+        max-width: 48rem;
+        margin: 0 auto;
+        display: grid;
+        gap: 1.5rem;
+      }
+
+      #static-shell {
+        background-color: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 0.75rem;
+        padding: 1.5rem;
+        display: grid;
+        gap: 1rem;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 1.5rem;
+        line-height: 1.25;
+      }
+
+      p {
+        margin: 0;
+        color: var(--muted);
+      }
+
+      .field {
+        display: grid;
+        gap: 0.5rem;
+      }
+
+      label {
+        font-weight: 600;
+        font-size: 0.95rem;
+      }
+
+      textarea {
+        width: 100%;
+        padding: 0.75rem;
+        border: 1px solid var(--border);
+        border-radius: 0.5rem;
+        background-color: var(--bg);
+        color: var(--text);
+        font: inherit;
+        resize: vertical;
+      }
+
+      textarea:focus-visible,
+      button:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+      }
+
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+        align-items: center;
+      }
+
+      button {
+        padding: 0.625rem 1rem;
+        border-radius: 0.5rem;
+        border: 1px solid var(--border);
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+      }
+
+      button[disabled],
+      button[aria-disabled="true"] {
+        background-color: var(--disabled-bg);
+        color: var(--disabled-text);
+        cursor: not-allowed;
+      }
+
+      #boot-status {
+        padding: 0.75rem 1rem;
+        border-radius: 0.5rem;
+        background-color: var(--status-bg);
+        border: 1px solid var(--status-border);
+        color: var(--text);
+        font-size: 0.925rem;
+      }
+
+      #retry-slot:empty {
+        display: none;
+      }
+
+      #react-mount:empty {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main id="app-shell">
+      <section id="static-shell" data-aiapp-shell="static" aria-labelledby="shell-heading">
+        <h1 id="shell-heading">React First-Screen Workspace</h1>
+        <p>
+          Static shell layout visible; interactive React workspace is loading (actions not ready until handoff completes).
+        </p>
+        <div class="field">
+          <label for="draft-input">Draft</label>
+          <textarea
+            id="draft-input"
+            name="draft"
+            rows="4"
+            placeholder="Type your draft before interactive handoff..."
+          ></textarea>
+        </div>
+        <div class="actions">
+          <button id="first-action-btn" type="button" disabled aria-disabled="true">
+            Analyze Draft (Layout visible — awaiting interactive handoff)
+          </button>
+        </div>
+        <p id="boot-status" role="status" aria-live="polite">
+          Static shell rendered; awaiting client module...
+        </p>
+        <div id="retry-slot"></div>
+      </section>
+      <div id="react-mount" data-aiapp-mount="react"></div>
+    </main>
+  </body>
+</html>
