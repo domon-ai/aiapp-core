@@ -11,6 +11,7 @@ import {
   DIGEST_PATTERN,
   ID_PATTERN,
   VERSION_PATTERN,
+  VIEW_ID_PATTERN,
   expectArray,
   expectLocalOriginList,
   expectNonEmptyString,
@@ -25,25 +26,41 @@ import {
 import type {
   AppDeclaration,
   AppPluginRef,
+  AppViewDecl,
+  AppViewsDecl,
   ArtifactRecord,
   BuildInfo,
   CompositionLock,
+  CompositionLockViewItem,
+  CompositionLockViews,
   ExportKind,
   PluginExportDecl,
   PluginManifest,
 } from './types.js';
 
 const ID_DESCRIPTION = 'an id matching /^[a-z][a-z0-9-]*$/ (lowercase letters, digits, hyphens; starts with a letter)';
+const VIEW_ID_DESCRIPTION =
+  'a view id matching /^[a-z0-9][a-z0-9_-]*$/ (lowercase letters, digits, underscores, hyphens; starts with a letter or digit)';
 const VERSION_DESCRIPTION = 'a semver version like "1.2.3" with optional "-prerelease"';
+const VIEW_ROLE_PREFIX = 'view-module:';
 
 function isExportKind(value: unknown): value is ExportKind {
-  return value === 'shell' || value === 'client' || value === 'host';
+  return value === 'shell' || value === 'client' || value === 'host' || value === 'view';
 }
 
 function isArtifactRole(value: unknown): value is ArtifactRecord['role'] {
-  return (
-    value === 'shell-source' || value === 'index-html' || value === 'client-script' || value === 'host-module'
-  );
+  if (
+    value === 'shell-source' ||
+    value === 'index-html' ||
+    value === 'client-script' ||
+    value === 'host-module'
+  ) {
+    return true;
+  }
+  if (typeof value === 'string' && value.startsWith(VIEW_ROLE_PREFIX)) {
+    return VIEW_ID_PATTERN.test(value.slice(VIEW_ROLE_PREFIX.length));
+  }
+  return false;
 }
 
 function expectSchemaVersion(value: unknown, where: string): void {
@@ -73,7 +90,7 @@ export function parsePluginManifest(input: unknown): PluginManifest {
     const declRaw = expectObject(exportsRaw[name], where);
     if (!isExportKind(declRaw.kind)) {
       throw new ContractError(
-        `${where}.kind: expected one of "shell" | "client" | "host", got ${fmt(declRaw.kind)}`,
+        `${where}.kind: expected one of "shell" | "client" | "host" | "view", got ${fmt(declRaw.kind)}`,
       );
     }
     const entry = expectSafePluginEntry(declRaw.entry, `${where}.entry`);
@@ -126,7 +143,46 @@ export function parseAppDeclaration(input: unknown): AppDeclaration {
     return { id: refId, version: refVersion, exports: refExports };
   });
 
-  return { schemaVersion: 1, id, name, environment: 'local', domains, plugins };
+  const views = root.views === undefined ? undefined : parseAppViews(root.views, 'app.json.views');
+
+  return {
+    schemaVersion: 1,
+    id,
+    name,
+    environment: 'local',
+    domains,
+    plugins,
+    ...(views !== undefined ? { views } : {}),
+  };
+}
+
+function parseAppViews(input: unknown, where: string): AppViewsDecl {
+  const raw = expectObject(input, where);
+  const itemsRaw = expectArray(raw.items, `${where}.items`);
+  if (itemsRaw.length === 0) {
+    throw new ContractError(`${where}.items: must be a non-empty array`);
+  }
+  const seenIds = new Set<string>();
+  const items: AppViewDecl[] = itemsRaw.map((itemRaw, index) => {
+    const itemWhere = `${where}.items[${index}]`;
+    const obj = expectObject(itemRaw, itemWhere);
+    const id = expectPattern(obj.id, `${itemWhere}.id`, VIEW_ID_PATTERN, VIEW_ID_DESCRIPTION);
+    if (seenIds.has(id)) {
+      throw new ContractError(`${itemWhere}.id: duplicate view id ${JSON.stringify(id)} (view ids must be unique)`);
+    }
+    seenIds.add(id);
+    const label = expectNonEmptyString(obj.label, `${itemWhere}.label`);
+    const plugin = expectPattern(obj.plugin, `${itemWhere}.plugin`, ID_PATTERN, ID_DESCRIPTION);
+    const exp = expectNonEmptyString(obj.export, `${itemWhere}.export`);
+    return { id, label, plugin, export: exp };
+  });
+  const defaultId = expectPattern(raw.default, `${where}.default`, VIEW_ID_PATTERN, VIEW_ID_DESCRIPTION);
+  if (!seenIds.has(defaultId)) {
+    throw new ContractError(
+      `${where}.default: ${JSON.stringify(defaultId)} does not match any id in ${where}.items`,
+    );
+  }
+  return { default: defaultId, items };
 }
 
 /** Parse and validate a composition lock document. */
@@ -195,7 +251,7 @@ export function parseCompositionLock(input: unknown): CompositionLock {
     const artifactRaw = expectObject(raw, where);
     if (!isArtifactRole(artifactRaw.role)) {
       throw new ContractError(
-        `${where}.role: expected one of "shell-source" | "index-html" | "client-script" | "host-module", got ${fmt(artifactRaw.role)}`,
+        `${where}.role: expected one of "shell-source" | "index-html" | "client-script" | "host-module" | "view-module:<id>", got ${fmt(artifactRaw.role)}`,
       );
     }
     const role = artifactRaw.role;
@@ -216,6 +272,11 @@ export function parseCompositionLock(input: unknown): CompositionLock {
     return { role, digest, mediaType, byteSize };
   });
 
+  const views =
+    root.views === undefined
+      ? undefined
+      : parseLockViews(root.views, 'composition-lock.views', artifacts);
+
   return {
     schemaVersion: 1,
     kernel: { name: 'aiapp-core', version: kernelVersion },
@@ -223,7 +284,74 @@ export function parseCompositionLock(input: unknown): CompositionLock {
     plugins,
     hostInterfaceVersion,
     artifacts,
+    ...(views !== undefined ? { views } : {}),
   };
+}
+
+function parseLockViews(
+  input: unknown,
+  where: string,
+  artifacts: ArtifactRecord[],
+): CompositionLockViews {
+  const raw = expectObject(input, where);
+  const itemsRaw = expectArray(raw.items, `${where}.items`);
+  if (itemsRaw.length === 0) {
+    throw new ContractError(`${where}.items: must be a non-empty array`);
+  }
+  const artifactDigests = new Set(artifacts.map((a) => a.digest));
+  const seenIds = new Set<string>();
+  const items: CompositionLockViewItem[] = itemsRaw.map((itemRaw, index) => {
+    const itemWhere = `${where}.items[${index}]`;
+    const obj = expectObject(itemRaw, itemWhere);
+    const id = expectPattern(obj.id, `${itemWhere}.id`, VIEW_ID_PATTERN, VIEW_ID_DESCRIPTION);
+    if (seenIds.has(id)) {
+      throw new ContractError(`${itemWhere}.id: duplicate view id ${JSON.stringify(id)} (view ids must be unique)`);
+    }
+    seenIds.add(id);
+    const label = expectNonEmptyString(obj.label, `${itemWhere}.label`);
+    const pluginId = expectPattern(obj.pluginId, `${itemWhere}.pluginId`, ID_PATTERN, ID_DESCRIPTION);
+    const pluginVersion = expectPattern(
+      obj.pluginVersion,
+      `${itemWhere}.pluginVersion`,
+      VERSION_PATTERN,
+      VERSION_DESCRIPTION,
+    );
+    const exportName = expectNonEmptyString(obj.exportName, `${itemWhere}.exportName`);
+    const expectedRole = `${VIEW_ROLE_PREFIX}${id}` as `view-module:${string}`;
+    const role = expectNonEmptyString(obj.role, `${itemWhere}.role`);
+    if (role !== expectedRole) {
+      throw new ContractError(
+        `${itemWhere}.role: expected ${JSON.stringify(expectedRole)}, got ${fmt(obj.role)}`,
+      );
+    }
+    const digest = expectPattern(
+      obj.digest,
+      `${itemWhere}.digest`,
+      DIGEST_PATTERN,
+      'a digest "sha256:" followed by 64 lowercase hex characters',
+    );
+    if (!artifactDigests.has(digest)) {
+      throw new ContractError(
+        `${itemWhere}.digest: digest ${JSON.stringify(digest)} does not exist in composition-lock.artifacts`,
+      );
+    }
+    return {
+      id,
+      label,
+      pluginId,
+      pluginVersion,
+      exportName,
+      role: expectedRole,
+      digest,
+    };
+  });
+  const defaultId = expectPattern(raw.default, `${where}.default`, VIEW_ID_PATTERN, VIEW_ID_DESCRIPTION);
+  if (!seenIds.has(defaultId)) {
+    throw new ContractError(
+      `${where}.default: ${JSON.stringify(defaultId)} does not match any id in ${where}.items`,
+    );
+  }
+  return { default: defaultId, items };
 }
 
 /**

@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "hello-view-alpha",
+  "version": "1.0.0",
+  "exports": {
+    "view": { "kind": "view", "entry": "./view.ts" },
+    "unused": { "kind": "view", "entry": "./unused.ts" }
+  }
+}

@@ -225,14 +225,20 @@ test.describe('场景四：真实 Worker（workerd）执行反证', () => {
       expect(resA1.status()).toBe(200);
       const resA2 = await request.post(`${srvA!.origin}/host/greet`, { data: { name: 'A2' } });
       expect(resA2.status()).toBe(200);
+
+      const statsABeforeB = srvA!.stats!();
+      expect(statsABeforeB.loaderBinds, '入口 A 两次调用仅 bind 一次').toBe(1);
+      expect(statsABeforeB.loaderGets, '入口 A 两次调用后 loaderGets 应为 2').toBe(2);
+
       const resB1 = await request.post(`${srvB!.origin}/host/greet`, { data: { name: 'B1' } });
       expect(resB1.status()).toBe(200);
 
       const statsA = srvA!.stats!();
       const statsB = srvB!.stats!();
-      expect(statsA.loaderBinds, '入口 A 两次调用仅 bind 一次').toBe(1);
-      expect(statsA.loaderGets, '入口 A 两次调用 loaderGets 应为 2').toBe(2);
+      expect(statsA.loaderBinds, '共享网关在 A/B 调用后 loaderBinds 仍为 1').toBe(1);
+      expect(statsA.loaderGets, '共享网关在 A(2)+B(1) 调用后 loaderGets 应为 3').toBe(3);
       expect(statsB.loaderBinds, '入口 B loaderBinds 应为 1').toBe(1);
+      expect(statsB.loaderGets, '入口 B loaderGets 应为 3').toBe(3);
       expect(statsA.hostLastDispatch?.hostKey, '入口 A hostKey 不应为空').toBeTruthy();
       expect(statsB.hostLastDispatch?.hostKey, '双入口 A/B 应复用同一 hostKey').toBe(
         statsA.hostLastDispatch?.hostKey,

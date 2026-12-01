@@ -41,6 +41,20 @@ export interface CompositionLock {
   plugins?: LockPlugin[];
   /** Round 3: host interface version (null when no host export). */
   hostInterfaceVersion?: number | null;
+  /** Round 4: multi-view manifest in composition lock. */
+  views?: {
+    default: string;
+    items: Array<{
+      id: string;
+      label: string;
+      pluginId: string;
+      pluginVersion: string;
+      exportName: string;
+      role: string;
+      digest: string;
+      [key: string]: unknown;
+    }>;
+  };
   [key: string]: unknown;
 }
 
@@ -110,6 +124,14 @@ export interface HostLastDispatch {
   [key: string]: unknown;
 }
 
+export interface LoaderGatewayStats {
+  loaderGets: number;
+  loaderBinds: number;
+  codeFetches?: number;
+  boundKeys: string[];
+  [key: string]: unknown;
+}
+
 export interface ServerStats {
   requests: number;
   entryChecks: number;
@@ -123,6 +145,8 @@ export interface ServerStats {
   loaderGets?: number;
   /** Round 3: Worker Loader bind/code-fetch invocations. */
   loaderBinds?: number;
+  /** Round 4: real getCode() callback executions. */
+  codeFetches?: number;
   /** null before the first successful host dispatch. */
   hostLastDispatch: HostLastDispatch | null;
   [key: string]: unknown;
@@ -248,6 +272,7 @@ export interface ReleaseAdminModule {
     appId: string;
     environment?: string;
     targetReleaseId?: string;
+    busyTimeoutMs?: number;
   }): Promise<PrepareActivationResult> | PrepareActivationResult;
   activateRelease(params: {
     dbPath: string;
@@ -256,14 +281,17 @@ export interface ReleaseAdminModule {
     environment?: string;
     targetReleaseId: string;
     expectedReleaseGeneration: number;
+    busyTimeoutMs?: number;
   }): Promise<ActivateReleaseResult> | ActivateReleaseResult;
   revokeRelease(params: {
     dbPath: string;
     appId: string;
     environment: string;
     releaseId: string;
+    busyTimeoutMs?: number;
   }): Promise<RevokeReleaseResult> | RevokeReleaseResult;
   ReleaseGenerationConflict?: new (...args: unknown[]) => Error;
+  ReleaseLockTimeoutError?: new (...args: unknown[]) => Error;
 }
 
 export interface BuildModule {

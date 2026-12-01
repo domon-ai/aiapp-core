@@ -10,6 +10,7 @@ import { posix } from 'node:path';
 import { ContractError } from './errors.js';
 
 export const ID_PATTERN = /^[a-z][a-z0-9-]*$/;
+export const VIEW_ID_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
 export const VERSION_PATTERN = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 export const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 export const LOCAL_ORIGIN_PATTERN = /^http:\/\/(127\.0\.0\.1|localhost):\d+$/;

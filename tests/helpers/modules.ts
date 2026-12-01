@@ -35,6 +35,20 @@ export function exampleVariantPluginDir(variant: 'r2' | 'r3'): string {
   return join(repoRoot, 'examples', 'hello', 'variants', variant, 'plugin');
 }
 
+export function exampleViewsAppJson(): string {
+  return join(repoRoot, 'examples', 'hello', 'views.app.json');
+}
+
+export function exampleViewsPluginDirs(): Record<string, string> {
+  return {
+    'hello-plugin': helloPluginDir(),
+    'hello-view-host': join(repoRoot, 'examples', 'hello', 'plugins', 'view-host'),
+    'hello-view-alpha': join(repoRoot, 'examples', 'hello', 'plugins', 'view-alpha'),
+    'hello-view-beta': join(repoRoot, 'examples', 'hello', 'plugins', 'view-beta'),
+    'hello-view-broken': join(repoRoot, 'examples', 'hello', 'plugins', 'view-broken'),
+  };
+}
+
 function kernelFileUrl(relativePath: string): string {
   return pathToFileURL(join(repoRoot, relativePath)).href;
 }
@@ -166,6 +180,7 @@ export async function loadReleaseAdminModule(): Promise<ReleaseAdminModule> {
         activateRelease: exportFunction(mod, 'activateRelease', file) as ReleaseAdminModule['activateRelease'],
         revokeRelease: exportFunction(mod, 'revokeRelease', file) as ReleaseAdminModule['revokeRelease'],
         ReleaseGenerationConflict: mod['ReleaseGenerationConflict'] as ReleaseAdminModule['ReleaseGenerationConflict'],
+        ReleaseLockTimeoutError: mod['ReleaseLockTimeoutError'] as ReleaseAdminModule['ReleaseLockTimeoutError'],
       };
     } catch (err) {
       problems.push(`${file}: ${err instanceof Error ? err.message : String(err)}`);

@@ -21,6 +21,8 @@ import path from 'node:path';
 
 import { openRuntimeReadOnly, listActiveReleases } from '../runtime/catalog.js';
 import type { RuntimeStats } from '../runtime/entry.js';
+import { createLoaderGateway } from '../runtime/loader/index.js';
+import type { LoaderGatewayStats } from '../runtime/loader/index.js';
 import { startDevServer } from '../runtime/server.js';
 
 /** One running dev server, addressable by its registered origin. */
@@ -51,7 +53,12 @@ export interface LaunchResult {
   canonicalOrigin: string | null;
   /** Every origin registered in the catalog, including revoked ones. */
   registeredOrigins: string[];
-  /** Close every launched server; resolves only when all are closed. */
+  /**
+   * Live counters of the parent Worker Loader gateway shared by all entries
+   * started in this `launchDev` call.
+   */
+  gatewayStats(): LoaderGatewayStats;
+  /** Close every launched server first, then dispose the shared gateway. */
   close(): Promise<void>;
 }
 
@@ -275,8 +282,19 @@ async function closeAll(entries: LaunchedEntry[]): Promise<void> {
  *
  * All servers run the same `startDevServer` implementation as the E2E suite:
  * each verifies the entry against the catalog on every request and never
- * writes anything. The launch is all-or-nothing: if any server fails to start,
- * every already-started server is closed before the error is thrown.
+ * writes anything.
+ *
+ * Shared-gateway boundary: each `launchDev` call creates one parent
+ * `LoaderGateway` and injects it into every entry server started in this call,
+ * so dual/multi-entry local launches share the parent gateway (while each entry
+ * keeps completely independent admission and revocation checks). This boundary
+ * only promises that entries started by the same local `launchDev` call share
+ * the parent gateway; it does not promise permanent cloud physical instance
+ * residency.
+ *
+ * The launch is all-or-nothing: if any server fails to start, every
+ * already-started server is closed first and the shared gateway is disposed
+ * before the error is thrown.
  */
 export async function launchDev(opts: LaunchOptions): Promise<LaunchResult> {
   const dbPath = path.resolve(opts.dbPath);
@@ -285,6 +303,7 @@ export async function launchDev(opts: LaunchOptions): Promise<LaunchResult> {
   const catalog = listEntries(dbPath);
   const origins = planLaunch(catalog, opts.ports);
 
+  const gateway = await createLoaderGateway();
   const entries: LaunchedEntry[] = [];
   try {
     for (const origin of origins) {
@@ -292,7 +311,7 @@ export async function launchDev(opts: LaunchOptions): Promise<LaunchResult> {
       if (port === null) {
         throw new LaunchError(`aiapp-core launcher: internal planning error for origin ${origin}`);
       }
-      const server = await startDevServer({ dbPath, workDir, port });
+      const server = await startDevServer({ dbPath, workDir, port, gateway });
       entries.push({
         origin: server.origin,
         port: server.port,
@@ -302,6 +321,7 @@ export async function launchDev(opts: LaunchOptions): Promise<LaunchResult> {
     }
   } catch (err) {
     await closeAll(entries).catch(() => {});
+    await gateway.dispose().catch(() => {});
     const detail = err instanceof Error ? err.message : String(err);
     throw new LaunchError(
       `aiapp-core launcher: launch failed after starting ${entries.length} server(s); ` +
@@ -314,6 +334,13 @@ export async function launchDev(opts: LaunchOptions): Promise<LaunchResult> {
     entries,
     canonicalOrigin: catalog.canonicalOrigin,
     registeredOrigins: catalog.registered.map((entry) => entry.origin),
-    close: () => closeAll(entries),
+    gatewayStats: () => gateway.stats(),
+    close: async () => {
+      try {
+        await closeAll(entries);
+      } finally {
+        await gateway.dispose();
+      }
+    },
   };
 }

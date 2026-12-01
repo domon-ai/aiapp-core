@@ -36,14 +36,25 @@ function errText(err: unknown): string {
  * half-applied migration can never leave rows behind. Idempotent; an empty or
  * missing database is fine (the file is created).
  */
-export function runMigrations(dbPath: string, migrationsDir?: string): void {
+export function runMigrations(dbPath: string, migrationsDir?: string, busyTimeoutMs = 2000): void {
+  if (!Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0) {
+    throw new ContractError(
+      `runMigrations: busyTimeoutMs must be a non-negative safe integer, got ${String(busyTimeoutMs)}`,
+    );
+  }
   const dir = migrationsDir ?? defaultMigrationsDir();
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
   try {
-    // Tracking table must exist before pending versions can be determined.
-    // Same DDL as 0001_init.sql; idempotent.
-    db.exec('CREATE TABLE IF NOT EXISTS schema_migrations(version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)');
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    // Avoid taking a write lock when the catalog is already initialized and
+    // no migrations are pending, so concurrent control writers only contend on
+    // their actual transaction.
+    const hasTable =
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'").get() !== undefined;
+    if (!hasTable) {
+      db.exec('CREATE TABLE IF NOT EXISTS schema_migrations(version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)');
+    }
     const applied = new Set<string>();
     for (const row of db.prepare('SELECT version FROM schema_migrations').all()) {
       const version = row['version'];
@@ -376,6 +387,7 @@ export {
   getReleaseStatus,
   prepareActivation,
   ReleaseGenerationConflict,
+  ReleaseLockTimeoutError,
   revokeRelease,
 } from './release-admin.js';
 export type {

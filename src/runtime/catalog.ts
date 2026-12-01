@@ -143,19 +143,28 @@ function parseLockJson(lockJson: string, releaseId: string): CompositionLock {
   }
 }
 
+function hasReleaseRevokedColumn(db: DatabaseSync): boolean {
+  const row = db
+    .prepare("SELECT 1 FROM pragma_table_info('releases') WHERE name = 'revoked'")
+    .get();
+  return row !== undefined;
+}
+
 /**
  * Resolve the active entry for `origin`.
  *
  * Semantics:
  * - no entries row for `origin`, or the entry's app_environments.active_release_id
  *   is empty -> { status: 'not-found' }
- * - entries.revoked = 1 -> { status: 'revoked' } (revocation takes precedence over
- *   a stale/empty pointer: a revoked entry is never served)
+ * - entries.revoked != 0 or the active release's releases.revoked != 0 ->
+ *   { status: 'revoked' } (revocation takes precedence over stale pointers,
+ *   never falls back to another release or entry)
  * - otherwise join releases, parse lock_json and return { status: 'ok', ... }
  *   together with the tuple-level origin view: canonicalOrigin (is_canonical=1
  *   ∧ revoked=0 row of the same (app, environment), else null) and
  *   publicOrigins (all revoked=0 origins of the tuple, rowid order).
  *
+ * Compatible with pre-0003 databases that lack `releases.revoked` (treated as 0).
  * Opens and closes its own read-only connection on every call.
  */
 export function resolveActiveEntry(dbPath: string, origin: string): EntryResolution {
@@ -178,11 +187,21 @@ export function resolveActiveEntry(dbPath: string, origin: string): EntryResolut
     if (entry.revoked !== 0) return { status: 'revoked' };
     const releaseId = entry.activeReleaseId;
     if (releaseId === null || releaseId === '') return { status: 'not-found' };
-    const release = db.prepare('SELECT lock_json AS lockJson FROM releases WHERE id = ?').get(releaseId);
+    const hasRevokedCol = hasReleaseRevokedColumn(db);
+    const release = db
+      .prepare(
+        hasRevokedCol
+          ? 'SELECT lock_json AS lockJson, revoked AS revoked FROM releases WHERE id = ?'
+          : 'SELECT lock_json AS lockJson FROM releases WHERE id = ?',
+      )
+      .get(releaseId);
     if (release === undefined) {
       throw new CatalogUnavailableError(
         `catalog inconsistent: active entry for origin ${origin} points to missing release ${releaseId}`,
       );
+    }
+    if (hasRevokedCol && Number(release['revoked']) !== 0) {
+      return { status: 'revoked' };
     }
     const lock = parseLockJson(readString(release, 'lockJson'), releaseId);
     const canonicalRow = db
@@ -256,12 +275,14 @@ export function verifyPageRelease(dbPath: string, releaseId: string, appId: stri
 
 /**
  * List the current active release for every (app, environment) that has one.
- * Rows with an empty active_release_id are skipped. Opens and closes its own
- * read-only connection; failures throw CatalogUnavailableError.
+ * Rows with an empty active_release_id or a revoked active release are skipped.
+ * Compatible with pre-0003 databases that lack `releases.revoked` (treated as 0).
+ * Opens and closes its own read-only connection; failures throw CatalogUnavailableError.
  */
 export function listActiveReleases(dbPath: string): Array<{ appId: string; environment: string; releaseId: Digest; lock: CompositionLock }> {
   const db = openRuntimeReadOnly(dbPath);
   try {
+    const hasRevokedCol = hasReleaseRevokedColumn(db);
     const rows = db
       .prepare(
         `SELECT ae.app_id AS appId,
@@ -270,7 +291,7 @@ export function listActiveReleases(dbPath: string): Array<{ appId: string; envir
                 r.lock_json AS lockJson
          FROM app_environments ae
          JOIN releases r ON r.id = ae.active_release_id
-         WHERE ae.active_release_id IS NOT NULL
+         WHERE ae.active_release_id IS NOT NULL${hasRevokedCol ? ' AND r.revoked = 0' : ''}
          ORDER BY ae.app_id ASC, ae.environment ASC`,
       )
       .all();

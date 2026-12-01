@@ -43,12 +43,21 @@ import type {
   ArtifactRole,
   BuildInfo,
   CompositionLock,
+  CompositionLockViewItem,
+  CompositionLockViews,
   Digest,
   ExportKind,
+  PluginManifest,
 } from '../contracts/index.js';
-import { bundleClient, bundleHost } from './bundle.js';
+import { bundleClient, bundleHost, bundleView } from './bundle.js';
 import type { BundleContext } from './bundle.js';
-import { injectClientScript, insertAssembledMarker, validateShellHtml } from './shell.js';
+import {
+  injectClientScript,
+  injectViewsManifest,
+  insertAssembledMarker,
+  validateShellHtml,
+} from './shell.js';
+import type { PublicViewManifest } from './shell.js';
 
 /** Version of the esbuild bundler that buildApp records in build-info.json traces. */
 export { ESBUILD_VERSION };
@@ -85,6 +94,7 @@ interface SelectedExport {
 
 interface ResolvedPlugin {
   ref: AppPluginRef;
+  manifest: PluginManifest;
   pluginDir: string;
   exports: SelectedExport[];
 }
@@ -93,6 +103,7 @@ interface Selection {
   shells: SelectedExport[];
   clients: SelectedExport[];
   hosts: SelectedExport[];
+  views: SelectedExport[];
 }
 
 /** An artifact produced in memory, pre-digest. */
@@ -118,7 +129,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   //    (Everything through step 5 runs before a single byte is written.)
   const plugins = await resolvePlugins(opts.pluginDirs, app);
   const selection = collectSelection(plugins);
-  enforceSlotConstraints(app, selection);
+  enforceSlotConstraints(app, selection, plugins);
 
   // 2. Shell: read raw bytes and enforce the static HTML constraints.
   const shell = selection.shells[0];
@@ -136,23 +147,73 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     pluginDir: shell.pluginDir,
   });
 
-  // 3. Client and host bundles.
+  // 3. Client, host, and view bundles.
   const client = selection.clients[0];
   const clientBytes = client === undefined ? undefined : await bundleFor(client);
   const host = selection.hosts[0];
   const hostBytes = host === undefined ? undefined : await bundleFor(host);
 
+  interface BundledView {
+    id: string;
+    label: string;
+    selected: SelectedExport;
+    bytes: Buffer;
+    digest: Digest;
+    hex: string;
+  }
+  const bundledViews: BundledView[] = [];
+  if (app.views !== undefined) {
+    for (const item of app.views.items) {
+      const selected = selection.views.find(
+        (v) => v.ref.id === item.plugin && v.name === item.export,
+      );
+      if (selected === undefined) {
+        // Unreachable: enforceSlotConstraints verified every view item.
+        throw new ContractError(
+          `app "${app.id}": internal error, view "${item.id}" export missing after validation`,
+        );
+      }
+      const bytes = await bundleFor(selected);
+      const digest = digestOf(bytes);
+      bundledViews.push({
+        id: item.id,
+        label: item.label,
+        selected,
+        bytes,
+        digest,
+        hex: hexOf(digest),
+      });
+    }
+  }
+
   // 4. index.html: the assembled artifact. It is always the shell with the
   //    deterministic assembled-marker comment after the doctype — naming the
   //    shell-source digest, so the two artifacts can never share bytes — plus
-  //    the client module script before </body> when a client is selected.
+  //    the public views manifest (when app.views is declared) and the client
+  //    module script before </body> when a client is selected.
   const shellDigest = digestOf(shellBytes);
   const assembledMarker = `<!-- aiapp-core assembled from shell ${shellDigest} (kernel ${kernelVersion}) -->`;
-  const markedShell = insertAssembledMarker(shellText, assembledMarker);
+  let assembledHtml = insertAssembledMarker(shellText, assembledMarker);
+  if (app.views !== undefined) {
+    const publicManifest: PublicViewManifest = {
+      default: app.views.default,
+      items: bundledViews.map((v) => ({
+        id: v.id,
+        label: v.label,
+        url: `/assets/${v.hex}.js`,
+      })),
+    };
+    assembledHtml = injectViewsManifest(assembledHtml, publicManifest, {
+      pluginId: shell.ref.id,
+      pluginVersion: shell.ref.version,
+      exportName: shell.name,
+      sourcePath: shell.entryAbs,
+    });
+  }
   let indexHtmlBytes: Buffer;
   if (client !== undefined && clientBytes !== undefined) {
     indexHtmlBytes = Buffer.from(
-      injectClientScript(markedShell, hexOf(digestOf(clientBytes)), {
+      injectClientScript(assembledHtml, hexOf(digestOf(clientBytes)), {
         pluginId: client.ref.id,
         pluginVersion: client.ref.version,
         exportName: client.name,
@@ -161,7 +222,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
       'utf8',
     );
   } else {
-    indexHtmlBytes = Buffer.from(markedShell, 'utf8');
+    indexHtmlBytes = Buffer.from(assembledHtml, 'utf8');
   }
 
   // 5. Digest the artifacts, assemble the lock, compute the release id.
@@ -175,6 +236,13 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   if (hostBytes !== undefined) {
     produced.push({ role: 'host-module', bytes: hostBytes, mediaType: 'text/javascript' });
   }
+  for (const v of bundledViews) {
+    produced.push({
+      role: `view-module:${v.id}`,
+      bytes: v.bytes,
+      mediaType: 'text/javascript',
+    });
+  }
   const withDigest = produced.map((p) => {
     const digest = digestOf(p.bytes);
     const record: ArtifactRecord = {
@@ -187,6 +255,23 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   });
 
   const hostInterfaceVersion = host === undefined ? null : (host.interfaceVersion ?? 1);
+  const lockViews: CompositionLockViews | undefined =
+    app.views === undefined
+      ? undefined
+      : {
+          default: app.views.default,
+          items: bundledViews.map(
+            (v): CompositionLockViewItem => ({
+              id: v.id,
+              label: v.label,
+              pluginId: v.selected.ref.id,
+              pluginVersion: v.selected.ref.version,
+              exportName: v.selected.name,
+              role: `view-module:${v.id}`,
+              digest: v.digest,
+            }),
+          ),
+        };
   const lock: CompositionLock = {
     schemaVersion: 1,
     kernel: { name: KERNEL_NAME, version: kernelVersion },
@@ -199,6 +284,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     })),
     hostInterfaceVersion,
     artifacts: withDigest.map((p) => p.record),
+    ...(lockViews !== undefined ? { views: lockViews } : {}),
   };
   // Invariant: never emit a lock the contract layer itself would reject.
   parseCompositionLock(lock);
@@ -282,7 +368,9 @@ async function bundleFor(selected: SelectedExport): Promise<Buffer> {
   const bytes =
     selected.kind === 'client'
       ? await bundleClient(selected.pluginDir, ctx)
-      : await bundleHost(selected.pluginDir, ctx);
+      : selected.kind === 'view'
+        ? await bundleView(selected.pluginDir, ctx)
+        : await bundleHost(selected.pluginDir, ctx);
   return Buffer.from(bytes);
 }
 
@@ -350,21 +438,23 @@ async function resolvePlugins(
         entryAbs,
       });
     }
-    resolved.push({ ref, pluginDir, exports });
+    resolved.push({ ref, manifest, pluginDir, exports });
   }
   return resolved;
 }
 
 function collectSelection(plugins: ResolvedPlugin[]): Selection {
-  const selection: Selection = { shells: [], clients: [], hosts: [] };
+  const selection: Selection = { shells: [], clients: [], hosts: [], views: [] };
   for (const plugin of plugins) {
     for (const selected of plugin.exports) {
       if (selected.kind === 'shell') {
         selection.shells.push(selected);
       } else if (selected.kind === 'client') {
         selection.clients.push(selected);
-      } else {
+      } else if (selected.kind === 'host') {
         selection.hosts.push(selected);
+      } else {
+        selection.views.push(selected);
       }
     }
   }
@@ -376,8 +466,17 @@ function collectSelection(plugins: ResolvedPlugin[]): Selection {
  * runtime serves index/client/host by role lookup, so the composition may
  * select at most one export of each kind across all plugins. Shell is
  * additionally required (it is the base of the assembled index.html).
+ *
+ * When `kind === 'view'` exports are selected, `app.views` must be declared to
+ * resolve the default root view and switchable view list; when `app.views` is
+ * declared, exactly one `client` export is required and `app.views.items` must
+ * match the selected `view` exports 1-to-1 (by plugin + export).
  */
-function enforceSlotConstraints(app: AppDeclaration, selection: Selection): void {
+function enforceSlotConstraints(
+  app: AppDeclaration,
+  selection: Selection,
+  plugins: ResolvedPlugin[],
+): void {
   if (selection.shells.length === 0) {
     throw new ContractError(
       `app "${app.id}": no selected export has kind "shell" — the shell slot is required for static assembly ` +
@@ -392,6 +491,68 @@ function enforceSlotConstraints(app: AppDeclaration, selection: Selection): void
   }
   if (selection.hosts.length > 1) {
     throw new ContractError(slotConflictMessage(app.id, 'host', selection.hosts));
+  }
+
+  if (selection.views.length > 0 && app.views === undefined) {
+    const list = selection.views
+      .map((v) => `plugin "${v.ref.id}" (version ${v.ref.version}) export "${v.name}"`)
+      .join('; ');
+    throw new ContractError(
+      `view slot conflict in app "${app.id}": ${selection.views.length} selected export(s) have kind "view" ` +
+        `but app.json does not declare "views" (unresolved multi-view composition): ${list}`,
+    );
+  }
+
+  if (app.views !== undefined) {
+    if (selection.clients.length !== 1) {
+      throw new ContractError(
+        `app "${app.id}" declares "views" and therefore requires exactly 1 selected "client" export ` +
+          `(got ${selection.clients.length})`,
+      );
+    }
+
+    const pluginById = new Map(plugins.map((p) => [p.ref.id, p]));
+    const referencedViews = new Set<string>();
+
+    for (const item of app.views.items) {
+      const plugin = pluginById.get(item.plugin);
+      if (plugin === undefined) {
+        throw new ContractError(
+          `app "${app.id}" view "${item.id}": references plugin "${item.plugin}" export "${item.export}", ` +
+            `which is not declared in app.json plugins`,
+        );
+      }
+      const selected = plugin.exports.find((e) => e.name === item.export);
+      if (selected === undefined) {
+        const decl = plugin.manifest.exports[item.export];
+        if (decl !== undefined) {
+          throw new ContractError(
+            `app "${app.id}" view "${item.id}": plugin "${plugin.ref.id}" (version ${plugin.ref.version}) ` +
+              `declares export "${item.export}" (kind "${decl.kind}"), but it is not selected in app.json`,
+          );
+        }
+        throw new ContractError(
+          `app "${app.id}" view "${item.id}": plugin "${plugin.ref.id}" (version ${plugin.ref.version}) ` +
+            `does not declare export "${item.export}"`,
+        );
+      }
+      if (selected.kind !== 'view') {
+        throw new ContractError(
+          `app "${app.id}" view "${item.id}": plugin "${plugin.ref.id}" (version ${plugin.ref.version}) ` +
+            `export "${item.export}" has kind "${selected.kind}", expected "view"`,
+        );
+      }
+      referencedViews.add(`${item.plugin}\0${item.export}`);
+    }
+
+    for (const selected of selection.views) {
+      if (!referencedViews.has(`${selected.ref.id}\0${selected.name}`)) {
+        throw new ContractError(
+          `app "${app.id}": selected view export "${selected.name}" of plugin "${selected.ref.id}" ` +
+            `(version ${selected.ref.version}) is not referenced by any entry in app.views.items`,
+        );
+      }
+    }
   }
 }
 

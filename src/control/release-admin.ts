@@ -70,6 +70,88 @@ export class ReleaseGenerationConflict extends Error {
   }
 }
 
+/** Thrown when acquiring or holding the SQLite write lock exceeds `busyTimeoutMs`. */
+export class ReleaseLockTimeoutError extends Error {
+  constructor(
+    /** The control-plane operation that timed out waiting for the SQLite write lock. */
+    readonly operation: string,
+    /** The bounded busy_timeout (ms) configured on the connection. */
+    readonly busyTimeoutMs: number,
+    cause?: unknown,
+  ) {
+    super(
+      `${operation}: timed out after ${busyTimeoutMs}ms waiting for the SQLite write lock (database is locked)`,
+      cause !== undefined ? { cause } : undefined,
+    );
+    this.name = 'ReleaseLockTimeoutError';
+  }
+}
+
+const DEFAULT_BUSY_TIMEOUT_MS = 2000;
+
+function validateBusyTimeoutMs(busyTimeoutMs: number | undefined, operation: string): number {
+  if (busyTimeoutMs === undefined) return DEFAULT_BUSY_TIMEOUT_MS;
+  if (typeof busyTimeoutMs !== 'number' || !Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0) {
+    throw new ContractError(
+      `${operation}: busyTimeoutMs must be a non-negative safe integer, got ${String(busyTimeoutMs)}`,
+    );
+  }
+  return busyTimeoutMs;
+}
+
+function isSqliteBusyError(err: unknown): boolean {
+  if (err === null || typeof err !== 'object') return false;
+  const record = err as Record<string, unknown>;
+  const errcode = record['errcode'];
+  if (typeof errcode === 'number' && (errcode === 5 || (errcode & 0xff) === 5)) {
+    return true;
+  }
+  if (record['code'] === 'SQLITE_BUSY') return true;
+  const errstr = record['errstr'];
+  if (typeof errstr === 'string' && /database is locked/i.test(errstr)) {
+    return true;
+  }
+  const message = err instanceof Error ? err.message : record['message'];
+  if (typeof message === 'string' && (/database is locked/i.test(message) || /SQLITE_BUSY/i.test(message))) {
+    return true;
+  }
+  return false;
+}
+
+function openWritableControlDb(dbPath: string, busyTimeoutMs: number, operation: string): DatabaseSync {
+  try {
+    runMigrations(dbPath, undefined, busyTimeoutMs);
+  } catch (err) {
+    if (isSqliteBusyError(err)) {
+      throw new ReleaseLockTimeoutError(operation, busyTimeoutMs, err);
+    }
+    throw err;
+  }
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    return db;
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // Preserve the original failure.
+    }
+    if (isSqliteBusyError(err)) {
+      throw new ReleaseLockTimeoutError(operation, busyTimeoutMs, err);
+    }
+    throw err;
+  }
+}
+
+function rollbackQuietly(db: DatabaseSync): void {
+  try {
+    db.exec('ROLLBACK');
+  } catch {
+    // The transaction may already be gone; report the original failure.
+  }
+}
+
 export interface RegisteredRelease {
   releaseId: string;
   /** Leniently parsed from lock_json; null while the field is absent or malformed. */
@@ -164,8 +246,10 @@ export function prepareActivation(opts: {
   appId: string;
   environment: string;
   targetReleaseId?: string;
+  busyTimeoutMs?: number;
 }): PrepareResult {
   const { dbPath, workDir, appId, environment } = opts;
+  const busyTimeoutMs = validateBusyTimeoutMs(opts.busyTimeoutMs, 'prepareActivation');
   let targetReleaseId: string;
   if (opts.targetReleaseId === undefined) {
     // No explicit target: derive from workDir/lock.json and verify its artifacts.
@@ -176,8 +260,7 @@ export function prepareActivation(opts: {
   if (!existsSync(dbPath)) {
     throw new ContractError(`prepareActivation: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`);
   }
-  runMigrations(dbPath);
-  const db = new DatabaseSync(dbPath);
+  const db = openWritableControlDb(dbPath, busyTimeoutMs, 'prepareActivation');
   try {
     const lockJson = requireEligibleRegisteredRelease(db, targetReleaseId, appId, environment, 'prepareActivation');
     if (opts.targetReleaseId !== undefined) {
@@ -191,6 +274,11 @@ export function prepareActivation(opts: {
     // Snapshot only: the generation is read without holding the write lock for
     // any longer than this read; the real arbitration happens in activateRelease.
     return { expectedReleaseGeneration: readGeneration(envRow, 'release_generation'), targetReleaseId };
+  } catch (err) {
+    if (isSqliteBusyError(err)) {
+      throw new ReleaseLockTimeoutError('prepareActivation', busyTimeoutMs, err);
+    }
+    throw err;
   } finally {
     db.close();
   }
@@ -209,6 +297,7 @@ export function activateRelease(opts: {
   environment: string;
   targetReleaseId: string;
   expectedReleaseGeneration: number;
+  busyTimeoutMs?: number;
 }): ActivateResult {
   const { dbPath, workDir, appId, environment, targetReleaseId, expectedReleaseGeneration } = opts;
   if (!Number.isSafeInteger(expectedReleaseGeneration) || expectedReleaseGeneration < 0) {
@@ -216,14 +305,14 @@ export function activateRelease(opts: {
       `activateRelease: expectedReleaseGeneration must be a non-negative integer, got ${expectedReleaseGeneration}`,
     );
   }
+  const busyTimeoutMs = validateBusyTimeoutMs(opts.busyTimeoutMs, 'activateRelease');
   if (!existsSync(dbPath)) {
     throw new ContractError(`activateRelease: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`);
   }
-  runMigrations(dbPath);
-  const db = new DatabaseSync(dbPath);
+  const db = openWritableControlDb(dbPath, busyTimeoutMs, 'activateRelease');
   try {
-    db.exec('BEGIN IMMEDIATE');
     try {
+      db.exec('BEGIN IMMEDIATE');
       // Effect-time gates inside the write transaction so they cannot race
       // the CAS ("目标仍获准、制品完整"): registered, owned, not revoked,
       // stored lock_json matches targetReleaseId, all referenced artifacts in
@@ -254,10 +343,9 @@ export function activateRelease(opts: {
       db.exec('COMMIT');
       return { releaseGeneration: expectedReleaseGeneration + 1, activeReleaseId: targetReleaseId };
     } catch (err) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // The transaction may already be gone; report the original failure below.
+      rollbackQuietly(db);
+      if (isSqliteBusyError(err)) {
+        throw new ReleaseLockTimeoutError('activateRelease', busyTimeoutMs, err);
       }
       throw err;
     }
@@ -271,16 +359,17 @@ export function revokeRelease(opts: {
   appId: string;
   environment: string;
   releaseId: string;
+  busyTimeoutMs?: number;
 }): { releaseId: string; revoked: boolean } {
   const { dbPath, appId, environment, releaseId } = opts;
+  const busyTimeoutMs = validateBusyTimeoutMs(opts.busyTimeoutMs, 'revokeRelease');
   if (!existsSync(dbPath)) {
     throw new ContractError(`revokeRelease: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`);
   }
-  runMigrations(dbPath);
-  const db = new DatabaseSync(dbPath);
+  const db = openWritableControlDb(dbPath, busyTimeoutMs, 'revokeRelease');
   try {
-    db.exec('BEGIN IMMEDIATE');
     try {
+      db.exec('BEGIN IMMEDIATE');
       const row = requireOwnedReleaseRow(db, releaseId, appId, environment, 'revokeRelease');
       if (readGeneration(row, 'revoked') !== 0) {
         db.exec('COMMIT');
@@ -294,10 +383,9 @@ export function revokeRelease(opts: {
       db.exec('COMMIT');
       return { releaseId, revoked: true };
     } catch (err) {
-      try {
-        db.exec('ROLLBACK');
-      } catch {
-        // The transaction may already be gone; report the original failure below.
+      rollbackQuietly(db);
+      if (isSqliteBusyError(err)) {
+        throw new ReleaseLockTimeoutError('revokeRelease', busyTimeoutMs, err);
       }
       throw err;
     }

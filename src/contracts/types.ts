@@ -14,7 +14,7 @@
 export type Digest = string;
 
 /** Kind of an exported plugin artifact. */
-export type ExportKind = 'shell' | 'client' | 'host';
+export type ExportKind = 'shell' | 'client' | 'host' | 'view';
 
 /**
  * One export declared by a plugin. `entry` is a module path relative to the
@@ -47,6 +47,20 @@ export interface AppPluginRef {
   exports: string[];
 }
 
+/** One switchable view entry declared in `app.json`. */
+export interface AppViewDecl {
+  id: string;
+  label: string;
+  plugin: string;
+  export: string;
+}
+
+/** Explicit default root view and switchable view list declared in `app.json`. */
+export interface AppViewsDecl {
+  default: string;
+  items: AppViewDecl[];
+}
+
 /** Parsed and validated shape of an `app.json` file. */
 export interface AppDeclaration {
   schemaVersion: 1;
@@ -56,10 +70,16 @@ export interface AppDeclaration {
   /** Exact local origins, e.g. `http://localhost:8787` (no path, no query). */
   domains: string[];
   plugins: AppPluginRef[];
+  views?: AppViewsDecl;
 }
 
 /** Role of a produced build artifact. Each role appears at most once per lock. */
-export type ArtifactRole = 'shell-source' | 'index-html' | 'client-script' | 'host-module';
+export type ArtifactRole =
+  | 'shell-source'
+  | 'index-html'
+  | 'client-script'
+  | 'host-module'
+  | `view-module:${string}`;
 
 /** A content-addressed record of one produced artifact. */
 export interface ArtifactRecord {
@@ -67,6 +87,23 @@ export interface ArtifactRecord {
   digest: Digest;
   mediaType: string;
   byteSize: number;
+}
+
+/** One locked view entry in `CompositionLock.views.items`. */
+export interface CompositionLockViewItem {
+  id: string;
+  label: string;
+  pluginId: string;
+  pluginVersion: string;
+  exportName: string;
+  role: `view-module:${string}`;
+  digest: Digest;
+}
+
+/** Locked switchable views metadata in `CompositionLock`. */
+export interface CompositionLockViews {
+  default: string;
+  items: CompositionLockViewItem[];
 }
 
 /**
@@ -95,6 +132,7 @@ export interface CompositionLock {
    */
   hostInterfaceVersion: number | null;
   artifacts: ArtifactRecord[];
+  views?: CompositionLockViews;
 }
 
 /**

@@ -66,11 +66,13 @@ export interface LoaderDispatchResult {
   body: string;
   loaderGets: number;
   loaderBinds: number;
+  codeFetches: number;
 }
 
 export interface LoaderGatewayStats {
   loaderGets: number;
   loaderBinds: number;
+  codeFetches: number;
   boundKeys: string[];
 }
 
@@ -143,6 +145,7 @@ export default {
 const GATEWAY_SOURCE = `
 let loaderGets = 0;
 let loaderBinds = 0;
+let codeFetches = 0;
 const WRAPPER = ${JSON.stringify(WRAPPER_SOURCE)};
 const RUN_CONFIG = ${JSON.stringify(HOST_RUN_CONFIG)};
 const CONTRACT_VIOLATION_PREFIX = ${JSON.stringify(CONTRACT_VIOLATION_PREFIX)};
@@ -165,6 +168,7 @@ export default {
       limits: RUN_CONFIG.limits,
     };
     const stub = env.LOADER.get(hostKey, async () => {
+      codeFetches += 1;
       didLoad = true;
       return workerCode;
     });
@@ -192,6 +196,7 @@ export default {
         }),
         loaderGets,
         loaderBinds,
+        codeFetches,
         didBind: false,
       });
     }
@@ -206,6 +211,7 @@ export default {
       body,
       loaderGets,
       loaderBinds,
+      codeFetches,
       didBind,
     });
   },
@@ -217,6 +223,7 @@ interface GatewayWireResponse {
   body: string;
   loaderGets: number;
   loaderBinds: number;
+  codeFetches: number;
   didBind: boolean;
 }
 
@@ -241,6 +248,7 @@ export async function createLoaderGateway(): Promise<LoaderGateway> {
   let disposePromise: Promise<void> | undefined;
   let loaderGets = 0;
   let loaderBinds = 0;
+  let codeFetches = 0;
   const boundKeys = new Set<string>();
 
   return {
@@ -263,6 +271,7 @@ export async function createLoaderGateway(): Promise<LoaderGateway> {
       const payload = (await res.json()) as GatewayWireResponse;
       loaderGets = Math.max(loaderGets, payload.loaderGets);
       loaderBinds = Math.max(loaderBinds, payload.loaderBinds);
+      codeFetches = Math.max(codeFetches, payload.codeFetches);
       if (payload.didBind) {
         boundKeys.add(req.hostKey);
       }
@@ -272,6 +281,7 @@ export async function createLoaderGateway(): Promise<LoaderGateway> {
         body: payload.body,
         loaderGets: payload.loaderGets,
         loaderBinds: payload.loaderBinds,
+        codeFetches: payload.codeFetches,
       };
     },
 
@@ -279,6 +289,7 @@ export async function createLoaderGateway(): Promise<LoaderGateway> {
       return {
         loaderGets,
         loaderBinds,
+        codeFetches,
         boundKeys: [...boundKeys],
       };
     },

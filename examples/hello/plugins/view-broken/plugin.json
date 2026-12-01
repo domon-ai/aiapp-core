@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "hello-view-broken",
+  "version": "1.0.0",
+  "exports": {
+    "view": { "kind": "view", "entry": "./view.ts" }
+  }
+}

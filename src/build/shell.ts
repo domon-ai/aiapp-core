@@ -25,6 +25,18 @@ export interface ShellValidationContext extends ShellSourceContext {
   pluginDir: string;
 }
 
+/** Public view manifest injected into index.html when `app.views` is declared. */
+export interface PublicViewManifestItem {
+  id: string;
+  label: string;
+  url: string;
+}
+
+export interface PublicViewManifest {
+  default: string;
+  items: PublicViewManifestItem[];
+}
+
 /** One violation of the shell constraints, located in the source text. */
 interface Violation {
   index: number;
@@ -161,6 +173,29 @@ export async function validateShellHtml(html: string, ctx: ShellValidationContex
       `shell static constraints violated for ${where}: ${unique.length} violation(s)\n${details.join('\n')}`,
     );
   }
+}
+
+/**
+ * Inject the public views manifest `<script id="aiapp-views" type="application/json">...</script>`
+ * before the last `</body>` (must be called before `injectClientScript` so it appears
+ * before the `<script type="module">` client entry).
+ */
+export function injectViewsManifest(
+  html: string,
+  manifest: PublicViewManifest,
+  ctx: ShellSourceContext,
+): string {
+  const closes = [...html.matchAll(/<\/body\s*>/gi)];
+  const last = closes[closes.length - 1];
+  if (last === undefined || last.index === undefined) {
+    throw new ContractError(
+      `cannot assemble index.html for plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) ` +
+        `export "${ctx.exportName}" (${ctx.sourcePath}): the shell has no </body> tag to inject the views manifest before`,
+    );
+  }
+  const json = JSON.stringify(manifest).replace(/</g, '\\u003c');
+  const tag = `<script id="aiapp-views" type="application/json">${json}</script>`;
+  return `${html.slice(0, last.index)}${tag}${html.slice(last.index)}`;
 }
 
 /**

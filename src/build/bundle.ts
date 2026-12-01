@@ -34,6 +34,11 @@ export function bundleClient(pluginDir: string, ctx: BundleContext): Promise<Uin
   return runBundle(pluginDir, ctx, { format: 'esm', platform: 'browser', target: 'es2022' });
 }
 
+/** Bundle a browser view export: ESM, es2022, unminified. */
+export function bundleView(pluginDir: string, ctx: BundleContext): Promise<Uint8Array> {
+  return runBundle(pluginDir, ctx, { format: 'esm', platform: 'browser', target: 'es2022' });
+}
+
 /** Bundle a node host export: ESM (default export preserved), unminified. */
 export function bundleHost(pluginDir: string, ctx: BundleContext): Promise<Uint8Array> {
   return runBundle(pluginDir, ctx, { format: 'esm', platform: 'node' });

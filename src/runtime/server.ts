@@ -238,12 +238,15 @@ function lastDispatchOf(state: RuntimeState): HostLastDispatch | null {
 }
 
 /** Gateway stats passthrough that never throws (a disposed gateway reads as zeros). */
-function gatewayStats(state: RuntimeState): { loaderGets: number; loaderBinds: number } {
+function gatewayStats(state: RuntimeState): { loaderGets: number; loaderBinds: number; codeFetches: number } {
   try {
-    const stats = state.gateway.stats();
-    return { loaderGets: Number(stats.loaderGets) || 0, loaderBinds: Number(stats.loaderBinds) || 0 };
+    const stats = state.gateway.stats() as { loaderGets?: unknown; loaderBinds?: unknown; codeFetches?: unknown };
+    const loaderGets = Number(stats.loaderGets) || 0;
+    const loaderBinds = Number(stats.loaderBinds) || 0;
+    const codeFetches = stats.codeFetches !== undefined ? Number(stats.codeFetches) || 0 : loaderBinds;
+    return { loaderGets, loaderBinds, codeFetches };
   } catch {
-    return { loaderGets: 0, loaderBinds: 0 };
+    return { loaderGets: 0, loaderBinds: 0, codeFetches: 0 };
   }
 }
 
@@ -264,6 +267,8 @@ export interface RuntimeState {
   readonly kernel: string;
   /** The process-wide loader gateway (one per server, reused across releases). */
   readonly gateway: LoaderGateway;
+  /** Whether this server created and owns `gateway` (and should dispose it). */
+  readonly ownsGateway: boolean;
   readonly counters: MutableCounters;
   /** hostKey -> executor (executors are created only after entry verification). */
   readonly executors: Map<string, HostExecutorLike>;
@@ -280,6 +285,7 @@ export function createRuntimeState(init: {
   workDir: string;
   kernel: string;
   gateway: LoaderGateway;
+  ownsGateway?: boolean;
   onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
 }): RuntimeState {
   return {
@@ -287,6 +293,7 @@ export function createRuntimeState(init: {
     workDir: init.workDir,
     kernel: init.kernel,
     gateway: init.gateway,
+    ownsGateway: init.ownsGateway ?? true,
     counters: { requests: 0, entryChecks: 0, entryOk: 0, notFound: 0, revoked: 0, unavailable: 0 },
     executors: new Map(),
     artifactCache: new Map(),
@@ -315,6 +322,7 @@ export function aggregateStats(state: RuntimeState): RuntimeStats {
     hostDispatches,
     loaderGets: gateway.loaderGets,
     loaderBinds: gateway.loaderBinds,
+    codeFetches: gateway.codeFetches,
     hostLastDispatch: lastDispatchOf(state),
   };
 }
@@ -328,16 +336,16 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
   const dbPath = path.resolve(opts.dbPath);
   const workDir = path.resolve(opts.workDir);
 
-  // 0. Prime the native host loader and create the ONE gateway this server
-  //    will ever use (shared across every release; disposed on close).
-  const loader = await hostLoader();
-  const gateway = await loader.createLoaderGateway();
+  // 0. Prime the native host loader and obtain the gateway (reuse an injected
+  //    shared gateway with ownsGateway=false, or create one owned by this server).
   const kernel = readKernelId();
+  const ownsGateway = opts.gateway === undefined;
+  const gateway = opts.gateway ?? (await (await hostLoader()).createLoaderGateway());
 
   // 1. The catalog database must already exist. The runtime never creates or migrates it.
   const dbStat = await stat(dbPath).catch(() => undefined);
   if (dbStat === undefined || !dbStat.isFile()) {
-    await disposeGatewayQuietly(gateway);
+    if (ownsGateway) await disposeGatewayQuietly(gateway);
     throw new Error(
       `aiapp-core: catalog database not found at ${dbPath}; nothing to serve. ` +
         `Initialize it first with \`pnpm db:init:hello\` (the runtime never creates or migrates databases).`,
@@ -351,7 +359,7 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
   try {
     releases = listActiveReleases(dbPath);
   } catch (err) {
-    await disposeGatewayQuietly(gateway);
+    if (ownsGateway) await disposeGatewayQuietly(gateway);
     throw err;
   }
   for (const release of releases) {
@@ -359,7 +367,7 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
       const artifactPath = path.join(workDir, 'artifacts', stripDigestPrefix(artifact.digest));
       const bytes = await readFile(artifactPath).catch(() => undefined);
       if (bytes === undefined) {
-        await disposeGatewayQuietly(gateway);
+        if (ownsGateway) await disposeGatewayQuietly(gateway);
         throw new Error(
           `aiapp-core: artifact missing for release ${release.releaseId} (role ${artifact.role}): ${artifactPath}. ` +
             `Refusing to start; run the build pipeline, the runtime never rebuilds artifacts.`,
@@ -367,14 +375,14 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
       }
       const computed = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
       if (computed !== artifact.digest) {
-        await disposeGatewayQuietly(gateway);
+        if (ownsGateway) await disposeGatewayQuietly(gateway);
         throw new Error(
           `aiapp-core: artifact digest mismatch for release ${release.releaseId} (role ${artifact.role}): ` +
             `lock expects ${artifact.digest} but ${artifactPath} hashes to ${computed}. Refusing to start.`,
         );
       }
       if (bytes.byteLength !== artifact.byteSize) {
-        await disposeGatewayQuietly(gateway);
+        if (ownsGateway) await disposeGatewayQuietly(gateway);
         throw new Error(
           `aiapp-core: artifact byteSize mismatch for release ${release.releaseId} (role ${artifact.role}): ` +
             `lock expects ${artifact.byteSize} bytes but ${artifactPath} has ${bytes.byteLength}. Refusing to start.`,
@@ -389,6 +397,7 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
     workDir,
     kernel,
     gateway,
+    ownsGateway,
     onBeforeHostDispatch: opts.onBeforeHostDispatch,
   });
   const server = http.createServer((req, res) => {
@@ -464,7 +473,9 @@ export async function disposeExecutors(state: RuntimeState): Promise<void> {
       );
     }
   }
-  await disposeGatewayQuietly(state.gateway);
+  if (state.ownsGateway) {
+    await disposeGatewayQuietly(state.gateway);
+  }
 }
 
 async function closeServer(server: http.Server, sockets: Set<Socket>, state: RuntimeState): Promise<void> {
@@ -552,13 +563,21 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
     }
 
     if (method === 'GET') {
-      // GET /assets/<hex>.js -> only the exact client-script digest of this release
+      // GET /assets/<hex>.js -> JS browser artifacts (client-script or view-module:*)
+      // whose exact digest is in the current release's lock.
       const assetMatch = /^\/assets\/([0-9a-f]+)\.js$/.exec(pathname);
       if (assetMatch !== null) {
         const hex = assetMatch[1];
-        const artifact = byRole.get('client-script');
-        const expected = artifact === undefined ? '' : stripDigestPrefix(artifact.digest);
-        if (artifact !== undefined && hex !== undefined && hex.length > 0 && hex === expected) {
+        const artifact =
+          hex !== undefined && hex.length > 0
+            ? lock.artifacts.find(
+                (candidate) =>
+                  candidate.mediaType === 'text/javascript' &&
+                  (candidate.role === 'client-script' || String(candidate.role).startsWith('view-module:')) &&
+                  stripDigestPrefix(candidate.digest) === hex,
+              )
+            : undefined;
+        if (artifact !== undefined) {
           const body = await loadVerifiedArtifact(state, artifact.digest);
           const timing = serverTimingHeader(releaseId, hostInterfaceVersion);
           sendBytes(

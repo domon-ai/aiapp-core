@@ -2,6 +2,7 @@
 // `./server.js` (the `dev` CLI imports it from there); this module defines the
 // public runtime API surface and re-exports it. Type-only imports from
 // `server.js` back into this module are erased, so there is no runtime cycle.
+import type { LoaderGateway } from './execute.js';
 
 /**
  * Outcome of the host executor's most recent dispatch (passed through from
@@ -49,6 +50,8 @@ export interface RuntimeStats {
   loaderGets: number;
   /** Loader gateway first-hop binds (new host keys); mirrors hostModuleLoads. */
   loaderBinds: number;
+  /** Loader gateway code fetches (falls back to loaderBinds when absent). */
+  codeFetches: number;
   /** Most recent host dispatch across all host keys; null before the first one. */
   hostLastDispatch: HostLastDispatch | null;
 }
@@ -68,6 +71,12 @@ export interface DevServerOptions {
   workDir: string;
   /** Listen port; omitted or 0 binds an ephemeral port. */
   port?: number;
+  /**
+   * Optional shared loader gateway to reuse. When provided, the server does
+   * not own it (`ownsGateway = false`) and will not dispose it on close or
+   * startup failure.
+   */
+  gateway?: LoaderGateway;
   /**
    * Optional test hook invoked on `POST /host/<service>` right before
    * `executor.dispatch(...)`, after entry verification, per-request release

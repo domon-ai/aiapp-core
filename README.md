@@ -97,3 +97,20 @@ pnpm release:admin status --app hello --env local
 pnpm release:admin prepare --app hello --env local <R1_RELEASE_ID>
 pnpm release:admin activate <R1_RELEASE_ID> --app hello --env local --expect-gen 2
 ```
+
+## Multi-plugin view switching (no-reload swap with draft retention)
+
+A single release can assemble multiple independent `view` plugins under an explicit `views`
+declaration (`examples/hello/views.app.json`). In the browser, switching between `alpha` and
+`beta` swaps the mounted plugin module without navigating or reloading, preserves the in-page
+draft, and releases the previous view's shortcuts and event subscriptions; if a view (`broken`)
+throws mid-mount, its partial listeners are cleaned up and the active view remains usable:
+
+```bash
+pnpm build:hello:views
+pnpm db:init:hello
+# If switching an already-initialized catalog, prepare & activate the new releaseId:
+# pnpm release:admin prepare --app hello --env local
+# pnpm release:admin activate <VIEWS_RELEASE_ID> --app hello --env local --expect-gen <N>
+pnpm dev:hello
+```

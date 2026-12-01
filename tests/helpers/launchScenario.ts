@@ -17,7 +17,7 @@
  * always reported via `via`/`launcherNote` so tests can assert the real
  * launcher path was taken instead of silently degrading to the loop.
  */
-import type { DevServer, LaunchDevParams, LauncherModule, ServerStats } from './contracts.js';
+import type { DevServer, LaunchDevParams, LauncherModule, LoaderGatewayStats, ServerStats } from './contracts.js';
 import { loadServerModule, tryLoadLauncherModule } from './modules.js';
 
 /** One running scenario server handle. */
@@ -46,6 +46,8 @@ export interface LaunchedServers {
   canonicalOrigin?: string | null;
   /** Server handles ordered to match the requested ports. */
   servers: ScenarioServer[];
+  /** Shared parent gateway stats when launched via launchDev. */
+  gatewayStats?: () => LoaderGatewayStats;
   close(): Promise<void>;
 }
 
@@ -83,6 +85,7 @@ function normalizeLauncherServers(result: unknown): {
   servers?: ScenarioServer[];
   closable?: unknown;
   canonicalOrigin?: string | null;
+  gatewayStats?: () => LoaderGatewayStats;
 } {
   const canonicalOf = (record: Record<string, unknown>): string | null | undefined =>
     typeof record['canonicalOrigin'] === 'string' || record['canonicalOrigin'] === null
@@ -131,9 +134,16 @@ function normalizeLauncherServers(result: unknown): {
         }
         wrapped.push(handle);
       }
-      // result.close() would only re-close the same entries; the per-entry
-      // close() calls below already cover everything the launch started.
-      return { servers: wrapped, closable: undefined, canonicalOrigin: canonicalOf(result) };
+      const gatewayStats =
+        typeof result['gatewayStats'] === 'function'
+          ? () => (result['gatewayStats'] as () => LoaderGatewayStats)()
+          : undefined;
+      return {
+        servers: wrapped,
+        closable: typeof result['close'] === 'function' ? result : undefined,
+        canonicalOrigin: canonicalOf(result),
+        gatewayStats,
+      };
     }
     if (isDevServerLike(result)) {
       const server = result as DevServer;
@@ -183,7 +193,7 @@ export async function launchScenarioServers(opts: {
         launcherNote: `launcher.launchDev 抛错，已回退 startDevServer：${err instanceof Error ? err.message : String(err)}`,
       };
     }
-    const { servers, closable, canonicalOrigin } = normalizeLauncherServers(result);
+    const { servers, closable, canonicalOrigin, gatewayStats } = normalizeLauncherServers(result);
     const portsMatch =
       servers !== undefined && opts.ports.every((port) => servers.some((s) => s.port === port));
     const statsAvailable =
@@ -194,6 +204,7 @@ export async function launchScenarioServers(opts: {
         via: 'launcher',
         canonicalOrigin,
         servers: opts.ports.map((port) => servers.find((s) => s.port === port)!),
+        gatewayStats,
         close: () => closeAll(servers, closable),
       };
     }

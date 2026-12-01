@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "hello",
+  "name": "hello-views",
+  "environment": "local",
+  "domains": ["http://127.0.0.1:8787", "http://127.0.0.1:8788"],
+  "plugins": [
+    { "id": "hello-plugin", "version": "1.0.0", "exports": ["shell", "host"] },
+    { "id": "hello-view-host", "version": "1.0.0", "exports": ["client"] },
+    { "id": "hello-view-alpha", "version": "1.0.0", "exports": ["view"] },
+    { "id": "hello-view-beta", "version": "1.0.0", "exports": ["view"] },
+    { "id": "hello-view-broken", "version": "1.0.0", "exports": ["view"] }
+  ],
+  "views": {
+    "default": "alpha",
+    "items": [
+      { "id": "alpha", "label": "Alpha", "plugin": "hello-view-alpha", "export": "view" },
+      { "id": "beta", "label": "Beta", "plugin": "hello-view-beta", "export": "view" },
+      { "id": "broken", "label": "Broken", "plugin": "hello-view-broken", "export": "view" }
+    ]
+  }
+}
