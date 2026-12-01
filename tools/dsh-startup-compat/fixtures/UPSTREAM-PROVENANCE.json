@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 1,
+  "upstream": {
+    "name": "DeepSeek Harness (dsh)",
+    "repository": "https://github.com/deepseek-ai/deepseek-harness",
+    "license": "MIT",
+    "copyright": "Copyright (c) 2026 DeepSeek"
+  },
+  "licenses": [
+    {
+      "name": "DeepSeek Harness (MIT)",
+      "upstreamPath": "LICENSE",
+      "fixturePath": "licenses/UPSTREAM-DSH-LICENSE",
+      "gitBlob": "c1f7a78e89e4e4dc7b86664c3b3c76eb5eee1785",
+      "sha256": "sha256:ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "byteSize": 1065
+    },
+    {
+      "name": "Cordis Timer Plugin (MIT, Shigma)",
+      "upstreamPath": "vendor/timer/LICENSE",
+      "fixturePath": "licenses/UPSTREAM-TIMER-LICENSE",
+      "gitBlob": "9fdec8c979b135b9433ad31949828f42a8eaa8a6",
+      "sha256": "sha256:034fb52b1d57360ecbae6cb1632a88f86fd7c3d3f5631a5f082710203dda0be7",
+      "byteSize": 1071
+    }
+  ],
+  "smallSamplePluginSources": [
+    {
+      "id": "timer",
+      "packageName": "@deepseek-ai/cordis-plugin-timer",
+      "upstreamPath": "vendor/timer/src/index.ts",
+      "fixturePath": "plugins/timer/src/index.ts",
+      "gitBlob": "8d133e5c7ffab583e4612d51217d203b7913de72",
+      "sha256": "sha256:abea90efa55dadef02ea7ef7810d5f1a578bacf1db78f0d376548efdde4875cc",
+      "byteSize": 5489,
+      "license": "MIT (licenses/UPSTREAM-TIMER-LICENSE)"
+    }
+  ],
+  "releases": {
+    "0.2.2-rc.4": {
+      "version": "0.2.2-rc.4",
+      "upstreamTag": "dsh-v0.2.2-rc.4",
+      "commit": "3f321d32bfe382212a8ed8785c1d47a5a300aa23",
+      "license": "MIT",
+      "inputs": [
+        {
+          "logicalName": "bundle-base-patch",
+          "upstreamPath": "packages/bundle/base/cordis.patch.yml",
+          "fixturePath": "releases/0.2.2-rc.4/base.cordis.patch.yml",
+          "gitBlob": "18286618f9467bd886db043438a7b71bf7ea53a9",
+          "sha256": "sha256:026fa70d7746609549ea7607f5b60c76fd19476e13549729dc1171f0a1d96cc8",
+          "byteSize": 21537
+        },
+        {
+          "logicalName": "bundle-web-app-patch",
+          "upstreamPath": "packages/bundle/web-app/cordis.patch.yml",
+          "fixturePath": "releases/0.2.2-rc.4/web-app.cordis.patch.yml",
+          "gitBlob": "e842d8e3e1a5c5d4399d85aefc045531ac39c88b",
+          "sha256": "sha256:58dffac57b73cd06b84fb81e6adcfcf3ba7175952e607c0753b5535712388afe",
+          "byteSize": 24174
+        },
+        {
+          "logicalName": "production-profile-fixture",
+          "upstreamPath": "packages/test-support/loader-smoke/tests/fixtures/production-profile.ts",
+          "fixturePath": "releases/0.2.2-rc.4/production-profile.ts",
+          "gitBlob": "415dc2c74ac6973c8beb0fd8ffc0cd0e819c66a8",
+          "sha256": "sha256:bbae1e4074c2dd17fcfda1b04324ea9780fdeb725bd979790376f800c59e23ab",
+          "byteSize": 4716
+        }
+      ],
+      "kernelWorkerdSha256": "sha256:fb43d3e430eab36164b1620931dd05000c09055c02f3a64499d6cab0028e8e1a",
+      "kernelWorkerdByteSize": 109830
+    },
+    "0.2.2-rc.5": {
+      "version": "0.2.2-rc.5",
+      "upstreamTag": "dsh-v0.2.2-rc.5",
+      "commit": "9c2670d3bce5275e0d1610272958121af87787bb",
+      "license": "MIT",
+      "inputs": [
+        {
+          "logicalName": "bundle-base-patch",
+          "upstreamPath": "packages/bundle/base/cordis.patch.yml",
+          "fixturePath": "releases/0.2.2-rc.5/base.cordis.patch.yml",
+          "gitBlob": "f455fe70c2a4e7e0a0c395c24c6f323eed13e913",
+          "sha256": "sha256:1a7a094e659c2d775709d0ebcee4d78f8e06fb351096af50bbeef59b5b763aa2",
+          "byteSize": 21702
+        },
+        {
+          "logicalName": "bundle-web-app-patch",
+          "upstreamPath": "packages/bundle/web-app/cordis.patch.yml",
+          "fixturePath": "releases/0.2.2-rc.5/web-app.cordis.patch.yml",
+          "gitBlob": "e842d8e3e1a5c5d4399d85aefc045531ac39c88b",
+          "sha256": "sha256:58dffac57b73cd06b84fb81e6adcfcf3ba7175952e607c0753b5535712388afe",
+          "byteSize": 24174
+        },
+        {
+          "logicalName": "production-profile-fixture",
+          "upstreamPath": "packages/test-support/loader-smoke/tests/fixtures/production-profile.ts",
+          "fixturePath": "releases/0.2.2-rc.5/production-profile.ts",
+          "gitBlob": "415dc2c74ac6973c8beb0fd8ffc0cd0e819c66a8",
+          "sha256": "sha256:bbae1e4074c2dd17fcfda1b04324ea9780fdeb725bd979790376f800c59e23ab",
+          "byteSize": 4716
+        }
+      ],
+      "kernelWorkerdSha256": "sha256:fb43d3e430eab36164b1620931dd05000c09055c02f3a64499d6cab0028e8e1a",
+      "kernelWorkerdByteSize": 109830
+    }
+  }
+}
