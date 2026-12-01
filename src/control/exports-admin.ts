@@ -1,0 +1,579 @@
+// Export and service administration for the catalog:
+// - publishExport: verify digest/bytes, store immutable artifact under
+//   workDir/artifacts/<hex>, and record (local, packageId, version, exportName)
+//   in published_exports. Identical content is idempotent; any mismatch is
+//   refused with ContractError (never overwrites).
+// - readPublishedExport: strictly read-only lookup + artifact verification.
+//   Missing, revoked, missing artifact, or digest/size mismatch throws
+//   ContractError.
+// - revokePublishedExport: marks a single published export revoked = 1 without
+//   affecting sibling exports in the same package, entries, or app_environments.
+// - revokeAppService: records (appId, environment, exportName, interfaceVersion)
+//   in revoked_app_services (idempotent; never touches static exports or entries).
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import type { Stats } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { ContractError, canonicalJson, digestOf } from '../contracts/index.js';
+import type { Digest, ExportDependencyDecl, ExportKind, PublishedExportInput } from '../contracts/index.js';
+import { runMigrations } from './index.js';
+import { ReleaseLockTimeoutError } from './release-admin.js';
+
+const DEFAULT_BUSY_TIMEOUT_MS = 2000;
+const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const VALID_EXPORT_KINDS = new Set<string>(['shell', 'client', 'host', 'view', 'library']);
+
+export interface PublishExportOptions {
+  dbPath: string;
+  workDir: string;
+  item: PublishedExportInput;
+  providerAppId?: string | null;
+  busyTimeoutMs?: number;
+}
+
+export interface PublishExportResult {
+  created: boolean;
+  artifactDigest: Digest;
+}
+
+export interface ReadPublishedExportOptions {
+  dbPath: string;
+  workDir: string;
+  packageId: string;
+  version: string;
+  exportName: string;
+}
+
+export interface RevokePublishedExportOptions {
+  dbPath: string;
+  packageId: string;
+  version: string;
+  exportName: string;
+  busyTimeoutMs?: number;
+}
+
+export interface RevokeAppServiceOptions {
+  dbPath: string;
+  appId: string;
+  environment: string;
+  exportName: string;
+  interfaceVersion: number;
+  busyTimeoutMs?: number;
+}
+
+function errText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function validateBusyTimeoutMs(busyTimeoutMs: number | undefined, operation: string): number {
+  if (busyTimeoutMs === undefined) return DEFAULT_BUSY_TIMEOUT_MS;
+  if (typeof busyTimeoutMs !== 'number' || !Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0) {
+    throw new ContractError(
+      `${operation}: busyTimeoutMs must be a non-negative safe integer, got ${String(busyTimeoutMs)}`,
+    );
+  }
+  return busyTimeoutMs;
+}
+
+function requireNonEmptyString(value: unknown, label: string, operation: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new ContractError(`${operation}: ${label} must be a non-empty string`);
+  }
+  return value;
+}
+
+function isSqliteBusyError(err: unknown): boolean {
+  if (err === null || typeof err !== 'object') return false;
+  const record = err as Record<string, unknown>;
+  const errcode = record['errcode'];
+  if (typeof errcode === 'number' && (errcode === 5 || (errcode & 0xff) === 5)) {
+    return true;
+  }
+  if (record['code'] === 'SQLITE_BUSY') return true;
+  const errstr = record['errstr'];
+  if (typeof errstr === 'string' && /database is locked/i.test(errstr)) {
+    return true;
+  }
+  const message = err instanceof Error ? err.message : record['message'];
+  if (typeof message === 'string' && (/database is locked/i.test(message) || /SQLITE_BUSY/i.test(message))) {
+    return true;
+  }
+  return false;
+}
+
+function openWritableDb(dbPath: string, busyTimeoutMs: number, operation: string): DatabaseSync {
+  try {
+    runMigrations(dbPath, undefined, busyTimeoutMs);
+  } catch (err) {
+    if (isSqliteBusyError(err)) {
+      throw new ReleaseLockTimeoutError(operation, busyTimeoutMs, err);
+    }
+    throw err;
+  }
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    return db;
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // Preserve original error.
+    }
+    if (isSqliteBusyError(err)) {
+      throw new ReleaseLockTimeoutError(operation, busyTimeoutMs, err);
+    }
+    throw err;
+  }
+}
+
+function rollbackQuietly(db: DatabaseSync): void {
+  try {
+    db.exec('ROLLBACK');
+  } catch {
+    // Transaction may already be gone.
+  }
+}
+
+function validateAndNormalizeInput(
+  item: PublishedExportInput,
+  providerAppId: string | null | undefined,
+  operation: string,
+): {
+  bytesBuf: Buffer;
+  depsJson: string;
+  normalizedProviderAppId: string | null;
+} {
+  if (item === null || typeof item !== 'object') {
+    throw new ContractError(`${operation}: item must be an object`);
+  }
+  if (item.sourceKind !== 'local') {
+    throw new ContractError(`${operation}: item.sourceKind must be "local", got ${String(item.sourceKind)}`);
+  }
+  requireNonEmptyString(item.packageId, 'item.packageId', operation);
+  requireNonEmptyString(item.version, 'item.version', operation);
+  requireNonEmptyString(item.exportName, 'item.exportName', operation);
+  requireNonEmptyString(item.mediaType, 'item.mediaType', operation);
+
+  if (typeof item.exportKind !== 'string' || !VALID_EXPORT_KINDS.has(item.exportKind)) {
+    throw new ContractError(`${operation}: invalid item.exportKind "${String(item.exportKind)}"`);
+  }
+
+  if (item.interfaceVersion !== null) {
+    if (item.exportKind !== 'host') {
+      throw new ContractError(
+        `${operation}: item.interfaceVersion must be null when exportKind is "${item.exportKind}"`,
+      );
+    }
+    if (
+      typeof item.interfaceVersion !== 'number' ||
+      !Number.isSafeInteger(item.interfaceVersion) ||
+      item.interfaceVersion < 1
+    ) {
+      throw new ContractError(
+        `${operation}: item.interfaceVersion must be a positive safe integer or null, got ${String(item.interfaceVersion)}`,
+      );
+    }
+  }
+
+  if (!(item.bytes instanceof Uint8Array)) {
+    throw new ContractError(`${operation}: item.bytes must be a Buffer or Uint8Array`);
+  }
+  const bytesBuf = Buffer.isBuffer(item.bytes) ? item.bytes : Buffer.from(item.bytes);
+
+  if (typeof item.byteSize !== 'number' || !Number.isSafeInteger(item.byteSize) || item.byteSize < 0) {
+    throw new ContractError(`${operation}: item.byteSize must be a non-negative safe integer`);
+  }
+  if (item.byteSize !== bytesBuf.byteLength) {
+    throw new ContractError(
+      `${operation}: item.byteSize (${item.byteSize}) does not match item.bytes.byteLength (${bytesBuf.byteLength})`,
+    );
+  }
+
+  if (typeof item.artifactDigest !== 'string' || !DIGEST_RE.test(item.artifactDigest)) {
+    throw new ContractError(`${operation}: invalid item.artifactDigest "${String(item.artifactDigest)}"`);
+  }
+  const actualDigest = digestOf(bytesBuf);
+  if (actualDigest !== item.artifactDigest) {
+    throw new ContractError(
+      `${operation}: item.artifactDigest mismatch: declared ${item.artifactDigest}, actual ${actualDigest}`,
+    );
+  }
+
+  if (!Array.isArray(item.dependencies)) {
+    throw new ContractError(`${operation}: item.dependencies must be an array`);
+  }
+  const normalizedDeps: ExportDependencyDecl[] = item.dependencies.map((dep, index) => {
+    if (dep === null || typeof dep !== 'object') {
+      throw new ContractError(`${operation}: item.dependencies[${index}] must be an object`);
+    }
+    return {
+      packageId: requireNonEmptyString(dep.packageId, `item.dependencies[${index}].packageId`, operation),
+      version: requireNonEmptyString(dep.version, `item.dependencies[${index}].version`, operation),
+      exportName: requireNonEmptyString(dep.exportName, `item.dependencies[${index}].exportName`, operation),
+    };
+  });
+  const depsJson = canonicalJson(normalizedDeps);
+
+  let normalizedProviderAppId: string | null = null;
+  if (providerAppId !== undefined && providerAppId !== null) {
+    normalizedProviderAppId = requireNonEmptyString(providerAppId, 'providerAppId', operation);
+  }
+
+  return { bytesBuf, depsJson, normalizedProviderAppId };
+}
+
+function verifyExistingArtifactOnDisk(
+  artifactPath: string,
+  expectedBytes: Buffer,
+  expectedDigest: Digest,
+  operation: string,
+): boolean {
+  if (!existsSync(artifactPath)) return false;
+  let stat: Stats;
+  try {
+    stat = statSync(artifactPath);
+  } catch (err) {
+    throw new ContractError(`${operation}: cannot stat existing artifact at ${artifactPath}: ${errText(err)}`);
+  }
+  if (!stat.isFile()) {
+    throw new ContractError(`${operation}: existing artifact path is not a regular file: ${artifactPath}`);
+  }
+  if (stat.size !== expectedBytes.byteLength) {
+    throw new ContractError(
+      `${operation}: existing artifact byte size mismatch at ${artifactPath}: expected ${expectedBytes.byteLength}, found ${stat.size}`,
+    );
+  }
+  const diskBytes = readFileSync(artifactPath);
+  if (Buffer.compare(diskBytes, expectedBytes) !== 0) {
+    throw new ContractError(
+      `${operation}: existing artifact bytes at ${artifactPath} do not match ${expectedDigest}`,
+    );
+  }
+  return true;
+}
+
+export function publishExport(opts: PublishExportOptions): PublishExportResult {
+  const { dbPath, workDir, item, providerAppId } = opts;
+  const busyTimeoutMs = validateBusyTimeoutMs(opts.busyTimeoutMs, 'publishExport');
+  const { bytesBuf, depsJson, normalizedProviderAppId } = validateAndNormalizeInput(
+    item,
+    providerAppId,
+    'publishExport',
+  );
+
+  const hex = item.artifactDigest.slice('sha256:'.length);
+  const artifactsDir = join(workDir, 'artifacts');
+  const artifactPath = join(artifactsDir, hex);
+  const alreadyOnDisk = verifyExistingArtifactOnDisk(artifactPath, bytesBuf, item.artifactDigest, 'publishExport');
+
+  const db = openWritableDb(dbPath, busyTimeoutMs, 'publishExport');
+  try {
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      const existing = db
+        .prepare(
+          `SELECT export_kind AS exportKind,
+                  interface_version AS interfaceVersion,
+                  artifact_digest AS artifactDigest,
+                  media_type AS mediaType,
+                  byte_size AS byteSize,
+                  dependencies_json AS dependenciesJson,
+                  provider_app_id AS providerAppId
+           FROM published_exports
+           WHERE source_kind = ? AND package_id = ? AND package_version = ? AND export_name = ?`,
+        )
+        .get(item.sourceKind, item.packageId, item.version, item.exportName);
+
+      if (existing !== undefined) {
+        const existingIface = existing['interfaceVersion'] === null ? null : Number(existing['interfaceVersion']);
+        const existingProvider = existing['providerAppId'] === null ? null : String(existing['providerAppId']);
+        const matches =
+          existing['exportKind'] === item.exportKind &&
+          existingIface === item.interfaceVersion &&
+          existing['artifactDigest'] === item.artifactDigest &&
+          existing['mediaType'] === item.mediaType &&
+          Number(existing['byteSize']) === item.byteSize &&
+          existing['dependenciesJson'] === depsJson &&
+          existingProvider === normalizedProviderAppId;
+
+        if (!matches) {
+          throw new ContractError(
+            `publishExport: export (${item.sourceKind}, ${item.packageId}, ${item.version}, ${item.exportName}) ` +
+              'already exists with different content; refusing to overwrite',
+          );
+        }
+
+        if (!alreadyOnDisk) {
+          mkdirSync(artifactsDir, { recursive: true });
+          writeFileSync(artifactPath, bytesBuf);
+        }
+        db.exec('COMMIT');
+        return { created: false, artifactDigest: item.artifactDigest };
+      }
+
+      if (!alreadyOnDisk) {
+        mkdirSync(artifactsDir, { recursive: true });
+        writeFileSync(artifactPath, bytesBuf);
+      }
+
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO published_exports(
+           source_kind, package_id, package_version, export_name,
+           export_kind, interface_version, artifact_digest, media_type,
+           byte_size, dependencies_json, provider_app_id, revoked, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      ).run(
+        item.sourceKind,
+        item.packageId,
+        item.version,
+        item.exportName,
+        item.exportKind,
+        item.interfaceVersion,
+        item.artifactDigest,
+        item.mediaType,
+        item.byteSize,
+        depsJson,
+        normalizedProviderAppId,
+        now,
+      );
+
+      db.exec('COMMIT');
+      return { created: true, artifactDigest: item.artifactDigest };
+    } catch (err) {
+      rollbackQuietly(db);
+      if (isSqliteBusyError(err)) {
+        throw new ReleaseLockTimeoutError('publishExport', busyTimeoutMs, err);
+      }
+      throw err;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+export function readPublishedExport(opts: ReadPublishedExportOptions): PublishedExportInput {
+  const { dbPath, workDir } = opts;
+  const packageId = requireNonEmptyString(opts.packageId, 'packageId', 'readPublishedExport');
+  const version = requireNonEmptyString(opts.version, 'version', 'readPublishedExport');
+  const exportName = requireNonEmptyString(opts.exportName, 'exportName', 'readPublishedExport');
+
+  if (!existsSync(dbPath)) {
+    throw new ContractError(`readPublishedExport: catalog database does not exist at ${dbPath}`);
+  }
+
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    let row: Record<string, unknown> | undefined;
+    try {
+      row = db
+        .prepare(
+          `SELECT export_kind AS exportKind,
+                  interface_version AS interfaceVersion,
+                  artifact_digest AS artifactDigest,
+                  media_type AS mediaType,
+                  byte_size AS byteSize,
+                  dependencies_json AS dependenciesJson,
+                  revoked AS revoked
+           FROM published_exports
+           WHERE source_kind = 'local' AND package_id = ? AND package_version = ? AND export_name = ?`,
+        )
+        .get(packageId, version, exportName);
+    } catch (err) {
+      throw new ContractError(
+        `readPublishedExport: failed to query published_exports for ${packageId}@${version}#${exportName}: ${errText(err)}`,
+      );
+    }
+
+    if (row === undefined) {
+      throw new ContractError(
+        `readPublishedExport: export ${packageId}@${version}#${exportName} is not published`,
+      );
+    }
+
+    if (Number(row['revoked']) !== 0) {
+      throw new ContractError(
+        `readPublishedExport: export ${packageId}@${version}#${exportName} is revoked`,
+      );
+    }
+
+    const exportKind = row['exportKind'];
+    if (typeof exportKind !== 'string' || !VALID_EXPORT_KINDS.has(exportKind)) {
+      throw new ContractError(
+        `readPublishedExport: corrupt export_kind "${String(exportKind)}" for ${packageId}@${version}#${exportName}`,
+      );
+    }
+    const interfaceVersion = row['interfaceVersion'] === null ? null : Number(row['interfaceVersion']);
+    const artifactDigest = row['artifactDigest'];
+    const mediaType = row['mediaType'];
+    const byteSize = Number(row['byteSize']);
+    const depsRaw = row['dependenciesJson'];
+
+    if (
+      typeof artifactDigest !== 'string' ||
+      !DIGEST_RE.test(artifactDigest) ||
+      typeof mediaType !== 'string' ||
+      !Number.isSafeInteger(byteSize) ||
+      byteSize < 0 ||
+      typeof depsRaw !== 'string'
+    ) {
+      throw new ContractError(
+        `readPublishedExport: corrupt catalog metadata for ${packageId}@${version}#${exportName}`,
+      );
+    }
+
+    let dependencies: ExportDependencyDecl[];
+    try {
+      const parsed = JSON.parse(depsRaw);
+      if (!Array.isArray(parsed)) {
+        throw new Error('dependencies_json is not an array');
+      }
+      dependencies = parsed as ExportDependencyDecl[];
+    } catch (err) {
+      throw new ContractError(
+        `readPublishedExport: invalid dependencies_json for ${packageId}@${version}#${exportName}: ${errText(err)}`,
+      );
+    }
+
+    const hex = artifactDigest.slice('sha256:'.length);
+    const artifactPath = join(workDir, 'artifacts', hex);
+    let stat: Stats;
+    try {
+      stat = statSync(artifactPath);
+    } catch (err) {
+      throw new ContractError(
+        `readPublishedExport: artifact file missing at ${artifactPath} for ${packageId}@${version}#${exportName}: ${errText(err)}`,
+      );
+    }
+    if (!stat.isFile()) {
+      throw new ContractError(`readPublishedExport: artifact path is not a regular file: ${artifactPath}`);
+    }
+    if (stat.size !== byteSize) {
+      throw new ContractError(
+        `readPublishedExport: artifact byte size mismatch at ${artifactPath}: expected ${byteSize}, found ${stat.size}`,
+      );
+    }
+    const bytes = readFileSync(artifactPath);
+    const actualDigest = digestOf(bytes);
+    if (actualDigest !== artifactDigest) {
+      throw new ContractError(
+        `readPublishedExport: artifact digest mismatch at ${artifactPath}: expected ${artifactDigest}, got ${actualDigest}`,
+      );
+    }
+
+    return {
+      sourceKind: 'local',
+      packageId,
+      version,
+      exportName,
+      exportKind: exportKind as ExportKind,
+      interfaceVersion,
+      artifactDigest,
+      mediaType,
+      byteSize,
+      dependencies,
+      bytes,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export function revokePublishedExport(opts: RevokePublishedExportOptions): { revoked: boolean } {
+  const { dbPath } = opts;
+  const packageId = requireNonEmptyString(opts.packageId, 'packageId', 'revokePublishedExport');
+  const version = requireNonEmptyString(opts.version, 'version', 'revokePublishedExport');
+  const exportName = requireNonEmptyString(opts.exportName, 'exportName', 'revokePublishedExport');
+  const busyTimeoutMs = validateBusyTimeoutMs(opts.busyTimeoutMs, 'revokePublishedExport');
+
+  if (!existsSync(dbPath)) {
+    throw new ContractError(`revokePublishedExport: catalog database does not exist at ${dbPath}`);
+  }
+
+  const db = openWritableDb(dbPath, busyTimeoutMs, 'revokePublishedExport');
+  try {
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      const row = db
+        .prepare(
+          `SELECT revoked FROM published_exports
+           WHERE source_kind = 'local' AND package_id = ? AND package_version = ? AND export_name = ?`,
+        )
+        .get(packageId, version, exportName);
+      if (row === undefined) {
+        throw new ContractError(
+          `revokePublishedExport: export ${packageId}@${version}#${exportName} is not published`,
+        );
+      }
+      if (Number(row['revoked']) !== 0) {
+        db.exec('COMMIT');
+        return { revoked: false };
+      }
+      db.prepare(
+        `UPDATE published_exports
+         SET revoked = 1
+         WHERE source_kind = 'local' AND package_id = ? AND package_version = ? AND export_name = ? AND revoked = 0`,
+      ).run(packageId, version, exportName);
+      db.exec('COMMIT');
+      return { revoked: true };
+    } catch (err) {
+      rollbackQuietly(db);
+      if (isSqliteBusyError(err)) {
+        throw new ReleaseLockTimeoutError('revokePublishedExport', busyTimeoutMs, err);
+      }
+      throw err;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+export function revokeAppService(opts: RevokeAppServiceOptions): { revoked: boolean } {
+  const { dbPath, interfaceVersion } = opts;
+  const appId = requireNonEmptyString(opts.appId, 'appId', 'revokeAppService');
+  const environment = requireNonEmptyString(opts.environment, 'environment', 'revokeAppService');
+  const exportName = requireNonEmptyString(opts.exportName, 'exportName', 'revokeAppService');
+  if (typeof interfaceVersion !== 'number' || !Number.isSafeInteger(interfaceVersion) || interfaceVersion < 1) {
+    throw new ContractError(
+      `revokeAppService: interfaceVersion must be a positive safe integer, got ${String(interfaceVersion)}`,
+    );
+  }
+  const busyTimeoutMs = validateBusyTimeoutMs(opts.busyTimeoutMs, 'revokeAppService');
+
+  if (!existsSync(dbPath)) {
+    throw new ContractError(`revokeAppService: catalog database does not exist at ${dbPath}`);
+  }
+
+  const db = openWritableDb(dbPath, busyTimeoutMs, 'revokeAppService');
+  try {
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      const existing = db
+        .prepare(
+          `SELECT 1 FROM revoked_app_services
+           WHERE app_id = ? AND environment = ? AND export_name = ? AND interface_version = ?`,
+        )
+        .get(appId, environment, exportName, interfaceVersion);
+      if (existing !== undefined) {
+        db.exec('COMMIT');
+        return { revoked: false };
+      }
+      const now = new Date().toISOString();
+      db.prepare(
+        `INSERT INTO revoked_app_services(app_id, environment, export_name, interface_version, revoked_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      ).run(appId, environment, exportName, interfaceVersion, now);
+      db.exec('COMMIT');
+      return { revoked: true };
+    } catch (err) {
+      rollbackQuietly(db);
+      if (isSqliteBusyError(err)) {
+        throw new ReleaseLockTimeoutError('revokeAppService', busyTimeoutMs, err);
+      }
+      throw err;
+    }
+  } finally {
+    db.close();
+  }
+}

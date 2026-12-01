@@ -14,7 +14,14 @@
 export type Digest = string;
 
 /** Kind of an exported plugin artifact. */
-export type ExportKind = 'shell' | 'client' | 'host' | 'view';
+export type ExportKind = 'shell' | 'client' | 'host' | 'view' | 'library';
+
+/** Cross-package export dependency declared by a plugin export. */
+export interface ExportDependencyDecl {
+  packageId: string;
+  version: string;
+  exportName: string;
+}
 
 /**
  * One export declared by a plugin. `entry` is a module path relative to the
@@ -29,6 +36,8 @@ export interface PluginExportDecl {
    * when omitted). Only allowed when `kind === 'host'`.
    */
   interfaceVersion?: number;
+  /** Optional cross-package export dependencies (`aiapp:dep/<packageId>/<exportName>`). */
+  dependencies?: ExportDependencyDecl[];
 }
 
 /** Parsed and validated shape of a `plugin.json` file. */
@@ -61,6 +70,24 @@ export interface AppViewsDecl {
   items: AppViewDecl[];
 }
 
+/** Reference to a pre-built, content-addressed export assembled by digest. */
+export interface AppAssembledExportRef {
+  packageId: string;
+  version: string;
+  exportName: string;
+  asRole: 'shell' | 'view';
+  viewId?: string;
+  viewLabel?: string;
+}
+
+/** Reference to a public service provided by another app. */
+export interface AppServiceRef {
+  alias: string;
+  providerAppId: string;
+  exportName: string;
+  interfaceVersion: number;
+}
+
 /** Parsed and validated shape of an `app.json` file. */
 export interface AppDeclaration {
   schemaVersion: 1;
@@ -71,6 +98,8 @@ export interface AppDeclaration {
   domains: string[];
   plugins: AppPluginRef[];
   views?: AppViewsDecl;
+  assembledExports?: AppAssembledExportRef[];
+  serviceRefs?: AppServiceRef[];
 }
 
 /** Role of a produced build artifact. Each role appears at most once per lock. */
@@ -106,6 +135,33 @@ export interface CompositionLockViews {
   items: CompositionLockViewItem[];
 }
 
+/** Locked export dependency (direct or transitive) in `CompositionLock.exportDeps`. */
+export interface CompositionLockExportDep {
+  sourceKind: 'local';
+  packageId: string;
+  version: string;
+  exportName: string;
+  exportKind: ExportKind;
+  scope: 'static' | 'host';
+  artifactDigest: Digest;
+  direct: boolean;
+}
+
+/** Pre-built, content-addressed package export shared between `build` and `control`. */
+export interface PublishedExportInput {
+  sourceKind: 'local';
+  packageId: string;
+  version: string;
+  exportName: string;
+  exportKind: ExportKind;
+  interfaceVersion: number | null;
+  artifactDigest: Digest;
+  mediaType: string;
+  byteSize: number;
+  dependencies: ExportDependencyDecl[];
+  bytes: Buffer;
+}
+
 /**
  * Parsed and validated shape of the composition lock file.
  *
@@ -133,6 +189,8 @@ export interface CompositionLock {
   hostInterfaceVersion: number | null;
   artifacts: ArtifactRecord[];
   views?: CompositionLockViews;
+  serviceRefs?: AppServiceRef[];
+  exportDeps?: CompositionLockExportDep[];
 }
 
 /**

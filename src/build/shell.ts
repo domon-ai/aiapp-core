@@ -10,6 +10,7 @@ import { stat } from 'node:fs/promises';
 import path from 'node:path';
 
 import { ContractError } from '../contracts/index.js';
+import type { AppServiceRef } from '../contracts/index.js';
 
 /** Identifies the shell export being validated/assembled, for error messages. */
 export interface ShellSourceContext {
@@ -185,16 +186,45 @@ export function injectViewsManifest(
   manifest: PublicViewManifest,
   ctx: ShellSourceContext,
 ): string {
+  return injectJsonManifestScript(html, 'aiapp-views', manifest, 'views manifest', ctx);
+}
+
+/**
+ * Inject the public service refs manifest `<script id="aiapp-services" type="application/json">[...]</script>`
+ * before the last `</body>` (must be called before `injectClientScript` so it appears
+ * before the `<script type="module">` client entry).
+ */
+export function injectServicesManifest(
+  html: string,
+  services: AppServiceRef[],
+  ctx: ShellSourceContext,
+): string {
+  const publicItems = services.map((s) => ({
+    alias: s.alias,
+    providerAppId: s.providerAppId,
+    exportName: s.exportName,
+    interfaceVersion: s.interfaceVersion,
+  }));
+  return injectJsonManifestScript(html, 'aiapp-services', publicItems, 'services manifest', ctx);
+}
+
+function injectJsonManifestScript(
+  html: string,
+  id: string,
+  payload: unknown,
+  label: string,
+  ctx: ShellSourceContext,
+): string {
   const closes = [...html.matchAll(/<\/body\s*>/gi)];
   const last = closes[closes.length - 1];
   if (last === undefined || last.index === undefined) {
     throw new ContractError(
       `cannot assemble index.html for plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) ` +
-        `export "${ctx.exportName}" (${ctx.sourcePath}): the shell has no </body> tag to inject the views manifest before`,
+        `export "${ctx.exportName}" (${ctx.sourcePath}): the shell has no </body> tag to inject the ${label} before`,
     );
   }
-  const json = JSON.stringify(manifest).replace(/</g, '\\u003c');
-  const tag = `<script id="aiapp-views" type="application/json">${json}</script>`;
+  const json = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const tag = `<script id="${id}" type="application/json">${json}</script>`;
   return `${html.slice(0, last.index)}${tag}${html.slice(last.index)}`;
 }
 

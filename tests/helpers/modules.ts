@@ -7,6 +7,8 @@ import type {
   CatalogModule,
   ControlModule,
   EntryAdminModule,
+  ExportsAdminModule,
+  IdentityModule,
   LauncherModule,
   ReleaseAdminModule,
   ServerModule,
@@ -76,7 +78,16 @@ function exportFunction(mod: Record<string, unknown>, name: string, file: string
 export async function loadBuildModule(): Promise<BuildModule> {
   const file = 'src/build/index.ts';
   const mod = await importKernelModule(file);
-  return { buildApp: exportFunction(mod, 'buildApp', file) as BuildModule['buildApp'] };
+  const buildPackageExport =
+    typeof mod['buildPackageExport'] === 'function'
+      ? (mod['buildPackageExport'] as BuildModule['buildPackageExport'])
+      : (() => {
+          throw new TypeError(`${file} 未导出函数 buildPackageExport`);
+        });
+  return {
+    buildApp: exportFunction(mod, 'buildApp', file) as BuildModule['buildApp'],
+    buildPackageExport,
+  };
 }
 
 export async function loadControlModule(): Promise<ControlModule> {
@@ -222,4 +233,77 @@ export async function tryLoadLauncherModule(): Promise<LauncherModule | undefine
     }
   }
   return undefined;
+}
+
+export function crossAppDir(...segments: string[]): string {
+  return join(repoRoot, 'examples', 'cross-app', ...segments);
+}
+
+const EXPORTS_ADMIN_CANDIDATE_FILES = ['src/control/exports-admin.ts', 'src/control/index.ts'];
+
+export async function loadExportsAdminModule(): Promise<ExportsAdminModule> {
+  const problems: string[] = [];
+  for (const file of EXPORTS_ADMIN_CANDIDATE_FILES) {
+    const abs = join(repoRoot, file);
+    if (!existsSync(abs)) {
+      problems.push(`${file}: 文件不存在`);
+      continue;
+    }
+    try {
+      const mod = await importKernelModule(file);
+      return {
+        publishExport: exportFunction(mod, 'publishExport', file) as ExportsAdminModule['publishExport'],
+        readPublishedExport: exportFunction(
+          mod,
+          'readPublishedExport',
+          file,
+        ) as ExportsAdminModule['readPublishedExport'],
+        revokePublishedExport: exportFunction(
+          mod,
+          'revokePublishedExport',
+          file,
+        ) as ExportsAdminModule['revokePublishedExport'],
+        revokeAppService: exportFunction(mod, 'revokeAppService', file) as ExportsAdminModule['revokeAppService'],
+      };
+    } catch (err) {
+      problems.push(`${file}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  throw new Error(`exports-admin 接口尚未落地：\n  - ${problems.join('\n  - ')}`);
+}
+
+const IDENTITY_CANDIDATE_FILES = ['src/runtime/identity.ts', 'src/runtime/entry.ts'];
+
+export async function loadIdentityModule(): Promise<IdentityModule> {
+  const problems: string[] = [];
+  for (const file of IDENTITY_CANDIDATE_FILES) {
+    const abs = join(repoRoot, file);
+    if (!existsSync(abs)) {
+      problems.push(`${file}: 文件不存在`);
+      continue;
+    }
+    try {
+      const mod = await importKernelModule(file);
+      const secret = mod['DEFAULT_LOCAL_SYNTHETIC_SECRET'];
+      if (typeof secret !== 'string' || secret.length === 0) {
+        throw new TypeError(`${file} 未导出 DEFAULT_LOCAL_SYNTHETIC_SECRET`);
+      }
+      return {
+        DEFAULT_LOCAL_SYNTHETIC_SECRET: secret,
+        mintSyntheticSessionToken: exportFunction(
+          mod,
+          'mintSyntheticSessionToken',
+          file,
+        ) as IdentityModule['mintSyntheticSessionToken'],
+        verifySyntheticSessionToken: exportFunction(
+          mod,
+          'verifySyntheticSessionToken',
+          file,
+        ) as IdentityModule['verifySyntheticSessionToken'],
+      };
+    } catch (err) {
+      problems.push(`${file}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  throw new Error(`identity 接口尚未落地：\n  - ${problems.join('\n  - ')}`);
 }

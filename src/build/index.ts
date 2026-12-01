@@ -37,27 +37,40 @@ import {
   parsePluginManifest,
 } from '../contracts/index.js';
 import type {
+  AppAssembledExportRef,
   AppDeclaration,
   AppPluginRef,
   ArtifactRecord,
   ArtifactRole,
   BuildInfo,
   CompositionLock,
+  CompositionLockExportDep,
   CompositionLockViewItem,
   CompositionLockViews,
   Digest,
+  ExportDependencyDecl,
   ExportKind,
   PluginManifest,
+  PublishedExportInput,
 } from '../contracts/index.js';
-import { bundleClient, bundleHost, bundleView } from './bundle.js';
+import {
+  bundleClient,
+  bundleHost,
+  bundleLibrary,
+  bundleView,
+  indexPublishedExports,
+  publishedExportKey,
+  verifyPublishedExport,
+} from './bundle.js';
 import type { BundleContext } from './bundle.js';
 import {
   injectClientScript,
+  injectServicesManifest,
   injectViewsManifest,
   insertAssembledMarker,
   validateShellHtml,
 } from './shell.js';
-import type { PublicViewManifest } from './shell.js';
+import type { PublicViewManifest, ShellSourceContext } from './shell.js';
 
 /** Version of the esbuild bundler that buildApp records in build-info.json traces. */
 export { ESBUILD_VERSION };
@@ -69,6 +82,17 @@ export interface BuildOptions {
   workDir: string;
   /** plugin id -> directory containing that plugin's plugin.json. */
   pluginDirs: Record<string, string>;
+  /** Pre-built, content-addressed exports available for assembly and dependencies. */
+  publishedExports?: PublishedExportInput[];
+}
+
+export interface BuildPackageExportOptions {
+  /** Directory containing the plugin's plugin.json (absolute, or relative to the cwd). */
+  pluginDir: string;
+  /** Export name in plugin.json to build. */
+  exportName: string;
+  /** Pre-built dependencies available for `aiapp:dep/<packageId>/<exportName>` resolution. */
+  publishedDeps?: PublishedExportInput[];
 }
 
 export interface BuildResult {
@@ -88,8 +112,14 @@ interface SelectedExport {
   name: string;
   kind: ExportKind;
   interfaceVersion?: number;
+  dependencies?: ExportDependencyDecl[];
   pluginDir: string;
   entryAbs: string;
+}
+
+interface ResolvedAssembledExport {
+  ref: AppAssembledExportRef;
+  pub: PublishedExportInput;
 }
 
 interface ResolvedPlugin {
@@ -116,6 +146,123 @@ interface ProducedArtifact {
 const THIS_FILE = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '..', '..');
 
+/**
+ * Build a single plugin export into a content-addressed, immutable
+ * `PublishedExportInput` without touching any provider source directories.
+ */
+export async function buildPackageExport(
+  opts: BuildPackageExportOptions,
+): Promise<PublishedExportInput> {
+  if (typeof opts !== 'object' || opts === null) {
+    throw new ContractError('buildPackageExport: options must be an object');
+  }
+  if (typeof opts.pluginDir !== 'string' || opts.pluginDir.length === 0) {
+    throw new ContractError('buildPackageExport: options.pluginDir must be a non-empty string');
+  }
+  if (typeof opts.exportName !== 'string' || opts.exportName.length === 0) {
+    throw new ContractError('buildPackageExport: options.exportName must be a non-empty string');
+  }
+  if (opts.publishedDeps !== undefined && !Array.isArray(opts.publishedDeps)) {
+    throw new ContractError('buildPackageExport: options.publishedDeps must be an array');
+  }
+
+  const pluginDir = path.resolve(opts.pluginDir);
+  const manifestPath = path.join(pluginDir, 'plugin.json');
+  const manifestText = await readFileOrContractError(
+    manifestPath,
+    `buildPackageExport: cannot read plugin manifest`,
+  );
+  const manifest = parsePluginManifest(
+    parseJsonText(manifestText, manifestPath, 'plugin manifest'),
+  );
+  const decl = manifest.exports[opts.exportName];
+  if (decl === undefined) {
+    const declared = Object.keys(manifest.exports)
+      .map((k) => `"${k}"`)
+      .join(', ');
+    throw new ContractError(
+      `plugin "${manifest.id}" (version ${manifest.version}): export "${opts.exportName}" is not declared in plugin.json ` +
+        `(declared exports: ${declared.length > 0 ? declared : 'none'})`,
+    );
+  }
+
+  const entryAbs = path.resolve(pluginDir, decl.entry);
+  const st = await stat(entryAbs).catch(() => undefined);
+  if (st === undefined || !st.isFile()) {
+    throw new ContractError(
+      `plugin "${manifest.id}" (version ${manifest.version}): export "${opts.exportName}" entry does not exist ` +
+        `(plugin.json entry: "${decl.entry}", resolved: ${entryAbs})`,
+    );
+  }
+
+  const dependencies = decl.dependencies ? [...decl.dependencies] : [];
+  const publishedMap = indexPublishedExports(opts.publishedDeps);
+  for (const dep of dependencies) {
+    const key = publishedExportKey(dep.packageId, dep.version, dep.exportName);
+    const pub = publishedMap.get(key);
+    if (pub === undefined) {
+      throw new ContractError(
+        `plugin "${manifest.id}" (version ${manifest.version}) export "${opts.exportName}": ` +
+          `missing published dependency "${key}"`,
+      );
+    }
+    verifyPublishedExport(pub);
+  }
+
+  let bytes: Buffer;
+  let mediaType: string;
+  if (decl.kind === 'shell') {
+    if (dependencies.length > 0) {
+      throw new ContractError(
+        `plugin "${manifest.id}" (version ${manifest.version}) export "${opts.exportName}": ` +
+          `shell exports cannot declare module dependencies`,
+      );
+    }
+    bytes = await readFile(entryAbs);
+    await validateShellHtml(bytes.toString('utf8'), {
+      pluginId: manifest.id,
+      pluginVersion: manifest.version,
+      exportName: opts.exportName,
+      sourcePath: entryAbs,
+      pluginDir,
+    });
+    mediaType = 'text/html';
+  } else {
+    const ctx: BundleContext = {
+      pluginId: manifest.id,
+      pluginVersion: manifest.version,
+      exportName: opts.exportName,
+      entryAbs,
+      dependencies,
+      publishedDeps: publishedMap,
+    };
+    const bundled =
+      decl.kind === 'client'
+        ? await bundleClient(pluginDir, ctx)
+        : decl.kind === 'view'
+          ? await bundleView(pluginDir, ctx)
+          : decl.kind === 'host'
+            ? await bundleHost(pluginDir, ctx)
+            : await bundleLibrary(pluginDir, ctx);
+    bytes = Buffer.from(bundled);
+    mediaType = 'text/javascript';
+  }
+
+  return {
+    sourceKind: 'local',
+    packageId: manifest.id,
+    version: manifest.version,
+    exportName: opts.exportName,
+    exportKind: decl.kind,
+    interfaceVersion: decl.kind === 'host' ? (decl.interfaceVersion ?? 1) : null,
+    artifactDigest: digestOf(bytes),
+    mediaType,
+    byteSize: bytes.byteLength,
+    dependencies,
+    bytes,
+  };
+}
+
 /** Build an app release from an app declaration and local plugin sources. */
 export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   assertBuildOptions(opts);
@@ -124,72 +271,126 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   const app = parseAppDeclaration(await readJsonFile(appJsonAbs, 'app declaration'));
   const workDir = path.resolve(opts.workDir);
   const kernelVersion = await readKernelVersion();
+  const publishedMap = indexPublishedExports(opts.publishedExports);
 
-  // 1. Resolve plugins: mapping, manifest, selected exports, entry files.
+  // 1. Resolve plugins and assembledExports: mapping, manifest, selected exports, entry files.
   //    (Everything through step 5 runs before a single byte is written.)
   const plugins = await resolvePlugins(opts.pluginDirs, app);
   const selection = collectSelection(plugins);
-  enforceSlotConstraints(app, selection, plugins);
+  const assembled = resolveAssembledExports(app, publishedMap);
+  enforceSlotConstraints(app, selection, plugins, assembled);
 
-  // 2. Shell: read raw bytes and enforce the static HTML constraints.
-  const shell = selection.shells[0];
-  if (shell === undefined) {
+  // 2. Shell: read raw bytes (or reuse assembled shell) and enforce static HTML constraints.
+  const localShell = selection.shells[0];
+  const assembledShell = assembled.find((a) => a.ref.asRole === 'shell');
+  let shellBytes: Buffer;
+  let shellText: string;
+  let shellCtx: ShellSourceContext;
+  if (localShell !== undefined) {
+    shellBytes = await readFile(localShell.entryAbs);
+    shellText = Buffer.from(shellBytes).toString('utf8');
+    await validateShellHtml(shellText, {
+      pluginId: localShell.ref.id,
+      pluginVersion: localShell.ref.version,
+      exportName: localShell.name,
+      sourcePath: localShell.entryAbs,
+      pluginDir: localShell.pluginDir,
+    });
+    shellCtx = {
+      pluginId: localShell.ref.id,
+      pluginVersion: localShell.ref.version,
+      exportName: localShell.name,
+      sourcePath: localShell.entryAbs,
+    };
+  } else if (assembledShell !== undefined) {
+    shellBytes = assembledShell.pub.bytes;
+    shellText = Buffer.from(shellBytes).toString('utf8');
+    shellCtx = {
+      pluginId: assembledShell.pub.packageId,
+      pluginVersion: assembledShell.pub.version,
+      exportName: assembledShell.pub.exportName,
+      sourcePath: `published:${publishedExportKey(
+        assembledShell.pub.packageId,
+        assembledShell.pub.version,
+        assembledShell.pub.exportName,
+      )}`,
+    };
+  } else {
     // Unreachable: enforceSlotConstraints guarantees exactly one shell.
     throw new ContractError(`app "${app.id}": internal error, shell slot empty after validation`);
   }
-  const shellBytes = await readFile(shell.entryAbs);
-  const shellText = Buffer.from(shellBytes).toString('utf8');
-  await validateShellHtml(shellText, {
-    pluginId: shell.ref.id,
-    pluginVersion: shell.ref.version,
-    exportName: shell.name,
-    sourcePath: shell.entryAbs,
-    pluginDir: shell.pluginDir,
-  });
 
   // 3. Client, host, and view bundles.
   const client = selection.clients[0];
-  const clientBytes = client === undefined ? undefined : await bundleFor(client);
+  const clientBytes = client === undefined ? undefined : await bundleFor(client, publishedMap);
   const host = selection.hosts[0];
-  const hostBytes = host === undefined ? undefined : await bundleFor(host);
+  const hostBytes = host === undefined ? undefined : await bundleFor(host, publishedMap);
 
   interface BundledView {
     id: string;
     label: string;
-    selected: SelectedExport;
+    pluginId: string;
+    pluginVersion: string;
+    exportName: string;
+    dependencies: ExportDependencyDecl[];
     bytes: Buffer;
     digest: Digest;
     hex: string;
   }
   const bundledViews: BundledView[] = [];
   if (app.views !== undefined) {
+    const assembledViews = assembled.filter((a) => a.ref.asRole === 'view');
     for (const item of app.views.items) {
       const selected = selection.views.find(
         (v) => v.ref.id === item.plugin && v.name === item.export,
       );
-      if (selected === undefined) {
-        // Unreachable: enforceSlotConstraints verified every view item.
-        throw new ContractError(
-          `app "${app.id}": internal error, view "${item.id}" export missing after validation`,
-        );
+      if (selected !== undefined) {
+        const bytes = await bundleFor(selected, publishedMap);
+        const digest = digestOf(bytes);
+        bundledViews.push({
+          id: item.id,
+          label: item.label,
+          pluginId: selected.ref.id,
+          pluginVersion: selected.ref.version,
+          exportName: selected.name,
+          dependencies: selected.dependencies ?? [],
+          bytes,
+          digest,
+          hex: hexOf(digest),
+        });
+        continue;
       }
-      const bytes = await bundleFor(selected);
-      const digest = digestOf(bytes);
-      bundledViews.push({
-        id: item.id,
-        label: item.label,
-        selected,
-        bytes,
-        digest,
-        hex: hexOf(digest),
-      });
+      const assembledView = assembledViews.find(
+        (a) => a.pub.packageId === item.plugin && a.pub.exportName === item.export,
+      );
+      if (assembledView !== undefined) {
+        const bytes = assembledView.pub.bytes;
+        const digest = assembledView.pub.artifactDigest;
+        bundledViews.push({
+          id: item.id,
+          label: item.label,
+          pluginId: assembledView.pub.packageId,
+          pluginVersion: assembledView.pub.version,
+          exportName: assembledView.pub.exportName,
+          dependencies: assembledView.pub.dependencies,
+          bytes,
+          digest,
+          hex: hexOf(digest),
+        });
+        continue;
+      }
+      // Unreachable: enforceSlotConstraints verified every view item.
+      throw new ContractError(
+        `app "${app.id}": internal error, view "${item.id}" export missing after validation`,
+      );
     }
   }
 
   // 4. index.html: the assembled artifact. It is always the shell with the
   //    deterministic assembled-marker comment after the doctype — naming the
   //    shell-source digest, so the two artifacts can never share bytes — plus
-  //    the public views manifest (when app.views is declared) and the client
+  //    the public views manifest (when app.views is declared), the public
+  //    services manifest (when app.serviceRefs is non-empty), and the client
   //    module script before </body> when a client is selected.
   const shellDigest = digestOf(shellBytes);
   const assembledMarker = `<!-- aiapp-core assembled from shell ${shellDigest} (kernel ${kernelVersion}) -->`;
@@ -203,12 +404,10 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
         url: `/assets/${v.hex}.js`,
       })),
     };
-    assembledHtml = injectViewsManifest(assembledHtml, publicManifest, {
-      pluginId: shell.ref.id,
-      pluginVersion: shell.ref.version,
-      exportName: shell.name,
-      sourcePath: shell.entryAbs,
-    });
+    assembledHtml = injectViewsManifest(assembledHtml, publicManifest, shellCtx);
+  }
+  if (app.serviceRefs !== undefined && app.serviceRefs.length > 0) {
+    assembledHtml = injectServicesManifest(assembledHtml, app.serviceRefs, shellCtx);
   }
   let indexHtmlBytes: Buffer;
   if (client !== undefined && clientBytes !== undefined) {
@@ -264,14 +463,25 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
             (v): CompositionLockViewItem => ({
               id: v.id,
               label: v.label,
-              pluginId: v.selected.ref.id,
-              pluginVersion: v.selected.ref.version,
-              exportName: v.selected.name,
+              pluginId: v.pluginId,
+              pluginVersion: v.pluginVersion,
+              exportName: v.exportName,
               role: `view-module:${v.id}`,
               digest: v.digest,
             }),
           ),
         };
+  const exportDeps = collectExportDeps({
+    localShell,
+    assembledShell,
+    shellDigest,
+    client,
+    clientDigest: clientBytes === undefined ? undefined : digestOf(clientBytes),
+    host,
+    hostDigest: hostBytes === undefined ? undefined : digestOf(hostBytes),
+    bundledViews,
+    publishedMap,
+  });
   const lock: CompositionLock = {
     schemaVersion: 1,
     kernel: { name: KERNEL_NAME, version: kernelVersion },
@@ -285,6 +495,10 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     hostInterfaceVersion,
     artifacts: withDigest.map((p) => p.record),
     ...(lockViews !== undefined ? { views: lockViews } : {}),
+    ...(app.serviceRefs !== undefined && app.serviceRefs.length > 0
+      ? { serviceRefs: app.serviceRefs.map((s) => ({ ...s })) }
+      : {}),
+    exportDeps,
   };
   // Invariant: never emit a lock the contract layer itself would reject.
   parseCompositionLock(lock);
@@ -358,12 +572,17 @@ async function verifyWrittenArtifacts(
   }
 }
 
-async function bundleFor(selected: SelectedExport): Promise<Buffer> {
+async function bundleFor(
+  selected: SelectedExport,
+  publishedDeps: ReadonlyMap<string, PublishedExportInput>,
+): Promise<Buffer> {
   const ctx: BundleContext = {
     pluginId: selected.ref.id,
     pluginVersion: selected.ref.version,
     exportName: selected.name,
     entryAbs: selected.entryAbs,
+    ...(selected.dependencies !== undefined ? { dependencies: selected.dependencies } : {}),
+    publishedDeps,
   };
   const bytes =
     selected.kind === 'client'
@@ -421,6 +640,11 @@ async function resolvePlugins(
             `but plugin.json does not declare it (declared exports: ${declared.length > 0 ? declared : 'none'})`,
         );
       }
+      if (decl.kind === 'library') {
+        throw new ContractError(
+          `plugin "${ref.id}" (version ${ref.version}): export "${name}" has kind "library" and cannot be selected directly in app.json plugins`,
+        );
+      }
       const entryAbs = path.resolve(pluginDir, decl.entry);
       const st = await stat(entryAbs).catch(() => undefined);
       if (st === undefined || !st.isFile()) {
@@ -434,6 +658,7 @@ async function resolvePlugins(
         name,
         kind: decl.kind,
         ...(decl.interfaceVersion !== undefined ? { interfaceVersion: decl.interfaceVersion } : {}),
+        ...(decl.dependencies !== undefined ? { dependencies: decl.dependencies } : {}),
         pluginDir,
         entryAbs,
       });
@@ -461,30 +686,207 @@ function collectSelection(plugins: ResolvedPlugin[]): Selection {
   return selection;
 }
 
+function resolveAssembledExports(
+  app: AppDeclaration,
+  publishedMap: ReadonlyMap<string, PublishedExportInput>,
+): ResolvedAssembledExport[] {
+  const result: ResolvedAssembledExport[] = [];
+  for (const ref of app.assembledExports ?? []) {
+    const key = publishedExportKey(ref.packageId, ref.version, ref.exportName);
+    const pub = publishedMap.get(key);
+    if (pub === undefined) {
+      throw new ContractError(
+        `app "${app.id}": assembledExport "${key}" not found in publishedExports ` +
+          `(assembledExports must resolve from published immutable artifacts, never source directories)`,
+      );
+    }
+    verifyPublishedExport(pub);
+    if (pub.exportKind !== ref.asRole) {
+      throw new ContractError(
+        `app "${app.id}": assembledExport "${key}" has exportKind "${pub.exportKind}" but asRole is "${ref.asRole}"`,
+      );
+    }
+    result.push({ ref, pub });
+  }
+  return result;
+}
+
+function collectExportDeps(params: {
+  localShell: SelectedExport | undefined;
+  assembledShell: ResolvedAssembledExport | undefined;
+  shellDigest: Digest;
+  client: SelectedExport | undefined;
+  clientDigest: Digest | undefined;
+  host: SelectedExport | undefined;
+  hostDigest: Digest | undefined;
+  bundledViews: {
+    pluginId: string;
+    pluginVersion: string;
+    exportName: string;
+    dependencies: ExportDependencyDecl[];
+    digest: Digest;
+  }[];
+  publishedMap: ReadonlyMap<string, PublishedExportInput>;
+}): CompositionLockExportDep[] {
+  const deps: CompositionLockExportDep[] = [];
+  const byKey = new Map<string, CompositionLockExportDep>();
+  const walked = new Set<string>();
+
+  const record = (dep: CompositionLockExportDep): void => {
+    const key = `${dep.scope}\0${publishedExportKey(dep.packageId, dep.version, dep.exportName)}`;
+    const existing = byKey.get(key);
+    if (existing !== undefined) {
+      if (dep.direct && !existing.direct) {
+        existing.direct = true;
+      }
+      return;
+    }
+    byKey.set(key, dep);
+    deps.push(dep);
+  };
+
+  const walkTransitive = (
+    dependencies: ExportDependencyDecl[] | undefined,
+    scope: 'static' | 'host',
+  ): void => {
+    for (const d of dependencies ?? []) {
+      const idKey = publishedExportKey(d.packageId, d.version, d.exportName);
+      const pub = params.publishedMap.get(idKey);
+      if (pub === undefined) {
+        throw new ContractError(`missing published dependency "${idKey}" while resolving exportDeps`);
+      }
+      verifyPublishedExport(pub);
+      record({
+        sourceKind: 'local',
+        packageId: pub.packageId,
+        version: pub.version,
+        exportName: pub.exportName,
+        exportKind: pub.exportKind,
+        scope,
+        artifactDigest: pub.artifactDigest,
+        direct: false,
+      });
+      const visitKey = `${scope}\0${idKey}`;
+      if (!walked.has(visitKey)) {
+        walked.add(visitKey);
+        walkTransitive(pub.dependencies, scope);
+      }
+    }
+  };
+
+  if (params.localShell !== undefined) {
+    record({
+      sourceKind: 'local',
+      packageId: params.localShell.ref.id,
+      version: params.localShell.ref.version,
+      exportName: params.localShell.name,
+      exportKind: 'shell',
+      scope: 'static',
+      artifactDigest: params.shellDigest,
+      direct: true,
+    });
+    walkTransitive(params.localShell.dependencies, 'static');
+  } else if (params.assembledShell !== undefined) {
+    const { pub } = params.assembledShell;
+    record({
+      sourceKind: 'local',
+      packageId: pub.packageId,
+      version: pub.version,
+      exportName: pub.exportName,
+      exportKind: pub.exportKind,
+      scope: 'static',
+      artifactDigest: pub.artifactDigest,
+      direct: true,
+    });
+    walkTransitive(pub.dependencies, 'static');
+  }
+
+  if (params.client !== undefined && params.clientDigest !== undefined) {
+    record({
+      sourceKind: 'local',
+      packageId: params.client.ref.id,
+      version: params.client.ref.version,
+      exportName: params.client.name,
+      exportKind: 'client',
+      scope: 'static',
+      artifactDigest: params.clientDigest,
+      direct: true,
+    });
+    walkTransitive(params.client.dependencies, 'static');
+  }
+
+  for (const v of params.bundledViews) {
+    record({
+      sourceKind: 'local',
+      packageId: v.pluginId,
+      version: v.pluginVersion,
+      exportName: v.exportName,
+      exportKind: 'view',
+      scope: 'static',
+      artifactDigest: v.digest,
+      direct: true,
+    });
+    walkTransitive(v.dependencies, 'static');
+  }
+
+  if (params.host !== undefined && params.hostDigest !== undefined) {
+    record({
+      sourceKind: 'local',
+      packageId: params.host.ref.id,
+      version: params.host.ref.version,
+      exportName: params.host.name,
+      exportKind: 'host',
+      scope: 'host',
+      artifactDigest: params.hostDigest,
+      direct: true,
+    });
+    walkTransitive(params.host.dependencies, 'host');
+  }
+
+  return deps;
+}
+
 /**
  * Slot constraints. Each artifact role appears at most once in a lock, and the
  * runtime serves index/client/host by role lookup, so the composition may
- * select at most one export of each kind across all plugins. Shell is
- * additionally required (it is the base of the assembled index.html).
+ * select at most one export of each kind across all plugins (and assembledExports).
+ * Shell is additionally required (it is the base of the assembled index.html).
  *
- * When `kind === 'view'` exports are selected, `app.views` must be declared to
- * resolve the default root view and switchable view list; when `app.views` is
+ * When `kind === 'view'` exports are selected/assembled, `app.views` must be declared
+ * to resolve the default root view and switchable view list; when `app.views` is
  * declared, exactly one `client` export is required and `app.views.items` must
- * match the selected `view` exports 1-to-1 (by plugin + export).
+ * match the selected/assembled `view` exports 1-to-1 (by plugin + export).
  */
 function enforceSlotConstraints(
   app: AppDeclaration,
   selection: Selection,
   plugins: ResolvedPlugin[],
+  assembled: ResolvedAssembledExport[],
 ): void {
-  if (selection.shells.length === 0) {
+  const assembledShells = assembled.filter((a) => a.ref.asRole === 'shell');
+  const assembledViews = assembled.filter((a) => a.ref.asRole === 'view');
+
+  const totalShells = selection.shells.length + assembledShells.length;
+  if (totalShells === 0) {
     throw new ContractError(
-      `app "${app.id}": no selected export has kind "shell" — the shell slot is required for static assembly ` +
+      `app "${app.id}": no selected or assembled export has kind "shell" — the shell slot is required for static assembly ` +
         `(select a shell export in app.json)`,
     );
   }
-  if (selection.shells.length > 1) {
-    throw new ContractError(slotConflictMessage(app.id, 'shell', selection.shells));
+  if (totalShells > 1) {
+    const desc = [
+      ...selection.shells.map(
+        (s) => `plugin "${s.ref.id}" (version ${s.ref.version}) export "${s.name}" -> ${s.entryAbs}`,
+      ),
+      ...assembledShells.map(
+        (a) =>
+          `assembled "${a.pub.packageId}" (version ${a.pub.version}) export "${a.pub.exportName}"`,
+      ),
+    ].join('; ');
+    throw new ContractError(
+      `shell slot conflict in app "${app.id}": ${totalShells} exports have kind "shell" ` +
+        `but each slot takes exactly one — make an explicit choice in app.json. Selected: ${desc}`,
+    );
   }
   if (selection.clients.length > 1) {
     throw new ContractError(slotConflictMessage(app.id, 'client', selection.clients));
@@ -493,12 +895,19 @@ function enforceSlotConstraints(
     throw new ContractError(slotConflictMessage(app.id, 'host', selection.hosts));
   }
 
-  if (selection.views.length > 0 && app.views === undefined) {
-    const list = selection.views
-      .map((v) => `plugin "${v.ref.id}" (version ${v.ref.version}) export "${v.name}"`)
-      .join('; ');
+  const totalViews = selection.views.length + assembledViews.length;
+  if (totalViews > 0 && app.views === undefined) {
+    const list = [
+      ...selection.views.map(
+        (v) => `plugin "${v.ref.id}" (version ${v.ref.version}) export "${v.name}"`,
+      ),
+      ...assembledViews.map(
+        (a) =>
+          `assembled "${a.pub.packageId}" (version ${a.pub.version}) export "${a.pub.exportName}"`,
+      ),
+    ].join('; ');
     throw new ContractError(
-      `view slot conflict in app "${app.id}": ${selection.views.length} selected export(s) have kind "view" ` +
+      `view slot conflict in app "${app.id}": ${totalViews} selected/assembled export(s) have kind "view" ` +
         `but app.json does not declare "views" (unresolved multi-view composition): ${list}`,
     );
   }
@@ -516,14 +925,45 @@ function enforceSlotConstraints(
 
     for (const item of app.views.items) {
       const plugin = pluginById.get(item.plugin);
-      if (plugin === undefined) {
+      const selected = plugin?.exports.find((e) => e.name === item.export);
+      const assembledView = assembledViews.find(
+        (a) => a.pub.packageId === item.plugin && a.pub.exportName === item.export,
+      );
+
+      if (selected !== undefined && assembledView !== undefined) {
         throw new ContractError(
-          `app "${app.id}" view "${item.id}": references plugin "${item.plugin}" export "${item.export}", ` +
-            `which is not declared in app.json plugins`,
+          `app "${app.id}" view "${item.id}": duplicate view "${item.plugin}" export "${item.export}" in both plugins and assembledExports`,
         );
       }
-      const selected = plugin.exports.find((e) => e.name === item.export);
-      if (selected === undefined) {
+      if (selected !== undefined) {
+        if (selected.kind !== 'view') {
+          throw new ContractError(
+            `app "${app.id}" view "${item.id}": plugin "${item.plugin}" (version ${plugin!.ref.version}) ` +
+              `export "${item.export}" has kind "${selected.kind}", expected "view"`,
+          );
+        }
+        referencedViews.add(`${item.plugin}\0${item.export}`);
+        continue;
+      }
+      if (assembledView !== undefined) {
+        if (assembledView.ref.viewId !== undefined && assembledView.ref.viewId !== item.id) {
+          throw new ContractError(
+            `app "${app.id}" view "${item.id}": assembledExport viewId "${assembledView.ref.viewId}" does not match`,
+          );
+        }
+        if (
+          assembledView.ref.viewLabel !== undefined &&
+          assembledView.ref.viewLabel !== item.label
+        ) {
+          throw new ContractError(
+            `app "${app.id}" view "${item.id}": assembledExport viewLabel "${assembledView.ref.viewLabel}" does not match "${item.label}"`,
+          );
+        }
+        referencedViews.add(`${item.plugin}\0${item.export}`);
+        continue;
+      }
+
+      if (plugin !== undefined) {
         const decl = plugin.manifest.exports[item.export];
         if (decl !== undefined) {
           throw new ContractError(
@@ -536,13 +976,10 @@ function enforceSlotConstraints(
             `does not declare export "${item.export}"`,
         );
       }
-      if (selected.kind !== 'view') {
-        throw new ContractError(
-          `app "${app.id}" view "${item.id}": plugin "${plugin.ref.id}" (version ${plugin.ref.version}) ` +
-            `export "${item.export}" has kind "${selected.kind}", expected "view"`,
-        );
-      }
-      referencedViews.add(`${item.plugin}\0${item.export}`);
+      throw new ContractError(
+        `app "${app.id}" view "${item.id}": references plugin "${item.plugin}" export "${item.export}", ` +
+          `which is not declared in app.json plugins or assembledExports`,
+      );
     }
 
     for (const selected of selection.views) {
@@ -550,6 +987,14 @@ function enforceSlotConstraints(
         throw new ContractError(
           `app "${app.id}": selected view export "${selected.name}" of plugin "${selected.ref.id}" ` +
             `(version ${selected.ref.version}) is not referenced by any entry in app.views.items`,
+        );
+      }
+    }
+    for (const a of assembledViews) {
+      if (!referencedViews.has(`${a.pub.packageId}\0${a.pub.exportName}`)) {
+        throw new ContractError(
+          `app "${app.id}": assembled view export "${a.pub.exportName}" of package "${a.pub.packageId}" ` +
+            `(version ${a.pub.version}) is not referenced by any entry in app.views.items`,
         );
       }
     }
@@ -580,6 +1025,9 @@ function assertBuildOptions(opts: BuildOptions): void {
     throw new ContractError(
       'buildApp: options.pluginDirs must be an object mapping plugin id to plugin directory',
     );
+  }
+  if (opts.publishedExports !== undefined && !Array.isArray(opts.publishedExports)) {
+    throw new ContractError('buildApp: options.publishedExports must be an array');
   }
 }
 

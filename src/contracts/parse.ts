@@ -13,6 +13,7 @@ import {
   VERSION_PATTERN,
   VIEW_ID_PATTERN,
   expectArray,
+  expectBoolean,
   expectLocalOriginList,
   expectNonEmptyString,
   expectNonNegativeInt,
@@ -24,15 +25,19 @@ import {
   fmt,
 } from './validate.js';
 import type {
+  AppAssembledExportRef,
   AppDeclaration,
   AppPluginRef,
+  AppServiceRef,
   AppViewDecl,
   AppViewsDecl,
   ArtifactRecord,
   BuildInfo,
   CompositionLock,
+  CompositionLockExportDep,
   CompositionLockViewItem,
   CompositionLockViews,
+  ExportDependencyDecl,
   ExportKind,
   PluginExportDecl,
   PluginManifest,
@@ -42,10 +47,17 @@ const ID_DESCRIPTION = 'an id matching /^[a-z][a-z0-9-]*$/ (lowercase letters, d
 const VIEW_ID_DESCRIPTION =
   'a view id matching /^[a-z0-9][a-z0-9_-]*$/ (lowercase letters, digits, underscores, hyphens; starts with a letter or digit)';
 const VERSION_DESCRIPTION = 'a semver version like "1.2.3" with optional "-prerelease"';
+const DIGEST_DESCRIPTION = 'a digest "sha256:" followed by 64 lowercase hex characters';
 const VIEW_ROLE_PREFIX = 'view-module:';
 
 function isExportKind(value: unknown): value is ExportKind {
-  return value === 'shell' || value === 'client' || value === 'host' || value === 'view';
+  return (
+    value === 'shell' ||
+    value === 'client' ||
+    value === 'host' ||
+    value === 'view' ||
+    value === 'library'
+  );
 }
 
 function isArtifactRole(value: unknown): value is ArtifactRecord['role'] {
@@ -90,24 +102,29 @@ export function parsePluginManifest(input: unknown): PluginManifest {
     const declRaw = expectObject(exportsRaw[name], where);
     if (!isExportKind(declRaw.kind)) {
       throw new ContractError(
-        `${where}.kind: expected one of "shell" | "client" | "host" | "view", got ${fmt(declRaw.kind)}`,
+        `${where}.kind: expected one of "shell" | "client" | "host" | "view" | "library", got ${fmt(declRaw.kind)}`,
       );
     }
     const entry = expectSafePluginEntry(declRaw.entry, `${where}.entry`);
+    let interfaceVersion: number | undefined;
     if (declRaw.interfaceVersion !== undefined) {
       if (declRaw.kind !== 'host') {
         throw new ContractError(
           `${where}.interfaceVersion: only allowed when kind is "host", got kind ${fmt(declRaw.kind)}`,
         );
       }
-      const interfaceVersion = expectPositiveSafeInt(
-        declRaw.interfaceVersion,
-        `${where}.interfaceVersion`,
-      );
-      exports[name] = { kind: declRaw.kind, entry, interfaceVersion };
-    } else {
-      exports[name] = { kind: declRaw.kind, entry };
+      interfaceVersion = expectPositiveSafeInt(declRaw.interfaceVersion, `${where}.interfaceVersion`);
     }
+    const dependencies =
+      declRaw.dependencies === undefined
+        ? undefined
+        : parseExportDependencies(declRaw.dependencies, `${where}.dependencies`);
+    exports[name] = {
+      kind: declRaw.kind,
+      entry,
+      ...(interfaceVersion !== undefined ? { interfaceVersion } : {}),
+      ...(dependencies !== undefined ? { dependencies } : {}),
+    };
   }
   return { schemaVersion: 1, id, version, exports };
 }
@@ -123,9 +140,21 @@ export function parseAppDeclaration(input: unknown): AppDeclaration {
   }
   const domains = expectLocalOriginList(root.domains, 'app.json.domains');
 
+  const assembledExports =
+    root.assembledExports === undefined
+      ? undefined
+      : parseAssembledExports(root.assembledExports, 'app.json.assembledExports');
+  const serviceRefs =
+    root.serviceRefs === undefined
+      ? undefined
+      : parseServiceRefs(root.serviceRefs, 'app.json.serviceRefs');
+
   const pluginsRaw = expectArray(root.plugins, 'app.json.plugins');
-  if (pluginsRaw.length === 0) {
-    throw new ContractError('app.json.plugins: must be a non-empty array');
+  const hasAssembledShell = assembledExports?.some((e) => e.asRole === 'shell') ?? false;
+  if (pluginsRaw.length === 0 && !hasAssembledShell) {
+    throw new ContractError(
+      'app.json.plugins: must be a non-empty array (unless app.json.assembledExports provides a "shell")',
+    );
   }
   const seenIds = new Set<string>();
   const plugins: AppPluginRef[] = pluginsRaw.map((raw, index) => {
@@ -153,6 +182,8 @@ export function parseAppDeclaration(input: unknown): AppDeclaration {
     domains,
     plugins,
     ...(views !== undefined ? { views } : {}),
+    ...(assembledExports !== undefined ? { assembledExports } : {}),
+    ...(serviceRefs !== undefined ? { serviceRefs } : {}),
   };
 }
 
@@ -276,6 +307,14 @@ export function parseCompositionLock(input: unknown): CompositionLock {
     root.views === undefined
       ? undefined
       : parseLockViews(root.views, 'composition-lock.views', artifacts);
+  const serviceRefs =
+    root.serviceRefs === undefined
+      ? undefined
+      : parseServiceRefs(root.serviceRefs, 'composition-lock.serviceRefs');
+  const exportDeps =
+    root.exportDeps === undefined
+      ? undefined
+      : parseLockExportDeps(root.exportDeps, 'composition-lock.exportDeps');
 
   return {
     schemaVersion: 1,
@@ -285,7 +324,130 @@ export function parseCompositionLock(input: unknown): CompositionLock {
     hostInterfaceVersion,
     artifacts,
     ...(views !== undefined ? { views } : {}),
+    ...(serviceRefs !== undefined ? { serviceRefs } : {}),
+    ...(exportDeps !== undefined ? { exportDeps } : {}),
   };
+}
+
+function parseExportDependencies(input: unknown, where: string): ExportDependencyDecl[] {
+  const arr = expectArray(input, where);
+  const seen = new Set<string>();
+  return arr.map((raw, index) => {
+    const itemWhere = `${where}[${index}]`;
+    const obj = expectObject(raw, itemWhere);
+    const packageId = expectPattern(obj.packageId, `${itemWhere}.packageId`, ID_PATTERN, ID_DESCRIPTION);
+    const version = expectPattern(obj.version, `${itemWhere}.version`, VERSION_PATTERN, VERSION_DESCRIPTION);
+    const exportName = expectNonEmptyString(obj.exportName, `${itemWhere}.exportName`);
+    const key = `${packageId}\0${exportName}`;
+    if (seen.has(key)) {
+      throw new ContractError(
+        `${itemWhere}: duplicate dependency "${packageId}/${exportName}" (packageId + exportName must be unique per export)`,
+      );
+    }
+    seen.add(key);
+    return { packageId, version, exportName };
+  });
+}
+
+function parseAssembledExports(input: unknown, where: string): AppAssembledExportRef[] {
+  const arr = expectArray(input, where);
+  return arr.map((raw, index) => {
+    const itemWhere = `${where}[${index}]`;
+    const obj = expectObject(raw, itemWhere);
+    const packageId = expectPattern(obj.packageId, `${itemWhere}.packageId`, ID_PATTERN, ID_DESCRIPTION);
+    const version = expectPattern(obj.version, `${itemWhere}.version`, VERSION_PATTERN, VERSION_DESCRIPTION);
+    const exportName = expectNonEmptyString(obj.exportName, `${itemWhere}.exportName`);
+    if (obj.asRole !== 'shell' && obj.asRole !== 'view') {
+      throw new ContractError(`${itemWhere}.asRole: expected "shell" | "view", got ${fmt(obj.asRole)}`);
+    }
+    const asRole = obj.asRole;
+    let viewId: string | undefined;
+    let viewLabel: string | undefined;
+    if (obj.viewId !== undefined) {
+      if (asRole !== 'view') {
+        throw new ContractError(`${itemWhere}.viewId: only allowed when asRole is "view"`);
+      }
+      viewId = expectPattern(obj.viewId, `${itemWhere}.viewId`, VIEW_ID_PATTERN, VIEW_ID_DESCRIPTION);
+    }
+    if (obj.viewLabel !== undefined) {
+      if (asRole !== 'view') {
+        throw new ContractError(`${itemWhere}.viewLabel: only allowed when asRole is "view"`);
+      }
+      viewLabel = expectNonEmptyString(obj.viewLabel, `${itemWhere}.viewLabel`);
+    }
+    return {
+      packageId,
+      version,
+      exportName,
+      asRole,
+      ...(viewId !== undefined ? { viewId } : {}),
+      ...(viewLabel !== undefined ? { viewLabel } : {}),
+    };
+  });
+}
+
+function parseServiceRefs(input: unknown, where: string): AppServiceRef[] {
+  const arr = expectArray(input, where);
+  const seenAliases = new Set<string>();
+  return arr.map((raw, index) => {
+    const itemWhere = `${where}[${index}]`;
+    const obj = expectObject(raw, itemWhere);
+    const alias = expectNonEmptyString(obj.alias, `${itemWhere}.alias`);
+    if (seenAliases.has(alias)) {
+      throw new ContractError(
+        `${itemWhere}.alias: duplicate serviceRef alias ${JSON.stringify(alias)} (aliases must be unique)`,
+      );
+    }
+    seenAliases.add(alias);
+    const providerAppId = expectPattern(
+      obj.providerAppId,
+      `${itemWhere}.providerAppId`,
+      ID_PATTERN,
+      ID_DESCRIPTION,
+    );
+    const exportName = expectNonEmptyString(obj.exportName, `${itemWhere}.exportName`);
+    const interfaceVersion = expectPositiveSafeInt(obj.interfaceVersion, `${itemWhere}.interfaceVersion`);
+    return { alias, providerAppId, exportName, interfaceVersion };
+  });
+}
+
+function parseLockExportDeps(input: unknown, where: string): CompositionLockExportDep[] {
+  const arr = expectArray(input, where);
+  return arr.map((raw, index) => {
+    const itemWhere = `${where}[${index}]`;
+    const obj = expectObject(raw, itemWhere);
+    if (obj.sourceKind !== 'local') {
+      throw new ContractError(`${itemWhere}.sourceKind: expected "local", got ${fmt(obj.sourceKind)}`);
+    }
+    const packageId = expectPattern(obj.packageId, `${itemWhere}.packageId`, ID_PATTERN, ID_DESCRIPTION);
+    const version = expectPattern(obj.version, `${itemWhere}.version`, VERSION_PATTERN, VERSION_DESCRIPTION);
+    const exportName = expectNonEmptyString(obj.exportName, `${itemWhere}.exportName`);
+    if (!isExportKind(obj.exportKind)) {
+      throw new ContractError(
+        `${itemWhere}.exportKind: expected one of "shell" | "client" | "host" | "view" | "library", got ${fmt(obj.exportKind)}`,
+      );
+    }
+    if (obj.scope !== 'static' && obj.scope !== 'host') {
+      throw new ContractError(`${itemWhere}.scope: expected "static" | "host", got ${fmt(obj.scope)}`);
+    }
+    const artifactDigest = expectPattern(
+      obj.artifactDigest,
+      `${itemWhere}.artifactDigest`,
+      DIGEST_PATTERN,
+      DIGEST_DESCRIPTION,
+    );
+    const direct = expectBoolean(obj.direct, `${itemWhere}.direct`);
+    return {
+      sourceKind: 'local',
+      packageId,
+      version,
+      exportName,
+      exportKind: obj.exportKind,
+      scope: obj.scope,
+      artifactDigest,
+      direct,
+    };
+  });
 }
 
 function parseLockViews(

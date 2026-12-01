@@ -72,6 +72,11 @@ export interface LaunchOptions {
    * Default: derived from the catalog's registered entries.
    */
   ports?: number[];
+  /**
+   * Optional secret used by launched dev servers to verify synthetic session
+   * tokens. Defaults to `DEFAULT_LOCAL_SYNTHETIC_SECRET`.
+   */
+  syntheticAuthSecret?: string;
 }
 
 /** Thrown when the launch is refused before (or while) starting any server. */
@@ -311,7 +316,13 @@ export async function launchDev(opts: LaunchOptions): Promise<LaunchResult> {
       if (port === null) {
         throw new LaunchError(`aiapp-core launcher: internal planning error for origin ${origin}`);
       }
-      const server = await startDevServer({ dbPath, workDir, port, gateway });
+      const server = await startDevServer({
+        dbPath,
+        workDir,
+        port,
+        gateway,
+        syntheticAuthSecret: opts.syntheticAuthSecret,
+      });
       entries.push({
         origin: server.origin,
         port: server.port,

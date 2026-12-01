@@ -28,9 +28,36 @@ export type EntryResolution =
        * insertion (rowid) order — the public fallback list of live entries.
        */
       publicOrigins: string[];
+      /**
+       * True when any host-scoped dependency of the active release has been
+       * revoked in `published_exports`. Static pages/assets remain servable,
+       * while `POST /host/<service>` must refuse with 410 before dispatch.
+       */
+      hostDepsRevoked: boolean;
     }
   | { status: 'not-found' }
   | { status: 'revoked' };
+
+export interface ManagedServiceQuery {
+  providerAppId: string;
+  environment: string;
+  exportName: string;
+  interfaceVersion: number;
+}
+
+export type ManagedServiceResolution =
+  | {
+      status: 'ok';
+      providerAppId: string;
+      environment: string;
+      releaseId: Digest;
+      lock: CompositionLock;
+      hostDigest: Digest;
+      hostInterfaceVersion: number;
+    }
+  | { status: 'revoked' }
+  | { status: 'not-found' }
+  | { status: 'incompatible' };
 
 /** Thrown when the catalog database cannot be opened or read (runtime answers 503). */
 export class CatalogUnavailableError extends Error {
@@ -150,6 +177,20 @@ function hasReleaseRevokedColumn(db: DatabaseSync): boolean {
   return row !== undefined;
 }
 
+function hasTable(db: DatabaseSync, tableName: string): boolean {
+  const row = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(tableName);
+  return row !== undefined;
+}
+
+function lockHostInterfaceVersionFromLock(lock: CompositionLock): number | null {
+  const raw = (lock as Partial<Record<'hostInterfaceVersion', unknown>>)['hostInterfaceVersion'];
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1) return raw;
+  const hasHostExport = lock.artifacts.some((artifact) => artifact.role === 'host-module');
+  return hasHostExport ? 1 : null;
+}
+
 /**
  * Resolve the active entry for `origin`.
  *
@@ -203,6 +244,31 @@ export function resolveActiveEntry(dbPath: string, origin: string): EntryResolut
     if (hasRevokedCol && Number(release['revoked']) !== 0) {
       return { status: 'revoked' };
     }
+    let hostDepsRevoked = false;
+    if (hasTable(db, 'release_export_deps') && hasTable(db, 'published_exports')) {
+      const revokedDeps = db
+        .prepare(
+          `SELECT red.scope AS scope
+           FROM release_export_deps red
+           JOIN published_exports pe
+             ON pe.source_kind = red.source_kind
+            AND pe.package_id = red.package_id
+            AND pe.package_version = red.package_version
+            AND pe.export_name = red.export_name
+           WHERE red.release_id = ?
+             AND pe.revoked != 0`,
+        )
+        .all(releaseId);
+      for (const dep of revokedDeps) {
+        const scope = dep['scope'];
+        if (scope === 'static') {
+          return { status: 'revoked' };
+        }
+        if (scope === 'host') {
+          hostDepsRevoked = true;
+        }
+      }
+    }
     const lock = parseLockJson(readString(release, 'lockJson'), releaseId);
     const canonicalRow = db
       .prepare(
@@ -231,6 +297,7 @@ export function resolveActiveEntry(dbPath: string, origin: string): EntryResolut
       lock,
       canonicalOrigin,
       publicOrigins,
+      hostDepsRevoked,
     };
   } catch (err) {
     if (err instanceof CatalogUnavailableError) throw err;
@@ -308,6 +375,166 @@ export function listActiveReleases(dbPath: string): Array<{ appId: string; envir
   } catch (err) {
     if (err instanceof CatalogUnavailableError) throw err;
     throw new CatalogUnavailableError('catalog unavailable: failed to list active releases', { cause: err });
+  } finally {
+    closeQuietly(db);
+  }
+}
+
+/**
+ * Check whether an app-level host service has been explicitly revoked in
+ * `revoked_app_services`. Compatible with pre-0004 databases (returns false).
+ */
+export function isAppServiceRevoked(
+  dbPath: string,
+  appId: string,
+  environment: string,
+  exportName: string,
+  interfaceVersion: number,
+): boolean {
+  const db = openRuntimeReadOnly(dbPath);
+  try {
+    if (!hasTable(db, 'revoked_app_services')) return false;
+    const row = db
+      .prepare(
+        `SELECT 1 FROM revoked_app_services
+         WHERE app_id = ? AND environment = ? AND export_name = ? AND interface_version = ?
+         LIMIT 1`,
+      )
+      .get(appId, environment, exportName, interfaceVersion);
+    return row !== undefined;
+  } catch (err) {
+    if (err instanceof CatalogUnavailableError) throw err;
+    throw new CatalogUnavailableError(
+      `catalog unavailable: failed to check revoked_app_services for ${appId}/${environment}/${exportName}`,
+      { cause: err },
+    );
+  } finally {
+    closeQuietly(db);
+  }
+}
+
+/**
+ * Resolve a managed cross-app host service in the read-only catalog:
+ * 1. `revoked_app_services` check
+ * 2. Provider has at least one non-revoked entry
+ * 3. Provider `active_release_id` exists and is not revoked
+ * 4. Provider `release_export_deps` has no revoked export in `published_exports`
+ * 5. Provider `lock` includes `host-module` with matching `hostInterfaceVersion`
+ */
+export function resolveManagedService(
+  dbPath: string,
+  query: ManagedServiceQuery,
+): ManagedServiceResolution {
+  const db = openRuntimeReadOnly(dbPath);
+  try {
+    if (hasTable(db, 'revoked_app_services')) {
+      const revokedService = db
+        .prepare(
+          `SELECT 1 FROM revoked_app_services
+           WHERE app_id = ? AND environment = ? AND export_name = ? AND interface_version = ?
+           LIMIT 1`,
+        )
+        .get(query.providerAppId, query.environment, query.exportName, query.interfaceVersion);
+      if (revokedService !== undefined) {
+        return { status: 'revoked' };
+      }
+    }
+
+    const entryCounts = db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN revoked = 0 THEN 1 ELSE 0 END), 0) AS active
+         FROM entries
+         WHERE app_id = ? AND environment = ?`,
+      )
+      .get(query.providerAppId, query.environment);
+    const totalEntries = entryCounts === undefined ? 0 : readInt(entryCounts, 'total');
+    const activeEntries = entryCounts === undefined ? 0 : readInt(entryCounts, 'active');
+    if (totalEntries === 0) {
+      return { status: 'not-found' };
+    }
+    if (activeEntries === 0) {
+      return { status: 'revoked' };
+    }
+
+    const appEnv = db
+      .prepare(
+        `SELECT active_release_id AS activeReleaseId
+         FROM app_environments
+         WHERE app_id = ? AND environment = ?`,
+      )
+      .get(query.providerAppId, query.environment);
+    if (appEnv === undefined) {
+      return { status: 'not-found' };
+    }
+    const releaseId = readStringOrNull(appEnv, 'activeReleaseId');
+    if (releaseId === null || releaseId === '') {
+      return { status: 'not-found' };
+    }
+
+    const hasRevokedCol = hasReleaseRevokedColumn(db);
+    const release = db
+      .prepare(
+        hasRevokedCol
+          ? 'SELECT lock_json AS lockJson, revoked AS revoked FROM releases WHERE id = ?'
+          : 'SELECT lock_json AS lockJson FROM releases WHERE id = ?',
+      )
+      .get(releaseId);
+    if (release === undefined) {
+      throw new CatalogUnavailableError(
+        `catalog inconsistent: provider ${query.providerAppId}/${query.environment} points to missing release ${releaseId}`,
+      );
+    }
+    if (hasRevokedCol && Number(release['revoked']) !== 0) {
+      return { status: 'revoked' };
+    }
+
+    if (hasTable(db, 'release_export_deps') && hasTable(db, 'published_exports')) {
+      const revokedDep = db
+        .prepare(
+          `SELECT 1
+           FROM release_export_deps red
+           JOIN published_exports pe
+             ON pe.source_kind = red.source_kind
+            AND pe.package_id = red.package_id
+            AND pe.package_version = red.package_version
+            AND pe.export_name = red.export_name
+           WHERE red.release_id = ?
+             AND pe.revoked != 0
+           LIMIT 1`,
+        )
+        .get(releaseId);
+      if (revokedDep !== undefined) {
+        return { status: 'revoked' };
+      }
+    }
+
+    const lock = parseLockJson(readString(release, 'lockJson'), releaseId);
+    const hostArtifact = lock.artifacts.find((artifact) => artifact.role === 'host-module');
+    if (hostArtifact === undefined) {
+      return { status: 'not-found' };
+    }
+
+    const actualVersion = lockHostInterfaceVersionFromLock(lock);
+    if (actualVersion !== query.interfaceVersion) {
+      return { status: 'incompatible' };
+    }
+
+    return {
+      status: 'ok',
+      providerAppId: query.providerAppId,
+      environment: query.environment,
+      releaseId,
+      lock,
+      hostDigest: hostArtifact.digest,
+      hostInterfaceVersion: actualVersion,
+    };
+  } catch (err) {
+    if (err instanceof CatalogUnavailableError) throw err;
+    throw new CatalogUnavailableError(
+      `catalog unavailable: failed to resolve managed service ${query.providerAppId}/${query.environment}/${query.exportName}`,
+      { cause: err },
+    );
   } finally {
     closeQuietly(db);
   }

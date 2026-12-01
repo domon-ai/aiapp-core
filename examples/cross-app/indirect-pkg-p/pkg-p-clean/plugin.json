@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "id": "shared-pkg-p",
+  "version": "1.0.1",
+  "exports": {
+    "host": {
+      "kind": "host",
+      "interfaceVersion": 1,
+      "entry": "./host.ts"
+    }
+  }
+}

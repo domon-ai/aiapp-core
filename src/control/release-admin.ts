@@ -263,6 +263,7 @@ export function prepareActivation(opts: {
   const db = openWritableControlDb(dbPath, busyTimeoutMs, 'prepareActivation');
   try {
     const lockJson = requireEligibleRegisteredRelease(db, targetReleaseId, appId, environment, 'prepareActivation');
+    requireNoRevokedExportDeps(db, targetReleaseId, 'prepareActivation');
     if (opts.targetReleaseId !== undefined) {
       // Explicit target (e.g. rollback in a shared workDir): verify the target's
       // stored lock_json and all artifacts it references in workDir, without
@@ -318,6 +319,7 @@ export function activateRelease(opts: {
       // stored lock_json matches targetReleaseId, all referenced artifacts in
       // workDir are intact, and the tuple still has a live entry to serve.
       const lockJson = requireEligibleRegisteredRelease(db, targetReleaseId, appId, environment, 'activateRelease');
+      requireNoRevokedExportDeps(db, targetReleaseId, 'activateRelease');
       verifyRegisteredLockArtifacts(workDir, targetReleaseId, lockJson, 'activateRelease');
       requireLiveEntry(db, appId, environment, 'activateRelease');
       requireAppEnvironment(db, appId, environment, 'activateRelease');
@@ -459,6 +461,30 @@ function verifyRegisteredLockArtifacts(workDir: string, targetReleaseId: string,
     );
   }
   verifyLockArtifacts(workDir, lock);
+}
+
+/** Refuse unless every direct or transitive export dependency of `releaseId` is unrevoked. */
+function requireNoRevokedExportDeps(db: DatabaseSync, releaseId: string, operation: string): void {
+  const revokedDep = db
+    .prepare(
+      `SELECT d.package_id AS packageId, d.package_version AS packageVersion, d.export_name AS exportName, d.scope AS scope
+       FROM release_export_deps d
+       INNER JOIN published_exports p
+         ON p.source_kind = d.source_kind
+        AND p.package_id = d.package_id
+        AND p.package_version = d.package_version
+        AND p.export_name = d.export_name
+       WHERE d.release_id = ? AND p.revoked != 0
+       LIMIT 1`,
+    )
+    .get(releaseId);
+  if (revokedDep !== undefined) {
+    throw new ContractError(
+      `${operation}: release ${releaseId} depends on revoked export ` +
+        `${String(revokedDep['packageId'])}@${String(revokedDep['packageVersion'])}#${String(revokedDep['exportName'])} ` +
+        `(scope=${String(revokedDep['scope'])}) and cannot be activated`,
+    );
+  }
 }
 
 /** Refuse unless the tuple still has at least one revoked=0 entry. */

@@ -74,10 +74,37 @@ export interface EntryOk {
   [key: string]: unknown;
 }
 
+export interface ExportDependencyDecl {
+  packageId: string;
+  version: string;
+  exportName: string;
+}
+
+export interface PublishedExportInput {
+  sourceKind: 'local';
+  packageId: string;
+  version: string;
+  exportName: string;
+  exportKind: string;
+  interfaceVersion: number | null;
+  artifactDigest: string;
+  mediaType: string;
+  byteSize: number;
+  dependencies: ExportDependencyDecl[];
+  bytes: Buffer;
+}
+
+export interface BuildPackageExportParams {
+  pluginDir: string;
+  exportName: string;
+  publishedDeps?: PublishedExportInput[];
+}
+
 export interface BuildAppParams {
   appJsonPath: string;
   workDir: string;
   pluginDirs: Record<string, string>;
+  publishedExports?: PublishedExportInput[];
 }
 
 export interface BuildAppResult {
@@ -147,6 +174,9 @@ export interface ServerStats {
   loaderBinds?: number;
   /** Round 4: real getCode() callback executions. */
   codeFetches?: number;
+  /** Round 5: cross-app service dispatches. */
+  serviceDispatches?: number;
+  lastServiceDispatch?: Row | null;
   /** null before the first successful host dispatch. */
   hostLastDispatch: HostLastDispatch | null;
   [key: string]: unknown;
@@ -296,6 +326,50 @@ export interface ReleaseAdminModule {
 
 export interface BuildModule {
   buildApp(params: BuildAppParams): Promise<BuildAppResult>;
+  buildPackageExport(params: BuildPackageExportParams): Promise<PublishedExportInput>;
+}
+
+export interface ExportsAdminModule {
+  publishExport(params: {
+    dbPath: string;
+    workDir: string;
+    item: PublishedExportInput;
+    providerAppId?: string;
+    busyTimeoutMs?: number;
+  }): Promise<{ created: boolean; artifactDigest: string }> | { created: boolean; artifactDigest: string };
+  readPublishedExport(params: {
+    dbPath: string;
+    workDir: string;
+    packageId: string;
+    version: string;
+    exportName: string;
+  }): Promise<PublishedExportInput> | PublishedExportInput;
+  revokePublishedExport(params: {
+    dbPath: string;
+    packageId: string;
+    version: string;
+    exportName: string;
+    busyTimeoutMs?: number;
+  }): Promise<{ revoked: boolean }> | { revoked: boolean };
+  revokeAppService(params: {
+    dbPath: string;
+    appId: string;
+    environment: string;
+    exportName: string;
+    interfaceVersion: number;
+    busyTimeoutMs?: number;
+  }): Promise<{ revoked: boolean }> | { revoked: boolean };
+}
+
+export interface SyntheticUser {
+  id: string;
+  scopes: string[];
+}
+
+export interface IdentityModule {
+  DEFAULT_LOCAL_SYNTHETIC_SECRET: string;
+  mintSyntheticSessionToken(user: SyntheticUser, secret?: string): string;
+  verifySyntheticSessionToken(token: string, secret?: string): SyntheticUser | null;
 }
 
 export interface ControlModule {

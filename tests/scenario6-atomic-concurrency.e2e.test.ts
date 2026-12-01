@@ -408,6 +408,7 @@ test.describe('场景六：原子性、候选校验、CAS 并发/ABA 与在途�
 
   test('6.5 回退不恢复已撤销入口：撤销 A（binding_generation +1）→ 回退（release_generation +1）→ A 仍全 410，重启 launchDev 仅启动 B', async ({
     request,
+    playwright,
   }) => {
     const portA = await pickPort();
     const portB = await pickPort();
@@ -535,9 +536,15 @@ test.describe('场景六：原子性、候选校验、CAS 并发/ABA 与在途�
       expect(launcherRestart!.entries).toHaveLength(1);
       expect(launcherRestart!.entries[0]!.origin).toBe(scenario.origins[1]);
 
-      const bAfterRestart = await request.get(`${scenario.origins[1]!}/`);
-      expect(bAfterRestart.status()).toBe(200);
-      expect(bAfterRestart.headers()['x-aiapp-release']).toBe(r1.releaseId);
+      // 本地硬重启不对重启前 keep-alive 复用连接做无损承诺；使用全新连接上下文验证首次请求即达标。
+      const freshRequest = await playwright.request.newContext();
+      try {
+        const bAfterRestart = await freshRequest.get(`${scenario.origins[1]!}/`);
+        expect(bAfterRestart.status()).toBe(200);
+        expect(bAfterRestart.headers()['x-aiapp-release']).toBe(r1.releaseId);
+      } finally {
+        await freshRequest.dispose();
+      }
     } finally {
       if (launcherFirst) await launcherFirst.close().catch(() => {});
       if (launcherRestart) await launcherRestart.close().catch(() => {});

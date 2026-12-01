@@ -2,6 +2,13 @@ import { Miniflare } from 'miniflare';
 
 import { canonicalJson, sha256Hex } from '../../contracts/index.js';
 import type { Digest } from '../../contracts/index.js';
+import type { SyntheticUser } from '../identity.js';
+
+export interface HostCallContext {
+  user: SyntheticUser | null;
+  caller: { appId: string; environment: string; releaseId: string } | null;
+  provider: { appId: string; environment: string; releaseId: string };
+}
 
 export interface HostRunConfig {
   compatibilityDate: '2026-07-12';
@@ -59,6 +66,7 @@ export interface LoaderDispatchRequest {
   hostSource: string;
   service: string;
   input: unknown;
+  context?: HostCallContext;
 }
 
 export interface LoaderDispatchResult {
@@ -126,8 +134,17 @@ export default {
     } catch {
       return Response.json({ error: 'invalid JSON body' }, { status: 400 });
     }
+    const rawContext = req.headers.get('x-aiapp-internal-context');
+    let trustedContext = null;
+    if (rawContext) {
+      try {
+        trustedContext = JSON.parse(rawContext);
+      } catch {
+        return Response.json({ error: 'invalid internal context' }, { status: 400 });
+      }
+    }
     try {
-      const result = await fn(input);
+      const result = await fn(input, trustedContext);
       if (result === undefined) {
         return new Response('', { status: 200, headers: { 'content-type': 'application/json' } });
       }
@@ -152,7 +169,7 @@ const CONTRACT_VIOLATION_PREFIX = ${JSON.stringify(CONTRACT_VIOLATION_PREFIX)};
 
 export default {
   async fetch(req, env) {
-    const { hostKey, hostSource, service, input } = await req.json();
+    const { hostKey, hostSource, service, input, context } = await req.json();
     let didLoad = false;
     loaderGets += 1;
     const workerCode = {
@@ -175,11 +192,15 @@ export default {
     let res;
     let body;
     try {
+      const headers = { 'content-type': 'application/json' };
+      if (context !== undefined) {
+        headers['x-aiapp-internal-context'] = JSON.stringify(context);
+      }
       res = await stub.getEntrypoint().fetch(
         'https://host.invalid/' + encodeURIComponent(service),
         {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers,
           body: JSON.stringify(input),
         },
       );
@@ -265,6 +286,7 @@ export async function createLoaderGateway(): Promise<LoaderGateway> {
           hostSource: req.hostSource,
           service: req.service,
           input: req.input,
+          ...(req.context !== undefined ? { context: req.context } : {}),
         }),
       });
 

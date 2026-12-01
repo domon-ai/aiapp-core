@@ -9,8 +9,10 @@
 import path from 'node:path';
 
 import { build } from 'esbuild';
+import type { Plugin } from 'esbuild';
 
-import { ContractError } from '../contracts/index.js';
+import { ContractError, digestOf } from '../contracts/index.js';
+import type { ExportDependencyDecl, PublishedExportInput } from '../contracts/index.js';
 
 /** Identifies the export being bundled, for error messages. */
 export interface BundleContext {
@@ -19,15 +21,65 @@ export interface BundleContext {
   exportName: string;
   /** Absolute path of the entry file. */
   entryAbs: string;
+  /** Declared cross-package export dependencies for this export. */
+  dependencies?: ExportDependencyDecl[];
+  /** Pre-built, content-addressed exports indexed by `${packageId}@${version}#${exportName}`. */
+  publishedDeps?: ReadonlyMap<string, PublishedExportInput>;
 }
 
 interface BundleFlavor {
   format: 'esm';
-  platform: 'browser' | 'node';
+  platform: 'browser' | 'node' | 'neutral';
   target?: string;
 }
 
 const MAX_ESBUILD_ERRORS = 5;
+const DEP_SPECIFIER_RE = /^aiapp:dep\/([^/]+)\/(.+)$/;
+
+/** Format the canonical index key for a published export. */
+export function publishedExportKey(packageId: string, version: string, exportName: string): string {
+  return `${packageId}@${version}#${exportName}`;
+}
+
+/** Verify that a published export's bytes match its declared digest and byteSize. */
+export function verifyPublishedExport(pub: PublishedExportInput): void {
+  const key = publishedExportKey(pub.packageId, pub.version, pub.exportName);
+  if (!Buffer.isBuffer(pub.bytes)) {
+    throw new ContractError(`published export "${key}": bytes must be a Buffer`);
+  }
+  if (pub.bytes.byteLength !== pub.byteSize) {
+    throw new ContractError(
+      `published export "${key}": byteSize mismatch (declared ${pub.byteSize}, actual ${pub.bytes.byteLength})`,
+    );
+  }
+  const actualDigest = digestOf(pub.bytes);
+  if (actualDigest !== pub.artifactDigest) {
+    throw new ContractError(
+      `published export "${key}": artifactDigest mismatch (declared ${pub.artifactDigest}, actual ${actualDigest})`,
+    );
+  }
+}
+
+/** Index an array of PublishedExportInput by `${packageId}@${version}#${exportName}`. */
+export function indexPublishedExports(
+  items: PublishedExportInput[] | undefined,
+): Map<string, PublishedExportInput> {
+  const map = new Map<string, PublishedExportInput>();
+  if (items === undefined) {
+    return map;
+  }
+  for (const item of items) {
+    const key = publishedExportKey(item.packageId, item.version, item.exportName);
+    const existing = map.get(key);
+    if (existing !== undefined && existing.artifactDigest !== item.artifactDigest) {
+      throw new ContractError(
+        `duplicate published export "${key}" with conflicting digests (${existing.artifactDigest} vs ${item.artifactDigest})`,
+      );
+    }
+    map.set(key, item);
+  }
+  return map;
+}
 
 /** Bundle a browser client export: ESM, es2022, unminified. */
 export function bundleClient(pluginDir: string, ctx: BundleContext): Promise<Uint8Array> {
@@ -44,12 +96,21 @@ export function bundleHost(pluginDir: string, ctx: BundleContext): Promise<Uint8
   return runBundle(pluginDir, ctx, { format: 'esm', platform: 'node' });
 }
 
+/** Bundle a reusable library export: ESM, neutral, es2022, unminified. */
+export function bundleLibrary(pluginDir: string, ctx: BundleContext): Promise<Uint8Array> {
+  return runBundle(pluginDir, ctx, { format: 'esm', platform: 'neutral', target: 'es2022' });
+}
+
 async function runBundle(
   pluginDir: string,
   ctx: BundleContext,
   flavor: BundleFlavor,
 ): Promise<Uint8Array> {
   const entryRel = path.relative(pluginDir, ctx.entryAbs).split(path.sep).join('/');
+  let pluginError: ContractError | undefined;
+  const depPlugin = createPublishedDepsPlugin(ctx, (err) => {
+    pluginError ??= err;
+  });
   let result;
   try {
     result = await build({
@@ -64,9 +125,13 @@ async function runBundle(
       legalComments: 'none',
       format: flavor.format,
       platform: flavor.platform,
+      plugins: [depPlugin],
       ...(flavor.target !== undefined ? { target: flavor.target } : {}),
     });
   } catch (error) {
+    if (pluginError !== undefined) {
+      throw pluginError;
+    }
     if (error instanceof ContractError) {
       throw error;
     }
@@ -83,6 +148,79 @@ async function runBundle(
     );
   }
   return output.contents;
+}
+
+function createPublishedDepsPlugin(
+  ctx: BundleContext,
+  onError: (err: ContractError) => void,
+): Plugin {
+  const declared = ctx.dependencies ?? [];
+  const published = ctx.publishedDeps ?? new Map<string, PublishedExportInput>();
+  return {
+    name: 'aiapp-published-deps',
+    setup(pluginBuild) {
+      pluginBuild.onResolve({ filter: /^aiapp:dep\// }, (args) => {
+        const match = DEP_SPECIFIER_RE.exec(args.path);
+        if (match === null) {
+          const err = new ContractError(
+            `plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) export "${ctx.exportName}": ` +
+              `invalid dependency specifier "${args.path}" (expected "aiapp:dep/<packageId>/<exportName>")`,
+          );
+          onError(err);
+          return { errors: [{ text: err.message }] };
+        }
+        const [, packageId, exportName] = match;
+        const decl = declared.find((d) => d.packageId === packageId && d.exportName === exportName);
+        if (decl === undefined) {
+          const err = new ContractError(
+            `plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) export "${ctx.exportName}": ` +
+              `undeclared dependency "${args.path}" (must be declared in plugin.json dependencies)`,
+          );
+          onError(err);
+          return { errors: [{ text: err.message }] };
+        }
+        const key = publishedExportKey(decl.packageId, decl.version, decl.exportName);
+        const pub = published.get(key);
+        if (pub === undefined) {
+          const err = new ContractError(
+            `plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) export "${ctx.exportName}": ` +
+              `missing published dependency "${key}"`,
+          );
+          onError(err);
+          return { errors: [{ text: err.message }] };
+        }
+        try {
+          verifyPublishedExport(pub);
+        } catch (error) {
+          const err = error instanceof ContractError ? error : new ContractError(String(error));
+          onError(err);
+          return { errors: [{ text: err.message }] };
+        }
+        if (pub.exportKind === 'shell') {
+          const err = new ContractError(
+            `plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) export "${ctx.exportName}": ` +
+              `cannot import shell export "${key}" as a module dependency`,
+          );
+          onError(err);
+          return { errors: [{ text: err.message }] };
+        }
+        return { path: key, namespace: 'aiapp-dep' };
+      });
+
+      pluginBuild.onLoad({ filter: /.*/, namespace: 'aiapp-dep' }, (args) => {
+        const pub = published.get(args.path);
+        if (pub === undefined) {
+          const err = new ContractError(
+            `plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) export "${ctx.exportName}": ` +
+              `missing published dependency "${args.path}"`,
+          );
+          onError(err);
+          return { errors: [{ text: err.message }] };
+        }
+        return { contents: pub.bytes, loader: 'js' };
+      });
+    },
+  };
 }
 
 function describeEsbuildError(error: unknown): string {

@@ -114,3 +114,33 @@ pnpm db:init:hello
 # pnpm release:admin activate <VIEWS_RELEASE_ID> --app hello --env local --expect-gen <N>
 pnpm dev:hello
 ```
+
+## Cross-App composition (`hello` provider + `hello-peer` consumer)
+
+`hello-peer` assembles an immutable static export (`hello-provider-pkg@1.0.0#ui`) by digest from
+the local publication catalog (`--catalog`) and calls `hello`'s managed `greet@v1` service over
+the runtime's internal binding (`POST /service/greet`). Upgrading `hello` from `B1` to `B2`
+takes effect on the already-open `hello-peer` page without rebuilding or re-activating `hello-peer`:
+
+```bash
+mkdir -p .local/cross-app
+printf '{"allowedOrigins":["http://127.0.0.1:8787","http://127.0.0.1:8789"]}\n' > .local/cross-app/origins.json
+
+# 1. Publish immutable ui export & build/init provider hello (B1)
+pnpm exec tsx scripts/export-admin.ts .local/cross-app/db.sqlite .local/cross-app publish examples/cross-app/hello-provider/pkg-b1 --export ui --provider-app hello
+pnpm exec tsx scripts/build.ts examples/cross-app/hello-provider/app-b1.json .local/cross-app --plugin hello-provider-pkg=examples/cross-app/hello-provider/pkg-b1
+pnpm exec tsx scripts/db-init.ts .local/cross-app/db.sqlite .local/cross-app --origins .local/cross-app/origins.json
+
+# 2. Build/init consumer hello-peer strictly from the published export (no provider source dir)
+pnpm exec tsx scripts/build.ts examples/cross-app/hello-peer/app.json .local/cross-app --catalog .local/cross-app/db.sqlite --plugin hello-peer-client=examples/cross-app/hello-peer/plugin
+pnpm exec tsx scripts/db-init.ts .local/cross-app/db.sqlite .local/cross-app --origins .local/cross-app/origins.json
+
+# 3. Start both Apps (shared parent LoaderGateway, independent entries)
+pnpm exec tsx scripts/dev.ts .local/cross-app/db.sqlite .local/cross-app --ports 8787,8789
+
+# 4. In another terminal, publish compatible provider fix (B2) and activate hello only:
+pnpm exec tsx scripts/build.ts examples/cross-app/hello-provider/app-b2.json .local/cross-app --plugin hello-provider-pkg=examples/cross-app/hello-provider/pkg-b2
+pnpm exec tsx scripts/db-init.ts .local/cross-app/db.sqlite .local/cross-app --origins .local/cross-app/origins.json
+pnpm exec tsx scripts/release-admin.ts .local/cross-app/db.sqlite .local/cross-app prepare --app hello --env local
+pnpm exec tsx scripts/release-admin.ts .local/cross-app/db.sqlite .local/cross-app activate <B2_RELEASE_ID> --app hello --env local --expect-gen 0
+```

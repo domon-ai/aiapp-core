@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "component-x",
+  "version": "1.0.0",
+  "exports": {
+    "helper": { "kind": "library", "entry": "./helper.ts" }
+  }
+}

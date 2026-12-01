@@ -50,9 +50,9 @@ import path from 'node:path';
 import { sha256Hex } from '../contracts/index.js';
 import type { Digest } from '../contracts/index.js';
 import { computeHostKey, createLoaderGateway, HOST_RUN_CONFIG } from './loader/index.js';
-import type { HostRunConfig, LoaderDispatchResult, LoaderGateway, LoaderGatewayStats } from './loader/index.js';
+import type { HostCallContext, HostRunConfig, LoaderDispatchResult, LoaderGateway, LoaderGatewayStats } from './loader/index.js';
 
-export type { HostRunConfig, LoaderDispatchResult, LoaderGateway, LoaderGatewayStats };
+export type { HostCallContext, HostRunConfig, LoaderDispatchResult, LoaderGateway, LoaderGatewayStats };
 
 // ---------------------------------------------------------------------------
 // Loader contract (imported from src/runtime/loader/index.js)
@@ -345,7 +345,7 @@ export class HostExecutor {
    *   on `lastDispatch` so per-request release attribution survives host-key
    *   executor sharing across releases.
    */
-  async dispatch(service: string, input: unknown, releaseId?: string): Promise<unknown> {
+  async dispatch(service: string, input: unknown, releaseId?: string, context?: HostCallContext): Promise<unknown> {
     if (this.#disposed) throw new HostExecutorDisposed();
     // Serialize before anything else: an input JSON.stringify reject (BigInt,
     // cycles) is a caller error — it must not consume a loader dispatch. The
@@ -361,6 +361,7 @@ export class HostExecutor {
       hostSource,
       service,
       input: jsonInput,
+      ...(context !== undefined ? { context } : {}),
     });
 
     const status = normalizeStatus(result.status);

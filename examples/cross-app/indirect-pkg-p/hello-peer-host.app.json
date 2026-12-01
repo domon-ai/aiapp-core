@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "hello-peer",
+  "name": "hello-peer-host",
+  "environment": "local",
+  "domains": ["http://127.0.0.1:8789"],
+  "plugins": [
+    { "id": "indirect-peer-shell", "version": "1.0.0", "exports": ["shell"] },
+    { "id": "shared-pkg-p", "version": "1.0.0", "exports": ["host"] }
+  ]
+}

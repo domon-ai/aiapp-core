@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "hello-provider-pkg",
+  "version": "1.0.1",
+  "exports": {
+    "ui": { "kind": "shell", "entry": "./ui.html" },
+    "host": { "kind": "host", "interfaceVersion": 1, "entry": "./host.ts" }
+  }
+}

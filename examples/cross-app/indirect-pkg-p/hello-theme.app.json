@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "hello",
+  "name": "hello-theme",
+  "environment": "local",
+  "domains": ["http://127.0.0.1:8787"],
+  "plugins": [
+    { "id": "shared-pkg-p", "version": "1.0.0", "exports": ["theme"] }
+  ]
+}

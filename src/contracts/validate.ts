@@ -110,6 +110,13 @@ export function expectNonNegativeInt(value: unknown, where: string): number {
   return value;
 }
 
+export function expectBoolean(value: unknown, where: string): boolean {
+  if (typeof value !== 'boolean') {
+    throw new ContractError(`${where}: expected a boolean, got ${fmt(value)}`);
+  }
+  return value;
+}
+
 export function expectPositiveSafeInt(value: unknown, where: string): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
     throw new ContractError(`${where}: expected a positive safe integer (>= 1), got ${fmt(value)}`);

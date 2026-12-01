@@ -153,6 +153,22 @@ export function initHello(opts: InitHelloOptions): InitHelloResult {
   try {
     db.exec('BEGIN IMMEDIATE');
     try {
+      const exportDeps = lock.exportDeps ?? [];
+      for (const dep of exportDeps) {
+        const pubRow = db
+          .prepare(
+            `SELECT revoked FROM published_exports
+             WHERE source_kind = ? AND package_id = ? AND package_version = ? AND export_name = ?`,
+          )
+          .get(dep.sourceKind, dep.packageId, dep.version, dep.exportName);
+        if (pubRow !== undefined && Number(pubRow['revoked']) !== 0) {
+          throw new ContractError(
+            `initHello: cannot register release ${releaseId} because export dependency ` +
+              `${dep.packageId}@${dep.version}#${dep.exportName} is revoked`,
+          );
+        }
+      }
+
       const now = new Date().toISOString();
 
       const appRow = db.prepare('SELECT 1 FROM apps WHERE id = ?').get(lock.app.id);
@@ -192,6 +208,33 @@ export function initHello(opts: InitHelloOptions): InitHelloResult {
             artifact.digest,
             artifact.mediaType,
             artifact.byteSize,
+          );
+        }
+      }
+
+      for (const dep of exportDeps) {
+        const depRow = db
+          .prepare(
+            `SELECT 1 FROM release_export_deps
+             WHERE release_id = ? AND source_kind = ? AND package_id = ? AND package_version = ? AND export_name = ? AND scope = ?`,
+          )
+          .get(releaseId, dep.sourceKind, dep.packageId, dep.version, dep.exportName, dep.scope);
+        if (depRow === undefined) {
+          db.prepare(
+            `INSERT INTO release_export_deps(
+               release_id, source_kind, package_id, package_version,
+               export_name, export_kind, scope, artifact_digest, direct
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            releaseId,
+            dep.sourceKind,
+            dep.packageId,
+            dep.version,
+            dep.exportName,
+            dep.exportKind,
+            dep.scope,
+            dep.artifactDigest,
+            dep.direct ? 1 : 0,
           );
         }
       }
@@ -396,3 +439,19 @@ export type {
   RegisteredRelease,
   ReleaseStatus,
 } from './release-admin.js';
+
+// Published export & service revocation administration, implemented in
+// exports-admin.ts and re-exported here as the single control-plane surface.
+export {
+  publishExport,
+  readPublishedExport,
+  revokeAppService,
+  revokePublishedExport,
+} from './exports-admin.js';
+export type {
+  PublishExportOptions,
+  PublishExportResult,
+  ReadPublishedExportOptions,
+  RevokeAppServiceOptions,
+  RevokePublishedExportOptions,
+} from './exports-admin.js';

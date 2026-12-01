@@ -40,11 +40,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import type { CompositionLock, Digest } from '../contracts/index.js';
-import { CatalogUnavailableError, listActiveReleases, resolveActiveEntry, verifyPageRelease } from './catalog.js';
-import type { EntryResolution } from './catalog.js';
+import {
+  CatalogUnavailableError,
+  isAppServiceRevoked,
+  listActiveReleases,
+  resolveActiveEntry,
+  resolveManagedService,
+  verifyPageRelease,
+} from './catalog.js';
+import type { EntryResolution, ManagedServiceResolution } from './catalog.js';
 import { computeExecutorHostKey, hostLoader, HostExecutor, HostServiceNotFound } from './execute.js';
-import type { LoaderGateway } from './execute.js';
-import type { DevServer, DevServerOptions, HostLastDispatch, RuntimeStats } from './entry.js';
+import type { HostCallContext, LoaderGateway } from './execute.js';
+import type { DevServer, DevServerOptions, HostLastDispatch, RuntimeStats, ServiceLastDispatch } from './entry.js';
+import { DEFAULT_LOCAL_SYNTHETIC_SECRET, verifySyntheticSessionToken } from './identity.js';
 
 const SHA256_PREFIX = 'sha256:';
 const CATALOG_UNAVAILABLE_BODY = 'aiapp-core: catalog unavailable\n';
@@ -66,7 +74,7 @@ const HOST_INTERFACE_HEADER = 'x-aiapp-host-interface';
 
 /** Host executor surface the dev server relies on (provided by execute.ts). */
 export interface HostExecutorLike {
-  dispatch(service: string, input: unknown, releaseId?: string): Promise<unknown>;
+  dispatch(service: string, input: unknown, releaseId?: string, context?: HostCallContext): Promise<unknown>;
   info(): { loads: number; dispatches: number; lastDispatch?: HostLastDispatch | null };
   /** Retires the executor; optional so older executors still fit. */
   dispose?(): void | Promise<void>;
@@ -276,6 +284,12 @@ export interface RuntimeState {
   readonly artifactCache: Map<string, Buffer>;
   /** Host key whose executor dispatched last; drives stats().hostLastDispatch. */
   lastDispatchHostKey: string | null;
+  /** Number of managed cross-app `/service/<alias>` dispatches served. */
+  serviceDispatches: number;
+  /** Most recent managed cross-app `/service/<alias>` dispatch. */
+  lastServiceDispatch: ServiceLastDispatch | null;
+  /** Secret used to verify synthetic session tokens. */
+  readonly syntheticAuthSecret: string;
   /** Optional test hook invoked right before `executor.dispatch(...)`. */
   readonly onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
 }
@@ -286,6 +300,7 @@ export function createRuntimeState(init: {
   kernel: string;
   gateway: LoaderGateway;
   ownsGateway?: boolean;
+  syntheticAuthSecret?: string;
   onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
 }): RuntimeState {
   return {
@@ -298,6 +313,9 @@ export function createRuntimeState(init: {
     executors: new Map(),
     artifactCache: new Map(),
     lastDispatchHostKey: null,
+    serviceDispatches: 0,
+    lastServiceDispatch: null,
+    syntheticAuthSecret: init.syntheticAuthSecret ?? DEFAULT_LOCAL_SYNTHETIC_SECRET,
     onBeforeHostDispatch: init.onBeforeHostDispatch,
   };
 }
@@ -324,6 +342,8 @@ export function aggregateStats(state: RuntimeState): RuntimeStats {
     loaderBinds: gateway.loaderBinds,
     codeFetches: gateway.codeFetches,
     hostLastDispatch: lastDispatchOf(state),
+    serviceDispatches: state.serviceDispatches,
+    lastServiceDispatch: state.lastServiceDispatch,
   };
 }
 
@@ -398,6 +418,7 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
     kernel,
     gateway,
     ownsGateway,
+    syntheticAuthSecret: opts.syntheticAuthSecret,
     onBeforeHostDispatch: opts.onBeforeHostDispatch,
   });
   const server = http.createServer((req, res) => {
@@ -611,6 +632,24 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
     }
 
     if (method === 'POST') {
+      // POST /service/<alias> -> managed cross-app service dispatch
+      const serviceMatch = /^\/service\/([^/]+)$/.exec(pathname);
+      if (serviceMatch !== null) {
+        let alias: string;
+        try {
+          alias = decodeURIComponent(serviceMatch[1] ?? '');
+        } catch {
+          sendEmpty(res, 404);
+          return;
+        }
+        if (alias.length === 0) {
+          sendEmpty(res, 404);
+          return;
+        }
+        await handleServiceDispatch(state, req, res, resolution, alias);
+        return;
+      }
+
       // POST /host/<service> -> host dispatch (entry verification already passed above)
       const hostMatch = /^\/host\/([^/]+)$/.exec(pathname);
       const service = hostMatch === null ? undefined : hostMatch[1];
@@ -646,6 +685,32 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       // legacy question that could be answered was answered above).
       if (hostArtifact === undefined) {
         sendEmpty(res, 404);
+        return;
+      }
+
+      let serviceRevoked = resolution.hostDepsRevoked;
+      if (!serviceRevoked) {
+        try {
+          serviceRevoked = isAppServiceRevoked(
+            state.dbPath,
+            resolution.appId,
+            resolution.environment,
+            service,
+            hostInterfaceVersion ?? 1,
+          );
+        } catch (err) {
+          if (err instanceof CatalogUnavailableError) {
+            counters.unavailable += 1;
+            sendText(res, 503, CATALOG_UNAVAILABLE_BODY, { 'retry-after': '1' });
+          } else {
+            process.stderr.write(`aiapp-core: app service revocation check failed: ${describeError(err)}\n`);
+            sendText(res, 500, 'aiapp-core: internal error\n');
+          }
+          return;
+        }
+      }
+      if (serviceRevoked) {
+        sendJsonError(res, 410, `host service revoked: ${service}`);
         return;
       }
 
@@ -720,6 +785,190 @@ function headerValue(req: IncomingMessage, name: string): string | null {
   const value = req.headers[name];
   if (Array.isArray(value)) return value.length > 0 ? (value[0] ?? null) : null;
   return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+/** Extract a named cookie value from a Cookie header, or null if absent. */
+function parseCookieValue(cookieHeader: string | null, name: string): string | null {
+  if (cookieHeader === null || cookieHeader.length === 0) return null;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key !== name) continue;
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (rawVal.length === 0) return null;
+    try {
+      return decodeURIComponent(rawVal);
+    } catch {
+      return rawVal;
+    }
+  }
+  return null;
+}
+
+/**
+ * Handle `POST /service/<alias>`: controlled cross-app host dispatch.
+ * Caller entry/release/static-deps have already been verified by `handleRequest`.
+ * Identity is strictly derived from the HMAC-signed synthetic session token
+ * (`x-aiapp-session` or `aiapp_session` cookie), never from Origin/Referer/x-aiapp-user.
+ */
+async function handleServiceDispatch(
+  state: RuntimeState,
+  req: IncomingMessage,
+  res: ServerResponse,
+  resolution: Extract<EntryResolution, { status: 'ok' }>,
+  alias: string,
+): Promise<void> {
+  const { releaseId, lock } = resolution;
+
+  const pageRelease = headerValue(req, PAGE_RELEASE_HEADER);
+  if (pageRelease !== null && !verifyPageRelease(state.dbPath, pageRelease, resolution.appId, resolution.environment)) {
+    sendJson(res, 409, RELOAD_REQUIRED_BODY, releaseId);
+    return;
+  }
+
+  const serviceRefs = (
+    lock as {
+      serviceRefs?: ReadonlyArray<{
+        alias: string;
+        providerAppId: string;
+        exportName: string;
+        interfaceVersion: number;
+      }>;
+    }
+  ).serviceRefs;
+  const serviceRef = serviceRefs?.find((item) => item.alias === alias);
+  if (serviceRef === undefined) {
+    sendJsonError(res, 404, `service ref not found: ${alias}`);
+    return;
+  }
+
+  const sessionToken =
+    headerValue(req, 'x-aiapp-session') ?? parseCookieValue(headerValue(req, 'cookie'), 'aiapp_session');
+  const user =
+    sessionToken === null ? null : verifySyntheticSessionToken(sessionToken, state.syntheticAuthSecret);
+  if (user === null) {
+    sendJsonError(res, 401, 'unauthorized: missing or invalid synthetic session');
+    return;
+  }
+
+  const claimedUser = headerValue(req, 'x-aiapp-user');
+  if (claimedUser !== null && claimedUser !== user.id) {
+    sendJsonError(res, 403, 'forbidden: x-aiapp-user does not match authenticated session user');
+    return;
+  }
+
+  let managed: ManagedServiceResolution;
+  try {
+    managed = resolveManagedService(state.dbPath, {
+      providerAppId: serviceRef.providerAppId,
+      environment: resolution.environment,
+      exportName: serviceRef.exportName,
+      interfaceVersion: serviceRef.interfaceVersion,
+    });
+  } catch (err) {
+    if (err instanceof CatalogUnavailableError) {
+      state.counters.unavailable += 1;
+      sendText(res, 503, CATALOG_UNAVAILABLE_BODY, { 'retry-after': '1' });
+    } else {
+      process.stderr.write(`aiapp-core: managed service resolution failed: ${describeError(err)}\n`);
+      sendText(res, 500, 'aiapp-core: internal error\n');
+    }
+    return;
+  }
+
+  if (managed.status === 'revoked') {
+    sendJsonError(res, 410, `managed service revoked: ${alias}`);
+    return;
+  }
+  if (managed.status === 'not-found') {
+    sendJsonError(res, 404, `managed service not found: ${alias}`);
+    return;
+  }
+  if (managed.status === 'incompatible') {
+    sendJsonError(res, 409, `managed service interface incompatible: ${alias}`);
+    return;
+  }
+
+  let input: unknown;
+  try {
+    const raw = await readBody(req);
+    input = raw.length === 0 ? null : (JSON.parse(raw.toString('utf8')) as unknown);
+  } catch (err) {
+    sendJsonError(res, 400, `invalid JSON body: ${describeError(err)}`);
+    return;
+  }
+
+  const providerHostKey = computeExecutorHostKey({
+    appId: managed.providerAppId,
+    environment: managed.environment,
+    kernel: state.kernel,
+    hostArtifactDigest: managed.hostDigest,
+    hostInterfaceVersion: managed.hostInterfaceVersion,
+  });
+  let executor = state.executors.get(providerHostKey);
+  if (executor === undefined) {
+    executor = new HostExecutor({
+      gateway: state.gateway,
+      appId: managed.providerAppId,
+      environment: managed.environment,
+      kernel: state.kernel,
+      workDir: state.workDir,
+      hostDigest: managed.hostDigest,
+      hostInterfaceVersion: managed.hostInterfaceVersion,
+    });
+    state.executors.set(providerHostKey, executor);
+  }
+
+  const callContext: HostCallContext = {
+    user,
+    caller: {
+      appId: resolution.appId,
+      environment: resolution.environment,
+      releaseId,
+    },
+    provider: {
+      appId: managed.providerAppId,
+      environment: managed.environment,
+      releaseId: managed.releaseId,
+    },
+  };
+
+  try {
+    const result = await executor.dispatch(serviceRef.exportName, input, managed.releaseId, callContext);
+    noteLastDispatch(state, providerHostKey, executor);
+    state.serviceDispatches += 1;
+    state.lastServiceDispatch = {
+      alias,
+      providerAppId: managed.providerAppId,
+      providerReleaseId: managed.releaseId,
+      callerReleaseId: releaseId,
+      status: 200,
+      runtime: 'workerd',
+      hostKey: providerHostKey,
+    };
+    sendJson(res, 200, result, releaseId, {
+      'x-aiapp-provider-release': managed.releaseId,
+    });
+  } catch (err) {
+    noteLastDispatch(state, providerHostKey, executor);
+    if (err instanceof HostServiceNotFound) {
+      state.serviceDispatches += 1;
+      state.lastServiceDispatch = {
+        alias,
+        providerAppId: managed.providerAppId,
+        providerReleaseId: managed.releaseId,
+        callerReleaseId: releaseId,
+        status: 404,
+        runtime: 'workerd',
+        hostKey: providerHostKey,
+      };
+      sendJsonError(res, 404, err.message);
+    } else {
+      process.stderr.write(`aiapp-core: managed service dispatch failed: ${describeError(err)}\n`);
+      sendJsonError(res, 500, describeError(err));
+    }
+  }
 }
 
 /**
@@ -799,12 +1048,21 @@ function sendXml(res: ServerResponse, code: number, body: string, releaseId: str
   res.end(body);
 }
 
-function sendJson(res: ServerResponse, code: number, value: unknown, releaseId?: string): void {
+function sendJson(
+  res: ServerResponse,
+  code: number,
+  value: unknown,
+  releaseId?: string,
+  extra?: Record<string, string>,
+): void {
   const body = JSON.stringify(value) ?? 'null';
   res.statusCode = code;
   res.setHeader('content-type', 'application/json; charset=utf-8');
   res.setHeader('content-length', String(Buffer.byteLength(body)));
   if (releaseId !== undefined) res.setHeader('x-aiapp-release', releaseId);
+  if (extra !== undefined) {
+    for (const [name, headerVal] of Object.entries(extra)) res.setHeader(name, headerVal);
+  }
   res.end(body);
 }
 

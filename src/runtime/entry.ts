@@ -2,7 +2,15 @@
 // `./server.js` (the `dev` CLI imports it from there); this module defines the
 // public runtime API surface and re-exports it. Type-only imports from
 // `server.js` back into this module are erased, so there is no runtime cycle.
-import type { LoaderGateway } from './execute.js';
+import type { HostCallContext, LoaderGateway } from './execute.js';
+
+export type { HostCallContext };
+export {
+  DEFAULT_LOCAL_SYNTHETIC_SECRET,
+  mintSyntheticSessionToken,
+  verifySyntheticSessionToken,
+} from './identity.js';
+export type { SyntheticUser } from './identity.js';
 
 /**
  * Outcome of the host executor's most recent dispatch (passed through from
@@ -54,6 +62,21 @@ export interface RuntimeStats {
   codeFetches: number;
   /** Most recent host dispatch across all host keys; null before the first one. */
   hostLastDispatch: HostLastDispatch | null;
+  /** Number of managed cross-app `/service/<alias>` dispatches served. */
+  serviceDispatches: number;
+  /** Most recent managed cross-app service dispatch; null before the first one. */
+  lastServiceDispatch: ServiceLastDispatch | null;
+}
+
+/** Outcome of the most recent managed cross-app `/service/<alias>` dispatch. */
+export interface ServiceLastDispatch {
+  alias: string;
+  providerAppId: string;
+  providerReleaseId: string;
+  callerReleaseId: string;
+  status: number;
+  runtime: 'workerd';
+  hostKey: string;
 }
 
 /** A started dev server bound to 127.0.0.1. */
@@ -77,6 +100,11 @@ export interface DevServerOptions {
    * startup failure.
    */
   gateway?: LoaderGateway;
+  /**
+   * Optional secret used to verify synthetic session tokens (`x-aiapp-session`
+   * or `aiapp_session` cookie). Defaults to `DEFAULT_LOCAL_SYNTHETIC_SECRET`.
+   */
+  syntheticAuthSecret?: string;
   /**
    * Optional test hook invoked on `POST /host/<service>` right before
    * `executor.dispatch(...)`, after entry verification, per-request release
