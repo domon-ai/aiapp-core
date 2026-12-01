@@ -66,6 +66,15 @@ import {
 } from './identity.js';
 import type { SyntheticUser } from './identity.js';
 import { resolvePublicPage, validateLockPublicPages } from './public-pages.js';
+import {
+  buildPublicHtmlHeaders,
+  isHeadMethod,
+  isPublicReadMethod,
+  sendEmpty,
+  sendPublicBytes,
+  sendPublicXml,
+  sendText,
+} from './public-response.js';
 
 const SHA256_PREFIX = 'sha256:';
 const CATALOG_UNAVAILABLE_BODY = 'aiapp-core: catalog unavailable\n';
@@ -524,9 +533,7 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
   const server = http.createServer((req, res) => {
     void handleRequest(state, req, res).catch((err: unknown) => {
       if (!res.headersSent && !res.writableEnded) {
-        res.statusCode = 500;
-        res.setHeader('content-type', 'text/plain; charset=utf-8');
-        res.end('aiapp-core: internal error\n');
+        sendText(res, 500, 'aiapp-core: internal error\n', undefined, isHeadMethod(req.method ?? ''));
       } else {
         res.destroy();
       }
@@ -617,6 +624,8 @@ async function closeServer(server: http.Server, sockets: Set<Socket>, state: Run
 export async function handleRequest(state: RuntimeState, req: IncomingMessage, res: ServerResponse): Promise<void> {
   const counters = state.counters;
   counters.requests += 1;
+  const method = req.method ?? '';
+  const headOnly = isHeadMethod(method);
 
   // Step 1 (every request): re-resolve the active entry from the catalog.
   // The exact Host header forms the origin; verdicts are never cached. The
@@ -634,10 +643,10 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
     if (err instanceof CatalogUnavailableError) {
       counters.unavailable += 1;
       // Do not read any artifact bytes or dispatch any host call on this path.
-      sendText(res, 503, CATALOG_UNAVAILABLE_BODY, { 'retry-after': '1' });
+      sendText(res, 503, CATALOG_UNAVAILABLE_BODY, { 'retry-after': '1' }, headOnly);
     } else {
       process.stderr.write(`aiapp-core: entry resolution failed: ${describeError(err)}\n`);
-      sendText(res, 500, 'aiapp-core: internal error\n');
+      sendText(res, 500, 'aiapp-core: internal error\n', undefined, headOnly);
     }
     return;
   }
@@ -649,7 +658,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
   }
   if (resolution.status === 'revoked') {
     counters.revoked += 1;
-    sendText(res, 410, 'aiapp-core: release revoked\n');
+    sendText(res, 410, 'aiapp-core: release revoked\n', undefined, headOnly);
     return;
   }
   counters.entryOk += 1;
@@ -663,50 +672,48 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
     sendEmpty(res, 404);
     return;
   }
-  const method = req.method ?? '';
   const byRole = new Map<string, CompositionLock['artifacts'][number]>(
     lock.artifacts.map((artifact) => [artifact.role as string, artifact] as const),
   );
   const hostInterfaceVersion = lockHostInterfaceVersion(lock);
 
   try {
-    // GET / -> index.html artifact (canonical Link header + Server-Timing page info)
-    if (method === 'GET' && pathname === '/') {
-      const artifact = byRole.get('index-html');
-      if (artifact === undefined) {
-        sendEmpty(res, 404);
+    if (isPublicReadMethod(method)) {
+      // GET|HEAD / -> index.html artifact (canonical Link header + Server-Timing page info)
+      if (pathname === '/') {
+        const artifact = byRole.get('index-html');
+        if (artifact === undefined) {
+          sendEmpty(res, 404);
+          return;
+        }
+        const body = await loadVerifiedArtifact(state, artifact.digest);
+        const extra = buildPublicHtmlHeaders(
+          canonicalLinkHeader(originsOf(resolution), '/'),
+          serverTimingHeader(releaseId, hostInterfaceVersion),
+        );
+        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly);
         return;
       }
-      const body = await loadVerifiedArtifact(state, artifact.digest);
-      const link = canonicalLinkHeader(originsOf(resolution), '/');
-      const timing = serverTimingHeader(releaseId, hostInterfaceVersion);
-      const extra: Record<string, string> = {};
-      if (link !== null) extra['link'] = link;
-      if (timing !== null) extra['server-timing'] = timing;
-      sendBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra);
-      return;
-    }
 
-    // GET /detail -> public-detail artifact (purely static, never constructs HostExecutor
-    // or dispatches host calls; only serves the lock's explicit 'public-detail' role)
-    if (method === 'GET' && pathname === '/detail') {
-      const artifact = byRole.get('public-detail');
-      if (artifact === undefined) {
-        sendEmpty(res, 404);
+      // GET|HEAD /detail -> public-detail artifact (purely static, never constructs
+      // HostExecutor or dispatches host calls; only serves the lock's explicit
+      // 'public-detail' role)
+      if (pathname === '/detail') {
+        const artifact = byRole.get('public-detail');
+        if (artifact === undefined) {
+          sendEmpty(res, 404);
+          return;
+        }
+        const body = await loadVerifiedArtifact(state, artifact.digest);
+        const extra = buildPublicHtmlHeaders(
+          canonicalLinkHeader(originsOf(resolution), '/detail'),
+          serverTimingHeader(releaseId, hostInterfaceVersion),
+        );
+        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly);
         return;
       }
-      const body = await loadVerifiedArtifact(state, artifact.digest);
-      const link = canonicalLinkHeader(originsOf(resolution), '/detail');
-      const timing = serverTimingHeader(releaseId, hostInterfaceVersion);
-      const extra: Record<string, string> = {};
-      if (link !== null) extra['link'] = link;
-      if (timing !== null) extra['server-timing'] = timing;
-      sendBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra);
-      return;
-    }
 
-    if (method === 'GET') {
-      // GET /assets/<hex>.js -> JS browser artifacts (client-script or view-module:*)
+      // GET|HEAD /assets/<hex>.js -> JS browser artifacts (client-script or view-module:*)
       // whose exact digest is in the current release's lock.
       const assetMatch = /^\/assets\/([0-9a-f]+)\.js$/.exec(pathname);
       if (assetMatch !== null) {
@@ -723,50 +730,63 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         if (artifact !== undefined) {
           const body = await loadVerifiedArtifact(state, artifact.digest);
           const timing = serverTimingHeader(releaseId, hostInterfaceVersion);
-          sendBytes(
+          sendPublicBytes(
             res,
             200,
             body,
             'text/javascript; charset=utf-8',
             releaseId,
             timing === null ? undefined : { 'server-timing': timing },
+            headOnly,
           );
         } else {
           sendEmpty(res, 404);
         }
         return;
       }
-      // GET /sitemap.xml -> dynamically generated from the entry's public
+
+      // GET|HEAD /sitemap.xml -> dynamically generated from the entry's public
       // origins (canonical origin first, else the first public origin); never
       // an artifact, so the immutable release bytes are untouched.
       if (pathname === '/sitemap.xml') {
         const origins = originsOf(resolution);
-        sendXml(res, 200, sitemapXml(origins.canonicalOrigin ?? origins.publicOrigins[0] ?? null), releaseId);
+        sendPublicXml(
+          res,
+          200,
+          sitemapXml(origins.canonicalOrigin ?? origins.publicOrigins[0] ?? null),
+          releaseId,
+          headOnly,
+        );
         return;
       }
-      // GET /_aiapp/stats -> kernel counters
+
+      // GET /_aiapp/stats -> kernel counters (internal diagnostics; strictly GET-only, never HEAD)
       if (pathname === '/_aiapp/stats') {
-        sendJson(res, 200, aggregateStats(state), releaseId);
+        if (method === 'GET') {
+          sendJson(res, 200, aggregateStats(state), releaseId);
+        } else {
+          sendEmpty(res, 404);
+        }
         return;
       }
-      // GET <publicPages[].path> -> author-selected static public page artifact
+
+      // GET|HEAD <publicPages[].path> -> author-selected static public page artifact
       // (purely static, never constructs HostExecutor or dispatches host calls;
       // only serves paths explicitly declared in the active release's
       // lock.publicPages paired with a matching public-page:<path> HTML artifact).
       const publicPage = resolvePublicPage(lock, pathname, byRole);
       if (publicPage.status === 'matched') {
         const body = await loadVerifiedArtifact(state, publicPage.artifactDigest);
-        const link = canonicalLinkHeader(originsOf(resolution), publicPage.path);
-        const timing = serverTimingHeader(releaseId, hostInterfaceVersion);
-        const extra: Record<string, string> = {};
-        if (link !== null) extra['link'] = link;
-        if (timing !== null) extra['server-timing'] = timing;
-        sendBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra);
+        const extra = buildPublicHtmlHeaders(
+          canonicalLinkHeader(originsOf(resolution), publicPage.path),
+          serverTimingHeader(releaseId, hostInterfaceVersion),
+        );
+        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly);
         return;
       }
       if (publicPage.status === 'invalid-lock') {
         process.stderr.write(`${publicPage.reason} (release ${releaseId})\n`);
-        sendText(res, 500, 'aiapp-core: internal error\n');
+        sendText(res, 500, 'aiapp-core: internal error\n', undefined, headOnly);
         return;
       }
       sendEmpty(res, 404);
@@ -970,7 +990,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       if (res.headersSent) {
         res.destroy();
       } else {
-        sendText(res, 500, 'aiapp-core: internal error\n');
+        sendText(res, 500, 'aiapp-core: internal error\n', undefined, headOnly);
       }
     }
   }
@@ -1245,51 +1265,8 @@ function parseJsonSafe(text: string, fallback: unknown): unknown {
 }
 
 // ---------------------------------------------------------------------------
-// Response helpers
+// JSON response helpers (internal GET /_aiapp/stats and POST routes)
 // ---------------------------------------------------------------------------
-
-function sendEmpty(res: ServerResponse, code: number): void {
-  res.statusCode = code;
-  res.setHeader('content-length', '0');
-  res.end();
-}
-
-function sendText(res: ServerResponse, code: number, body: string, extra?: Record<string, string>): void {
-  res.statusCode = code;
-  res.setHeader('content-type', 'text/plain; charset=utf-8');
-  res.setHeader('content-length', String(Buffer.byteLength(body)));
-  if (extra !== undefined) {
-    for (const [name, value] of Object.entries(extra)) res.setHeader(name, value);
-  }
-  res.end(body);
-}
-
-function sendBytes(
-  res: ServerResponse,
-  code: number,
-  body: Buffer,
-  contentType: string,
-  releaseId: string,
-  extra?: Record<string, string>,
-): void {
-  res.statusCode = code;
-  res.setHeader('content-type', contentType);
-  res.setHeader('content-length', String(body.byteLength));
-  res.setHeader('x-aiapp-release', releaseId);
-  if (extra !== undefined) {
-    for (const [name, value] of Object.entries(extra)) res.setHeader(name, value);
-  }
-  res.end(body);
-}
-
-/** Send a dynamically generated XML document (e.g. the per-entry sitemap). */
-function sendXml(res: ServerResponse, code: number, body: string, releaseId: string): void {
-  res.statusCode = code;
-  res.setHeader('content-type', 'application/xml; charset=utf-8');
-  res.setHeader('content-length', String(Buffer.byteLength(body)));
-  res.setHeader('x-aiapp-release', releaseId);
-  res.end(body);
-}
 
 function sendJson(
   res: ServerResponse,
