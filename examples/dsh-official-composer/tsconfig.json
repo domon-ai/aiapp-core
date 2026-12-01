@@ -3,8 +3,14 @@
     "target": "ES2023",
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "lib": ["ES2023", "DOM", "DOM.Iterable"],
-    "types": ["node"],
+    "lib": [
+      "ES2023",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [
+      "node"
+    ],
     "jsx": "react-jsx",
     "strict": true,
     "allowImportingTsExtensions": true,
@@ -13,13 +19,36 @@
     "forceConsistentCasingInFileNames": true,
     "baseUrl": ".",
     "paths": {
-      "@deepseek-ai/cordis": ["./upstream/types/cordis.d.ts"],
-      "@deepseek-ai/cosmokit": ["./upstream/types/cosmokit.d.ts"],
-      "@deepseek-ai/dsh-client-ui-slots": ["./upstream/types/ui-slots.d.ts"],
-      "@deepseek-ai/dsh-client-ui-renderer": ["./upstream/types/ui-renderer.d.ts"],
-      "@deepseek-ai/dsh-client-ui-renderer/client": ["./upstream/types/ui-renderer.d.ts"],
-      "@deepseek-ai/dsh-client-ui-primitives": ["./upstream/types/ui-primitives.d.ts"],
-      "@deepseek-ai/dsh-client-ui-conversation": ["./upstream/types/ui-conversation.d.ts"]
+      "@deepseek-ai/cordis": [
+        "./upstream/types/cordis.d.ts"
+      ],
+      "@deepseek-ai/cosmokit": [
+        "./upstream/types/cosmokit.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-slots": [
+        "./upstream/types/ui-slots.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-renderer": [
+        "./upstream/types/ui-renderer.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-renderer/client": [
+        "./upstream/types/ui-renderer.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-primitives": [
+        "./upstream/types/ui-primitives.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-conversation": [
+        "./upstream/types/ui-conversation.d.ts"
+      ],
+      "@deepseek-ai/dsh-brand": [
+        "./session-reopen/upstream/dsh-brand/src/index.ts"
+      ],
+      "@deepseek-ai/dsh-util-values": [
+        "./session-reopen/upstream/dsh-util-values/src/index.ts"
+      ],
+      "@deepseek-ai/dsh-session": [
+        "./session-reopen/upstream/dsh-session-vocab/src/index.ts"
+      ]
     }
   },
   "include": [
@@ -28,7 +57,12 @@
     "editor/**/*.tsx",
     "action/**/*.ts",
     "scripts/**/*.ts",
-    "upstream/**/*.d.ts"
+    "upstream/**/*.d.ts",
+    "session-reopen/**/*.ts",
+    "session-reopen/**/*.tsx"
   ],
-  "exclude": ["node_modules", ".local"]
+  "exclude": [
+    "node_modules",
+    ".local"
+  ]
 }

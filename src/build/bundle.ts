@@ -159,11 +159,7 @@ async function resolvePluginTsconfig(pluginDir: string): Promise<string | undefi
   let nearestTsconfig: string | undefined;
   let dir = path.dirname(absPluginDir);
   while (true) {
-    if (
-      path.basename(dir) === 'node_modules' ||
-      dir === KERNEL_REPO_ROOT ||
-      (await isRegularFile(path.join(dir, 'pnpm-workspace.yaml')))
-    ) {
+    if (path.basename(dir) === 'node_modules' || dir === KERNEL_REPO_ROOT) {
       return undefined;
     }
 
@@ -172,8 +168,19 @@ async function resolvePluginTsconfig(pluginDir: string): Promise<string | undefi
       nearestTsconfig = candidateTsconfig;
     }
 
+    // A directory carrying its own package.json is a package boundary. This
+    // includes leaf packages that ALSO own a pnpm-workspace.yaml (e.g. the
+    // composer example, whose workspace file declares patchedDependencies):
+    // the tsconfig beside that package.json belongs to this package, so it is
+    // adopted instead of treating the leaf as a monorepo workspace root.
     if (await isRegularFile(path.join(dir, 'package.json'))) {
       return nearestTsconfig;
+    }
+
+    // A workspace file WITHOUT a package.json beside it marks a pure workspace
+    // root boundary — stop without adopting anything above it.
+    if (await isRegularFile(path.join(dir, 'pnpm-workspace.yaml'))) {
+      return undefined;
     }
 
     const parent = path.dirname(dir);
