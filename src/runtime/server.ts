@@ -86,7 +86,13 @@ const HOST_INTERFACE_HEADER = 'x-aiapp-host-interface';
 
 /** Host executor surface the dev server relies on (provided by execute.ts). */
 export interface HostExecutorLike {
-  dispatch(service: string, input: unknown, releaseId?: string, context?: HostCallContext): Promise<unknown>;
+  dispatch(
+    service: string,
+    input: unknown,
+    releaseId?: string,
+    context?: HostCallContext,
+    perRequestDshKernelPin?: import('../contracts/index.js').DshKernelPin,
+  ): Promise<unknown>;
   info(): { loads: number; dispatches: number; lastDispatch?: HostLastDispatch | null };
   /** Retires the executor; optional so older executors still fit. */
   dispose?(): void | Promise<void>;
@@ -869,7 +875,13 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       };
 
       try {
-        const result = await executor.dispatch(service, input, releaseId, callContext);
+        const result = await executor.dispatch(
+          service,
+          input,
+          releaseId,
+          callContext,
+          lock.dshKernel,
+        );
         noteLastDispatch(state, hostKey, executor, {
           executingAppId: resolution.appId,
           pageReleaseId: pageRelease,
@@ -1084,7 +1096,13 @@ async function handleServiceDispatch(
   };
 
   try {
-    const result = await executor.dispatch(serviceRef.exportName, input, managed.releaseId, callContext);
+    const result = await executor.dispatch(
+      serviceRef.exportName,
+      input,
+      managed.releaseId,
+      callContext,
+      managed.lock.dshKernel,
+    );
     noteLastDispatch(state, providerHostKey, executor, {
       executingAppId: managed.providerAppId,
       pageReleaseId: pageRelease,

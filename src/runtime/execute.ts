@@ -436,8 +436,25 @@ export class HostExecutor {
     input: unknown,
     releaseId?: string,
     context?: HostCallContext,
+    perRequestDshKernelPin?: DshKernelPin,
   ): Promise<unknown> {
     if (this.#disposed) throw new HostExecutorDisposed();
+    // Same-content kernels share ONE executor (and thus one hostKey), but the
+    // response provenance (upstreamTag/version/commit) must describe the
+    // CURRENT request's release, not the release that first bound the worker.
+    // The pin may only carry provenance: its runtimeArtifactSha256 must still
+    // match the pinned execution bytes this executor was built with.
+    let dshKernelPin = this.#dshKernelPin;
+    if (perRequestDshKernelPin !== undefined && this.#dshKernelPin !== undefined) {
+      if (perRequestDshKernelPin.runtimeArtifactSha256 !== this.#dshKernelPin.runtimeArtifactSha256) {
+        throw new HostDispatchFailed(
+          service,
+          500,
+          'aiapp-core: per-request dshKernel pin names different execution bytes than the pinned kernel',
+        );
+      }
+      dshKernelPin = perRequestDshKernelPin;
+    }
     const serialized = JSON.stringify(input ?? null) ?? 'null';
     const jsonInput: unknown = JSON.parse(serialized);
     const hostSource = await this.#verifiedSource();
@@ -486,7 +503,7 @@ export class HostExecutor {
       runConfig: this.#runConfig,
       ...(context !== undefined ? { context } : {}),
       ...(dshKernelSource !== undefined
-        ? { dshKernelSource, dshKernelPin: this.#dshKernelPin }
+        ? { dshKernelSource, dshKernelPin }
         : {}),
     });
 
