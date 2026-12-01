@@ -15,7 +15,12 @@ import { digestOf, digestOfJson } from '../contracts/index.js';
 import type { Digest } from '../contracts/index.js';
 // Shared module-graph sources: the build-time map and the runtime loader must
 // materialize byte-identical shims, so the source constants live in one place.
-import { HOST_NODE_FS_PROMISES_GUARD } from '../runtime/loader/module-graph.js';
+import {
+  createVfsAssetsModuleSource,
+  HOST_NODE_FS_PROMISES_GUARD,
+} from '../runtime/loader/module-graph.js';
+
+export { createVfsAssetsModuleSource, HOST_NODE_FS_PROMISES_GUARD };
 
 /** Build target: Cloudflare workerd isolate or native device host (e.g. Tauri). */
 export type BuildTarget = 'workerd' | 'device';
@@ -214,6 +219,9 @@ const WORKERD_LEGACY_WRAPPER_SOURCE = `export default {
       }
     }
     try {
+      if (typeof globalThis.__aiappResetRequestTmpVfs === 'function') {
+        globalThis.__aiappResetRequestTmpVfs();
+      }
       const result = await fn(input, trustedContext);
       if (result === undefined) {
         return new Response('', { status: 200, headers: { 'content-type': 'application/json' } });
@@ -224,6 +232,10 @@ const WORKERD_LEGACY_WRAPPER_SOURCE = `export default {
         { error: 'host service error: ' + ((err && err.message) || String(err)) },
         { status: 500 },
       );
+    } finally {
+      if (typeof globalThis.__aiappResetRequestTmpVfs === 'function') {
+        globalThis.__aiappResetRequestTmpVfs();
+      }
     }
   },
 };
@@ -272,6 +284,9 @@ export default {
 
     const { ctx, mount } = await openTrustedAppBaseContext();
     try {
+      if (typeof globalThis.__aiappResetRequestTmpVfs === 'function') {
+        globalThis.__aiappResetRequestTmpVfs();
+      }
       await mount.batch([{ id: 'app-host', plugin }]);
       const loaderStatus = hostLoaderStatus(ctx);
       const loaderActive = Array.isArray(loaderStatus && loaderStatus.entries)
@@ -329,6 +344,9 @@ export default {
         { status: 404 },
       );
     } finally {
+      if (typeof globalThis.__aiappResetRequestTmpVfs === 'function') {
+        globalThis.__aiappResetRequestTmpVfs();
+      }
       await ctx.fiber.dispose();
     }
   },
@@ -387,16 +405,19 @@ export function assembleWorkerdModuleMap(params: AssembleWorkerdModuleMapParams)
   }
 
   // Capability-limited fs bridge: bundle.ts rewrites `node:fs/promises` imports
-  // on the workerd target to `./host-node-fs-promises.js`, so the shim belongs
-  // to the deterministic module graph (role 'shim') whenever the host uses it.
-  if (hostText.includes('./host-node-fs-promises.js')) {
+  // on the workerd target to `./host-node-fs-promises.js`, so the shim and its
+  // read-only VFS asset registry belong to the deterministic module graph.
+  const usesNodeFsBridge = hostText.includes('./host-node-fs-promises.js');
+  if (usesNodeFsBridge) {
     add('host-node-fs-promises.js', Buffer.from(HOST_NODE_FS_PROMISES_GUARD, 'utf8'), 'shim');
   }
 
-  if (params.vfsAssets !== undefined) {
-    for (const [assetName, assetBytes] of Object.entries(params.vfsAssets)) {
-      add(assetName, Buffer.from(assetBytes), 'vfs-asset');
-    }
+  if (usesNodeFsBridge || params.vfsAssets !== undefined) {
+    add(
+      'host-vfs-assets.js',
+      Buffer.from(createVfsAssetsModuleSource(params.vfsAssets), 'utf8'),
+      'vfs-asset',
+    );
   }
 
   entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));

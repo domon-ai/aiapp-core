@@ -186,6 +186,9 @@ export const WRAPPER_SOURCE = `export default {
       }
     }
     try {
+      if (typeof globalThis.__aiappResetRequestTmpVfs === 'function') {
+        globalThis.__aiappResetRequestTmpVfs();
+      }
       const result = await fn(input, trustedContext);
       if (result === undefined) {
         return new Response('', {
@@ -205,6 +208,10 @@ export const WRAPPER_SOURCE = `export default {
         { error: 'host service error: ' + ((err && err.message) || String(err)) },
         { status: 500, headers: { 'x-aiapp-business-invoked': '1' } },
       );
+    } finally {
+      if (typeof globalThis.__aiappResetRequestTmpVfs === 'function') {
+        globalThis.__aiappResetRequestTmpVfs();
+      }
     }
   },
 };
@@ -273,40 +280,252 @@ export default {
 };
 `;
 
+/** Default empty VFS assets module when a host declares no bundled read-only assets. */
+export const EMPTY_VFS_ASSETS_MODULE_SOURCE =
+  'export const VFS_ASSETS = Object.freeze({});\nexport default VFS_ASSETS;\n';
+
+function normalizeDeclaredVfsAssetPath(raw: string): string {
+  const trimmed = raw.trim().replace(/\\/g, '/');
+  const prefixed = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  const segments: string[] = [];
+  for (const part of prefixed.split('/')) {
+    if (part === '' || part === '.') continue;
+    if (part === '..') {
+      throw new Error(`aiapp-core: vfs-asset path "${raw}" must not contain ".." traversal`);
+    }
+    segments.push(part);
+  }
+  if (segments.length === 0) {
+    throw new Error(`aiapp-core: vfs-asset path "${raw}" must not be empty`);
+  }
+  const normalized = `/${segments.join('/')}`;
+  if (normalized === '/dev/null' || normalized.startsWith('/dev/null/')) {
+    throw new Error(`aiapp-core: vfs-asset path "${raw}" conflicts with reserved /dev/null`);
+  }
+  if (normalized === '/tmp' || normalized.startsWith('/tmp/')) {
+    throw new Error(`aiapp-core: vfs-asset path "${raw}" conflicts with ephemeral /tmp`);
+  }
+  return normalized;
+}
+
 /**
- * Legacy compatibility guard included ONLY when a pre-Z3 bundled host module
- * explicitly imports `./host-node-fs-promises.js`. Never injected globally, so
- * workerd's native `node:fs/promises` VFS remains available to standard bundles.
+ * Build the deterministic read-only VFS asset registry module (`host-vfs-assets.js`)
+ * for a host's own declared bundled assets.
  */
-export const HOST_NODE_FS_PROMISES_GUARD = `function unsupported(op, target) {
+export function createVfsAssetsModuleSource(vfsAssets?: Record<string, Buffer>): string {
+  if (vfsAssets === undefined) {
+    return EMPTY_VFS_ASSETS_MODULE_SOURCE;
+  }
+  const normalizedEntries: Array<[string, string]> = [];
+  for (const [rawPath, bytes] of Object.entries(vfsAssets)) {
+    const canonicalPath = normalizeDeclaredVfsAssetPath(rawPath);
+    normalizedEntries.push([canonicalPath, Buffer.from(bytes).toString('base64')]);
+  }
+  if (normalizedEntries.length === 0) {
+    return EMPTY_VFS_ASSETS_MODULE_SOURCE;
+  }
+  normalizedEntries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const obj = Object.fromEntries(normalizedEntries);
+  return `export const VFS_ASSETS = Object.freeze(${JSON.stringify(obj)});\nexport default VFS_ASSETS;\n`;
+}
+
+/**
+ * Capability-limited `node:fs/promises` bridge for workerd:
+ * 1. `/dev/null`: forwards to workerd's native `node:fs/promises` VFS.
+ * 2. Worker's own declared read-only bundled assets (`./host-vfs-assets.js`):
+ *    exact bytes readable via `readFile` / `stat`; writes rejected with `EROFS`.
+ * 3. Request-scoped ephemeral `/tmp`: writable and readable within the same
+ *    request, cleared before and after every `fetch()` so the next independent
+ *    request sees `ENOENT` (never stale data, never 501).
+ * 4. Everything else (including `aiapp-file-ref://` device handles, `/etc/*`,
+ *    `/bundle/*`, other plugins' files): throws `host_unsupported` (HTTP 501).
+ */
+export const HOST_NODE_FS_PROMISES_GUARD = `import { VFS_ASSETS } from './host-vfs-assets.js';
+
+let tmpFiles = new Map();
+globalThis.__aiappResetRequestTmpVfs = () => {
+  tmpFiles = new Map();
+};
+
+function unsupported(op, target) {
   const err = new Error('node:fs/promises.' + op + ' on "' + String(target) + '" is not supported on cloudflare-workers: device-only file capability');
   err.code = 'host_unsupported';
   err.host = 'cloudflare-workers';
   err.capability = 'device-file-read';
   throw err;
 }
-// Capability-limited bridge: VFS-legal paths (the Worker's own /dev/null) forward
-// to the platform VFS via an indirect specifier so bundlers keep it external;
-// every other path is a device-only capability and yields a structured
-// host_unsupported error (mapped to HTTP 501 by the wrapper).
-function vfsLegal(target) {
-  const s = typeof target === 'string' ? target : '';
-  return s === '/dev/null' || s.startsWith('/dev/null/');
+
+function enoent(op, target) {
+  const err = new Error("ENOENT: no such file or directory, " + op + " '" + String(target) + "'");
+  err.code = 'ENOENT';
+  err.path = String(target);
+  throw err;
 }
+
+function erofs(op, target) {
+  const err = new Error("EROFS: read-only file system, " + op + " '" + String(target) + "'");
+  err.code = 'EROFS';
+  err.path = String(target);
+  throw err;
+}
+
+function normalizePath(target) {
+  if (typeof target !== 'string' || !target.startsWith('/')) {
+    return null;
+  }
+  const parts = [];
+  for (const seg of target.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      if (parts.length > 0) parts.pop();
+      continue;
+    }
+    parts.push(seg);
+  }
+  return '/' + parts.join('/');
+}
+
+function isDevNull(norm) {
+  return norm === '/dev/null' || norm.startsWith('/dev/null/');
+}
+
+function isTmpFile(norm) {
+  return norm.startsWith('/tmp/') && norm.length > 5;
+}
+
+function isUtf8Encoding(options) {
+  const enc = typeof options === 'string' ? options : (options && typeof options === 'object' ? options.encoding : null);
+  if (typeof enc !== 'string') return false;
+  const lower = enc.toLowerCase();
+  return lower === 'utf8' || lower === 'utf-8';
+}
+
+function decodeBase64(b64) {
+  if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+    return Buffer.from(b64, 'base64');
+  }
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+function toBytes(data) {
+  if (typeof data === 'string') {
+    return new TextEncoder().encode(data);
+  }
+  if (data instanceof Uint8Array) {
+    return new Uint8Array(data);
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (data instanceof ArrayBuffer) {
+    return new Uint8Array(data);
+  }
+  return new TextEncoder().encode(String(data));
+}
+
+function formatReadResult(bytes, options) {
+  if (isUtf8Encoding(options)) {
+    return new TextDecoder().decode(bytes);
+  }
+  if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
+    return Buffer.from(bytes);
+  }
+  return new Uint8Array(bytes);
+}
+
 async function nativeFs() { return import('node:fs/' + 'promises'); }
+
 export async function readFile(target, options) {
-  if (!vfsLegal(target)) unsupported('readFile', target);
-  return (await nativeFs()).readFile(target, options);
+  const norm = normalizePath(target);
+  if (norm === null) unsupported('readFile', target);
+  if (isDevNull(norm)) {
+    return (await nativeFs()).readFile(norm, options);
+  }
+  if (Object.hasOwn(VFS_ASSETS, norm)) {
+    const bytes = decodeBase64(VFS_ASSETS[norm]);
+    return formatReadResult(bytes, options);
+  }
+  if (isTmpFile(norm)) {
+    const bytes = tmpFiles.get(norm);
+    if (bytes === undefined) enoent('open', norm);
+    return formatReadResult(bytes, options);
+  }
+  unsupported('readFile', target);
 }
+
+export async function writeFile(target, data) {
+  const norm = normalizePath(target);
+  if (norm === null) unsupported('writeFile', target);
+  if (Object.hasOwn(VFS_ASSETS, norm)) {
+    erofs('open', norm);
+  }
+  if (isTmpFile(norm)) {
+    tmpFiles.set(norm, toBytes(data));
+    return;
+  }
+  unsupported('writeFile', target);
+}
+
+export async function unlink(target) {
+  const norm = normalizePath(target);
+  if (norm === null) unsupported('unlink', target);
+  if (Object.hasOwn(VFS_ASSETS, norm)) {
+    erofs('unlink', norm);
+  }
+  if (isTmpFile(norm)) {
+    if (!tmpFiles.has(norm)) enoent('unlink', norm);
+    tmpFiles.delete(norm);
+    return;
+  }
+  unsupported('unlink', target);
+}
+
 export async function stat(target, options) {
-  if (!vfsLegal(target)) unsupported('stat', target);
-  return (await nativeFs()).stat(target, options);
+  const norm = normalizePath(target);
+  if (norm === null) unsupported('stat', target);
+  if (isDevNull(norm)) {
+    return (await nativeFs()).stat(norm, options);
+  }
+  if (Object.hasOwn(VFS_ASSETS, norm)) {
+    const bytes = decodeBase64(VFS_ASSETS[norm]);
+    return { isFile: () => true, isDirectory: () => false, size: bytes.byteLength };
+  }
+  if (norm === '/tmp') {
+    return { isFile: () => false, isDirectory: () => true, size: 0 };
+  }
+  if (isTmpFile(norm)) {
+    const bytes = tmpFiles.get(norm);
+    if (bytes === undefined) enoent('stat', norm);
+    return { isFile: () => true, isDirectory: () => false, size: bytes.byteLength };
+  }
+  unsupported('stat', target);
 }
+
 export async function readdir(target, options) {
-  if (!vfsLegal(target)) unsupported('readdir', target);
-  return (await nativeFs()).readdir(target, options);
+  const norm = normalizePath(target);
+  if (norm === null) unsupported('readdir', target);
+  if (isDevNull(norm)) {
+    return (await nativeFs()).readdir(norm, options);
+  }
+  if (norm === '/tmp') {
+    const names = [];
+    for (const key of tmpFiles.keys()) {
+      const rest = key.slice('/tmp/'.length);
+      if (rest.length > 0 && !rest.includes('/')) {
+        names.push(rest);
+      }
+    }
+    return names.sort();
+  }
+  unsupported('readdir', target);
 }
-export default { readFile, stat, readdir };
+
+export default { readFile, writeFile, unlink, stat, readdir };
 `;
 
 /**
@@ -389,6 +608,9 @@ export default {
     }
 
     const { ctx, mount } = await openTrustedAppBaseContext();
+    if (typeof globalThis.__aiappResetRequestTmpVfs === 'function') {
+      globalThis.__aiappResetRequestTmpVfs();
+    }
     try {
       await mount.batch([{ id: 'app-host', plugin }]);
       const loaderStatus = hostLoaderStatus(ctx);
@@ -484,6 +706,9 @@ export default {
         );
       }
     } finally {
+      if (typeof globalThis.__aiappResetRequestTmpVfs === 'function') {
+        globalThis.__aiappResetRequestTmpVfs();
+      }
       await ctx.fiber.dispose();
     }
   },
@@ -700,6 +925,16 @@ export function materializeWorkerdModuleGraph(
       modules[name] = source;
       moduleRoles[name] = input.moduleRoles?.[name] ?? inferWorkerModuleRole(name);
     }
+  }
+
+  // Ensure the read-only VFS asset registry module exists whenever the
+  // capability-limited node:fs/promises guard is part of the module graph.
+  if (
+    modules['host-node-fs-promises.js'] !== undefined &&
+    modules['host-vfs-assets.js'] === undefined
+  ) {
+    modules['host-vfs-assets.js'] = EMPTY_VFS_ASSETS_MODULE_SOURCE;
+    moduleRoles['host-vfs-assets.js'] = 'plugin-dep';
   }
 
   const sortedNames = Object.keys(modules).sort(compareModuleName);
