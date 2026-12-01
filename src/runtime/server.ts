@@ -65,6 +65,7 @@ import {
   verifySyntheticSessionToken,
 } from './identity.js';
 import type { SyntheticUser } from './identity.js';
+import { resolvePublicPage, validateLockPublicPages } from './public-pages.js';
 
 const SHA256_PREFIX = 'sha256:';
 const CATALOG_UNAVAILABLE_BODY = 'aiapp-core: catalog unavailable\n';
@@ -115,16 +116,19 @@ function originsOf(resolution: EntryResolution): { canonicalOrigin: string | nul
 
 /**
  * RFC 6596 canonical Link header value for the entry's canonical origin and
- * route pathname (`<https://origin/>; rel="canonical"` for `/` or
- * `<https://origin/detail>; rel="canonical"` for `/detail`), or null when
- * there is none. The value is hardened to printable ASCII: a catalog value
- * outside that range skips the header (fail the header, never the page).
+ * route pathname (`<https://origin/>; rel="canonical"` for `/`,
+ * `<https://origin/detail>; rel="canonical"` for `/detail`, or
+ * `<https://origin/guide/start>; rel="canonical"` for a selected public page),
+ * or null when there is none. The value is hardened to printable ASCII: a
+ * catalog or path value outside that range skips the header (fail the header,
+ * never the page).
  */
-function canonicalLinkHeader(
+export function canonicalLinkHeader(
   origins: { canonicalOrigin: string | null },
-  pathname: '/' | '/detail' = '/',
+  pathname = '/',
 ): string | null {
   if (origins.canonicalOrigin === null) return null;
+  if (!pathname.startsWith('/') || /[<> \t\r\n]/.test(pathname)) return null;
   const value = `<${origins.canonicalOrigin.replace(/\/+$/, '')}${pathname}>; rel="canonical"`;
   return /^[\x20-\x7E]+$/.test(value) ? value : null;
 }
@@ -347,6 +351,8 @@ export interface RuntimeState {
   isLoopback: boolean;
   /** Optional test hook invoked right before `executor.dispatch(...)`. */
   readonly onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
+  /** Optional entry resolver override for isolated unit/fixture tests; production always uses `resolveActiveEntry`. */
+  readonly resolveEntry?: typeof resolveActiveEntry;
 }
 
 export function createRuntimeState(init: {
@@ -359,6 +365,7 @@ export function createRuntimeState(init: {
   demoSessionUser?: SyntheticUser;
   isLoopback?: boolean;
   onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
+  resolveEntry?: typeof resolveActiveEntry;
 }): RuntimeState {
   return {
     dbPath: init.dbPath,
@@ -377,6 +384,7 @@ export function createRuntimeState(init: {
     demoSessionUser: init.demoSessionUser,
     isLoopback: init.isLoopback ?? false,
     onBeforeHostDispatch: init.onBeforeHostDispatch,
+    resolveEntry: init.resolveEntry,
   };
 }
 
@@ -468,6 +476,11 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
     if (dshErr !== null) {
       if (ownsGateway) await disposeGatewayQuietly(gateway);
       throw new Error(`${dshErr} (release ${release.releaseId})`);
+    }
+    const publicPagesErr = validateLockPublicPages(release.lock);
+    if (publicPagesErr !== null) {
+      if (ownsGateway) await disposeGatewayQuietly(gateway);
+      throw new Error(`${publicPagesErr} (release ${release.releaseId})`);
     }
     for (const artifact of release.lock.artifacts) {
       const artifactPath = path.join(workDir, 'artifacts', stripDigestPrefix(artifact.digest));
@@ -615,7 +628,8 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
 
   let resolution: EntryResolution;
   try {
-    resolution = resolveActiveEntry(state.dbPath, origin);
+    const entryResolver = state.resolveEntry ?? resolveActiveEntry;
+    resolution = entryResolver(state.dbPath, origin);
   } catch (err) {
     if (err instanceof CatalogUnavailableError) {
       counters.unavailable += 1;
@@ -733,6 +747,26 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       // GET /_aiapp/stats -> kernel counters
       if (pathname === '/_aiapp/stats') {
         sendJson(res, 200, aggregateStats(state), releaseId);
+        return;
+      }
+      // GET <publicPages[].path> -> author-selected static public page artifact
+      // (purely static, never constructs HostExecutor or dispatches host calls;
+      // only serves paths explicitly declared in the active release's
+      // lock.publicPages paired with a matching public-page:<path> HTML artifact).
+      const publicPage = resolvePublicPage(lock, pathname, byRole);
+      if (publicPage.status === 'matched') {
+        const body = await loadVerifiedArtifact(state, publicPage.artifactDigest);
+        const link = canonicalLinkHeader(originsOf(resolution), publicPage.path);
+        const timing = serverTimingHeader(releaseId, hostInterfaceVersion);
+        const extra: Record<string, string> = {};
+        if (link !== null) extra['link'] = link;
+        if (timing !== null) extra['server-timing'] = timing;
+        sendBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra);
+        return;
+      }
+      if (publicPage.status === 'invalid-lock') {
+        process.stderr.write(`${publicPage.reason} (release ${releaseId})\n`);
+        sendText(res, 500, 'aiapp-core: internal error\n');
         return;
       }
       sendEmpty(res, 404);
