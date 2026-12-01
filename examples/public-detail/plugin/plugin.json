@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "pd-plugin",
+  "version": "1.0.0",
+  "exports": {
+    "shell":         { "kind": "shell",         "entry": "./shell.html" },
+    "public-detail": { "kind": "public-detail", "entry": "./detail.html" },
+    "client":        { "kind": "client",        "entry": "./client.ts" },
+    "host":          { "kind": "host",          "entry": "./host.ts" }
+  }
+}

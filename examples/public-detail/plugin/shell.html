@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Public Detail Showcase — aiapp-core</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #f6f7f9;
+        color: #1c2430;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        line-height: 1.6;
+      }
+      main {
+        max-width: 36rem;
+        margin: 2rem 1rem;
+        padding: 2rem;
+        border: 1px solid #d7dce3;
+        border-radius: 12px;
+        background: #ffffff;
+      }
+      h1 {
+        margin: 0 0 0.75rem;
+        font-size: 1.6rem;
+      }
+      .hint {
+        margin: 0 0 1rem;
+        color: #5b6675;
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.9em;
+        padding: 0.1rem 0.35rem;
+        border-radius: 4px;
+        background: #eef2f6;
+      }
+      button {
+        font: inherit;
+        padding: 0.5rem 1.25rem;
+        border: 1px solid #2b6cb0;
+        border-radius: 8px;
+        background: #2b6cb0;
+        color: #ffffff;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
+      #pd-host-response {
+        margin: 1.25rem 0 0;
+        padding: 0.75rem 1rem;
+        border: 1px dashed #b9c2cd;
+        border-radius: 8px;
+        background: #f0f3f7;
+        min-height: 1.5rem;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #14181d;
+          color: #e6eaf0;
+        }
+        main {
+          border-color: #2c3440;
+          background: #1b2129;
+        }
+        .hint {
+          color: #9aa6b5;
+        }
+        code {
+          background: #26303d;
+        }
+        #pd-host-response {
+          border-color: #39434f;
+          background: #222a34;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Public Detail Showcase</h1>
+      <p class="hint">
+        This is the root page (<code>/</code>). The static public app detail page is available at
+        <code>/detail</code> and never wakes the host runtime.
+      </p>
+      <p class="hint">
+        Click the button below to dispatch an on-demand host call from the root page and contrast it
+        with zero-host public detail delivery.
+      </p>
+      <button id="pd-host-button" type="button">Ping host service</button>
+      <p id="pd-host-response" role="status">No host call yet.</p>
+    </main>
+  </body>
+</html>
