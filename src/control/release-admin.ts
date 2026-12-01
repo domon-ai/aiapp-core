@@ -1,0 +1,429 @@
+// Release administration for the catalog: candidate precheck (prepare),
+// guarded activation/rollback of the app release pointer (activate) and a
+// read-only status snapshot. The CLI wrapper lives in scripts/release-admin.ts;
+// this module deliberately exposes no HTTP routes.
+//
+// Semantics (phase 3 contract, SPEC: "一次上线或回退只切一个 App 发布指针"):
+// - prepareActivation verifies the whole candidate BEFORE any state is read for
+//   the decision: workDir lock.json parses, the recomputed releaseId
+//   (digestOfJson) matches an explicitly requested target if one was given,
+//   every artifact file exists with the exact byte size and digest (shared
+//   verifyWorkDirArtifacts, the same gate initHello applies at registration),
+//   the target release is registered in the catalog and belongs to the
+//   requested (app, environment), and the tuple still has at least one live
+//   (revoked=0) entry. Any failure throws ContractError and leaves the
+//   database untouched. On success it returns the release generation observed
+//   at that moment as expectedReleaseGeneration — a snapshot, not a lock.
+// - activateRelease re-verifies everything at effect time ("目标仍获准、制品
+//   完整": workDir artifacts again, target still registered for this tuple,
+//   still a live entry), all inside one BEGIN IMMEDIATE transaction, and then
+//   performs a single compare-and-swap:
+//       UPDATE app_environments
+//       SET active_release_id = ?, release_generation = release_generation + 1
+//       WHERE app_id = ? AND environment = ? AND release_generation = ?
+//   changes() === 1 commits and reports the new generation; changes() === 0
+//   reads the current generation/pointer back and throws
+//   ReleaseGenerationConflict. There is never an automatic retry against the
+//   new generation: the caller must re-prepare and re-decide (SPEC: "代次不符
+//   就报告冲突，保留现状，不用新代次自动重试"). A rollback is just another
+//   activation naming the older releaseId — no special path.
+// - Neither function ever touches entries (a revoked entry is never revived),
+//   binding_generation, or older releases rows: switching the pointer rewrites
+//   exactly one app_environments row and nothing else (失败不留半条记录 —
+//   mirroring the reference kernel's guarded single-statement CAS batches in
+//   packages/api/src/lib/app-hosting-releases.ts, where a guard miss reports
+//   conflict and the batch leaves nothing half-applied).
+// - getReleaseStatus is a pure read-only snapshot. registeredReleases lists
+//   every release registered for the tuple in created_at/rowid order;
+//   hostInterfaceVersion is parsed leniently from lock_json ("存在则读，缺省
+//   null") so it does not hard-depend on the lock contract gaining the field
+//   in the same round.
+//
+// All functions that may write (activateRelease) or run migrations
+// (prepareActivation) guarantee a current schema first (same discipline as
+// entry-admin/initHello). getReleaseStatus opens its connection strictly
+// read-only and runs no migrations.
+import { existsSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { ContractError, digestOfJson, parseCompositionLock } from '../contracts/index.js';
+import type { Digest } from '../contracts/index.js';
+// Function-level cycle with ./index.js (which re-exports this module): safe
+// because its exports are only referenced inside function bodies, i.e. after
+// both modules have finished evaluating (same pattern as entry-admin.ts).
+import { runMigrations, verifyLockArtifacts, verifyWorkDirArtifacts } from './index.js';
+
+/** Thrown when the compare-and-swap on release_generation misses. */
+export class ReleaseGenerationConflict extends Error {
+  constructor(
+    /** The generation the catalog actually has right now. */
+    readonly currentGeneration: number,
+    /** The pointer the catalog actually has right now (null when unset). */
+    readonly activeReleaseId: string | null,
+  ) {
+    super(
+      `release generation conflict: the catalog holds release_generation ${currentGeneration} ` +
+        `with active_release_id ${activeReleaseId === null ? 'NULL' : activeReleaseId}; ` +
+        'the caller expected an older generation, so the switch was refused and the current ' +
+        'state kept (no automatic retry against the new generation — re-prepare and re-decide)',
+    );
+    this.name = 'ReleaseGenerationConflict';
+  }
+}
+
+export interface RegisteredRelease {
+  releaseId: string;
+  /** Leniently parsed from lock_json; null while the field is absent or malformed. */
+  hostInterfaceVersion: number | null;
+  createdAt: string;
+  /** Whether this release has been revoked (false on unmigrated 0001/0002 catalogs). */
+  revoked: boolean;
+}
+
+export interface ReleaseStatus {
+  appId: string;
+  environment: string;
+  activeReleaseId: string | null;
+  releaseGeneration: number;
+  /** Every release registered for this tuple, oldest first (created_at, then rowid). */
+  registeredReleases: RegisteredRelease[];
+}
+
+export function getReleaseStatus(opts: { dbPath: string; appId: string; environment: string }): ReleaseStatus {
+  const { dbPath, appId, environment } = opts;
+  if (!existsSync(dbPath)) {
+    throw new ContractError(`getReleaseStatus: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`);
+  }
+  // Strictly read-only: no migrations, no pragmas, no writes (the runtime's
+  // openRuntimeReadOnly could open the same file concurrently without conflict).
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const envRow = db
+      .prepare('SELECT active_release_id AS activeReleaseId, release_generation AS releaseGeneration FROM app_environments WHERE app_id = ? AND environment = ?')
+      .get(appId, environment);
+    let activeReleaseId: string | null = null;
+    let releaseGeneration = 0;
+    if (envRow !== undefined) {
+      const pointer = envRow['activeReleaseId'];
+      if (pointer !== null && typeof pointer !== 'string') {
+        throw new ContractError('getReleaseStatus: app_environments.active_release_id is neither string nor null (corrupt catalog row)');
+      }
+      activeReleaseId = pointer;
+      releaseGeneration = readGeneration(envRow, 'releaseGeneration');
+    }
+    const hasRevoked = db
+      .prepare('PRAGMA table_info(releases)')
+      .all()
+      .some((col) => col['name'] === 'revoked');
+    const selectReleasesSql = hasRevoked
+      ? `SELECT id AS releaseId, lock_json AS lockJson, created_at AS createdAt, revoked AS revoked
+         FROM releases
+         WHERE app_id = ? AND environment = ?
+         ORDER BY created_at ASC, rowid ASC`
+      : `SELECT id AS releaseId, lock_json AS lockJson, created_at AS createdAt
+         FROM releases
+         WHERE app_id = ? AND environment = ?
+         ORDER BY created_at ASC, rowid ASC`;
+    const registeredReleases = db
+      .prepare(selectReleasesSql)
+      .all(appId, environment)
+      .map((row) => {
+        const releaseId = row['releaseId'];
+        const lockJson = row['lockJson'];
+        const createdAt = row['createdAt'];
+        if (typeof releaseId !== 'string' || typeof lockJson !== 'string' || typeof createdAt !== 'string') {
+          throw new ContractError('getReleaseStatus: releases row has non-string id/lock_json/created_at (corrupt catalog row)');
+        }
+        const revoked = hasRevoked ? readGeneration(row, 'revoked') !== 0 : false;
+        return {
+          releaseId,
+          hostInterfaceVersion: readHostInterfaceVersion(lockJson),
+          createdAt,
+          revoked,
+        } satisfies RegisteredRelease;
+      });
+    return { appId, environment, activeReleaseId, releaseGeneration, registeredReleases };
+  } finally {
+    try {
+      db.close();
+    } catch {
+      // A read-only snapshot that already did its job must not mask its result.
+    }
+  }
+}
+
+export interface PrepareResult {
+  /** The generation observed at prepare time; pass it back to activateRelease. */
+  expectedReleaseGeneration: number;
+  /** The verified target: the workDir release's content-derived id. */
+  targetReleaseId: string;
+}
+
+export function prepareActivation(opts: {
+  dbPath: string;
+  workDir: string;
+  appId: string;
+  environment: string;
+  targetReleaseId?: string;
+}): PrepareResult {
+  const { dbPath, workDir, appId, environment } = opts;
+  let targetReleaseId: string;
+  if (opts.targetReleaseId === undefined) {
+    // No explicit target: derive from workDir/lock.json and verify its artifacts.
+    targetReleaseId = digestOfJson(verifyWorkDirArtifacts(workDir));
+  } else {
+    targetReleaseId = opts.targetReleaseId;
+  }
+  if (!existsSync(dbPath)) {
+    throw new ContractError(`prepareActivation: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`);
+  }
+  runMigrations(dbPath);
+  const db = new DatabaseSync(dbPath);
+  try {
+    const lockJson = requireEligibleRegisteredRelease(db, targetReleaseId, appId, environment, 'prepareActivation');
+    if (opts.targetReleaseId !== undefined) {
+      // Explicit target (e.g. rollback in a shared workDir): verify the target's
+      // stored lock_json and all artifacts it references in workDir, without
+      // requiring workDir/lock.json to match the target release.
+      verifyRegisteredLockArtifacts(workDir, targetReleaseId, lockJson, 'prepareActivation');
+    }
+    requireLiveEntry(db, appId, environment, 'prepareActivation');
+    const envRow = requireAppEnvironment(db, appId, environment, 'prepareActivation');
+    // Snapshot only: the generation is read without holding the write lock for
+    // any longer than this read; the real arbitration happens in activateRelease.
+    return { expectedReleaseGeneration: readGeneration(envRow, 'release_generation'), targetReleaseId };
+  } finally {
+    db.close();
+  }
+}
+
+export interface ActivateResult {
+  /** The generation after the switch (always expected + 1 on success). */
+  releaseGeneration: number;
+  activeReleaseId: string;
+}
+
+export function activateRelease(opts: {
+  dbPath: string;
+  workDir: string;
+  appId: string;
+  environment: string;
+  targetReleaseId: string;
+  expectedReleaseGeneration: number;
+}): ActivateResult {
+  const { dbPath, workDir, appId, environment, targetReleaseId, expectedReleaseGeneration } = opts;
+  if (!Number.isSafeInteger(expectedReleaseGeneration) || expectedReleaseGeneration < 0) {
+    throw new ContractError(
+      `activateRelease: expectedReleaseGeneration must be a non-negative integer, got ${expectedReleaseGeneration}`,
+    );
+  }
+  if (!existsSync(dbPath)) {
+    throw new ContractError(`activateRelease: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`);
+  }
+  runMigrations(dbPath);
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      // Effect-time gates inside the write transaction so they cannot race
+      // the CAS ("目标仍获准、制品完整"): registered, owned, not revoked,
+      // stored lock_json matches targetReleaseId, all referenced artifacts in
+      // workDir are intact, and the tuple still has a live entry to serve.
+      const lockJson = requireEligibleRegisteredRelease(db, targetReleaseId, appId, environment, 'activateRelease');
+      verifyRegisteredLockArtifacts(workDir, targetReleaseId, lockJson, 'activateRelease');
+      requireLiveEntry(db, appId, environment, 'activateRelease');
+      requireAppEnvironment(db, appId, environment, 'activateRelease');
+      // The one and only write of this whole module: a guarded CAS that flips
+      // exactly one app_environments row, or none.
+      const outcome = db
+        .prepare(
+          'UPDATE app_environments SET active_release_id = ?, release_generation = release_generation + 1 WHERE app_id = ? AND environment = ? AND release_generation = ?',
+        )
+        .run(targetReleaseId, appId, environment, expectedReleaseGeneration);
+      if (Number(outcome.changes) !== 1) {
+        const current = db
+          .prepare('SELECT active_release_id AS activeReleaseId, release_generation AS releaseGeneration FROM app_environments WHERE app_id = ? AND environment = ?')
+          .get(appId, environment);
+        // requireAppEnvironment above guarantees the row exists, so `current`
+        // is defined; readGeneration would surface corruption if it ever were.
+        const currentGeneration = current === undefined ? -1 : readGeneration(current, 'releaseGeneration');
+        const currentPointer = current === undefined || current['activeReleaseId'] === null || typeof current['activeReleaseId'] !== 'string'
+          ? null
+          : current['activeReleaseId'];
+        throw new ReleaseGenerationConflict(currentGeneration, currentPointer);
+      }
+      db.exec('COMMIT');
+      return { releaseGeneration: expectedReleaseGeneration + 1, activeReleaseId: targetReleaseId };
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // The transaction may already be gone; report the original failure below.
+      }
+      throw err;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+export function revokeRelease(opts: {
+  dbPath: string;
+  appId: string;
+  environment: string;
+  releaseId: string;
+}): { releaseId: string; revoked: boolean } {
+  const { dbPath, appId, environment, releaseId } = opts;
+  if (!existsSync(dbPath)) {
+    throw new ContractError(`revokeRelease: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`);
+  }
+  runMigrations(dbPath);
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = requireOwnedReleaseRow(db, releaseId, appId, environment, 'revokeRelease');
+      if (readGeneration(row, 'revoked') !== 0) {
+        db.exec('COMMIT');
+        return { releaseId, revoked: false };
+      }
+      db.prepare('UPDATE releases SET revoked = 1 WHERE id = ? AND app_id = ? AND environment = ? AND revoked = 0').run(
+        releaseId,
+        appId,
+        environment,
+      );
+      db.exec('COMMIT');
+      return { releaseId, revoked: true };
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // The transaction may already be gone; report the original failure below.
+      }
+      throw err;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Shared gates (verification helpers — none of them write anything).
+// ---------------------------------------------------------------------------
+
+/** Refuse unless `releaseId` is registered and belongs to (appId, environment); returns the row. */
+function requireOwnedReleaseRow(
+  db: DatabaseSync,
+  releaseId: string,
+  appId: string,
+  environment: string,
+  operation: string,
+): Record<string, unknown> {
+  const row = db
+    .prepare('SELECT app_id AS appId, environment AS environment, lock_json AS lockJson, revoked AS revoked FROM releases WHERE id = ?')
+    .get(releaseId);
+  if (row === undefined) {
+    throw new ContractError(`${operation}: release ${releaseId} is not registered in the catalog (build and register it first, e.g. via initHello)`);
+  }
+  const ownerApp = row['appId'];
+  const ownerEnv = row['environment'];
+  if (ownerApp !== appId || ownerEnv !== environment) {
+    throw new ContractError(
+      `${operation}: release ${releaseId} belongs to app "${String(ownerApp)}" environment "${String(ownerEnv)}", ` +
+        `not app "${appId}" environment "${environment}" — switching across (app, environment) tuples is refused`,
+    );
+  }
+  return row;
+}
+
+/** Refuse unless `releaseId` is registered, belongs to (appId, environment), and is not revoked; returns `lock_json`. */
+function requireEligibleRegisteredRelease(
+  db: DatabaseSync,
+  releaseId: string,
+  appId: string,
+  environment: string,
+  operation: string,
+): string {
+  const row = requireOwnedReleaseRow(db, releaseId, appId, environment, operation);
+  if (readGeneration(row, 'revoked') !== 0) {
+    throw new ContractError(`${operation}: release ${releaseId} is revoked and cannot be activated`);
+  }
+  const lockJson = row['lockJson'];
+  if (typeof lockJson !== 'string') {
+    throw new ContractError(`${operation}: releases.lock_json for ${releaseId} is not a string (corrupt catalog row)`);
+  }
+  return lockJson;
+}
+
+/** Parse stored `lock_json`, confirm `digestOfJson(lock) === targetReleaseId`, and verify all artifacts in `workDir`. */
+function verifyRegisteredLockArtifacts(workDir: string, targetReleaseId: string, lockJson: string, operation: string): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(lockJson);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new ContractError(`${operation}: stored lock_json for release ${targetReleaseId} is not valid JSON: ${message}`);
+  }
+  const lock = parseCompositionLock(parsed);
+  const derived = digestOfJson(lock);
+  if (derived !== targetReleaseId) {
+    throw new ContractError(
+      `${operation}: stored lock_json for release ${targetReleaseId} hashes to ${derived} (corrupt catalog row)`,
+    );
+  }
+  verifyLockArtifacts(workDir, lock);
+}
+
+/** Refuse unless the tuple still has at least one revoked=0 entry. */
+function requireLiveEntry(db: DatabaseSync, appId: string, environment: string, operation: string): void {
+  const row = db
+    .prepare('SELECT 1 FROM entries WHERE app_id = ? AND environment = ? AND revoked = 0 LIMIT 1')
+    .get(appId, environment);
+  if (row === undefined) {
+    throw new ContractError(
+      `${operation}: app "${appId}" environment "${environment}" has no live entry (every entry is revoked); ` +
+        'refusing to switch a release pointer that could not serve anything',
+    );
+  }
+}
+
+/** Refuse unless the tuple's app_environments row exists; returns it. */
+function requireAppEnvironment(db: DatabaseSync, appId: string, environment: string, operation: string): Record<string, unknown> {
+  const row = db
+    .prepare('SELECT active_release_id AS activeReleaseId, release_generation AS release_generation FROM app_environments WHERE app_id = ? AND environment = ?')
+    .get(appId, environment);
+  if (row === undefined) {
+    throw new ContractError(`${operation}: app "${appId}" has no "${environment}" environment in the catalog (register a release first)`);
+  }
+  return row;
+}
+
+/** Read an integer generation column, tolerating the number|bigint union of node:sqlite. */
+function readGeneration(row: Record<string, unknown>, column: string): number {
+  const value = row[column];
+  if (typeof value !== 'number' && typeof value !== 'bigint') {
+    throw new ContractError(`release-admin: column ${column} is not an integer (corrupt catalog row)`);
+  }
+  return Number(value);
+}
+
+/**
+ * Lenient hostInterfaceVersion extraction from stored lock_json ("存在则读，
+ * 缺省 null"): the field is being added to the lock contract in a parallel
+ * change, so absence, unparseable JSON or a wrong-typed value all read as
+ * null instead of failing the status snapshot. Only a finite number qualifies.
+ */
+function readHostInterfaceVersion(lockJson: string): number | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(lockJson);
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const value = (parsed as Record<string, unknown>)['hostInterfaceVersion'];
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return value;
+}
+
+// Re-exported for typing convenience of control-plane consumers.
+export type { Digest };

@@ -109,6 +109,13 @@ export function expectNonNegativeInt(value: unknown, where: string): number {
   return value;
 }
 
+export function expectPositiveSafeInt(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new ContractError(`${where}: expected a positive safe integer (>= 1), got ${fmt(value)}`);
+  }
+  return value;
+}
+
 /**
  * A plugin export entry: non-empty string starting with `./` that, after
  * `path.posix.normalize`, still resolves inside the plugin directory.

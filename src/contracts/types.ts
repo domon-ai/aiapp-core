@@ -24,6 +24,11 @@ export type ExportKind = 'shell' | 'client' | 'host';
 export interface PluginExportDecl {
   kind: ExportKind;
   entry: string;
+  /**
+   * Optional host interface version (positive safe integer, >= 1; defaults to 1
+   * when omitted). Only allowed when `kind === 'host'`.
+   */
+  interfaceVersion?: number;
 }
 
 /** Parsed and validated shape of a `plugin.json` file. */
@@ -84,6 +89,11 @@ export interface CompositionLock {
     source: { kind: 'local' };
     selectedExports: string[];
   }[];
+  /**
+   * Host export's `interfaceVersion` (defaulting to 1) when the app selects a
+   * `host` export, or `null` when no `host` export is selected.
+   */
+  hostInterfaceVersion: number | null;
   artifacts: ArtifactRecord[];
 }
 

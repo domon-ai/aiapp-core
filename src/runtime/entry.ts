@@ -3,13 +3,28 @@
 // public runtime API surface and re-exports it. Type-only imports from
 // `server.js` back into this module are erased, so there is no runtime cycle.
 
-/** Outcome of the host executor's most recent dispatch (passed through from `executor.info().lastDispatch`). */
+/**
+ * Outcome of the host executor's most recent dispatch (passed through from
+ * `executor.info().lastDispatch`).
+ */
 export interface HostLastDispatch {
   service: string;
   status: number;
   /** Short prefix of the response or error body produced by that dispatch. */
   responseSnippet: string;
+  /** Runtime marker of the execution backend that served the dispatch. */
   runtime: 'workerd';
+  /**
+   * Host key (the dynamic worker id) that served this dispatch — stable for
+   * the same (app, environment, kernel, host artifact, host interface version,
+   * run config) tuple, independent of alias or static-theme-only changes.
+   */
+  hostKey: string;
+  /**
+   * Release whose request produced this dispatch (the per-request snapshot),
+   * or null when the executor was driven without a release context.
+   */
+  releaseId: string | null;
 }
 
 /** Kernel counters for a running dev server. */
@@ -20,9 +35,21 @@ export interface RuntimeStats {
   notFound: number;
   revoked: number;
   unavailable: number;
+  /**
+   * Host module loads over this server's lifetime. Since the native-loader
+   * path this is the gateway's `loaderBinds` passthrough: the number of
+   * distinct host keys actually bound (first hop), which is 0 before the
+   * first dispatch and grows only when a NEW host key is first bound. The
+   * historical field name is kept so existing assertions keep working (the
+   * two counts coincide: one bind per load).
+   */
   hostModuleLoads: number;
   hostDispatches: number;
-  /** Most recent host dispatch across all releases; null before the first one. */
+  /** Loader gateway `loader.get` calls (every dispatch consults the loader). */
+  loaderGets: number;
+  /** Loader gateway first-hop binds (new host keys); mirrors hostModuleLoads. */
+  loaderBinds: number;
+  /** Most recent host dispatch across all host keys; null before the first one. */
   hostLastDispatch: HostLastDispatch | null;
 }
 
@@ -41,6 +68,12 @@ export interface DevServerOptions {
   workDir: string;
   /** Listen port; omitted or 0 binds an ephemeral port. */
   port?: number;
+  /**
+   * Optional test hook invoked on `POST /host/<service>` right before
+   * `executor.dispatch(...)`, after entry verification, per-request release
+   * snapshot capture, legacy-page 409 checks, and executor lookup.
+   */
+  onBeforeHostDispatch?: (ctx: { releaseId: string; hostKey: string; service: string }) => Promise<void> | void;
 }
 
 export { startDevServer } from './server.js';

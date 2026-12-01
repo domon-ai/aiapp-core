@@ -8,6 +8,7 @@ import type {
   ControlModule,
   EntryAdminModule,
   LauncherModule,
+  ReleaseAdminModule,
   ServerModule,
 } from './contracts.js';
 
@@ -24,6 +25,14 @@ export function shellOnlyFixtureJson(): string {
 
 export function helloPluginDir(): string {
   return join(repoRoot, 'examples', 'hello', 'plugin');
+}
+
+export function exampleVariantAppJson(variant: 'r2' | 'r3'): string {
+  return join(repoRoot, 'examples', 'hello', 'variants', variant, 'app.json');
+}
+
+export function exampleVariantPluginDir(variant: 'r2' | 'r3'): string {
+  return join(repoRoot, 'examples', 'hello', 'variants', variant, 'plugin');
 }
 
 function kernelFileUrl(relativePath: string): string {
@@ -133,6 +142,47 @@ export async function loadEntryAdminModule(): Promise<EntryAdminModule> {
 export function entryAdminCliPath(): string | undefined {
   const rel = 'scripts/entry-admin.ts';
   return existsSync(join(repoRoot, rel)) ? join(repoRoot, rel) : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Release administration (formal status/prepare/activate/revoke interface)
+// ---------------------------------------------------------------------------
+
+const RELEASE_ADMIN_CANDIDATE_FILES = ['src/control/release-admin.ts', 'src/control/index.ts'];
+
+export async function loadReleaseAdminModule(): Promise<ReleaseAdminModule> {
+  const problems: string[] = [];
+  for (const file of RELEASE_ADMIN_CANDIDATE_FILES) {
+    const abs = join(repoRoot, file);
+    if (!existsSync(abs)) {
+      problems.push(`${file}: 文件不存在`);
+      continue;
+    }
+    try {
+      const mod = await importKernelModule(file);
+      return {
+        getReleaseStatus: exportFunction(mod, 'getReleaseStatus', file) as ReleaseAdminModule['getReleaseStatus'],
+        prepareActivation: exportFunction(mod, 'prepareActivation', file) as ReleaseAdminModule['prepareActivation'],
+        activateRelease: exportFunction(mod, 'activateRelease', file) as ReleaseAdminModule['activateRelease'],
+        revokeRelease: exportFunction(mod, 'revokeRelease', file) as ReleaseAdminModule['revokeRelease'],
+        ReleaseGenerationConflict: mod['ReleaseGenerationConflict'] as ReleaseAdminModule['ReleaseGenerationConflict'],
+      };
+    } catch (err) {
+      problems.push(`${file}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  throw new Error(
+    `release-admin 接口尚未落地：\n  - ${problems.join('\n  - ')}`,
+  );
+}
+
+export function releaseAdminCliPath(): string {
+  const rel = 'scripts/release-admin.ts';
+  const abs = join(repoRoot, rel);
+  if (!existsSync(abs)) {
+    throw new Error('scripts/release-admin.ts 不存在');
+  }
+  return abs;
 }
 
 // ---------------------------------------------------------------------------

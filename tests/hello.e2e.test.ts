@@ -637,6 +637,8 @@ test.describe('场景二：只选 shell 的同一 hello', () => {
     const stats = server!.stats();
     expect(stats.hostModuleLoads, 'hostModuleLoads 应为 0').toBe(0);
     expect(stats.hostDispatches, 'hostDispatches 应为 0').toBe(0);
+    expect(stats.loaderGets, '只选 shell 时 loaderGets 应为 0').toBe(0);
+    expect(stats.loaderBinds, '只选 shell 时 loaderBinds 应为 0').toBe(0);
     // 契约同步：只选 shell 时 Worker Loader 从未被调用——最近派发留痕恒为 null。
     expect(stats.hostLastDispatch, '未选 host 时 hostLastDispatch 应为 null').toBe(null);
   });

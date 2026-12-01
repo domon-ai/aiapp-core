@@ -39,6 +39,8 @@ export interface LockPlugin {
 export interface CompositionLock {
   artifacts?: ArtifactRecord[];
   plugins?: LockPlugin[];
+  /** Round 3: host interface version (null when no host export). */
+  hostInterfaceVersion?: number | null;
   [key: string]: unknown;
 }
 
@@ -101,6 +103,11 @@ export interface HostLastDispatch {
   responseSnippet: string;
   /** Contracted runtime marker for the real dynamic worker path. */
   runtime: 'workerd';
+  /** Round 3: stable host identity key across theme-only releases. */
+  hostKey?: string;
+  /** Round 3: releaseId that actually handled this dispatch. */
+  releaseId?: string;
+  [key: string]: unknown;
 }
 
 export interface ServerStats {
@@ -112,6 +119,10 @@ export interface ServerStats {
   unavailable: number;
   hostModuleLoads: number;
   hostDispatches: number;
+  /** Round 3: Worker Loader get() invocations. */
+  loaderGets?: number;
+  /** Round 3: Worker Loader bind/code-fetch invocations. */
+  loaderBinds?: number;
   /** null before the first successful host dispatch. */
   hostLastDispatch: HostLastDispatch | null;
   [key: string]: unknown;
@@ -128,13 +139,14 @@ export interface StartDevServerParams {
   dbPath: string;
   workDir: string;
   port?: number;
+  onBeforeHostDispatch?: (ctx: { releaseId: string; hostKey: string; service: string }) => Promise<void> | void;
 }
 
 /** E's launcher: one call that brings up the dev servers for all entry ports. */
 export interface LaunchDevParams {
   dbPath: string;
   workDir: string;
-  ports: number[];
+  ports?: number[];
   [key: string]: unknown;
 }
 
@@ -188,6 +200,70 @@ export interface RuntimeCatalog {
   prepare(sql: string): RuntimeStatement;
   close(): void;
   [key: string]: unknown;
+}
+
+/** Round 3: release status view returned by getReleaseStatus. */
+export interface RegisteredReleaseRow {
+  releaseId: string;
+  hostInterfaceVersion?: number | null;
+  createdAt?: string;
+  [key: string]: unknown;
+}
+
+export interface ReleaseStatus {
+  appId: string;
+  environment: string;
+  activeReleaseId: string | null;
+  releaseGeneration: number;
+  registeredReleases: RegisteredReleaseRow[];
+  [key: string]: unknown;
+}
+
+export interface PrepareActivationResult {
+  targetReleaseId: string;
+  expectedReleaseGeneration: number;
+  [key: string]: unknown;
+}
+
+export interface ActivateReleaseResult {
+  activeReleaseId: string;
+  releaseGeneration: number;
+  [key: string]: unknown;
+}
+
+export interface RevokeReleaseResult {
+  releaseId: string;
+  revoked: boolean;
+}
+
+export interface ReleaseAdminModule {
+  getReleaseStatus(params: {
+    dbPath: string;
+    appId: string;
+    environment?: string;
+  }): Promise<ReleaseStatus> | ReleaseStatus;
+  prepareActivation(params: {
+    dbPath: string;
+    workDir: string;
+    appId: string;
+    environment?: string;
+    targetReleaseId?: string;
+  }): Promise<PrepareActivationResult> | PrepareActivationResult;
+  activateRelease(params: {
+    dbPath: string;
+    workDir: string;
+    appId: string;
+    environment?: string;
+    targetReleaseId: string;
+    expectedReleaseGeneration: number;
+  }): Promise<ActivateReleaseResult> | ActivateReleaseResult;
+  revokeRelease(params: {
+    dbPath: string;
+    appId: string;
+    environment: string;
+    releaseId: string;
+  }): Promise<RevokeReleaseResult> | RevokeReleaseResult;
+  ReleaseGenerationConflict?: new (...args: unknown[]) => Error;
 }
 
 export interface BuildModule {

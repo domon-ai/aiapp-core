@@ -78,6 +78,7 @@ interface SelectedExport {
   ref: AppPluginRef;
   name: string;
   kind: ExportKind;
+  interfaceVersion?: number;
   pluginDir: string;
   entryAbs: string;
 }
@@ -185,6 +186,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     return { record, bytes: p.bytes, hex: hexOf(digest) };
   });
 
+  const hostInterfaceVersion = host === undefined ? null : (host.interfaceVersion ?? 1);
   const lock: CompositionLock = {
     schemaVersion: 1,
     kernel: { name: KERNEL_NAME, version: kernelVersion },
@@ -195,6 +197,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
       source: { kind: 'local' as const },
       selectedExports: [...p.ref.exports],
     })),
+    hostInterfaceVersion,
     artifacts: withDigest.map((p) => p.record),
   };
   // Invariant: never emit a lock the contract layer itself would reject.
@@ -338,7 +341,14 @@ async function resolvePlugins(
             `(plugin.json entry: "${decl.entry}", resolved: ${entryAbs})`,
         );
       }
-      exports.push({ ref, name, kind: decl.kind, pluginDir, entryAbs });
+      exports.push({
+        ref,
+        name,
+        kind: decl.kind,
+        ...(decl.interfaceVersion !== undefined ? { interfaceVersion: decl.interfaceVersion } : {}),
+        pluginDir,
+        entryAbs,
+      });
     }
     resolved.push({ ref, pluginDir, exports });
   }

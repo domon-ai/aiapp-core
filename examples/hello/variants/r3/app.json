@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "id": "hello",
+  "name": "hello",
+  "environment": "local",
+  "domains": ["http://127.0.0.1:8787", "http://127.0.0.1:8788"],
+  "plugins": [{ "id": "hello-plugin", "version": "1.0.2", "exports": ["shell", "client", "host"] }]
+}

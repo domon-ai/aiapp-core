@@ -16,9 +16,12 @@
  * 2.4 proves POST /host/greet → 404 with loads/dispatches === 0 and
  * hostLastDispatch === null.
  */
+import { cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 
 import type { DevServer, Row } from './helpers/contracts.js';
+import { launchScenarioServers } from './helpers/launchScenario.js';
 import {
   exampleFullAppJson,
   helloPluginDir,
@@ -103,11 +106,16 @@ test.describe('场景四：真实 Worker（workerd）执行反证', () => {
     const httpStats = await fetchStatsJson(scenario!.origin, context.request);
     expect(httpStats['hostModuleLoads'] as number, '点击前 hostModuleLoads 应为 0').toBe(0);
     expect(httpStats['hostDispatches'] as number, '点击前 hostDispatches 应为 0').toBe(0);
+    expect(httpStats['loaderGets'] as number, '冷开首页 loaderGets 应为 0').toBe(0);
+    expect(httpStats['loaderBinds'] as number, '冷开首页 loaderBinds 应为 0').toBe(0);
     expect(
       httpStats['hostLastDispatch'],
       '点击前 hostLastDispatch 应为 null（Worker Loader 从未被调用）',
     ).toBe(null);
-    expect(server!.stats().hostLastDispatch, '进程内 stats 的 hostLastDispatch 也应为 null').toBe(
+    const liveCold = server!.stats();
+    expect(liveCold.loaderGets, '进程内 stats 的 loaderGets 应为 0').toBe(0);
+    expect(liveCold.loaderBinds, '进程内 stats 的 loaderBinds 应为 0').toBe(0);
+    expect(liveCold.hostLastDispatch, '进程内 stats 的 hostLastDispatch 也应为 null').toBe(
       null,
     );
 
@@ -179,5 +187,121 @@ test.describe('场景四：真实 Worker（workerd）执行反证', () => {
     await server!.close();
     server = undefined;
     await expectPortBindable(scenario!.port);
+  });
+
+  test('4.4 双入口 A/B 复用同一 hostKey 且 loaderBinds === 1', async ({ request }) => {
+    const portA = await pickPort();
+    const portB = await pickPort();
+    const dualScenario = makeScenario({
+      name: 'dual-hostkey',
+      fixturePath: exampleFullAppJson(),
+      ports: [portA, portB],
+    });
+    let launched: Awaited<ReturnType<typeof launchScenarioServers>> | undefined;
+    try {
+      const { buildApp } = await loadBuildModule();
+      await buildApp({
+        appJsonPath: dualScenario.appJsonPath,
+        workDir: dualScenario.workDir,
+        pluginDirs: { 'hello-plugin': helloPluginDir() },
+      });
+      const control = await loadControlModule();
+      control.initHello({
+        dbPath: dualScenario.dbPath,
+        workDir: dualScenario.workDir,
+        allowedOrigins: dualScenario.origins,
+      });
+
+      launched = await launchScenarioServers({
+        dbPath: dualScenario.dbPath,
+        workDir: dualScenario.workDir,
+        ports: [portA, portB],
+      });
+      expect(launched.via).toBe('launcher');
+      expect(launched.servers).toHaveLength(2);
+      const [srvA, srvB] = launched.servers;
+
+      const resA1 = await request.post(`${srvA!.origin}/host/greet`, { data: { name: 'A1' } });
+      expect(resA1.status()).toBe(200);
+      const resA2 = await request.post(`${srvA!.origin}/host/greet`, { data: { name: 'A2' } });
+      expect(resA2.status()).toBe(200);
+      const resB1 = await request.post(`${srvB!.origin}/host/greet`, { data: { name: 'B1' } });
+      expect(resB1.status()).toBe(200);
+
+      const statsA = srvA!.stats!();
+      const statsB = srvB!.stats!();
+      expect(statsA.loaderBinds, '入口 A 两次调用仅 bind 一次').toBe(1);
+      expect(statsA.loaderGets, '入口 A 两次调用 loaderGets 应为 2').toBe(2);
+      expect(statsB.loaderBinds, '入口 B loaderBinds 应为 1').toBe(1);
+      expect(statsA.hostLastDispatch?.hostKey, '入口 A hostKey 不应为空').toBeTruthy();
+      expect(statsB.hostLastDispatch?.hostKey, '双入口 A/B 应复用同一 hostKey').toBe(
+        statsA.hostLastDispatch?.hostKey,
+      );
+    } finally {
+      if (launched) await launched.close();
+      await expectPortBindable(portA);
+      await expectPortBindable(portB);
+      cleanupScenario(dualScenario);
+    }
+  });
+
+  test('4.5 子 Worker 调外网 fetch 被 workerd 拒绝（not permitted to access the internet）', async ({ request }) => {
+    const port = await pickPort();
+    const netScenario = makeScenario({
+      name: 'outbound-deny',
+      fixturePath: exampleFullAppJson(),
+      ports: [port],
+    });
+    let srv: DevServer | undefined;
+    try {
+      const pluginCopy = join(netScenario.root, 'plugin');
+      mkdirSync(pluginCopy, { recursive: true });
+      cpSync(helloPluginDir(), pluginCopy, { recursive: true });
+      const leakHost = `
+export default {
+  services: {
+    greet: async () => {
+      const res = await fetch('http://127.0.0.1:9/leak');
+      return { message: 'unexpected:' + res.status };
+    },
+  },
+};
+`;
+      writeFileSync(join(pluginCopy, 'host.ts'), leakHost, 'utf8');
+      // Keep plugin.json valid (already copied).
+      void readFileSync(join(pluginCopy, 'plugin.json'), 'utf8');
+
+      const { buildApp } = await loadBuildModule();
+      await buildApp({
+        appJsonPath: netScenario.appJsonPath,
+        workDir: netScenario.workDir,
+        pluginDirs: { 'hello-plugin': pluginCopy },
+      });
+      const control = await loadControlModule();
+      control.initHello({
+        dbPath: netScenario.dbPath,
+        workDir: netScenario.workDir,
+        allowedOrigins: netScenario.origins,
+      });
+
+      const serverModule = await loadServerModule();
+      srv = await serverModule.startDevServer({
+        dbPath: netScenario.dbPath,
+        workDir: netScenario.workDir,
+        port: netScenario.port,
+      });
+
+      const res = await request.post(`${srv.origin}/host/greet`, { data: { name: 'leak' } });
+      expect(res.status(), '子 Worker 外网 fetch 应被拒绝并返回 500').toBe(500);
+      const bodyText = await res.text();
+      expect(
+        bodyText,
+        `外网拒绝信息应包含 "not permitted to access the internet"，实际：${bodyText}`,
+      ).toContain('not permitted to access the internet');
+    } finally {
+      if (srv) await srv.close().catch(() => {});
+      await expectPortBindable(port);
+      cleanupScenario(netScenario);
+    }
   });
 });

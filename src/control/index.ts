@@ -8,6 +8,11 @@
 //   becomes the canonical entry of its (app, environment); existing entries
 //   keep their flag bits untouched.
 // - adminReadState: management-side snapshot for acceptance comparisons.
+// - release-admin (prepareActivation/activateRelease/getReleaseStatus,
+//   re-exported below): candidate precheck and guarded CAS switching of the
+//   app release pointer (activation and rollback alike); on a generation
+//   mismatch it reports ReleaseGenerationConflict and keeps the current
+//   state — never an automatic retry against a new generation.
 // - entry-admin (bindEntry/revokeEntry/listEntries, re-exported below):
 //   formal entry management — revocation flips only the entries row
 //   (revoked=1, binding_generation+1); releases and the app release
@@ -230,23 +235,12 @@ export function initHello(opts: InitHelloOptions): InitHelloResult {
   }
 }
 
-/** Phase 1 of initHello: full read-only verification of a build workDir. */
-function verifyWorkDir(workDir: string, allowedOrigins: string[]): CompositionLock {
-  const lockPath = join(workDir, 'lock.json');
-  let raw: string;
-  try {
-    raw = readFileSync(lockPath, 'utf8');
-  } catch (err) {
-    throw new ContractError(`initHello: cannot read lock.json at ${lockPath} (was the app built?): ${errText(err)}`);
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (err) {
-    throw new ContractError(`initHello: lock.json at ${lockPath} is not valid JSON: ${errText(err)}`);
-  }
-  const lock = parseCompositionLock(parsed);
-
+/**
+ * Verify that every artifact referenced by `lock` exists under
+ * `workDir/artifacts/<hex>` as a regular file with the exact byte size and
+ * sha256 digest the lock records. Purely read-only, no database access.
+ */
+export function verifyLockArtifacts(workDir: string, lock: CompositionLock): void {
   for (const artifact of lock.artifacts) {
     // parseCompositionLock guarantees digest = "sha256:" + 64 hex and unique roles.
     const hex = artifact.digest.slice('sha256:'.length);
@@ -256,24 +250,56 @@ function verifyWorkDir(workDir: string, allowedOrigins: string[]): CompositionLo
       stat = statSync(artifactPath);
     } catch (err) {
       throw new ContractError(
-        `initHello: artifact file for role "${artifact.role}" is missing at ${artifactPath}: ${errText(err)}`,
+        `verifyWorkDir: artifact file for role "${artifact.role}" is missing at ${artifactPath}: ${errText(err)}`,
       );
     }
     if (!stat.isFile()) {
-      throw new ContractError(`initHello: artifact path for role "${artifact.role}" is not a regular file: ${artifactPath}`);
+      throw new ContractError(`verifyWorkDir: artifact path for role "${artifact.role}" is not a regular file: ${artifactPath}`);
     }
     if (stat.size !== artifact.byteSize) {
       throw new ContractError(
-        `initHello: artifact role "${artifact.role}" byte size mismatch at ${artifactPath}: lock says ${artifact.byteSize}, file has ${stat.size}`,
+        `verifyWorkDir: artifact role "${artifact.role}" byte size mismatch at ${artifactPath}: lock says ${artifact.byteSize}, file has ${stat.size}`,
       );
     }
     const actual = digestOf(readFileSync(artifactPath));
     if (actual !== artifact.digest) {
       throw new ContractError(
-        `initHello: artifact role "${artifact.role}" digest mismatch at ${artifactPath}: lock says ${artifact.digest}, file hashes to ${actual}`,
+        `verifyWorkDir: artifact role "${artifact.role}" digest mismatch at ${artifactPath}: lock says ${artifact.digest}, file hashes to ${actual}`,
       );
     }
   }
+}
+
+/**
+ * Parse and verify a build workDir's composition artifacts, shared by
+ * initHello (registration) and release-admin (activation/rollback gating):
+ * lock.json must parse as a composition lock, and every artifact file must
+ * exist under artifacts/<hex> with the exact byte size and digest the lock
+ * records. Purely read-only, no database access, no origin admission —
+ * callers layer their own admission rules on top of the returned lock.
+ */
+export function verifyWorkDirArtifacts(workDir: string): CompositionLock {
+  const lockPath = join(workDir, 'lock.json');
+  let raw: string;
+  try {
+    raw = readFileSync(lockPath, 'utf8');
+  } catch (err) {
+    throw new ContractError(`verifyWorkDir: cannot read lock.json at ${lockPath} (was the app built?): ${errText(err)}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new ContractError(`verifyWorkDir: lock.json at ${lockPath} is not valid JSON: ${errText(err)}`);
+  }
+  const lock = parseCompositionLock(parsed);
+  verifyLockArtifacts(workDir, lock);
+  return lock;
+}
+
+/** Phase 1 of initHello: full read-only verification of a build workDir. */
+function verifyWorkDir(workDir: string, allowedOrigins: string[]): CompositionLock {
+  const lock = verifyWorkDirArtifacts(workDir);
 
   const disallowed = lock.app.domains.filter((origin) => !allowedOrigins.includes(origin));
   if (disallowed.length > 0) {
@@ -340,3 +366,21 @@ export type {
   RevokeEntryOptions,
   RevokeEntryResult,
 } from './entry-admin.js';
+
+// Release pointer administration (prepare/activate/rollback + status snapshot),
+// implemented in release-admin.ts and re-exported here as the single import
+// surface for control consumers (scripts/release-admin.ts). No HTTP write
+// routes exist for these anywhere.
+export {
+  activateRelease,
+  getReleaseStatus,
+  prepareActivation,
+  ReleaseGenerationConflict,
+  revokeRelease,
+} from './release-admin.js';
+export type {
+  ActivateResult,
+  PrepareResult,
+  RegisteredRelease,
+  ReleaseStatus,
+} from './release-admin.js';

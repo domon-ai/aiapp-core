@@ -1,43 +1,74 @@
 // Read-only dev runtime: verifies the entry against the release catalog on
-// every request (never cached), routes by the composition lock, and dispatches
-// host services on demand. GET / advertises the entry's canonical origin via
-// an RFC 6596 Link header, /sitemap.xml is generated dynamically from the
-// entry's public origins (never an artifact), and host dispatch runs through
-// per-release executors that are disposed when the server closes. The runtime
-// never writes the database, never migrates, never creates files, exposes no
-// write route, and never links src/control/**.
+// every request (never cached), routes by the composition lock captured at the
+// START of the request (one request recognizes exactly one release — a
+// concurrent activation can never split a request across two releases), and
+// dispatches host services through the native loader gateway. GET /
+// advertises the entry's canonical origin via an RFC 6596 Link header plus the
+// page's public startup information in a Server-Timing header (release id and
+// host interface version — navigation-scoped, never part of artifact bytes);
+// /sitemap.xml is generated dynamically from the entry's public origins
+// (never an artifact); host dispatch runs through host-key-keyed executors.
+//
+// Loader model (round 3): the server creates ONE LoaderGateway at startup
+// (reused across every release this server ever serves) and disposes it on
+// close(). Executors are cached by HOST KEY (computeHostKey over appId,
+// environment, kernel, host artifact digest, host interface version, run
+// config), not by release id: two releases whose host artifact and interface
+// version coincide (e.g. a static-theme-only refresh, or an alias) share one
+// executor and one loader bind, while a new host artifact/interface produces a
+// new key, a new executor and a fresh first-hop bind.
+//
+// Legacy-page compatibility (SPEC): an old page calls the current backend with
+// its own page release id (`x-aiapp-page-release`) and the host interface
+// version it was built against (`x-aiapp-host-interface`). The runtime proves
+// the page release belongs to the same App and environment (catalog lookup)
+// and that the interface version still matches the current release's lock.
+// On any mismatch the request is answered 409 {error:'reload_required'} BEFORE
+// any dispatch and is never automatically replayed. The current release not
+// providing a host export at all stays a plain 404 (no host route provisioned
+// — the pre-existing behavior).
+//
+// The runtime never writes the database, never migrates, never creates files,
+// exposes no write route, and never links src/control/**.
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import * as http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-import type { Digest } from '../contracts/index.js';
-import { CatalogUnavailableError, listActiveReleases, resolveActiveEntry } from './catalog.js';
+import type { CompositionLock, Digest } from '../contracts/index.js';
+import { CatalogUnavailableError, listActiveReleases, resolveActiveEntry, verifyPageRelease } from './catalog.js';
 import type { EntryResolution } from './catalog.js';
-import { HostExecutor, HostServiceNotFound } from './execute.js';
+import { computeExecutorHostKey, hostLoader, HostExecutor, HostServiceNotFound } from './execute.js';
+import type { LoaderGateway } from './execute.js';
 import type { DevServer, DevServerOptions, HostLastDispatch, RuntimeStats } from './entry.js';
 
 const SHA256_PREFIX = 'sha256:';
 const CATALOG_UNAVAILABLE_BODY = 'aiapp-core: catalog unavailable\n';
 const SITEMAP_NS = 'http://www.sitemaps.org/schemas/sitemap/0.9';
+const RELOAD_REQUIRED_BODY: Record<string, string> = { error: 'reload_required' };
+const PAGE_RELEASE_HEADER = 'x-aiapp-page-release';
+const HOST_INTERFACE_HEADER = 'x-aiapp-host-interface';
 
 // ---------------------------------------------------------------------------
 // Structural bridges to concurrently evolving sibling modules
 // ---------------------------------------------------------------------------
 // The origin fields on EntryOk (catalog.ts) and the executor surface
-// (execute.ts: { workDir, digest } construction, info().lastDispatch,
-// dispose()) are consumed through the typed helpers below; RuntimeState's
-// executor map is keyed by this structural `HostExecutorLike` view (the real
-// `HostExecutor` class satisfies it), which also lets tests inject stub
-// executors without depending on workerd.
+// (execute.ts: construction via { gateway, appId, environment, kernel,
+// workDir, hostDigest, hostInterfaceVersion }, info().lastDispatch, dispose())
+// are consumed through the typed helpers below; RuntimeState's executor map is
+// keyed by this structural `HostExecutorLike` view (the real `HostExecutor`
+// class satisfies it), which also lets tests inject stub executors without
+// depending on the loader.
 
 /** Host executor surface the dev server relies on (provided by execute.ts). */
 export interface HostExecutorLike {
-  dispatch(service: string, input: unknown): Promise<unknown>;
+  dispatch(service: string, input: unknown, releaseId?: string): Promise<unknown>;
   info(): { loads: number; dispatches: number; lastDispatch?: HostLastDispatch | null };
-  /** Releases the underlying workerd isolate; optional so older executors still fit. */
+  /** Retires the executor; optional so older executors still fit. */
   dispose?(): void | Promise<void>;
 }
 
@@ -86,23 +117,102 @@ export function sitemapXml(target: string | null): string {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="${SITEMAP_NS}">\n${urlEntry}</urlset>\n`;
 }
 
+// ---------------------------------------------------------------------------
+// Page startup information (Server-Timing) and the lock interface version
+// ---------------------------------------------------------------------------
+
+/** A desc value safe for a Server-Timing header (printable ASCII, no delimiters). */
+function timingDesc(value: string): string | null {
+  return /^[\x20-\x7E]+$/.test(value) && !value.includes('"') && !value.includes('\\') && !value.includes(',')
+    ? value
+    : null;
+}
+
 /**
- * Remember `releaseId` as the release that dispatched last — but only when its
+ * Server-Timing carrying the page's public startup information for THIS
+ * navigation: `aiapppage` = release id of the release answering the request,
+ * `aiapphost` = host interface version of that release's lock (rendered as
+ * "null" when the release has no host export). Navigation-scoped evidence
+ * only — it never enters any artifact byte. null when the release id is not
+ * header-safe (fail the header, never the page).
+ */
+export function serverTimingHeader(releaseId: string, hostInterfaceVersion: number | null): string | null {
+  const pageDesc = timingDesc(releaseId);
+  if (pageDesc === null) return null;
+  return `aiapppage;desc="${pageDesc}", aiapphost;desc="${String(hostInterfaceVersion)}"`;
+}
+
+/**
+ * The lock's host interface version, read tolerantly: C-track locks carry
+ * `hostInterfaceVersion: number | null`; an OLDER lock without the field
+ * counts as 1 when it has a host export and null when it does not. A present
+ * but non-numeric field falls back to the same rule (never throws).
+ */
+export function lockHostInterfaceVersion(lock: CompositionLock): number | null {
+  const raw = (lock as Partial<Record<'hostInterfaceVersion', unknown>>)['hostInterfaceVersion'];
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1) return raw;
+  const hasHostExport = lock.artifacts.some((artifact) => artifact.role === 'host-module');
+  return hasHostExport ? 1 : null;
+}
+
+/**
+ * Parse the `x-aiapp-host-interface` request header onto a comparable value:
+ * decimal digits -> number, "null" -> null, anything else -> undefined
+ * (unknown form, treated as a mismatch: fail closed).
+ */
+function parseInterfaceHeader(raw: string): number | null | undefined {
+  const value = raw.trim();
+  if (value === 'null') return null;
+  if (/^\d+$/.test(value)) return Number(value);
+  return undefined;
+}
+
+/**
+ * The running kernel id (`aiapp-core@<version>`), read from this package's
+ * package.json — the version of the kernel that is actually serving, which is
+ * part of the dynamic worker id. Startup fails loudly on a malformed
+ * package.json rather than silently producing unstable host keys.
+ */
+function readKernelId(): string {
+  const packageJsonPath = path.resolve(fileURLToPath(new URL('../../package.json', import.meta.url)));
+  let parsed: { name?: unknown; version?: unknown };
+  try {
+    parsed = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as { name?: unknown; version?: unknown };
+  } catch (err) {
+    throw new Error(
+      `aiapp-core: cannot read the kernel version from ${packageJsonPath}: ` +
+        `${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (parsed.name !== 'aiapp-core' || typeof parsed.version !== 'string' || parsed.version.length === 0) {
+    throw new Error(
+      `aiapp-core: ${packageJsonPath} does not declare an aiapp-core kernel version; refusing to derive host keys.`,
+    );
+  }
+  return `aiapp-core@${parsed.version}`;
+}
+
+// ---------------------------------------------------------------------------
+// Per-server state
+// ---------------------------------------------------------------------------
+
+/**
+ * Remember `hostKey` as the host key that dispatched last — but only when its
  * executor actually carries last-dispatch evidence: the executor leaves
  * `lastDispatch` untouched on binding failures (nothing was answered), and
  * stats().hostLastDispatch must keep mirroring the most recent answered
  * dispatch rather than be clobbered by one.
  */
-function noteLastDispatch(state: RuntimeState, releaseId: string, executor: HostExecutorLike): void {
+function noteLastDispatch(state: RuntimeState, hostKey: string, executor: HostExecutorLike): void {
   if (executor.info().lastDispatch != null) {
-    state.lastDispatchReleaseId = releaseId;
+    state.lastDispatchHostKey = hostKey;
   }
 }
 
 /** Pass through the last dispatch recorded by the executor that dispatched last. */
 function lastDispatchOf(state: RuntimeState): HostLastDispatch | null {
-  if (state.lastDispatchReleaseId === null) return null;
-  const executor = state.executors.get(state.lastDispatchReleaseId);
+  if (state.lastDispatchHostKey === null) return null;
+  const executor = state.executors.get(state.lastDispatchHostKey);
   if (executor === undefined) return null;
   const candidate = executor.info().lastDispatch;
   if (typeof candidate !== 'object' || candidate === null) return null;
@@ -111,11 +221,30 @@ function lastDispatchOf(state: RuntimeState): HostLastDispatch | null {
     typeof record.service !== 'string' ||
     typeof record.status !== 'number' ||
     typeof record.responseSnippet !== 'string' ||
-    record.runtime !== 'workerd'
+    record.runtime !== 'workerd' ||
+    typeof record.hostKey !== 'string' ||
+    (record.releaseId !== null && typeof record.releaseId !== 'string')
   ) {
     return null;
   }
-  return { service: record.service, status: record.status, responseSnippet: record.responseSnippet, runtime: 'workerd' };
+  return {
+    service: record.service,
+    status: record.status,
+    responseSnippet: record.responseSnippet,
+    runtime: 'workerd',
+    hostKey: record.hostKey,
+    releaseId: record.releaseId ?? null,
+  };
+}
+
+/** Gateway stats passthrough that never throws (a disposed gateway reads as zeros). */
+function gatewayStats(state: RuntimeState): { loaderGets: number; loaderBinds: number } {
+  try {
+    const stats = state.gateway.stats();
+    return { loaderGets: Number(stats.loaderGets) || 0, loaderBinds: Number(stats.loaderBinds) || 0 };
+  } catch {
+    return { loaderGets: 0, loaderBinds: 0 };
+  }
 }
 
 interface MutableCounters {
@@ -127,39 +256,52 @@ interface MutableCounters {
   unavailable: number;
 }
 
-/** Per-server state: counters, per-release host executors, verified artifact byte cache. */
+/** Per-server state: counters, the loader gateway, per-host-key executors, verified artifact byte cache. */
 export interface RuntimeState {
   readonly dbPath: string;
   readonly workDir: string;
+  /** Running kernel id (`aiapp-core@<version>`); host key material. */
+  readonly kernel: string;
+  /** The process-wide loader gateway (one per server, reused across releases). */
+  readonly gateway: LoaderGateway;
   readonly counters: MutableCounters;
-  /** releaseId -> executor (executors are created only after entry verification). */
+  /** hostKey -> executor (executors are created only after entry verification). */
   readonly executors: Map<string, HostExecutorLike>;
   /** digest -> bytes; populated only after the entry check passed for the request. */
   readonly artifactCache: Map<string, Buffer>;
-  /** Release whose executor dispatched last; drives stats().hostLastDispatch. */
-  lastDispatchReleaseId: string | null;
+  /** Host key whose executor dispatched last; drives stats().hostLastDispatch. */
+  lastDispatchHostKey: string | null;
+  /** Optional test hook invoked right before `executor.dispatch(...)`. */
+  readonly onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
 }
 
-export function createRuntimeState(dbPath: string, workDir: string): RuntimeState {
+export function createRuntimeState(init: {
+  dbPath: string;
+  workDir: string;
+  kernel: string;
+  gateway: LoaderGateway;
+  onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
+}): RuntimeState {
   return {
-    dbPath,
-    workDir,
+    dbPath: init.dbPath,
+    workDir: init.workDir,
+    kernel: init.kernel,
+    gateway: init.gateway,
     counters: { requests: 0, entryChecks: 0, entryOk: 0, notFound: 0, revoked: 0, unavailable: 0 },
     executors: new Map(),
     artifactCache: new Map(),
-    lastDispatchReleaseId: null,
+    lastDispatchHostKey: null,
+    onBeforeHostDispatch: init.onBeforeHostDispatch,
   };
 }
 
-/** Aggregate kernel counters, including host executor totals and the last host dispatch. */
+/** Aggregate kernel counters, loader stats passthrough, and the last host dispatch. */
 export function aggregateStats(state: RuntimeState): RuntimeStats {
-  let hostModuleLoads = 0;
   let hostDispatches = 0;
   for (const executor of state.executors.values()) {
-    const info = executor.info();
-    hostModuleLoads += info.loads;
-    hostDispatches += info.dispatches;
+    hostDispatches += executor.info().dispatches;
   }
+  const gateway = gatewayStats(state);
   const c = state.counters;
   return {
     requests: c.requests,
@@ -168,8 +310,11 @@ export function aggregateStats(state: RuntimeState): RuntimeStats {
     notFound: c.notFound,
     revoked: c.revoked,
     unavailable: c.unavailable,
-    hostModuleLoads,
+    // One bind per load: the loader's first-hop count IS the module load count.
+    hostModuleLoads: gateway.loaderBinds,
     hostDispatches,
+    loaderGets: gateway.loaderGets,
+    loaderBinds: gateway.loaderBinds,
     hostLastDispatch: lastDispatchOf(state),
   };
 }
@@ -183,9 +328,16 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
   const dbPath = path.resolve(opts.dbPath);
   const workDir = path.resolve(opts.workDir);
 
+  // 0. Prime the native host loader and create the ONE gateway this server
+  //    will ever use (shared across every release; disposed on close).
+  const loader = await hostLoader();
+  const gateway = await loader.createLoaderGateway();
+  const kernel = readKernelId();
+
   // 1. The catalog database must already exist. The runtime never creates or migrates it.
   const dbStat = await stat(dbPath).catch(() => undefined);
   if (dbStat === undefined || !dbStat.isFile()) {
+    await disposeGatewayQuietly(gateway);
     throw new Error(
       `aiapp-core: catalog database not found at ${dbPath}; nothing to serve. ` +
         `Initialize it first with \`pnpm db:init:hello\` (the runtime never creates or migrates databases).`,
@@ -195,12 +347,19 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
   // 2. Verify every active release: each locked artifact must exist under
   //    workDir/artifacts/<digest-without-prefix> and re-hash to the locked digest.
   //    Any mismatch aborts startup; the runtime never rebuilds or heals artifacts.
-  const releases = listActiveReleases(dbPath);
+  let releases: ReturnType<typeof listActiveReleases>;
+  try {
+    releases = listActiveReleases(dbPath);
+  } catch (err) {
+    await disposeGatewayQuietly(gateway);
+    throw err;
+  }
   for (const release of releases) {
     for (const artifact of release.lock.artifacts) {
       const artifactPath = path.join(workDir, 'artifacts', stripDigestPrefix(artifact.digest));
       const bytes = await readFile(artifactPath).catch(() => undefined);
       if (bytes === undefined) {
+        await disposeGatewayQuietly(gateway);
         throw new Error(
           `aiapp-core: artifact missing for release ${release.releaseId} (role ${artifact.role}): ${artifactPath}. ` +
             `Refusing to start; run the build pipeline, the runtime never rebuilds artifacts.`,
@@ -208,12 +367,14 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
       }
       const computed = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
       if (computed !== artifact.digest) {
+        await disposeGatewayQuietly(gateway);
         throw new Error(
           `aiapp-core: artifact digest mismatch for release ${release.releaseId} (role ${artifact.role}): ` +
             `lock expects ${artifact.digest} but ${artifactPath} hashes to ${computed}. Refusing to start.`,
         );
       }
       if (bytes.byteLength !== artifact.byteSize) {
+        await disposeGatewayQuietly(gateway);
         throw new Error(
           `aiapp-core: artifact byteSize mismatch for release ${release.releaseId} (role ${artifact.role}): ` +
             `lock expects ${artifact.byteSize} bytes but ${artifactPath} has ${bytes.byteLength}. Refusing to start.`,
@@ -223,7 +384,13 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
   }
 
   // 3. Bind 127.0.0.1 (ephemeral port unless one is given).
-  const state = createRuntimeState(dbPath, workDir);
+  const state = createRuntimeState({
+    dbPath,
+    workDir,
+    kernel,
+    gateway,
+    onBeforeHostDispatch: opts.onBeforeHostDispatch,
+  });
   const server = http.createServer((req, res) => {
     void handleRequest(state, req, res).catch((err: unknown) => {
       if (!res.headersSent && !res.writableEnded) {
@@ -247,44 +414,57 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
     });
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen({ host: '127.0.0.1', port: opts.port ?? 0 }, () => {
-      resolve();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen({ host: '127.0.0.1', port: opts.port ?? 0 }, () => {
+        resolve();
+      });
     });
-  });
 
-  const address = server.address();
-  if (address === null || typeof address === 'string') {
-    await closeServer(server, sockets, state);
-    throw new Error('aiapp-core: dev server failed to report its listening address');
+    const address = server.address();
+    if (address === null || typeof address === 'string') {
+      throw new Error('aiapp-core: dev server failed to report its listening address');
+    }
+
+    const port = address.port;
+    return {
+      origin: `http://127.0.0.1:${port}`,
+      port,
+      close: () => closeServer(server, sockets, state),
+      stats: () => aggregateStats(state),
+    };
+  } catch (err) {
+    await closeServer(server, sockets, state).catch(() => {});
+    throw err;
   }
+}
 
-  const port = address.port;
-  return {
-    origin: `http://127.0.0.1:${port}`,
-    port,
-    close: () => closeServer(server, sockets, state),
-    stats: () => aggregateStats(state),
-  };
+async function disposeGatewayQuietly(gateway: LoaderGateway): Promise<void> {
+  try {
+    await gateway.dispose();
+  } catch (err) {
+    process.stderr.write(`aiapp-core: disposing the loader gateway failed: ${describeError(err)}\n`);
+  }
 }
 
 /**
- * Release every cached host executor's runtime resources (workerd isolates).
- * Never throws: a dispose failure is logged and the remaining executors are
- * still disposed.
+ * Release every cached host executor (loader-bound workerd lifetimes belong to
+ * the gateway) and then the gateway itself. Never throws: a dispose failure is
+ * logged and the remaining resources are still disposed.
  */
 export async function disposeExecutors(state: RuntimeState): Promise<void> {
-  for (const [releaseId, executor] of state.executors) {
+  for (const [hostKey, executor] of state.executors) {
     if (typeof executor.dispose !== 'function') continue;
     try {
       await executor.dispose();
     } catch (err) {
       process.stderr.write(
-        `aiapp-core: disposing host executor for release ${releaseId} failed: ${describeError(err)}\n`,
+        `aiapp-core: disposing host executor ${hostKey} failed: ${describeError(err)}\n`,
       );
     }
   }
+  await disposeGatewayQuietly(state.gateway);
 }
 
 async function closeServer(server: http.Server, sockets: Set<Socket>, state: RuntimeState): Promise<void> {
@@ -306,7 +486,10 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
   counters.requests += 1;
 
   // Step 1 (every request): re-resolve the active entry from the catalog.
-  // The exact Host header forms the origin; verdicts are never cached.
+  // The exact Host header forms the origin; verdicts are never cached. The
+  // resolved (releaseId, lock) pair is THE release of this whole request:
+  // nothing below re-reads the catalog for routing, so a concurrent
+  // activation can never make one request straddle two releases.
   const origin = `http://${String(req.headers.host)}`;
   counters.entryChecks += 1;
 
@@ -348,9 +531,10 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
   }
   const method = req.method ?? '';
   const byRole = new Map(lock.artifacts.map((artifact) => [artifact.role, artifact] as const));
+  const hostInterfaceVersion = lockHostInterfaceVersion(lock);
 
   try {
-    // GET / -> index.html artifact (with canonical Link header when the entry has a canonical origin)
+    // GET / -> index.html artifact (canonical Link header + Server-Timing page info)
     if (method === 'GET' && pathname === '/') {
       const artifact = byRole.get('index-html');
       if (artifact === undefined) {
@@ -359,7 +543,11 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       }
       const body = await loadVerifiedArtifact(state, artifact.digest);
       const link = canonicalLinkHeader(originsOf(resolution));
-      sendBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, link === null ? undefined : { link });
+      const timing = serverTimingHeader(releaseId, hostInterfaceVersion);
+      const extra: Record<string, string> = {};
+      if (link !== null) extra['link'] = link;
+      if (timing !== null) extra['server-timing'] = timing;
+      sendBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra);
       return;
     }
 
@@ -372,7 +560,15 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         const expected = artifact === undefined ? '' : stripDigestPrefix(artifact.digest);
         if (artifact !== undefined && hex !== undefined && hex.length > 0 && hex === expected) {
           const body = await loadVerifiedArtifact(state, artifact.digest);
-          sendBytes(res, 200, body, 'text/javascript; charset=utf-8', releaseId);
+          const timing = serverTimingHeader(releaseId, hostInterfaceVersion);
+          sendBytes(
+            res,
+            200,
+            body,
+            'text/javascript; charset=utf-8',
+            releaseId,
+            timing === null ? undefined : { 'server-timing': timing },
+          );
         } else {
           sendEmpty(res, 404);
         }
@@ -396,11 +592,40 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
     }
 
     if (method === 'POST') {
-      // POST /host/<service> -> host dispatch (verification already passed above)
+      // POST /host/<service> -> host dispatch (entry verification already passed above)
       const hostMatch = /^\/host\/([^/]+)$/.exec(pathname);
       const service = hostMatch === null ? undefined : hostMatch[1];
+      if (hostMatch === null || service === undefined || service.length === 0) {
+        sendEmpty(res, 404);
+        return;
+      }
       const hostArtifact = byRole.get('host-module');
-      if (hostMatch === null || service === undefined || service.length === 0 || hostArtifact === undefined) {
+
+      // Legacy-page compatibility (fail closed, BEFORE any dispatch, never
+      // auto-replayed). An absent header skips its check: header-less callers
+      // (curl, tests, first-generation pages) keep the plain behavior.
+      const pageRelease = headerValue(req, PAGE_RELEASE_HEADER);
+      if (pageRelease !== null && !verifyPageRelease(state.dbPath, pageRelease, resolution.appId, resolution.environment)) {
+        // The page names a release that is not a registered release of this
+        // App+environment: it can never become valid here — reload required.
+        sendJson(res, 409, RELOAD_REQUIRED_BODY, releaseId);
+        return;
+      }
+      const interfaceHeader = headerValue(req, HOST_INTERFACE_HEADER);
+      if (interfaceHeader !== null) {
+        const requested = parseInterfaceHeader(interfaceHeader);
+        if (requested === undefined || requested !== hostInterfaceVersion) {
+          // The page was built against a different host interface (or an
+          // unreadable one): refuse before dispatch; the page must reload.
+          sendJson(res, 409, RELOAD_REQUIRED_BODY, releaseId);
+          return;
+        }
+      }
+
+      // The current release does not provide a host export at all: the host
+      // route simply does not exist on it (pre-existing behavior; every
+      // legacy question that could be answered was answered above).
+      if (hostArtifact === undefined) {
         sendEmpty(res, 404);
         return;
       }
@@ -414,19 +639,39 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         return;
       }
 
-      let executor = state.executors.get(releaseId);
+      // Executors are keyed by the dynamic worker id (host key), not by
+      // release: the same host artifact + interface version is ONE executor
+      // across releases (R1->R2 reuse); a new artifact/interface is a new
+      // executor (fresh loader bind).
+      const hostKey = computeExecutorHostKey({
+        appId: resolution.appId,
+        environment: resolution.environment,
+        kernel: state.kernel,
+        hostArtifactDigest: hostArtifact.digest,
+        hostInterfaceVersion: hostInterfaceVersion ?? 1,
+      });
+      let executor = state.executors.get(hostKey);
       if (executor === undefined) {
-        // Executors are content-addressed: ({ workDir, digest }), never a bare path.
-        executor = new HostExecutor({ workDir: state.workDir, digest: hostArtifact.digest });
-        state.executors.set(releaseId, executor);
+        executor = new HostExecutor({
+          gateway: state.gateway,
+          appId: resolution.appId,
+          environment: resolution.environment,
+          kernel: state.kernel,
+          workDir: state.workDir,
+          hostDigest: hostArtifact.digest,
+          hostInterfaceVersion: hostInterfaceVersion ?? 1,
+        });
+        state.executors.set(hostKey, executor);
       }
 
+      await state.onBeforeHostDispatch?.({ releaseId, hostKey, service });
+
       try {
-        const result = await executor.dispatch(service, input);
-        noteLastDispatch(state, releaseId, executor);
+        const result = await executor.dispatch(service, input, releaseId);
+        noteLastDispatch(state, hostKey, executor);
         sendJson(res, 200, result, releaseId);
       } catch (err) {
-        noteLastDispatch(state, releaseId, executor);
+        noteLastDispatch(state, hostKey, executor);
         if (err instanceof HostServiceNotFound) {
           sendJsonError(res, 404, err.message);
         } else {
@@ -449,6 +694,13 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       }
     }
   }
+}
+
+/** First header value of `name`, or null when absent/empty. */
+function headerValue(req: IncomingMessage, name: string): string | null {
+  const value = req.headers[name];
+  if (Array.isArray(value)) return value.length > 0 ? (value[0] ?? null) : null;
+  return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
 /**

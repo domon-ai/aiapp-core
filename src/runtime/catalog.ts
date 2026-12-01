@@ -222,6 +222,39 @@ export function resolveActiveEntry(dbPath: string, origin: string): EntryResolut
 }
 
 /**
+ * Legacy-page compatibility check: does `releaseId` exist in the releases
+ * table as a non-revoked release of exactly (`appId`, `environment`)?
+ *
+ * A page that was served from an older release addresses the current backend
+ * with `x-aiapp-page-release: <its own release id>`; the runtime answers this
+ * predicate before dispatching to prove the page belongs to the same App and
+ * environment that is being served now and has not been revoked. Purely
+ * read-only: opens and closes its own read-only connection. Never throws — any
+ * failure (unreadable database, missing table, revoked release, cross-app/env
+ * release, malformed query result) answers `false`, which the caller maps to
+ * 409 reload_required (fail closed, never dispatch on doubt).
+ */
+export function verifyPageRelease(dbPath: string, releaseId: string, appId: string, environment: string): boolean {
+  let db: DatabaseSync;
+  try {
+    db = openRuntimeReadOnly(dbPath);
+  } catch {
+    return false;
+  }
+  try {
+    const row = db
+      .prepare('SELECT revoked FROM releases WHERE id = ? AND app_id = ? AND environment = ?')
+      .get(releaseId, appId, environment);
+    if (row === undefined) return false;
+    return Number(row['revoked']) === 0;
+  } catch {
+    return false;
+  } finally {
+    closeQuietly(db);
+  }
+}
+
+/**
  * List the current active release for every (app, environment) that has one.
  * Rows with an empty active_release_id are skipped. Opens and closes its own
  * read-only connection; failures throw CatalogUnavailableError.

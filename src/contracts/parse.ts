@@ -17,6 +17,7 @@ import {
   expectNonNegativeInt,
   expectObject,
   expectPattern,
+  expectPositiveSafeInt,
   expectSafePluginEntry,
   expectUniqueStringList,
   fmt,
@@ -76,7 +77,20 @@ export function parsePluginManifest(input: unknown): PluginManifest {
       );
     }
     const entry = expectSafePluginEntry(declRaw.entry, `${where}.entry`);
-    exports[name] = { kind: declRaw.kind, entry };
+    if (declRaw.interfaceVersion !== undefined) {
+      if (declRaw.kind !== 'host') {
+        throw new ContractError(
+          `${where}.interfaceVersion: only allowed when kind is "host", got kind ${fmt(declRaw.kind)}`,
+        );
+      }
+      const interfaceVersion = expectPositiveSafeInt(
+        declRaw.interfaceVersion,
+        `${where}.interfaceVersion`,
+      );
+      exports[name] = { kind: declRaw.kind, entry, interfaceVersion };
+    } else {
+      exports[name] = { kind: declRaw.kind, entry };
+    }
   }
   return { schemaVersion: 1, id, version, exports };
 }
@@ -169,6 +183,11 @@ export function parseCompositionLock(input: unknown): CompositionLock {
     };
   });
 
+  const hostInterfaceVersion =
+    root.hostInterfaceVersion === null
+      ? null
+      : expectPositiveSafeInt(root.hostInterfaceVersion, 'composition-lock.hostInterfaceVersion');
+
   const artifactsRaw = expectArray(root.artifacts, 'composition-lock.artifacts');
   const seenRoles = new Set<string>();
   const artifacts: ArtifactRecord[] = artifactsRaw.map((raw, index) => {
@@ -202,6 +221,7 @@ export function parseCompositionLock(input: unknown): CompositionLock {
     kernel: { name: 'aiapp-core', version: kernelVersion },
     app: { id: appId, environment: 'local', domains },
     plugins,
+    hostInterfaceVersion,
     artifacts,
   };
 }

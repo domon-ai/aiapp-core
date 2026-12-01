@@ -20,7 +20,7 @@ const host = {
       return {
         message: `Hello, ${name}! — from aiapp-core host`,
         servedAt: new Date().toISOString(),
-        pid: typeof process !== "undefined" && process.pid ? process.pid : "workerd",
+        pid: typeof process !== "undefined" && typeof process.pid === "number" && process.pid > 1 ? process.pid : "workerd",
       };
     },
   },

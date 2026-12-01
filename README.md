@@ -35,6 +35,10 @@ pnpm exec tsx scripts/dev.ts <db.sqlite> <workDir> [--port <p> | --ports <p1,p2,
 pnpm exec tsx scripts/entry-admin.ts <db.sqlite> list
 pnpm exec tsx scripts/entry-admin.ts <db.sqlite> bind <origin> --app <appId> [--env local]
 pnpm exec tsx scripts/entry-admin.ts <db.sqlite> revoke <origin>
+pnpm exec tsx scripts/release-admin.ts <db.sqlite> <workDir> status --app <appId> [--env local]
+pnpm exec tsx scripts/release-admin.ts <db.sqlite> <workDir> prepare --app <appId> [--env local] [<targetReleaseId>]
+pnpm exec tsx scripts/release-admin.ts <db.sqlite> <workDir> activate <targetReleaseId> --app <appId> [--env local] --expect-gen <n>
+pnpm exec tsx scripts/release-admin.ts <db.sqlite> <workDir> revoke <releaseId> --app <appId> [--env local]
 ```
 
 `origins.json` is the deployer-side admission list, e.g.
@@ -61,3 +65,35 @@ non-revoked origins; on any mismatch (unknown port, revoked entry, omitted port)
 started and the registered origins are listed with their revoke status — the launcher never
 writes the catalog to make a request fit. Without flags, ports default to exactly the
 registered entries. Stop with Ctrl-C (SIGTERM works too); all servers close together.
+
+After revoking the primary entry (e.g. `pnpm entry:admin revoke http://127.0.0.1:8787`),
+start only the surviving entry by running `pnpm exec tsx scripts/dev.ts .local/hello/db.sqlite .local/hello`
+without `--ports` (or with `--port 8788`), because `launchDev` only binds non-revoked entries.
+
+## Rollout and rollback (R1 → R2 → R3 → R1 in shared `.local/hello`)
+
+All releases share one working directory (`.local/hello`) and switch atomically via `release-admin`
+(`expectedReleaseGeneration` compare-and-set; stale generations fail with a conflict and never retry):
+
+```bash
+# 1. Build and register R1 (host interfaceVersion=1)
+pnpm build:hello
+pnpm db:init:hello
+
+# 2. Build R2 (theme-only change, host interfaceVersion=1) and activate it
+pnpm exec tsx scripts/build.ts examples/hello/variants/r2/app.json .local/hello --plugin hello-plugin=examples/hello/variants/r2/plugin
+pnpm exec tsx scripts/db-init.ts .local/hello/db.sqlite .local/hello --origins config/local-origins.json
+pnpm release:admin prepare --app hello --env local
+pnpm release:admin activate <R2_RELEASE_ID> --app hello --env local --expect-gen 0
+
+# 3. Build R3 (incompatible host interfaceVersion=2) and activate it
+pnpm exec tsx scripts/build.ts examples/hello/variants/r3/app.json .local/hello --plugin hello-plugin=examples/hello/variants/r3/plugin
+pnpm exec tsx scripts/db-init.ts .local/hello/db.sqlite .local/hello --origins config/local-origins.json
+pnpm release:admin prepare --app hello --env local
+pnpm release:admin activate <R3_RELEASE_ID> --app hello --env local --expect-gen 1
+
+# 4. Roll back to R1 in the same shared .local/hello workDir (target id from status)
+pnpm release:admin status --app hello --env local
+pnpm release:admin prepare --app hello --env local <R1_RELEASE_ID>
+pnpm release:admin activate <R1_RELEASE_ID> --app hello --env local --expect-gen 2
+```
