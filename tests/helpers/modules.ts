@@ -1,7 +1,15 @@
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import type { BuildModule, CatalogModule, ControlModule, ServerModule } from './contracts.js';
+import type {
+  BuildModule,
+  CatalogModule,
+  ControlModule,
+  EntryAdminModule,
+  LauncherModule,
+  ServerModule,
+} from './contracts.js';
 
 /** Repository root, derived from this file's location (tests/helpers -> root). */
 export const repoRoot: string = fileURLToPath(new URL('../../', import.meta.url));
@@ -75,4 +83,78 @@ export async function loadServerModule(): Promise<ServerModule> {
   return {
     startDevServer: exportFunction(mod, 'startDevServer', file) as ServerModule['startDevServer'],
   };
+}
+
+// ---------------------------------------------------------------------------
+// Entry administration (formal bind/revoke/list interface)
+// ---------------------------------------------------------------------------
+
+/**
+ * Contracted location of the formal entry admin interface
+ * (src/control/entry-admin.ts). The in-flight implementation may temporarily
+ * expose the same functions from src/control/index.ts (the CLI wrapper
+ * already imports them from there); both are accepted, entry-admin.ts first.
+ */
+const ENTRY_ADMIN_CANDIDATE_FILES = ['src/control/entry-admin.ts', 'src/control/index.ts'];
+
+/**
+ * Load the formal entry admin functions. Throws a descriptive error when no
+ * candidate module exports them yet (the acceptance suite stays red in that
+ * case instead of silently skipping).
+ */
+export async function loadEntryAdminModule(): Promise<EntryAdminModule> {
+  const problems: string[] = [];
+  for (const file of ENTRY_ADMIN_CANDIDATE_FILES) {
+    const abs = join(repoRoot, file);
+    if (!existsSync(abs)) {
+      problems.push(`${file}: 文件不存在`);
+      continue;
+    }
+    try {
+      const mod = await importKernelModule(file);
+      return {
+        bindEntry: exportFunction(mod, 'bindEntry', file) as EntryAdminModule['bindEntry'],
+        revokeEntry: exportFunction(mod, 'revokeEntry', file) as EntryAdminModule['revokeEntry'],
+        listEntries: exportFunction(mod, 'listEntries', file) as EntryAdminModule['listEntries'],
+      };
+    } catch (err) {
+      problems.push(`${file}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  throw new Error(
+    `entry-admin 接口尚未落地（按契约应提供 bindEntry/revokeEntry/listEntries）：\n  - ${problems.join('\n  - ')}`,
+  );
+}
+
+/**
+ * Path of the entry-admin CLI wrapper (scripts/entry-admin.ts), or undefined
+ * when the main session has not wired it yet.
+ */
+export function entryAdminCliPath(): string | undefined {
+  const rel = 'scripts/entry-admin.ts';
+  return existsSync(join(repoRoot, rel)) ? join(repoRoot, rel) : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Launcher (one-call dev-server startup for all entry ports)
+// ---------------------------------------------------------------------------
+
+const LAUNCHER_CANDIDATE_FILES = ['src/launcher/index.ts', 'src/launcher.ts'];
+
+/**
+ * Try to load E's launcher (launchDev). Resolves undefined when the module is
+ * not landed yet; callers fall back to looping startDevServer (the documented
+ * equivalent developer path).
+ */
+export async function tryLoadLauncherModule(): Promise<LauncherModule | undefined> {
+  for (const file of LAUNCHER_CANDIDATE_FILES) {
+    if (!existsSync(join(repoRoot, file))) continue;
+    try {
+      const mod = await importKernelModule(file);
+      return { launchDev: exportFunction(mod, 'launchDev', file) as LauncherModule['launchDev'] };
+    } catch {
+      // Candidate present but not usable yet; treat as not landed.
+    }
+  }
+  return undefined;
 }

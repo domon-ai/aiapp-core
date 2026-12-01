@@ -7,7 +7,8 @@ export interface GreetServiceInput {
 export interface GreetServiceResult {
   message: string;
   servedAt: string;
-  pid: number;
+  /** OS pid under Node; the string "workerd" when hosted in a Cloudflare workerd runtime. */
+  pid: number | string;
 }
 
 const host = {
@@ -19,7 +20,7 @@ const host = {
       return {
         message: `Hello, ${name}! — from aiapp-core host`,
         servedAt: new Date().toISOString(),
-        pid: process.pid,
+        pid: typeof process !== "undefined" && process.pid ? process.pid : "workerd",
       };
     },
   },

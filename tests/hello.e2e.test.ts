@@ -6,8 +6,15 @@
  *
  * Every scenario uses its own temp directory, its own empty database and its
  * own free port; nothing is shared between them. The declarations are copied
- * into the scenario temp dir with only `domains` replaced by the scenario
- * origin. This file only exercises the public interfaces:
+ * into the scenario temp dir with the whole `domains` field replaced by the
+ * scenario origin list (single-origin scenarios keep the round-1 behavior).
+ *
+ * Round-2 contract sync (all 15 round-1 tests preserved):
+ * - lock.plugins[].source must be exactly { kind: 'local' } (1.1).
+ * - /_aiapp/stats carries hostLastDispatch (null before the first dispatch;
+ *   runtime marker 'workerd' after a real dispatch) (1.5 / 1.6 / 2.4).
+ *
+ * This file only exercises the public interfaces:
  *   src/build/index.ts, src/control/index.ts, src/runtime/server.ts, src/runtime/catalog.ts
  */
 import { existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
@@ -17,12 +24,11 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   expect,
   test,
-  type APIRequestContext,
   type BrowserContext,
   type Page,
 } from '@playwright/test';
 
-import type { AdminSnapshot, ArtifactRecord, CompositionLock, DevServer, Row } from './helpers/contracts.js';
+import type { AdminSnapshot, ArtifactRecord, CompositionLock, DevServer, LockPlugin, Row } from './helpers/contracts.js';
 import {
   exampleFullAppJson,
   helloPluginDir,
@@ -35,19 +41,15 @@ import {
 import { cleanupScenario, makeScenario, type Scenario } from './helpers/makeScenario.js';
 import { expectPortBindable, pickPort } from './helpers/pickPort.js';
 import { snapshotCompare } from './helpers/snapshotCompare.js';
+import {
+  expectHostLastDispatch,
+  expectStatsShape,
+  fetchStatsJson,
+  STATS_KEYS,
+} from './helpers/statsHttp.js';
 
 /** Content digest: 64 lowercase hex chars, optionally prefixed with "sha256:". */
 const DIGEST_RE = /^(?:sha256:)?[0-9a-f]{64}$/;
-const STATS_KEYS = [
-  'requests',
-  'entryChecks',
-  'entryOk',
-  'notFound',
-  'revoked',
-  'unavailable',
-  'hostModuleLoads',
-  'hostDispatches',
-] as const;
 
 function normalizeDigest(digest: string): string {
   return digest.startsWith('sha256:') ? digest.slice('sha256:'.length) : digest;
@@ -100,18 +102,8 @@ function catalogTablesAllEmpty(dbPath: string): boolean {
   }
 }
 
-async function fetchStatsJson(base: string, request: APIRequestContext): Promise<Row> {
-  const response = await request.get(`${base}/_aiapp/stats`);
-  expect(response.status(), 'GET /_aiapp/stats 应为 200').toBe(200);
-  return (await response.json()) as Row;
-}
-
-function expectStatsShape(stats: Row): void {
-  for (const key of STATS_KEYS) {
-    expect(stats, `/_aiapp/stats 缺少字段 ${key}`).toHaveProperty(key);
-    expect(typeof stats[key], `/_aiapp/stats.${key} 应为数字`).toBe('number');
-  }
-}
+// fetchStatsJson / expectStatsShape live in ./helpers/statsHttp.js (shared
+// with the round-2 scenarios and extended with hostLastDispatch checks).
 
 test.describe('场景一：完整 hello（shell + client + host）', () => {
   test.describe.configure({ mode: 'serial' });
@@ -127,7 +119,7 @@ test.describe('场景一：完整 hello（shell + client + host）', () => {
 
   test.beforeAll(async () => {
     const port = await pickPort();
-    scenario = makeScenario({ name: 'hello-full', fixturePath: exampleFullAppJson(), port });
+    scenario = makeScenario({ name: 'hello-full', fixturePath: exampleFullAppJson(), ports: [port] });
   });
 
   test.afterAll(async () => {
@@ -166,6 +158,20 @@ test.describe('场景一：完整 hello（shell + client + host）', () => {
       roles,
       '完整声明应恰好产生 shell-source/index-html/client-script/host-module 各一份',
     ).toEqual(['client-script', 'host-module', 'index-html', 'shell-source']);
+
+    // 契约同步：lock.plugins[].source 必须恰为 { kind: 'local' }（发布身份
+    // 不携带机器本地路径；源位置只允许出现在 build-info.json 轨迹里）。
+    const lockPlugins = lock.plugins as LockPlugin[] | undefined;
+    expect(Array.isArray(lockPlugins), 'lock.plugins 缺失或不是数组').toBe(true);
+    expect(lockPlugins, '完整声明应恰好引用 1 个插件').toHaveLength(1);
+    expect(
+      lockPlugins![0]!.source,
+      `lock.plugins[0].source 应恰为 { kind: "local" }（不得含机器本地 path），实际：${JSON.stringify(lockPlugins![0]!.source)}`,
+    ).toEqual({ kind: 'local' });
+    expect(
+      lockPlugins![0]!.selectedExports,
+      'lock.plugins[0].selectedExports 应记录选中的导出',
+    ).toEqual(['shell', 'client', 'host']);
 
     for (const record of records as ArtifactRecord[]) {
       expect(String(record.digest), `制品 ${String(record.role)} 的 digest 格式不对`).toMatch(
@@ -384,12 +390,20 @@ test.describe('场景一：完整 hello（shell + client + host）', () => {
     expect(httpStats['entryChecks'] as number, 'entryChecks 应至少为 1').toBeGreaterThanOrEqual(1);
     expect(httpStats['hostModuleLoads'] as number, '宿主模块加载次数应为 0').toBe(0);
     expect(httpStats['hostDispatches'] as number, '宿主派发次数应为 0').toBe(0);
+    expect(
+      httpStats['hostLastDispatch'],
+      '点击前 hostLastDispatch 应为 null（Worker 未绑定）',
+    ).toBe(null);
 
     const live = server!.stats();
     for (const key of STATS_KEYS) {
       if (key === 'requests') continue;
       expect(live[key], `stats().${key} 与 /_aiapp/stats 的值不一致`).toBe(httpStats[key]);
     }
+    expect(
+      live.hostLastDispatch,
+      'stats().hostLastDispatch 与 /_aiapp/stats 的值不一致',
+    ).toEqual(httpStats['hostLastDispatch']);
 
     const hostPaths = jsRequests.map(pathnameOf).filter((path) => path.startsWith('/host/'));
     expect(hostPaths, `页面网络记录不应出现 /host/ 请求：${hostPaths.join(', ')}`).toEqual([]);
@@ -410,6 +424,13 @@ test.describe('场景一：完整 hello（shell + client + host）', () => {
     const stats = server!.stats();
     expect(stats.hostDispatches, 'hostDispatches 应为 1').toBe(1);
     expect(stats.hostModuleLoads, 'hostModuleLoads 应为 1').toBe(1);
+    // 契约同步：真实动态 Worker 路径的派发留痕（响应片段须含宿主 message）。
+    expectHostLastDispatch(stats as unknown as Row, {
+      service: 'greet',
+      status: 200,
+      runtime: 'workerd',
+      snippetContains: 'from aiapp-core host',
+    });
   });
 
   test('1.7 目录暂不可用：新请求 503、不派发宿主；恢复后无需重新初始化', async () => {
@@ -463,7 +484,7 @@ test.describe('场景二：只选 shell 的同一 hello', () => {
 
   test.beforeAll(async () => {
     const port = await pickPort();
-    scenario = makeScenario({ name: 'hello-shell-only', fixturePath: shellOnlyFixtureJson(), port });
+    scenario = makeScenario({ name: 'hello-shell-only', fixturePath: shellOnlyFixtureJson(), ports: [port] });
   });
 
   test.afterAll(async () => {
@@ -616,6 +637,8 @@ test.describe('场景二：只选 shell 的同一 hello', () => {
     const stats = server!.stats();
     expect(stats.hostModuleLoads, 'hostModuleLoads 应为 0').toBe(0);
     expect(stats.hostDispatches, 'hostDispatches 应为 0').toBe(0);
+    // 契约同步：只选 shell 时 Worker Loader 从未被调用——最近派发留痕恒为 null。
+    expect(stats.hostLastDispatch, '未选 host 时 hostLastDispatch 应为 null').toBe(null);
   });
 
   test('2.5 禁用 JS 的上下文正文仍可读', async ({ browser }) => {

@@ -4,8 +4,14 @@
 // - initHello: verify-before-write registration of a built hello release.
 //   Validation completes entirely before any row is written; the write itself is
 //   a single transaction and is strictly idempotent (never resets pointers,
-//   never resurrects revoked entries).
+//   never resurrects revoked entries). The first declared domain of the lock
+//   becomes the canonical entry of its (app, environment); existing entries
+//   keep their flag bits untouched.
 // - adminReadState: management-side snapshot for acceptance comparisons.
+// - entry-admin (bindEntry/revokeEntry/listEntries, re-exported below):
+//   formal entry management — revocation flips only the entries row
+//   (revoked=1, binding_generation+1); releases and the app release
+//   generation never move because of it.
 import { mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -116,8 +122,9 @@ export interface InitHelloResult {
  *
  * Phase 2: run migrations, then a single transaction that inserts only what is
  * missing. Existing rows are never modified: an app_environments pointer is set
- * only while it is still empty, existing entries (including revoked ones) are
- * left exactly as they are.
+ * only while it is still empty, existing entries (including revoked ones and
+ * their canonical flag bits) are left exactly as they are. Newly registered
+ * entries get is_canonical=1 for lock.app.domains[0] and 0 for the rest.
  */
 export function initHello(opts: InitHelloOptions): InitHelloResult {
   const { dbPath, workDir, allowedOrigins } = opts;
@@ -192,15 +199,18 @@ export function initHello(opts: InitHelloOptions): InitHelloResult {
       }
 
       const entriesRegistered: string[] = [];
-      for (const origin of lock.app.domains) {
+      for (const [index, origin] of lock.app.domains.entries()) {
         const entryRow = db.prepare('SELECT 1 FROM entries WHERE origin = ?').get(origin);
         if (entryRow === undefined) {
-          db.prepare('INSERT INTO entries(origin, app_id, environment, revoked, created_at) VALUES (?, ?, ?, 0, ?)').run(
-            origin,
-            lock.app.id,
-            lock.app.environment,
-            now,
-          );
+          // Declaration order decides the canonical bit at registration time:
+          // the first declared domain is the primary entry of the (app,
+          // environment), every later one is secondary. Idempotency includes
+          // the flag bits — an already-registered entry is never touched, so
+          // its revoked/binding_generation/is_canonical state survives every
+          // re-run of initHello with the same lock.
+          db.prepare(
+            'INSERT INTO entries(origin, app_id, environment, revoked, binding_generation, is_canonical, created_at) VALUES (?, ?, ?, 0, 0, ?, ?)',
+          ).run(origin, lock.app.id, lock.app.environment, index === 0 ? 1 : 0, now);
           entriesRegistered.push(origin);
         }
       }
@@ -318,3 +328,15 @@ export function adminReadState(dbPath: string): AdminReadState {
 
 // Re-exported for typing convenience of control-plane consumers.
 export type { CompositionLock, Digest };
+
+// Formal entry management (bind/revoke/list), implemented in entry-admin.ts
+// and re-exported here as the single import surface for control consumers
+// (scripts/entry-admin.ts). No HTTP write routes exist for these anywhere.
+export { bindEntry, listEntries, revokeEntry } from './entry-admin.js';
+export type {
+  BindEntryOptions,
+  BindEntryResult,
+  EntryRecord,
+  RevokeEntryOptions,
+  RevokeEntryResult,
+} from './entry-admin.js';

@@ -1,7 +1,11 @@
 // Read-only dev runtime: verifies the entry against the release catalog on
 // every request (never cached), routes by the composition lock, and dispatches
-// host services on demand. The runtime never writes the database, never
-// migrates, never creates files, and never links src/control/**.
+// host services on demand. GET / advertises the entry's canonical origin via
+// an RFC 6596 Link header, /sitemap.xml is generated dynamically from the
+// entry's public origins (never an artifact), and host dispatch runs through
+// per-release executors that are disposed when the server closes. The runtime
+// never writes the database, never migrates, never creates files, exposes no
+// write route, and never links src/control/**.
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import * as http from 'node:http';
@@ -13,10 +17,106 @@ import type { Digest } from '../contracts/index.js';
 import { CatalogUnavailableError, listActiveReleases, resolveActiveEntry } from './catalog.js';
 import type { EntryResolution } from './catalog.js';
 import { HostExecutor, HostServiceNotFound } from './execute.js';
-import type { DevServer, DevServerOptions, RuntimeStats } from './entry.js';
+import type { DevServer, DevServerOptions, HostLastDispatch, RuntimeStats } from './entry.js';
 
 const SHA256_PREFIX = 'sha256:';
 const CATALOG_UNAVAILABLE_BODY = 'aiapp-core: catalog unavailable\n';
+const SITEMAP_NS = 'http://www.sitemaps.org/schemas/sitemap/0.9';
+
+// ---------------------------------------------------------------------------
+// Structural bridges to concurrently evolving sibling modules
+// ---------------------------------------------------------------------------
+// The origin fields on EntryOk (catalog.ts) and the executor surface
+// (execute.ts: { workDir, digest } construction, info().lastDispatch,
+// dispose()) are consumed through the typed helpers below; RuntimeState's
+// executor map is keyed by this structural `HostExecutorLike` view (the real
+// `HostExecutor` class satisfies it), which also lets tests inject stub
+// executors without depending on workerd.
+
+/** Host executor surface the dev server relies on (provided by execute.ts). */
+export interface HostExecutorLike {
+  dispatch(service: string, input: unknown): Promise<unknown>;
+  info(): { loads: number; dispatches: number; lastDispatch?: HostLastDispatch | null };
+  /** Releases the underlying workerd isolate; optional so older executors still fit. */
+  dispose?(): void | Promise<void>;
+}
+
+/**
+ * Read a resolved entry's canonical/public origins, normalizing empty strings
+ * and blank list entries out (an entry with no canonical and no public
+ * origins yields null / []).
+ */
+function originsOf(resolution: EntryResolution): { canonicalOrigin: string | null; publicOrigins: string[] } {
+  if (resolution.status !== 'ok') return { canonicalOrigin: null, publicOrigins: [] };
+  return {
+    canonicalOrigin: resolution.canonicalOrigin !== null && resolution.canonicalOrigin.trim() !== ''
+      ? resolution.canonicalOrigin
+      : null,
+    publicOrigins: resolution.publicOrigins.filter((origin) => origin.trim() !== ''),
+  };
+}
+
+/**
+ * RFC 6596 canonical Link header value for the entry's canonical origin
+ * (`<https://origin/>; rel="canonical"`), or null when there is none. The
+ * value is hardened to printable ASCII: a catalog value outside that range
+ * skips the header (fail the header, never the page).
+ */
+function canonicalLinkHeader(origins: { canonicalOrigin: string | null }): string | null {
+  if (origins.canonicalOrigin === null) return null;
+  const value = `<${origins.canonicalOrigin.replace(/\/+$/, '')}/>; rel="canonical"`;
+  return /^[\x20-\x7E]+$/.test(value) ? value : null;
+}
+
+/** XML-escape a URL interpolated into the sitemap document. */
+function escapeXml(text: string): string {
+  return text.replace(/[<>&'"]/g, (ch) =>
+    ch === '<' ? '&lt;' : ch === '>' ? '&gt;' : ch === '&' ? '&amp;' : ch === "'" ? '&apos;' : '&quot;');
+}
+
+/**
+ * Build the sitemap document: exactly one <url> (the entry's canonical origin,
+ * or its first public origin when no canonical exists); an entry without any
+ * public origin yields an empty <urlset>. Exported for direct unit coverage of
+ * the empty/escaping branches.
+ */
+export function sitemapXml(target: string | null): string {
+  const urlEntry =
+    target === null ? '' : `  <url>\n    <loc>${escapeXml(`${target.replace(/\/+$/, '')}/`)}</loc>\n  </url>\n`;
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="${SITEMAP_NS}">\n${urlEntry}</urlset>\n`;
+}
+
+/**
+ * Remember `releaseId` as the release that dispatched last — but only when its
+ * executor actually carries last-dispatch evidence: the executor leaves
+ * `lastDispatch` untouched on binding failures (nothing was answered), and
+ * stats().hostLastDispatch must keep mirroring the most recent answered
+ * dispatch rather than be clobbered by one.
+ */
+function noteLastDispatch(state: RuntimeState, releaseId: string, executor: HostExecutorLike): void {
+  if (executor.info().lastDispatch != null) {
+    state.lastDispatchReleaseId = releaseId;
+  }
+}
+
+/** Pass through the last dispatch recorded by the executor that dispatched last. */
+function lastDispatchOf(state: RuntimeState): HostLastDispatch | null {
+  if (state.lastDispatchReleaseId === null) return null;
+  const executor = state.executors.get(state.lastDispatchReleaseId);
+  if (executor === undefined) return null;
+  const candidate = executor.info().lastDispatch;
+  if (typeof candidate !== 'object' || candidate === null) return null;
+  const record = candidate as Partial<HostLastDispatch>;
+  if (
+    typeof record.service !== 'string' ||
+    typeof record.status !== 'number' ||
+    typeof record.responseSnippet !== 'string' ||
+    record.runtime !== 'workerd'
+  ) {
+    return null;
+  }
+  return { service: record.service, status: record.status, responseSnippet: record.responseSnippet, runtime: 'workerd' };
+}
 
 interface MutableCounters {
   requests: number;
@@ -33,9 +133,11 @@ export interface RuntimeState {
   readonly workDir: string;
   readonly counters: MutableCounters;
   /** releaseId -> executor (executors are created only after entry verification). */
-  readonly executors: Map<string, HostExecutor>;
+  readonly executors: Map<string, HostExecutorLike>;
   /** digest -> bytes; populated only after the entry check passed for the request. */
   readonly artifactCache: Map<string, Buffer>;
+  /** Release whose executor dispatched last; drives stats().hostLastDispatch. */
+  lastDispatchReleaseId: string | null;
 }
 
 export function createRuntimeState(dbPath: string, workDir: string): RuntimeState {
@@ -45,10 +147,11 @@ export function createRuntimeState(dbPath: string, workDir: string): RuntimeStat
     counters: { requests: 0, entryChecks: 0, entryOk: 0, notFound: 0, revoked: 0, unavailable: 0 },
     executors: new Map(),
     artifactCache: new Map(),
+    lastDispatchReleaseId: null,
   };
 }
 
-/** Aggregate kernel counters, including host executor totals. */
+/** Aggregate kernel counters, including host executor totals and the last host dispatch. */
 export function aggregateStats(state: RuntimeState): RuntimeStats {
   let hostModuleLoads = 0;
   let hostDispatches = 0;
@@ -67,6 +170,7 @@ export function aggregateStats(state: RuntimeState): RuntimeStats {
     unavailable: c.unavailable,
     hostModuleLoads,
     hostDispatches,
+    hostLastDispatch: lastDispatchOf(state),
   };
 }
 
@@ -152,7 +256,7 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
 
   const address = server.address();
   if (address === null || typeof address === 'string') {
-    await closeServer(server, sockets);
+    await closeServer(server, sockets, state);
     throw new Error('aiapp-core: dev server failed to report its listening address');
   }
 
@@ -160,18 +264,37 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
   return {
     origin: `http://127.0.0.1:${port}`,
     port,
-    close: () => closeServer(server, sockets),
+    close: () => closeServer(server, sockets, state),
     stats: () => aggregateStats(state),
   };
 }
 
-async function closeServer(server: http.Server, sockets: Set<Socket>): Promise<void> {
+/**
+ * Release every cached host executor's runtime resources (workerd isolates).
+ * Never throws: a dispose failure is logged and the remaining executors are
+ * still disposed.
+ */
+export async function disposeExecutors(state: RuntimeState): Promise<void> {
+  for (const [releaseId, executor] of state.executors) {
+    if (typeof executor.dispose !== 'function') continue;
+    try {
+      await executor.dispose();
+    } catch (err) {
+      process.stderr.write(
+        `aiapp-core: disposing host executor for release ${releaseId} failed: ${describeError(err)}\n`,
+      );
+    }
+  }
+}
+
+async function closeServer(server: http.Server, sockets: Set<Socket>, state: RuntimeState): Promise<void> {
   for (const socket of sockets) socket.destroy();
   await new Promise<void>((resolve) => {
     server.close(() => {
       resolve();
     });
   });
+  await disposeExecutors(state);
 }
 
 // ---------------------------------------------------------------------------
@@ -227,7 +350,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
   const byRole = new Map(lock.artifacts.map((artifact) => [artifact.role, artifact] as const));
 
   try {
-    // GET / -> index.html artifact
+    // GET / -> index.html artifact (with canonical Link header when the entry has a canonical origin)
     if (method === 'GET' && pathname === '/') {
       const artifact = byRole.get('index-html');
       if (artifact === undefined) {
@@ -235,7 +358,8 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         return;
       }
       const body = await loadVerifiedArtifact(state, artifact.digest);
-      sendBytes(res, 200, body, 'text/html; charset=utf-8', releaseId);
+      const link = canonicalLinkHeader(originsOf(resolution));
+      sendBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, link === null ? undefined : { link });
       return;
     }
 
@@ -252,6 +376,14 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         } else {
           sendEmpty(res, 404);
         }
+        return;
+      }
+      // GET /sitemap.xml -> dynamically generated from the entry's public
+      // origins (canonical origin first, else the first public origin); never
+      // an artifact, so the immutable release bytes are untouched.
+      if (pathname === '/sitemap.xml') {
+        const origins = originsOf(resolution);
+        sendXml(res, 200, sitemapXml(origins.canonicalOrigin ?? origins.publicOrigins[0] ?? null), releaseId);
         return;
       }
       // GET /_aiapp/stats -> kernel counters
@@ -284,14 +416,17 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
 
       let executor = state.executors.get(releaseId);
       if (executor === undefined) {
-        executor = new HostExecutor(path.join(state.workDir, 'artifacts', stripDigestPrefix(hostArtifact.digest)));
+        // Executors are content-addressed: ({ workDir, digest }), never a bare path.
+        executor = new HostExecutor({ workDir: state.workDir, digest: hostArtifact.digest });
         state.executors.set(releaseId, executor);
       }
 
       try {
         const result = await executor.dispatch(service, input);
+        noteLastDispatch(state, releaseId, executor);
         sendJson(res, 200, result, releaseId);
       } catch (err) {
+        noteLastDispatch(state, releaseId, executor);
         if (err instanceof HostServiceNotFound) {
           sendJsonError(res, 404, err.message);
         } else {
@@ -366,10 +501,29 @@ function sendText(res: ServerResponse, code: number, body: string, extra?: Recor
   res.end(body);
 }
 
-function sendBytes(res: ServerResponse, code: number, body: Buffer, contentType: string, releaseId: string): void {
+function sendBytes(
+  res: ServerResponse,
+  code: number,
+  body: Buffer,
+  contentType: string,
+  releaseId: string,
+  extra?: Record<string, string>,
+): void {
   res.statusCode = code;
   res.setHeader('content-type', contentType);
   res.setHeader('content-length', String(body.byteLength));
+  res.setHeader('x-aiapp-release', releaseId);
+  if (extra !== undefined) {
+    for (const [name, value] of Object.entries(extra)) res.setHeader(name, value);
+  }
+  res.end(body);
+}
+
+/** Send a dynamically generated XML document (e.g. the per-entry sitemap). */
+function sendXml(res: ServerResponse, code: number, body: string, releaseId: string): void {
+  res.statusCode = code;
+  res.setHeader('content-type', 'application/xml; charset=utf-8');
+  res.setHeader('content-length', String(Buffer.byteLength(body)));
   res.setHeader('x-aiapp-release', releaseId);
   res.end(body);
 }

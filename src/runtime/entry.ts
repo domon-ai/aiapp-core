@@ -3,6 +3,15 @@
 // public runtime API surface and re-exports it. Type-only imports from
 // `server.js` back into this module are erased, so there is no runtime cycle.
 
+/** Outcome of the host executor's most recent dispatch (passed through from `executor.info().lastDispatch`). */
+export interface HostLastDispatch {
+  service: string;
+  status: number;
+  /** Short prefix of the response or error body produced by that dispatch. */
+  responseSnippet: string;
+  runtime: 'workerd';
+}
+
 /** Kernel counters for a running dev server. */
 export interface RuntimeStats {
   requests: number;
@@ -13,6 +22,8 @@ export interface RuntimeStats {
   unavailable: number;
   hostModuleLoads: number;
   hostDispatches: number;
+  /** Most recent host dispatch across all releases; null before the first one. */
+  hostLastDispatch: HostLastDispatch | null;
 }
 
 /** A started dev server bound to 127.0.0.1. */

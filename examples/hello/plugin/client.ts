@@ -6,6 +6,8 @@ const RESPONSE_PREFIX = "Host says: ";
 
 interface GreetResponsePayload {
   message?: unknown;
+  servedAt?: unknown;
+  pid?: unknown;
 }
 
 function renderResponse(target: HTMLElement | null, text: string): void {
@@ -29,7 +31,16 @@ async function greet(button: HTMLButtonElement, response: HTMLElement | null): P
     const payload = (await res.json()) as GreetResponsePayload;
     const message =
       typeof payload.message === "string" ? payload.message : JSON.stringify(payload);
-    renderResponse(response, `${RESPONSE_PREFIX}${message}`);
+    // Observable host-execution evidence: render servedAt and pid (when present)
+    // alongside the message so the page itself shows which runtime served it
+    // (e.g. pid "workerd" under a real Worker runtime).
+    const evidence =
+      typeof payload.servedAt === "string"
+        ? ` (at ${payload.servedAt}${
+            typeof payload.pid === "number" || typeof payload.pid === "string" ? `, pid ${payload.pid}` : ""
+          })`
+        : "";
+    renderResponse(response, `${RESPONSE_PREFIX}${message}${evidence}`);
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     renderResponse(response, `Host request failed: ${detail}. Please try again.`);

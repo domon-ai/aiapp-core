@@ -1,38 +1,51 @@
-// Dev CLI: serve the registered active release with the same read-only runtime the E2E suite uses.
-// Usage: tsx scripts/dev.ts <db.sqlite> <workDir> [--port <port>]   (port 0 = ephemeral)
-import { startDevServer } from '../src/runtime/server.js';
+// Dev CLI: serve every registered, non-revoked entry of the current release through the same
+// worker runtime the E2E suite uses. Prints each accessible URL; never writes the database.
+// Usage: tsx scripts/dev.ts <db.sqlite> <workDir> [--port <port>] [--ports <p1,p2,...>]
+import { launchDev } from '../src/launcher/index.js';
 
-function parseArgs(argv: string[]): { positionals: string[]; port: number } {
+function parsePorts(raw: string | undefined): number[] | undefined {
+  if (raw === undefined) return undefined;
+  const parts = raw.split(',').map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0 || parts.some((p) => !/^\d+$/.test(p))) throw new Error('--ports expects comma-separated port numbers');
+  return parts.map(Number);
+}
+
+function parseArgs(argv: string[]): { positionals: string[]; ports?: number[] } {
   const positionals: string[] = [];
-  let port = 0;
+  let ports: number[] | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === '--port') {
       const value = argv[++i];
       if (value === undefined || !/^\d+$/.test(value)) throw new Error('--port expects a number');
-      port = Number(value);
+      ports = [Number(value)];
+    } else if (arg === '--ports') {
+      ports = parsePorts(argv[++i]);
     } else if (arg.startsWith('--')) {
       throw new Error(`unknown option: ${arg}`);
     } else {
       positionals.push(arg);
     }
   }
-  return { positionals, port };
+  return { positionals, ports };
 }
 
 async function main(): Promise<void> {
-  const { positionals, port } = parseArgs(process.argv.slice(2));
+  const { positionals, ports } = parseArgs(process.argv.slice(2));
   const [dbPath, workDir] = positionals;
   if (!dbPath || !workDir) {
-    console.error('usage: tsx scripts/dev.ts <db.sqlite> <workDir> [--port <port>]');
+    console.error('usage: tsx scripts/dev.ts <db.sqlite> <workDir> [--port <port>] [--ports <p1,p2,...>]');
     process.exit(2);
   }
-  const server = await startDevServer({ dbPath, workDir, port });
+  const launched = await launchDev({ dbPath, workDir, ports });
   console.log(`aiapp-core dev server`);
-  console.log(`  ${server.origin}`);
-  console.log(`AIAPP_DEV_URL=${server.origin}`);
+  for (const entry of launched.entries) {
+    const marker = entry.origin === launched.canonicalOrigin ? ' (canonical)' : '';
+    console.log(`  ${entry.origin}${marker}`);
+  }
+  console.log(`AIAPP_DEV_URL=${launched.entries[0]?.origin ?? ''}`);
   const shutdown = (): void => {
-    void server.close().then(() => process.exit(0));
+    void launched.close().then(() => process.exit(0));
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
@@ -42,8 +55,8 @@ async function main(): Promise<void> {
 main().catch((err: unknown) => {
   const message = err instanceof Error ? err.message : String(err);
   console.error(`dev failed: ${message}`);
-  if (/db|database|catalog/i.test(message)) {
-    console.error(`hint: initialize first — pnpm db:init:hello`);
+  if (/db|database|catalog|origin|entry/i.test(message)) {
+    console.error(`hint: initialize first — pnpm db:init:hello; check registered origins — pnpm entry:admin <db> list`);
   }
   process.exit(1);
 });

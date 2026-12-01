@@ -11,7 +11,8 @@
   "scripts": {
     "build:hello": "tsx scripts/build.ts examples/hello/app.json .local/hello --plugin hello-plugin=examples/hello/plugin",
     "db:init:hello": "tsx scripts/db-init.ts .local/hello/db.sqlite .local/hello --origins config/local-origins.json",
-    "dev:hello": "tsx scripts/dev.ts .local/hello/db.sqlite .local/hello --port 8787",
+    "dev:hello": "tsx scripts/dev.ts .local/hello/db.sqlite .local/hello --ports 8787,8788",
+    "entry:admin": "tsx scripts/entry-admin.ts .local/hello/db.sqlite",
     "test:e2e": "playwright test",
     "typecheck": "tsc --noEmit"
   },
