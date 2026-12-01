@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "static-style-browser-r8",
+  "name": "Static Style Browser R8",
+  "environment": "local",
+  "domains": ["__ORIGIN__"],
+  "plugins": [
+    {
+      "id": "brand-shell-plugin",
+      "version": "1.0.0",
+      "exports": ["shell"]
+    }
+  ]
+}
