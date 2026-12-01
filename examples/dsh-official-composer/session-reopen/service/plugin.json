@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "dsh-session-reopen-host",
+  "version": "1.0.0",
+  "exports": {
+    "host": {
+      "kind": "host",
+      "entry": "./host.ts"
+    }
+  }
+}

@@ -1,0 +1,147 @@
+{
+  "upstreamRepo": "https://github.com/deepseek-ai/deepseek-harness.git",
+  "upstreamTag": "dsh-v0.2.2-rc.4",
+  "upstreamCommit": "3f321d32bfe382212a8ed8785c1d47a5a300aa23",
+  "license": "MIT",
+  "files": [
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-storage/src/backend.ts",
+      "upstreamPath": "packages/storage/storage/src/backend.ts",
+      "gitBlobSha1": "6304438155a7f2f6e3f443ae1be468236ea9b651",
+      "sha256": "481bb98faf36815bd5cf19923909c4754ea9fffc28085c69a5c22c5ddd7acd92",
+      "byteSize": 8027
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-storage/src/error.ts",
+      "upstreamPath": "packages/storage/storage/src/error.ts",
+      "gitBlobSha1": "90065fa90ee5b34919cc234e308c311d5bf71480",
+      "sha256": "f1c2df2f3b214cb015bfe123785786782f185f39f27450e332ef7f6886e4fb2e",
+      "byteSize": 954
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-storage/src/index.ts",
+      "upstreamPath": "packages/storage/storage/src/index.ts",
+      "gitBlobSha1": "9344558e098227ec6301a7ffdcf27b8a5590ca5e",
+      "sha256": "007fd253361aba1f65b0e846a58ebf5f4ae29e5c834ccc3732b1977cc2c78c6b",
+      "byteSize": 3512
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-storage/src/registry.ts",
+      "upstreamPath": "packages/storage/storage/src/registry.ts",
+      "gitBlobSha1": "136cecc2271ab5866a4cedc2be14ffbca800942b",
+      "sha256": "c8f5005c8a8b3376743b0bac3f5ec8861df9a68da916b6064ce73246852e7fae",
+      "byteSize": 2005
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-storage/LICENSE",
+      "upstreamPath": "LICENSE",
+      "gitBlobSha1": "c1f7a78e89e4e4dc7b86664c3b3c76eb5eee1785",
+      "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "byteSize": 1065
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-session-persistence/src/index.ts",
+      "upstreamPath": "packages/session/session-persistence/src/index.ts",
+      "gitBlobSha1": "951c60b31f2254d7950a3c3a450e4c0ffbc5efcc",
+      "sha256": "15d2feeaa8876d4be1c87234ac92e50d819c500444588e497d5228aed1876fc7",
+      "byteSize": 8863
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-session-persistence/src/handle.ts",
+      "upstreamPath": "packages/session/session-persistence/src/handle.ts",
+      "gitBlobSha1": "b6a194c87d14b787df55452e50f0008b3f56337a",
+      "sha256": "2fd8b5c5188ffdf5adee78a260b3dd0a9be97e5eb9fcdb5aafae5a8ed5471a31",
+      "byteSize": 5319
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-session-persistence/src/revision.ts",
+      "upstreamPath": "packages/session/session-persistence/src/revision.ts",
+      "gitBlobSha1": "cb037ffafcd8affe250c7f8fb3792237ab0f804b",
+      "sha256": "bc860d72f32e17335ee9c7dd74a2a3309053704ff7ebbe377c50e3927c879855",
+      "byteSize": 683
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-session-persistence/src/errors.ts",
+      "upstreamPath": "packages/session/session-persistence/src/errors.ts",
+      "gitBlobSha1": "cf4acd60ccd43612c18d825cb77b9116777c9f48",
+      "sha256": "493a9e9037a9421bdb770763a71bee3832a38a43a464ad56970bdb1eb01aeae8",
+      "byteSize": 5819
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-session-persistence/src/storage-contract.ts",
+      "upstreamPath": "packages/session/session-persistence/src/storage-contract.ts",
+      "gitBlobSha1": "172a59a25829235d117ef767296a8e244f721ce3",
+      "sha256": "062911ece08832418f2fd0dc8fabdd8848897de6b2d97bc7fca54a634e0c99bd",
+      "byteSize": 6252
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-session-persistence/LICENSE",
+      "upstreamPath": "LICENSE",
+      "gitBlobSha1": "c1f7a78e89e4e4dc7b86664c3b3c76eb5eee1785",
+      "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "byteSize": 1065
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-util-values/src/index.ts",
+      "upstreamPath": "packages/util/values/src/index.ts",
+      "gitBlobSha1": "b6488245de8b41004e335e1c276c7780d82f3dc9",
+      "sha256": "28a44a8df506ff9481de968135b8b20c240d7771f331bdc9e8cd634d04758858",
+      "byteSize": 11623
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-util-values/src/partial-json.ts",
+      "upstreamPath": "packages/util/values/src/partial-json.ts",
+      "gitBlobSha1": "2fd6f7867eed136d7ca3ee558622c435995b4bd0",
+      "sha256": "d06228f26e0c670dc18615082b5be283f72a1562220c977c3c5d54edc0b5971e",
+      "byteSize": 24369
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-util-values/LICENSE",
+      "upstreamPath": "LICENSE",
+      "gitBlobSha1": "c1f7a78e89e4e4dc7b86664c3b3c76eb5eee1785",
+      "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "byteSize": 1065
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-session-vocab/src/known-event-types.ts",
+      "upstreamPath": "packages/core/session/src/known-event-types.ts",
+      "gitBlobSha1": "466e76bb80845580ae24b2e72cc1bafbea88fc2b",
+      "sha256": "6583955525dd8b6869be2c476821f66c837519b7001ba134ab2fb2ecb57ecba9",
+      "byteSize": 2809
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-session-vocab/src/types.ts",
+      "upstreamPath": "packages/core/session/src/types.ts",
+      "gitBlobSha1": "0cf13c86a0313ba8869f36bb48004e61dc4cb685",
+      "sha256": "1274e57822035991afd549ed9659a5dd4d66645d77171921d9b2601371911d2c",
+      "byteSize": 25367
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-session-vocab/LICENSE",
+      "upstreamPath": "LICENSE",
+      "gitBlobSha1": "c1f7a78e89e4e4dc7b86664c3b3c76eb5eee1785",
+      "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "byteSize": 1065
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-brand/src/index.ts",
+      "upstreamPath": "packages/util/brand/src/index.ts",
+      "gitBlobSha1": "7f89f3eddc5e78208da31eb0a6a40b09aa3f71fd",
+      "sha256": "f9d6da858d7308117227dcc2306ce7246b7309b2ae22d413d289cbae51e83e98",
+      "byteSize": 1520
+    },
+    {
+      "localPath": "examples/dsh-official-composer/session-reopen/upstream/dsh-brand/LICENSE",
+      "upstreamPath": "LICENSE",
+      "gitBlobSha1": "c1f7a78e89e4e4dc7b86664c3b3c76eb5eee1785",
+      "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "byteSize": 1065
+    }
+  ],
+  "localAdapterFiles": [
+    "examples/dsh-official-composer/session-reopen/upstream/dsh-session-vocab/src/index.ts",
+    "examples/dsh-official-composer/session-reopen/upstream/index.ts",
+    "examples/dsh-official-composer/session-reopen/upstream/tsconfig.json",
+    "examples/dsh-official-composer/session-reopen/upstream/types.d.ts"
+  ]
+}
