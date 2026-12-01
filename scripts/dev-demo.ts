@@ -171,8 +171,8 @@ async function main(): Promise<void> {
     throw err;
   }
 
+  // formatLaunchSummary already emits the AIAPP_DEV_URL machine line exactly once.
   console.log(formatLaunchSummary(launched, { header: `aiapp-core dev-demo server (loopback 127.0.0.1 only, user=${user})` }));
-  console.log(`AIAPP_DEV_URL=${launched.entries[0]?.origin ?? ''}`);
 
   let closing = false;
   const shutdown = (): void => {

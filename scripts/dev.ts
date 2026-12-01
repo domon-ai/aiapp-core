@@ -38,8 +38,8 @@ async function main(): Promise<void> {
     process.exit(2);
   }
   const launched = await launchDev({ dbPath, workDir, ports });
+  // formatLaunchSummary already emits the AIAPP_DEV_URL machine line exactly once.
   console.log(formatLaunchSummary(launched));
-  console.log(`AIAPP_DEV_URL=${launched.entries[0]?.origin ?? ''}`);
   const shutdown = (): void => {
     void launched.close().then(() => process.exit(0));
   };
