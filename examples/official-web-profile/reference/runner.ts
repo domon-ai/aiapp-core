@@ -1,9 +1,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   inspectOfficialWebDistribution,
@@ -15,8 +16,14 @@ import {
   validateWebEntryPrerequisites,
 } from './entry-contract/index.js';
 import {
+  REQUIRED_PNPM_VERSION,
   resolveExactPnpmToolchain,
+  verifyPnpmPackageDir,
+  verifyPnpmTarball,
+  type PnpmToolchainRejection,
   type PnpmToolchainResolutionResult,
+  type VerifiedPnpmTarball,
+  type VerifiedPnpmToolchain,
 } from './toolchain/index.js';
 
 export const PINNED_DSH_COMMIT = OFFICIAL_WEB_ENTRY_CONTRACT.pinnedCommit;
@@ -139,8 +146,65 @@ export interface OfficialWebReferenceBlocker {
   stderrTail?: string;
 }
 
+export const DEFAULT_LOOPBACK_HOST = '127.0.0.1' as const;
+
+export type RunnerPortSelectionSource =
+  | 'ephemeral-from-omitted'
+  | 'ephemeral-from-zero'
+  | 'explicit';
+
+export interface ResolvedRunnerEndpoint {
+  host: string;
+  port: number;
+  url: string;
+  source: RunnerPortSelectionSource;
+}
+
+/**
+ * Z39 <-> Z40 alignment contract (adjustable once Z40 finalizes toolchain materialization):
+ * Represents a digest-verified standard pnpm package directory plus re-verified exact version
+ * ready for `runner.ts` to re-verify on disk and execute.
+ */
+export interface VerifiedExecutableMaterial {
+  /** Standard extracted/verified package directory containing package.json and bin entrypoint. */
+  packageDir: string;
+  /** Re-verified exact package version (must equal REQUIRED_PNPM_VERSION = '11.28.5'). */
+  verifiedVersion: string;
+  /** Expected package name (defaults to 'pnpm' if omitted; any other value is rejected). */
+  packageName?: string;
+  /** 64-character hex SHA-256 digest proving integrity of the verified material or tarball. */
+  sha256: string;
+  /**
+   * Scope of `sha256`:
+   * - 'binary': SHA-256 of the executable entrypoint inside `packageDir` (default when `sourceTarballPath` is absent)
+   * - 'tarball': SHA-256 of `sourceTarballPath` (default when `sourceTarballPath` is present)
+   * - 'package-dir': SHA-256 recorded for the verified package directory (runner still checks 64-hex format + re-verifies packageDir manifest & bin on disk)
+   */
+  digestScope?: 'tarball' | 'binary' | 'package-dir';
+  /** Optional explicit executable entrypoint path inside `packageDir`. */
+  resolvedBinPath?: string;
+  /** Optional provenance indicating how the material was produced. */
+  sourceKind?: 'materialized-tarball' | 'package-dir' | 'binary';
+  /** Optional originating `.tgz` tarball path when materialized from a verified tarball. */
+  sourceTarballPath?: string;
+  /** Optional cleanup hook for temporary materialized directories (invoked by runner stopAndCleanup). */
+  cleanup?: () => Promise<void> | void;
+}
+
+export interface VerifiedTarballMaterializationInput {
+  tarballPath: string;
+  sha256: string;
+  version: typeof REQUIRED_PNPM_VERSION;
+  targetParentDir: string;
+}
+
+export type VerifiedExecutableMaterialProvider = (
+  input: VerifiedTarballMaterializationInput,
+) => Promise<VerifiedExecutableMaterial | null>;
+
 export interface OfficialWebReferenceOptions {
   upstreamGitDir?: string;
+  host?: string;
   port?: number;
   timeoutMs?: number;
   keepTempDir?: boolean;
@@ -148,6 +212,21 @@ export interface OfficialWebReferenceOptions {
   binaryPaths?: string[];
   distributionIndexDirs?: string[];
   pnpmStoreDir?: string;
+  /**
+   * Pre-verified executable pnpm material (standard package directory + re-verified version +
+   * SHA-256 digest). Runner still re-verifies packageDir on disk before execution.
+   */
+  verifiedExecutableMaterial?: VerifiedExecutableMaterial;
+  /**
+   * Optional Z40 materialization hook: invoked when toolchain discovery finds a verified `.tgz`
+   * tarball without an executable package directory.
+   */
+  materializeVerifiedTarball?: VerifiedExecutableMaterialProvider;
+  /**
+   * When true, Stage 4/5 boot or HTTP readiness failures rethrow OfficialWebReadinessError
+   * after cleanup instead of returning a structured blocked-offline result.
+   */
+  throwOnReadinessFailure?: boolean;
 }
 
 export interface OfficialWebReferenceResult {
@@ -214,15 +293,37 @@ function killProcessGroup(proc: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
-async function allocateLoopbackPort(): Promise<number> {
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+async function computeFileSha256(filePath: string): Promise<string> {
+  const bytes = await readFile(filePath);
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+function assertValidExplicitPort(port: number): void {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new RangeError(
+      `Invalid runner port ${String(port)}: expected omitted, 0, or an integer in 1..65535.`,
+    );
+  }
+}
+
+export function buildLoopbackReadinessUrl(host: string, port: number): string {
+  const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `http://${formattedHost}:${port}/`;
+}
+
+export async function allocateLoopbackPort(host: string = DEFAULT_LOOPBACK_HOST): Promise<number> {
   return await new Promise<number>((resolvePort, rejectPort) => {
     const server = createServer();
     server.unref();
     server.on('error', rejectPort);
-    server.listen(0, '127.0.0.1', () => {
+    server.listen(0, host, () => {
       const address = server.address();
-      if (!address || typeof address === 'string') {
-        server.close(() => rejectPort(new Error('Failed to allocate loopback port')));
+      if (!address || typeof address === 'string' || address.port <= 0) {
+        server.close(() =>
+          rejectPort(new Error(`Failed to allocate non-zero loopback port on ${host}`)),
+        );
         return;
       }
       const { port } = address;
@@ -232,6 +333,598 @@ async function allocateLoopbackPort(): Promise<number> {
       });
     });
   });
+}
+
+/**
+ * Resolve the concrete loopback host/port/URL for launching the official Web CLI and probing
+ * HTTP readiness:
+ * - omitted (`undefined`) or `0`: binds a real temporary loopback listener (`net listen(0)`),
+ *   records the OS-assigned non-zero port, closes the listener, and returns that exact port.
+ * - valid explicit port (`1..65535`): preserved untouched without rewriting.
+ * - invalid port (`< 0`, `> 65535`, non-integer, `NaN`): throws RangeError.
+ */
+export async function resolveRunnerLoopbackEndpoint(options?: {
+  host?: string;
+  port?: number;
+}): Promise<ResolvedRunnerEndpoint> {
+  const rawHost = options?.host?.trim();
+  const host = rawHost && rawHost.length > 0 ? rawHost : DEFAULT_LOOPBACK_HOST;
+  const requestedPort = options?.port;
+
+  if (requestedPort === undefined || requestedPort === 0) {
+    const allocatedPort = await allocateLoopbackPort(host);
+    return {
+      host,
+      port: allocatedPort,
+      url: buildLoopbackReadinessUrl(host, allocatedPort),
+      source: requestedPort === 0 ? 'ephemeral-from-zero' : 'ephemeral-from-omitted',
+    };
+  }
+
+  assertValidExplicitPort(requestedPort);
+  return {
+    host,
+    port: requestedPort,
+    url: buildLoopbackReadinessUrl(host, requestedPort),
+    source: 'explicit',
+  };
+}
+
+export class OfficialWebReadinessError extends Error {
+  readonly stage: 'boot-official-web-cli' | 'http-readiness-probe';
+  readonly host: string;
+  readonly port: number;
+  readonly url: string;
+  readonly command: string;
+  readonly exitCode: number | null;
+  readonly pid: number | null;
+  readonly bootDurationMs: number;
+  readonly readinessDurationMs: number;
+  readonly stderrTail: string;
+
+  constructor(params: {
+    stage: 'boot-official-web-cli' | 'http-readiness-probe';
+    host: string;
+    port: number;
+    url: string;
+    command: string;
+    exitCode: number | null;
+    pid?: number | null;
+    bootDurationMs?: number;
+    readinessDurationMs?: number;
+    reason: string;
+    stderrTail?: string;
+  }) {
+    super(`[${params.stage}] ${params.reason} (${params.url})`);
+    this.name = 'OfficialWebReadinessError';
+    this.stage = params.stage;
+    this.host = params.host;
+    this.port = params.port;
+    this.url = params.url;
+    this.command = params.command;
+    this.exitCode = params.exitCode;
+    this.pid = params.pid ?? null;
+    this.bootDurationMs = params.bootDurationMs ?? 0;
+    this.readinessDurationMs = params.readinessDurationMs ?? 0;
+    this.stderrTail = params.stderrTail ?? '';
+  }
+}
+
+export interface WaitForLoopbackHttpReadinessOptions {
+  host: string;
+  port: number;
+  url: string;
+  timeoutMs: number;
+  probeIntervalMs?: number;
+  requestTimeoutMs?: number;
+  childProc?: ChildProcess | null;
+  command?: string;
+  bootDurationMs?: number;
+  getStderrTail?: () => string;
+}
+
+export interface LoopbackHttpReadinessResult {
+  ready: true;
+  status: number;
+  url: string;
+  host: string;
+  port: number;
+  attempts: number;
+  durationMs: number;
+}
+
+/**
+ * Poll a loopback HTTP readiness URL until HTTP 200 is received.
+ * Throws OfficialWebReadinessError on any failure (invalid port, URL/port mismatch,
+ * premature child exit, non-200 status, connection refusal, or timeout). Never prints ready.
+ */
+export async function waitForLoopbackHttpReadiness(
+  options: WaitForLoopbackHttpReadinessOptions,
+): Promise<LoopbackHttpReadinessResult> {
+  const {
+    host,
+    port,
+    url,
+    timeoutMs,
+    probeIntervalMs = 250,
+    requestTimeoutMs = 2000,
+    childProc = null,
+    command = `GET ${url}`,
+    bootDurationMs = 0,
+    getStderrTail,
+  } = options;
+
+  const start = Date.now();
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new OfficialWebReadinessError({
+      stage: 'http-readiness-probe',
+      host,
+      port,
+      url,
+      command,
+      exitCode: childProc?.exitCode ?? null,
+      pid: childProc?.pid ?? null,
+      bootDurationMs,
+      readinessDurationMs: Date.now() - start,
+      reason: `Refusing to probe invalid loopback port ${String(port)}`,
+      stderrTail: getStderrTail?.(),
+    });
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(url);
+  } catch (err) {
+    throw new OfficialWebReadinessError({
+      stage: 'http-readiness-probe',
+      host,
+      port,
+      url,
+      command,
+      exitCode: childProc?.exitCode ?? null,
+      pid: childProc?.pid ?? null,
+      bootDurationMs,
+      readinessDurationMs: Date.now() - start,
+      reason: `Invalid readiness URL: ${err instanceof Error ? err.message : String(err)}`,
+      stderrTail: getStderrTail?.(),
+    });
+  }
+
+  const parsedPort = parsedUrl.port ? Number(parsedUrl.port) : parsedUrl.protocol === 'https:' ? 443 : 80;
+  if (parsedPort !== port) {
+    throw new OfficialWebReadinessError({
+      stage: 'http-readiness-probe',
+      host,
+      port,
+      url,
+      command,
+      exitCode: childProc?.exitCode ?? null,
+      pid: childProc?.pid ?? null,
+      bootDurationMs,
+      readinessDurationMs: Date.now() - start,
+      reason: `Readiness URL port (${String(parsedPort)}) does not match CLI port (${String(port)})`,
+      stderrTail: getStderrTail?.(),
+    });
+  }
+
+  const deadline = start + Math.max(1, timeoutMs);
+  let lastProbeError = `No HTTP 200 response received from ${url}`;
+  let attempts = 0;
+
+  while (Date.now() < deadline) {
+    if (childProc && (childProc.exitCode !== null || childProc.signalCode !== null)) {
+      lastProbeError = `CLI exited during readiness probe with code ${String(childProc.exitCode)}`;
+      break;
+    }
+
+    attempts += 1;
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const perAttemptTimeoutMs = Math.min(requestTimeoutMs, remainingMs);
+
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(perAttemptTimeoutMs) });
+      await response.arrayBuffer().catch(() => {});
+      if (response.status === 200) {
+        return {
+          ready: true,
+          status: response.status,
+          url,
+          host,
+          port,
+          attempts,
+          durationMs: Date.now() - start,
+        };
+      }
+      lastProbeError = `Received HTTP ${response.status} from ${url}`;
+    } catch (err) {
+      lastProbeError = err instanceof Error ? err.message : String(err);
+    }
+
+    const afterAttemptRemaining = deadline - Date.now();
+    if (afterAttemptRemaining <= 0) {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, Math.min(probeIntervalMs, afterAttemptRemaining)));
+  }
+
+  throw new OfficialWebReadinessError({
+    stage: 'http-readiness-probe',
+    host,
+    port,
+    url,
+    command: `GET ${url}`,
+    exitCode: childProc?.exitCode ?? null,
+    pid: childProc?.pid ?? null,
+    bootDurationMs,
+    readinessDurationMs: Date.now() - start,
+    reason: lastProbeError,
+    stderrTail: getStderrTail?.(),
+  });
+}
+
+async function stopChildProcess(proc: ChildProcess | null): Promise<void> {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+    return;
+  }
+  killProcessGroup(proc, 'SIGTERM');
+  await new Promise<void>((resolveStop) => {
+    const forceTimer = setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) {
+        killProcessGroup(proc, 'SIGKILL');
+      }
+      resolveStop();
+    }, 3000);
+    forceTimer.unref();
+    proc.once('close', () => {
+      clearTimeout(forceTimer);
+      resolveStop();
+    });
+  });
+}
+
+export interface BootLoopbackCliOptions {
+  entryPath: string;
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  host?: string;
+  port?: number;
+  patchPath?: string;
+  timeoutMs?: number;
+  immediateExitCheckMs?: number;
+  probeIntervalMs?: number;
+  requestTimeoutMs?: number;
+}
+
+export interface BootLoopbackCliResult {
+  endpoint: ResolvedRunnerEndpoint;
+  cliArgs: string[];
+  cliCommand: string;
+  pid: number | null;
+  bootDurationMs: number;
+  readiness: LoopbackHttpReadinessResult;
+  childProc: ChildProcess;
+  getCombinedOutputTail: () => string;
+  stop: () => Promise<void>;
+}
+
+/**
+ * Resolve the concrete non-zero loopback endpoint, pass the identical host/port to the CLI via
+ * `buildOfficialWebCliArgs`, spawn the process, and require a genuine HTTP 200 readiness probe
+ * against that exact URL. Terminates the child and throws OfficialWebReadinessError on failure.
+ */
+export async function bootLoopbackCliAndProbeReadiness(
+  options: BootLoopbackCliOptions,
+): Promise<BootLoopbackCliResult> {
+  const s4Start = Date.now();
+  const endpoint = await resolveRunnerLoopbackEndpoint({
+    host: options.host,
+    port: options.port,
+  });
+  const cliArgs = buildOfficialWebCliArgs({
+    entryPath: options.entryPath,
+    host: endpoint.host,
+    port: endpoint.port,
+    patchPath: options.patchPath,
+  });
+  const cliCommand = `${process.execPath} ${cliArgs.join(' ')}`;
+
+  const hostIdx = cliArgs.indexOf('--host');
+  const portIdx = cliArgs.indexOf('--port');
+  const cliHostArg = hostIdx >= 0 ? cliArgs[hostIdx + 1] : undefined;
+  const cliPortArg = portIdx >= 0 ? cliArgs[portIdx + 1] : undefined;
+  if (cliHostArg !== endpoint.host || cliPortArg !== String(endpoint.port)) {
+    throw new OfficialWebReadinessError({
+      stage: 'boot-official-web-cli',
+      host: endpoint.host,
+      port: endpoint.port,
+      url: endpoint.url,
+      command: cliCommand,
+      exitCode: null,
+      bootDurationMs: Date.now() - s4Start,
+      reason: `CLI host/port args (${String(cliHostArg)}:${String(cliPortArg)}) do not match resolved endpoint (${endpoint.host}:${String(endpoint.port)})`,
+    });
+  }
+
+  let cliStdout = '';
+  let cliStderr = '';
+  const childProc = spawn(process.execPath, cliArgs, {
+    cwd: options.cwd,
+    env: options.env,
+    detached: process.platform !== 'win32',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  childProc.stdout?.on('data', (chunk: Buffer) => {
+    cliStdout += chunk.toString('utf8');
+    if (cliStdout.length > TAIL_LIMIT * 4) cliStdout = cliStdout.slice(-TAIL_LIMIT * 2);
+  });
+  childProc.stderr?.on('data', (chunk: Buffer) => {
+    cliStderr += chunk.toString('utf8');
+    if (cliStderr.length > TAIL_LIMIT * 4) cliStderr = cliStderr.slice(-TAIL_LIMIT * 2);
+  });
+
+  const getCombinedOutputTail = (): string => summarizeCombinedTail(cliStdout, cliStderr);
+  const stop = async (): Promise<void> => {
+    await stopChildProcess(childProc);
+  };
+
+  const immediateExitCheckMs = options.immediateExitCheckMs ?? 500;
+  const immediateExit = await new Promise<{ exited: boolean; code: number | null; error?: Error }>(
+    (resolveBoot) => {
+      const timer = setTimeout(() => resolveBoot({ exited: false, code: null }), immediateExitCheckMs);
+      timer.unref();
+      childProc.once('error', (error) => {
+        clearTimeout(timer);
+        resolveBoot({ exited: true, code: null, error });
+      });
+      childProc.once('close', (code) => {
+        clearTimeout(timer);
+        resolveBoot({ exited: true, code });
+      });
+    },
+  );
+
+  const bootDurationMs = Date.now() - s4Start;
+  if (immediateExit.exited) {
+    await stop();
+    const reason = immediateExit.error
+      ? `Failed to spawn dsh CLI: ${immediateExit.error.message}`
+      : `dsh CLI exited prematurely with code ${String(immediateExit.code)}`;
+    throw new OfficialWebReadinessError({
+      stage: 'boot-official-web-cli',
+      host: endpoint.host,
+      port: endpoint.port,
+      url: endpoint.url,
+      command: cliCommand,
+      exitCode: immediateExit.code,
+      pid: childProc.pid ?? null,
+      bootDurationMs,
+      reason,
+      stderrTail: getCombinedOutputTail(),
+    });
+  }
+
+  try {
+    const readiness = await waitForLoopbackHttpReadiness({
+      host: endpoint.host,
+      port: endpoint.port,
+      url: endpoint.url,
+      timeoutMs: Math.min(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, 30_000),
+      probeIntervalMs: options.probeIntervalMs,
+      requestTimeoutMs: options.requestTimeoutMs,
+      childProc,
+      command: `GET ${endpoint.url}`,
+      bootDurationMs,
+      getStderrTail: getCombinedOutputTail,
+    });
+
+    return {
+      endpoint,
+      cliArgs,
+      cliCommand,
+      pid: childProc.pid ?? null,
+      bootDurationMs,
+      readiness,
+      childProc,
+      getCombinedOutputTail,
+      stop,
+    };
+  } catch (err) {
+    await stop();
+    throw err;
+  }
+}
+
+/**
+ * Re-verify a Z40-supplied `VerifiedExecutableMaterial` on disk (exact version 11.28.5,
+ * valid 64-hex SHA-256 digest, standard packageDir manifest & binary, and bin confinement
+ * inside packageDir) before runner execution.
+ */
+export async function resolveVerifiedExecutableMaterial(
+  material: VerifiedExecutableMaterial,
+): Promise<
+  | { ok: true; toolchain: VerifiedPnpmToolchain; verifiedTarball: VerifiedPnpmTarball | null }
+  | { ok: false; rejection: PnpmToolchainRejection }
+> {
+  const sourceLabel = material.packageDir ? resolve(material.packageDir) : '<empty-packageDir>';
+
+  if (!material.packageDir || material.packageDir.trim().length === 0) {
+    return {
+      ok: false,
+      rejection: {
+        source: sourceLabel,
+        kind: 'package-dir',
+        reason: 'missing-artifact',
+        detail: 'verifiedExecutableMaterial.packageDir must be a non-empty directory path.',
+        expectedVersion: REQUIRED_PNPM_VERSION,
+      },
+    };
+  }
+
+  if (material.packageName !== undefined && material.packageName !== 'pnpm') {
+    return {
+      ok: false,
+      rejection: {
+        source: sourceLabel,
+        kind: 'package-dir',
+        reason: 'corrupted-manifest',
+        detail: `verifiedExecutableMaterial.packageName must be "pnpm", received "${material.packageName}".`,
+        expectedVersion: REQUIRED_PNPM_VERSION,
+      },
+    };
+  }
+
+  const normalizedVersion =
+    typeof material.verifiedVersion === 'string' ? material.verifiedVersion.trim() : '';
+  if (normalizedVersion !== REQUIRED_PNPM_VERSION) {
+    return {
+      ok: false,
+      rejection: {
+        source: sourceLabel,
+        kind: 'package-dir',
+        reason: 'wrong-version',
+        foundVersion: normalizedVersion || '<empty>',
+        detail: `verifiedExecutableMaterial.verifiedVersion must equal ${REQUIRED_PNPM_VERSION}, received "${normalizedVersion || '<empty>'}".`,
+        expectedVersion: REQUIRED_PNPM_VERSION,
+      },
+    };
+  }
+
+  const normalizedSha =
+    typeof material.sha256 === 'string' ? material.sha256.trim().toLowerCase() : '';
+  if (!SHA256_HEX_RE.test(normalizedSha)) {
+    return {
+      ok: false,
+      rejection: {
+        source: sourceLabel,
+        kind: 'package-dir',
+        reason: 'checksum-mismatch',
+        expectedSha256: normalizedSha || '<missing>',
+        detail: 'verifiedExecutableMaterial.sha256 must be a valid 64-character hex SHA-256 digest.',
+        expectedVersion: REQUIRED_PNPM_VERSION,
+      },
+    };
+  }
+
+  const effectiveDigestScope =
+    material.digestScope ?? (material.sourceTarballPath ? 'tarball' : 'binary');
+
+  let verifiedTarball: VerifiedPnpmTarball | null = null;
+  if (material.sourceTarballPath) {
+    const tarballCheck = await verifyPnpmTarball(material.sourceTarballPath, {
+      expectedSha256: effectiveDigestScope === 'tarball' ? normalizedSha : undefined,
+    });
+    if (!tarballCheck.ok) {
+      return tarballCheck;
+    }
+    verifiedTarball = {
+      path: tarballCheck.path,
+      sha256: tarballCheck.sha256,
+      byteSize: tarballCheck.byteSize,
+      version: REQUIRED_PNPM_VERSION,
+    };
+  }
+
+  const explicitBinPath = material.resolvedBinPath?.trim();
+  const dirCheck = await verifyPnpmPackageDir(material.packageDir, {
+    expectedSha256:
+      effectiveDigestScope === 'binary' && !explicitBinPath ? normalizedSha : undefined,
+  });
+  if (!dirCheck.ok) {
+    return dirCheck;
+  }
+
+  let toolchain = dirCheck.toolchain;
+
+  if (explicitBinPath) {
+    const candidateBin = resolve(explicitBinPath);
+    let realBin: string;
+    try {
+      realBin = await realpath(candidateBin);
+      const st = await stat(realBin);
+      if (!st.isFile()) {
+        return {
+          ok: false,
+          rejection: {
+            source: candidateBin,
+            kind: 'binary',
+            reason: 'missing-binary',
+            detail: `verifiedExecutableMaterial.resolvedBinPath is not a regular file: ${realBin}.`,
+            expectedVersion: REQUIRED_PNPM_VERSION,
+          },
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        rejection: {
+          source: candidateBin,
+          kind: 'binary',
+          reason: 'missing-binary',
+          detail: `verifiedExecutableMaterial.resolvedBinPath does not exist: ${candidateBin}.`,
+          expectedVersion: REQUIRED_PNPM_VERSION,
+        },
+      };
+    }
+
+    const packageDirPrefix = toolchain.packageDir.endsWith(sep)
+      ? toolchain.packageDir
+      : `${toolchain.packageDir}${sep}`;
+    if (!realBin.startsWith(packageDirPrefix)) {
+      return {
+        ok: false,
+        rejection: {
+          source: candidateBin,
+          kind: 'binary',
+          reason: 'corrupted-manifest',
+          detail: `verifiedExecutableMaterial.resolvedBinPath (${realBin}) must stay inside packageDir (${toolchain.packageDir}).`,
+          expectedVersion: REQUIRED_PNPM_VERSION,
+        },
+      };
+    }
+
+    const binSha256 = await computeFileSha256(realBin);
+    if (effectiveDigestScope === 'binary' && binSha256 !== normalizedSha) {
+      return {
+        ok: false,
+        rejection: {
+          source: candidateBin,
+          kind: 'binary',
+          reason: 'checksum-mismatch',
+          expectedSha256: normalizedSha,
+          actualSha256: binSha256,
+          detail: `SHA-256 mismatch for verifiedExecutableMaterial.resolvedBinPath (${realBin}).`,
+          expectedVersion: REQUIRED_PNPM_VERSION,
+        },
+      };
+    }
+
+    toolchain = {
+      ...toolchain,
+      binPath: candidateBin,
+      resolvedBinPath: realBin,
+      sha256: binSha256,
+    };
+  }
+
+  return {
+    ok: true,
+    toolchain,
+    verifiedTarball,
+  };
+}
+
+function buildPnpmInvocation(
+  resolvedBinPath: string,
+  args: readonly string[],
+): { command: string; args: string[] } {
+  if (
+    resolvedBinPath.endsWith('.cjs') ||
+    resolvedBinPath.endsWith('.mjs') ||
+    resolvedBinPath.endsWith('.js')
+  ) {
+    return { command: process.execPath, args: [resolvedBinPath, ...args] };
+  }
+  return { command: resolvedBinPath, args: [...args] };
 }
 
 interface CommandOutcome {
@@ -408,33 +1101,32 @@ async function ensureIsolatedDirs(tempDir: string): Promise<string> {
 export async function runOfficialWebReference(
   options: OfficialWebReferenceOptions = {},
 ): Promise<OfficialWebReferenceResult> {
+  if (options.port !== undefined && options.port !== 0) {
+    assertValidExplicitPort(options.port);
+  }
+
   const upstreamGitDir = (options.upstreamGitDir ?? process.env.DSH_UPSTREAM_GIT_DIR ?? '').trim();
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const keepTempDir = options.keepTempDir ?? false;
   const stages: OfficialWebReferenceStage[] = [];
+  const materialCleanups: Array<() => Promise<void> | void> = [];
 
   let childProc: ChildProcess | null = null;
   let tempDir = '';
 
   const stopAndCleanup = async (): Promise<void> => {
-    const proc = childProc;
-    if (proc && proc.exitCode === null && proc.signalCode === null) {
-      killProcessGroup(proc, 'SIGTERM');
-      await new Promise<void>((resolveStop) => {
-        const forceTimer = setTimeout(() => {
-          if (proc.exitCode === null && proc.signalCode === null) {
-            killProcessGroup(proc, 'SIGKILL');
-          }
-          resolveStop();
-        }, 3000);
-        forceTimer.unref();
-        proc.once('close', () => {
-          clearTimeout(forceTimer);
-          resolveStop();
-        });
-      });
-    }
+    await stopChildProcess(childProc);
     childProc = null;
+    while (materialCleanups.length > 0) {
+      const cleanup = materialCleanups.pop();
+      if (cleanup) {
+        try {
+          await cleanup();
+        } catch {
+          // Best-effort cleanup for external materialized directories.
+        }
+      }
+    }
     if (tempDir && !keepTempDir) {
       await rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -628,10 +1320,101 @@ export async function runOfficialWebReference(
       };
     }
 
-    toolchainResult = await resolveExactPnpmToolchain({
-      artifactDirs: options.artifactDirs,
-      binaryPaths: options.binaryPaths,
-    });
+    if (options.verifiedExecutableMaterial) {
+      if (options.verifiedExecutableMaterial.cleanup) {
+        materialCleanups.push(options.verifiedExecutableMaterial.cleanup);
+      }
+      const materialCheck = await resolveVerifiedExecutableMaterial(
+        options.verifiedExecutableMaterial,
+      );
+      if (materialCheck.ok) {
+        toolchainResult = {
+          available: true,
+          requiredVersion: REQUIRED_PNPM_VERSION,
+          toolchain: materialCheck.toolchain,
+          verifiedTarball: materialCheck.verifiedTarball,
+          checkedArtifactDirs: [resolve(options.verifiedExecutableMaterial.packageDir)],
+          checkedBinaryPaths: [],
+          rejections: [],
+          missingArtifact: null,
+        };
+      } else {
+        toolchainResult = {
+          available: false,
+          requiredVersion: REQUIRED_PNPM_VERSION,
+          toolchain: null,
+          verifiedTarball: null,
+          checkedArtifactDirs: [resolve(options.verifiedExecutableMaterial.packageDir)],
+          checkedBinaryPaths: [],
+          rejections: [materialCheck.rejection],
+          missingArtifact: {
+            packageName: 'pnpm',
+            version: REQUIRED_PNPM_VERSION,
+            tarballName: `pnpm-${REQUIRED_PNPM_VERSION}.tgz`,
+            envVar: 'DSH_PNPM_ARTIFACT_DIR',
+            description: `Provided verifiedExecutableMaterial failed verification: ${materialCheck.rejection.detail}`,
+          },
+        };
+      }
+    } else {
+      toolchainResult = await resolveExactPnpmToolchain({
+        artifactDirs: options.artifactDirs,
+        binaryPaths: options.binaryPaths,
+      });
+
+      if (
+        toolchainResult.available &&
+        !toolchainResult.toolchain &&
+        toolchainResult.verifiedTarball &&
+        options.materializeVerifiedTarball
+      ) {
+        const verifiedTarball = toolchainResult.verifiedTarball;
+        const materialTargetParentDir = join(tempDir, 'pnpm-material');
+        await mkdir(materialTargetParentDir, { recursive: true });
+        try {
+          const materialized = await options.materializeVerifiedTarball({
+            tarballPath: verifiedTarball.path,
+            sha256: verifiedTarball.sha256,
+            version: verifiedTarball.version,
+            targetParentDir: materialTargetParentDir,
+          });
+          if (materialized) {
+            if (materialized.cleanup) {
+              materialCleanups.push(materialized.cleanup);
+            }
+            const verifiedMat = await resolveVerifiedExecutableMaterial(materialized);
+            if (verifiedMat.ok) {
+              toolchainResult = {
+                ...toolchainResult,
+                available: true,
+                toolchain: verifiedMat.toolchain,
+                verifiedTarball: verifiedMat.verifiedTarball ?? verifiedTarball,
+                missingArtifact: null,
+              };
+            } else {
+              toolchainResult = {
+                ...toolchainResult,
+                rejections: [...toolchainResult.rejections, verifiedMat.rejection],
+              };
+            }
+          }
+        } catch (err) {
+          toolchainResult = {
+            ...toolchainResult,
+            rejections: [
+              ...toolchainResult.rejections,
+              {
+                source: verifiedTarball.path,
+                kind: 'tarball',
+                reason: 'missing-binary',
+                detail: `Failed to materialize verified tarball: ${err instanceof Error ? err.message : String(err)}`,
+                expectedVersion: REQUIRED_PNPM_VERSION,
+              },
+            ],
+          };
+        }
+      }
+    }
 
     const installArgs = [
       'install',
@@ -654,11 +1437,18 @@ export async function runOfficialWebReference(
       const rejectionSummary = toolchainResult.rejections
         .map((r) => `${r.source}: ${r.reason} (${r.detail})`)
         .join('; ');
-      const reason = `Exact ${OFFICIAL_WEB_ENTRY_CONTRACT.requiredPackageManager} toolchain is missing or rejected; required artifact: ${missingTarball}.`;
-      const nextRequiredInput =
-        toolchainResult.missingArtifact?.description ??
-        distResult.nextRequiredInput ??
-        `Provide ${missingTarball} via DSH_PNPM_ARTIFACT_DIR or a verified prebuilt official Web distribution`;
+      const hasUnmaterializedTarball =
+        toolchainResult.available &&
+        !toolchainResult.toolchain &&
+        toolchainResult.verifiedTarball !== null;
+      const reason = hasUnmaterializedTarball
+        ? `Verified ${OFFICIAL_WEB_ENTRY_CONTRACT.requiredPackageManager} tarball was found at ${toolchainResult.verifiedTarball!.path}, but no executable materialized package directory was provided.`
+        : `Exact ${OFFICIAL_WEB_ENTRY_CONTRACT.requiredPackageManager} toolchain is missing or rejected; required artifact: ${missingTarball}.`;
+      const nextRequiredInput = hasUnmaterializedTarball
+        ? 'Provide verifiedExecutableMaterial (digest-verified pnpm@11.28.5 package directory) or materializeVerifiedTarball callback, or extract the verified tarball into DSH_PNPM_ARTIFACT_DIR'
+        : toolchainResult.missingArtifact?.description ??
+          distResult.nextRequiredInput ??
+          `Provide ${missingTarball} via DSH_PNPM_ARTIFACT_DIR or a verified prebuilt official Web distribution`;
       stages.push({
         name: 'offline-filtered-install',
         status: 'failed',
@@ -699,7 +1489,8 @@ export async function runOfficialWebReference(
     isolatedEnvKeys = Object.keys(isolatedEnv).sort();
 
     const pnpmBin = toolchainResult.toolchain.resolvedBinPath;
-    const installOutcome = await runBoundedCommand(pnpmBin, installArgs, {
+    const installInvoke = buildPnpmInvocation(pnpmBin, installArgs);
+    const installOutcome = await runBoundedCommand(installInvoke.command, installInvoke.args, {
       cwd: checkoutDir,
       env: isolatedEnv,
       timeoutMs,
@@ -756,7 +1547,8 @@ export async function runOfficialWebReference(
     const s3Start = Date.now();
     const buildArgs = ['run', 'build:lib'];
     const buildCmd = `pnpm ${buildArgs.join(' ')} && pnpm run build:web`;
-    const buildLibOutcome = await runBoundedCommand(pnpmBin, buildArgs, {
+    const buildLibInvoke = buildPnpmInvocation(pnpmBin, buildArgs);
+    const buildLibOutcome = await runBoundedCommand(buildLibInvoke.command, buildLibInvoke.args, {
       cwd: checkoutDir,
       env: isolatedEnv,
       timeoutMs,
@@ -801,7 +1593,8 @@ export async function runOfficialWebReference(
       };
     }
 
-    const buildWebOutcome = await runBoundedCommand(pnpmBin, ['run', 'build:web'], {
+    const buildWebInvoke = buildPnpmInvocation(pnpmBin, ['run', 'build:web']);
+    const buildWebOutcome = await runBoundedCommand(buildWebInvoke.command, buildWebInvoke.args, {
       cwd: checkoutDir,
       env: isolatedEnv,
       timeoutMs,
@@ -858,71 +1651,60 @@ export async function runOfficialWebReference(
       join(checkoutDir, OFFICIAL_WEB_ENTRY_CONTRACT.cliEntrypoints.built);
   }
 
-  // Stage 4: boot-official-web-cli
-  const s4Start = Date.now();
-  const port = options.port ?? (await allocateLoopbackPort());
-  const url = `http://127.0.0.1:${port}/`;
+  // Stage 4 & 5: boot-official-web-cli + http-readiness-probe
   const patchPath = resolve(dirname(fileURLToPath(import.meta.url)), 'offline-safety.patch.yml');
-  const cliArgs = buildOfficialWebCliArgs({
-    entryPath,
-    host: '127.0.0.1',
-    port,
-    patchPath,
-  });
-  const cliCmd = `${process.execPath} ${cliArgs.join(' ')}`;
-
-  let cliStdout = '';
-  let cliStderr = '';
-  childProc = spawn(process.execPath, cliArgs, {
-    cwd: bootRootDir,
-    env: isolatedEnv,
-    detached: process.platform !== 'win32',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  childProc.stdout?.on('data', (chunk: Buffer) => {
-    cliStdout += chunk.toString('utf8');
-    if (cliStdout.length > TAIL_LIMIT * 4) cliStdout = cliStdout.slice(-TAIL_LIMIT * 2);
-  });
-  childProc.stderr?.on('data', (chunk: Buffer) => {
-    cliStderr += chunk.toString('utf8');
-    if (cliStderr.length > TAIL_LIMIT * 4) cliStderr = cliStderr.slice(-TAIL_LIMIT * 2);
-  });
-
-  // Wait briefly to detect immediate spawn/crash failure before probing HTTP.
-  const immediateExit = await new Promise<{ exited: boolean; code: number | null; error?: Error }>(
-    (resolveBoot) => {
-      const timer = setTimeout(() => resolveBoot({ exited: false, code: null }), 500);
-      timer.unref();
-      childProc?.once('error', (error) => {
-        clearTimeout(timer);
-        resolveBoot({ exited: true, code: null, error });
-      });
-      childProc?.once('close', (code) => {
-        clearTimeout(timer);
-        resolveBoot({ exited: true, code });
-      });
-    },
-  );
-
-  const s4Ms = Date.now() - s4Start;
-  if (immediateExit.exited) {
-    const reason = immediateExit.error
-      ? `Failed to spawn dsh CLI: ${immediateExit.error.message}`
-      : `dsh CLI exited prematurely with code ${String(immediateExit.code)}`;
-    stages.push({
-      name: 'boot-official-web-cli',
-      status: 'failed',
-      durationMs: s4Ms,
-      detail: reason,
+  let bootResult: BootLoopbackCliResult;
+  try {
+    bootResult = await bootLoopbackCliAndProbeReadiness({
+      entryPath,
+      cwd: bootRootDir,
+      env: isolatedEnv,
+      host: options.host,
+      port: options.port,
+      patchPath,
+      timeoutMs: Math.min(timeoutMs, 30_000),
     });
-    stages.push(...buildSkippedStages('boot-official-web-cli'));
+  } catch (err) {
+    if (!(err instanceof OfficialWebReadinessError)) {
+      await stopAndCleanup();
+      throw err;
+    }
+
+    if (err.stage === 'boot-official-web-cli') {
+      stages.push({
+        name: 'boot-official-web-cli',
+        status: 'failed',
+        durationMs: err.bootDurationMs,
+        detail: err.message,
+      });
+      stages.push(...buildSkippedStages('boot-official-web-cli'));
+    } else {
+      stages.push({
+        name: 'boot-official-web-cli',
+        status: 'passed',
+        durationMs: err.bootDurationMs,
+        detail: `Spawned dsh --profile web on ${err.host}:${err.port} (pid=${String(err.pid ?? 'unknown')})`,
+      });
+      stages.push({
+        name: 'http-readiness-probe',
+        status: 'failed',
+        durationMs: err.readinessDurationMs,
+        detail: err.message,
+      });
+    }
+
+    if (options.throwOnReadinessFailure) {
+      await stopAndCleanup();
+      throw err;
+    }
+
     return {
       reachable: false,
       outcomeKind: 'blocked-offline',
       sourceMode,
       url: null,
-      port,
-      pid: childProc.pid ?? null,
+      port: err.port,
+      pid: err.pid,
       tempDir,
       isolatedHome,
       isolatedEnvKeys,
@@ -931,94 +1713,37 @@ export async function runOfficialWebReference(
       nextRequiredInput: null,
       stages,
       firstBlocker: {
-        stage: 'boot-official-web-cli',
-        command: cliCmd,
-        exitCode: immediateExit.code,
-        reason,
-        stderrTail: summarizeCombinedTail(cliStdout, cliStderr),
+        stage: err.stage,
+        command: err.command,
+        exitCode: err.exitCode,
+        reason: err.message,
+        stderrTail: err.stderrTail || undefined,
       },
       stopAndCleanup,
     };
   }
 
+  childProc = bootResult.childProc;
   stages.push({
     name: 'boot-official-web-cli',
     status: 'passed',
-    durationMs: s4Ms,
-    detail: `Spawned dsh --profile web on 127.0.0.1:${port} (pid=${String(childProc.pid ?? 'unknown')})`,
+    durationMs: bootResult.bootDurationMs,
+    detail: `Spawned dsh --profile web on ${bootResult.endpoint.host}:${bootResult.endpoint.port} (pid=${String(bootResult.pid ?? 'unknown')})`,
   });
-
-  // Stage 5: http-readiness-probe
-  const s5Start = Date.now();
-  const probeDeadline = Date.now() + Math.min(timeoutMs, 30_000);
-  let lastProbeError = 'No HTTP 200 response received';
-  let ready = false;
-
-  while (Date.now() < probeDeadline) {
-    if (childProc.exitCode !== null || childProc.signalCode !== null) {
-      lastProbeError = `dsh CLI exited during readiness probe with code ${String(childProc.exitCode)}`;
-      break;
-    }
-    try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(2000) });
-      if (response.status === 200) {
-        ready = true;
-        break;
-      }
-      lastProbeError = `Received HTTP ${response.status} from ${url}`;
-    } catch (err) {
-      lastProbeError = err instanceof Error ? err.message : String(err);
-    }
-    await new Promise((r) => setTimeout(r, 250));
-  }
-
-  const s5Ms = Date.now() - s5Start;
-  if (!ready) {
-    stages.push({
-      name: 'http-readiness-probe',
-      status: 'failed',
-      durationMs: s5Ms,
-      detail: lastProbeError,
-    });
-    return {
-      reachable: false,
-      outcomeKind: 'blocked-offline',
-      sourceMode,
-      url: null,
-      port,
-      pid: childProc.pid ?? null,
-      tempDir,
-      isolatedHome,
-      isolatedEnvKeys,
-      toolchain: toolchainResult,
-      distribution: distResult,
-      nextRequiredInput: null,
-      stages,
-      firstBlocker: {
-        stage: 'http-readiness-probe',
-        command: `GET ${url}`,
-        exitCode: childProc.exitCode,
-        reason: lastProbeError,
-        stderrTail: summarizeCombinedTail(cliStdout, cliStderr),
-      },
-      stopAndCleanup,
-    };
-  }
-
   stages.push({
     name: 'http-readiness-probe',
     status: 'passed',
-    durationMs: s5Ms,
-    detail: `HTTP 200 ready at ${url}`,
+    durationMs: bootResult.readiness.durationMs,
+    detail: `HTTP ${bootResult.readiness.status} ready at ${bootResult.endpoint.url}`,
   });
 
   return {
     reachable: true,
     outcomeKind: 'live-page-reached',
     sourceMode,
-    url,
-    port,
-    pid: childProc.pid ?? null,
+    url: bootResult.endpoint.url,
+    port: bootResult.endpoint.port,
+    pid: bootResult.pid,
     tempDir,
     isolatedHome,
     isolatedEnvKeys,
