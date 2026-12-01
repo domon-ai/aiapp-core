@@ -1,7 +1,10 @@
 use std::sync::{Arc, OnceLock, RwLock};
 
+use serde::{Deserialize, Serialize};
+
 use crate::platform_fs::{
-    AuthorizedTarget, NativeFileSelection, NativeFsError, NativeFsErrorCode, PlatformFsAdapter,
+    decode_base64, AuthorizedTarget, NativeFileSelection, NativeFsError, NativeFsErrorCode,
+    PlatformFsAdapter,
 };
 
 const PLATFORM_NAME: &str = "android-saf";
@@ -52,6 +55,171 @@ fn get_android_bridge() -> Result<Arc<dyn ScopedFileAndroidBridge>, NativeFsErro
             "ScopedFilePlugin Android bridge is not registered",
         )
     })
+}
+
+/// Serde response payload from Kotlin `ScopedFilePlugin.selectScopedFile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidSelectResult {
+    pub status: String,
+    #[serde(default)]
+    pub uri: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+/// Serde request payload for Kotlin `ScopedFilePlugin.readScopedUri` and `releaseScopedUri`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidUriArgs {
+    pub uri: String,
+}
+
+/// Serde response payload from Kotlin `ScopedFilePlugin.readScopedUri`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidReadResult {
+    pub base64: String,
+    #[serde(default)]
+    pub utf8_bytes: Option<usize>,
+}
+
+/// Serde response payload from Kotlin `ScopedFilePlugin.releaseScopedUri`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AndroidReleaseResult {
+    pub released: bool,
+    #[serde(default)]
+    pub uri: Option<String>,
+}
+
+/// Decode Kotlin `selectScopedFile` JSON payload into `Option<NativeFileSelection>`.
+pub fn decode_select_result(
+    result: AndroidSelectResult,
+) -> Result<Option<NativeFileSelection>, NativeFsError> {
+    match result.status.as_str() {
+        "cancelled" => Ok(None),
+        "selected" => {
+            let uri = result.uri.ok_or_else(|| {
+                NativeFsError::new(
+                    NativeFsErrorCode::InvalidInput,
+                    PLATFORM_NAME,
+                    "selected response missing uri",
+                )
+            })?;
+            validate_saf_uri(&uri)?;
+            Ok(Some(NativeFileSelection {
+                target: AuthorizedTarget::AndroidSafUri {
+                    uri,
+                    display_name: result.display_name.clone(),
+                },
+                display_name: result.display_name,
+            }))
+        }
+        other => Err(NativeFsError::new(
+            NativeFsErrorCode::IoError,
+            PLATFORM_NAME,
+            format!("unexpected selectScopedFile status '{other}'"),
+        )),
+    }
+}
+
+/// Decode Kotlin `readScopedUri` JSON payload into raw file bytes using `decode_base64`.
+pub fn decode_read_result(result: AndroidReadResult) -> Result<Vec<u8>, NativeFsError> {
+    let bytes = decode_base64(&result.base64).map_err(|err| {
+        NativeFsError::new(
+            NativeFsErrorCode::IoError,
+            PLATFORM_NAME,
+            format!("invalid base64 in readScopedUri response: {err}"),
+        )
+    })?;
+    if let Some(expected_len) = result.utf8_bytes {
+        if bytes.len() != expected_len {
+            return Err(NativeFsError::new(
+                NativeFsErrorCode::IoError,
+                PLATFORM_NAME,
+                format!(
+                    "readScopedUri byte length mismatch (expected {expected_len}, got {})",
+                    bytes.len()
+                ),
+            ));
+        }
+    }
+    Ok(bytes)
+}
+
+/// Map Kotlin `ScopedFilePlugin` rejection messages into structured `NativeFsError`.
+pub fn map_plugin_error_message(message: &str) -> NativeFsError {
+    let code = if message.contains("already released") {
+        NativeFsErrorCode::HandleReleased
+    } else if message.starts_with("Unauthorized") || message.starts_with("Permission denied") {
+        NativeFsErrorCode::Unauthorized
+    } else if message.starts_with("Invalid arguments") {
+        NativeFsErrorCode::InvalidInput
+    } else if message.contains("unavailable") || message.contains("no activity") {
+        NativeFsErrorCode::PickerUnavailable
+    } else {
+        NativeFsErrorCode::IoError
+    };
+    NativeFsError::new(code, PLATFORM_NAME, message)
+}
+
+/// Tauri v2 Android mobile plugin bridge backed by `tauri::plugin::PluginHandle<R>`.
+#[cfg(target_os = "android")]
+pub struct TauriAndroidPluginBridge<R: tauri::Runtime>(pub tauri::plugin::PluginHandle<R>);
+
+#[cfg(target_os = "android")]
+impl<R: tauri::Runtime> ScopedFileAndroidBridge for TauriAndroidPluginBridge<R> {
+    fn select_scoped_file(&self) -> Result<Option<NativeFileSelection>, NativeFsError> {
+        let res = self
+            .0
+            .run_mobile_plugin::<AndroidSelectResult>("selectScopedFile", ())
+            .map_err(|e| map_plugin_error_message(&e.to_string()))?;
+        decode_select_result(res)
+    }
+
+    fn read_scoped_uri(&self, uri: &str) -> Result<Vec<u8>, NativeFsError> {
+        validate_saf_uri(uri)?;
+        let res = self
+            .0
+            .run_mobile_plugin::<AndroidReadResult>(
+                "readScopedUri",
+                AndroidUriArgs {
+                    uri: uri.to_string(),
+                },
+            )
+            .map_err(|e| map_plugin_error_message(&e.to_string()))?;
+        decode_read_result(res)
+    }
+
+    fn release_scoped_uri(&self, uri: &str) -> Result<(), NativeFsError> {
+        validate_saf_uri(uri)?;
+        let res = self
+            .0
+            .run_mobile_plugin::<AndroidReleaseResult>(
+                "releaseScopedUri",
+                AndroidUriArgs {
+                    uri: uri.to_string(),
+                },
+            )
+            .map_err(|e| map_plugin_error_message(&e.to_string()))?;
+        if !res.released {
+            return Err(NativeFsError::new(
+                NativeFsErrorCode::IoError,
+                PLATFORM_NAME,
+                "releaseScopedUri returned released=false",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Register the Tauri v2 Android `ScopedFilePlugin` handle as the active `ScopedFileAndroidBridge`.
+#[cfg(target_os = "android")]
+pub fn register_tauri_android_plugin<R: tauri::Runtime>(
+    handle: tauri::plugin::PluginHandle<R>,
+) -> Result<(), NativeFsError> {
+    register_android_bridge(Arc::new(TauriAndroidPluginBridge(handle)))
 }
 
 /// Validate that a target string is a non-empty Android SAF `content://` URI.
@@ -317,6 +485,108 @@ mod tests {
         assert_eq!(
             bridge.read_scoped_uri(&uri).unwrap_err().code,
             NativeFsErrorCode::Unauthorized
+        );
+    }
+
+    #[test]
+    fn android_select_result_serde_and_decode() {
+        let selected_json = r#"{"status":"selected","uri":"content://com.android.providers.downloads.documents/document/7","displayName":"notes.txt"}"#;
+        let parsed: AndroidSelectResult = serde_json::from_str(selected_json).expect("parse selected");
+        let selection = decode_select_result(parsed)
+            .expect("decode selected")
+            .expect("some selection");
+        assert_eq!(selection.display_name.as_deref(), Some("notes.txt"));
+        assert_eq!(
+            selection.target,
+            AuthorizedTarget::AndroidSafUri {
+                uri: "content://com.android.providers.downloads.documents/document/7".to_string(),
+                display_name: Some("notes.txt".to_string()),
+            }
+        );
+
+        let cancelled_json = r#"{"status":"cancelled"}"#;
+        let cancelled: AndroidSelectResult =
+            serde_json::from_str(cancelled_json).expect("parse cancelled");
+        assert!(decode_select_result(cancelled).expect("decode cancelled").is_none());
+
+        let bad_scheme_json = r#"{"status":"selected","uri":"file:///sdcard/secret.txt"}"#;
+        let bad_scheme: AndroidSelectResult =
+            serde_json::from_str(bad_scheme_json).expect("parse bad scheme");
+        assert_eq!(
+            decode_select_result(bad_scheme).unwrap_err().code,
+            NativeFsErrorCode::Unauthorized
+        );
+
+        let missing_uri = AndroidSelectResult {
+            status: "selected".to_string(),
+            uri: None,
+            display_name: None,
+        };
+        assert_eq!(
+            decode_select_result(missing_uri).unwrap_err().code,
+            NativeFsErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn android_read_result_serde_and_base64_decode() {
+        let payload = "你好世界🌍-saf".as_bytes();
+        let encoded = crate::platform_fs::encode_base64(payload);
+        let json = format!(r#"{{"base64":"{}","utf8Bytes":{}}}"#, encoded, payload.len());
+        let parsed: AndroidReadResult = serde_json::from_str(&json).expect("parse read result");
+        let decoded = decode_read_result(parsed).expect("decode read result");
+        assert_eq!(decoded, payload);
+
+        let mismatch = AndroidReadResult {
+            base64: encoded,
+            utf8_bytes: Some(payload.len() + 1),
+        };
+        assert_eq!(
+            decode_read_result(mismatch).unwrap_err().code,
+            NativeFsErrorCode::IoError
+        );
+
+        let invalid_b64 = AndroidReadResult {
+            base64: "not*valid*base64!".to_string(),
+            utf8_bytes: None,
+        };
+        assert_eq!(
+            decode_read_result(invalid_b64).unwrap_err().code,
+            NativeFsErrorCode::IoError
+        );
+    }
+
+    #[test]
+    fn android_uri_args_and_release_result_serde_roundtrip() {
+        let args = AndroidUriArgs {
+            uri: "content://com.android.externalstorage.documents/document/12".to_string(),
+        };
+        let args_json = serde_json::to_string(&args).expect("serialize args");
+        let args_back: AndroidUriArgs = serde_json::from_str(&args_json).expect("deserialize args");
+        assert_eq!(args, args_back);
+
+        let rel_json = r#"{"released":true,"uri":"content://com.android.externalstorage.documents/document/12"}"#;
+        let rel: AndroidReleaseResult = serde_json::from_str(rel_json).expect("parse release");
+        assert!(rel.released);
+        assert_eq!(
+            rel.uri.as_deref(),
+            Some("content://com.android.externalstorage.documents/document/12")
+        );
+    }
+
+    #[test]
+    fn maps_kotlin_plugin_error_messages() {
+        assert_eq!(
+            map_plugin_error_message("Unauthorized: URI has not been granted or was already released").code,
+            NativeFsErrorCode::HandleReleased
+        );
+        assert_eq!(
+            map_plugin_error_message("Unauthorized URI: only content:// URIs are permitted").code,
+            NativeFsErrorCode::Unauthorized
+        );
+        assert_eq!(
+            map_plugin_error_message("Invalid arguments: missing uri").code,
+            NativeFsErrorCode::InvalidInput
         );
     }
 }

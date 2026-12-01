@@ -1,5 +1,6 @@
 {
   "schemaVersion": 1,
+  "contractVersion": "kernel-v1",
   "buildMode": "normal",
   "pluginId": "device-file-reader",
   "pluginVersion": "1.1.0",
@@ -10,6 +11,51 @@
   "kernelVersion": "0.2.2-rc.4",
   "kernelPath": "vendor/dsh-kernel/0.2.2-rc.4/base.mjs",
   "kernelSha256": "sha256:3db187610e8a1d2d7b25feb58ed98aeedb6cac1ae8834029b05ef81b2b80e0b8",
+  "executionTarget": {
+    "platform": "tauri-desktop",
+    "nativePlatform": "linux",
+    "kernelArtifactSha256": "sha256:3db187610e8a1d2d7b25feb58ed98aeedb6cac1ae8834029b05ef81b2b80e0b8",
+    "kernelByteSize": 109798,
+    "moduleGraphDigest": "sha256:019579959edc678954aca0a7eab1d9fec45b2ac5efa6ac0cb4e27c4df6c1d5b1"
+  },
+  "finalModules": [
+    {
+      "name": "app.js",
+      "role": "wrapper",
+      "sha256": "sha256:59d160bf2929f477a084e945209480bbe5647895b6a9a9662be997f3b718b0aa",
+      "byteSize": 7354
+    },
+    {
+      "name": "cordis.js",
+      "role": "shim",
+      "sha256": "sha256:d284f99257ec2af23b9b7ff2becb57b98635cecedf1160df0aed33c8071dde9f",
+      "byteSize": 66
+    },
+    {
+      "name": "device-file-reader-host.js",
+      "role": "plugin-host",
+      "sha256": "sha256:c089fa7c80b573c566a7d03294a43baf537efdc381a152628ba153523ad6ef33",
+      "byteSize": 1245
+    },
+    {
+      "name": "dsh-kernel-base.js",
+      "role": "kernel-base",
+      "sha256": "sha256:3db187610e8a1d2d7b25feb58ed98aeedb6cac1ae8834029b05ef81b2b80e0b8",
+      "byteSize": 109798
+    },
+    {
+      "name": "tauri-node-fs-promises.js",
+      "role": "bridge",
+      "sha256": "sha256:006cf34253091d6a0bcc26729ff4eea6c7a80bd1cf9c5e574ac2445e852a3f33",
+      "byteSize": 1096
+    },
+    {
+      "name": "tauri-node-stub.js",
+      "role": "shim",
+      "sha256": "sha256:ccbbe7df81814759aa3618f081f15f77074a295405d8c90fdd664aa87041bcef",
+      "byteSize": 712
+    }
+  ],
   "purityCheck": {
     "clean": true,
     "forbiddenSymbolsChecked": [

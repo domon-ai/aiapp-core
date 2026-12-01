@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 TAURI_DIR="${REPO_ROOT}/tauri-desktop"
+ANDROID_GEN_DIR="${TAURI_DIR}/gen/android"
+APP_PACKAGE_ID="com.aiapp.desktop"
 
 SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 SDK_PRESENT=false
@@ -41,38 +43,221 @@ if command -v adb >/dev/null 2>&1; then
   fi
 fi
 
+# Four-column verification status:
+#   status: "unverified" | "compiled_not_executed" | "executed_no_behavior_receipt" | "verified"
+IMPLEMENTED=true
+COMPILED=false
+EXECUTED=false
+BEHAVIOR_PASSED=false
+STATUS="unverified"
+
+CARGO_CHECK_PASSED=false
+GRADLE_TEST_PASSED=false
+APK_BUILT=false
+ADB_INSTALLED=false
+APP_LAUNCHED=false
+BEHAVIOR_RECEIPT_VERIFIED=false
+
 FIRST_MISSING=""
+UNVERIFIED_REASON=""
+RERUN_COMMAND="export ANDROID_HOME=/opt/android-sdk ANDROID_NDK_HOME=/opt/android-sdk/ndk/26.1.10909125 && rustup target add aarch64-linux-android && cargo check --manifest-path ${TAURI_DIR}/Cargo.toml --target aarch64-linux-android && pnpm --dir ${REPO_ROOT} exec tauri android init && pnpm --dir ${REPO_ROOT} exec tauri android build --apk && bash ${SCRIPT_DIR}/probe-and-run.sh"
+
+verify_android_behavior_receipt() {
+  local receipt_file="$1"
+  if [[ -z "${receipt_file}" || ! -f "${receipt_file}" ]]; then
+    return 1
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    return 1
+  fi
+  python3 - "${receipt_file}" <<'PY'
+import json, sys
+
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+
+if data.get("pluginId") != "device-file-reader" or data.get("version") != "1.1.0":
+    sys.exit(1)
+
+for key in ("select", "read", "cancel", "release"):
+    val = data.get(key)
+    if isinstance(val, dict):
+        ok = val.get("passed") is True or val.get("status") == "passed"
+    else:
+        ok = val is True or val == "passed"
+    if not ok:
+        sys.exit(1)
+
+read_val = data.get("read")
+if not isinstance(read_val, dict) or not isinstance(read_val.get("utf8Bytes"), int) or read_val.get("utf8Bytes", 0) <= 0:
+    sys.exit(1)
+
+sys.exit(0)
+PY
+}
+
+emit_json() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - \
+      "${IMPLEMENTED}" "${COMPILED}" "${EXECUTED}" "${BEHAVIOR_PASSED}" "${STATUS}" \
+      "${SDK_PRESENT}" "${NDK_PRESENT}" "${RUST_TARGET_INSTALLED}" "${ADB_AVAILABLE}" \
+      "${CONNECTED_DEVICE_OR_AVD}" "${CONNECTED_DEVICE_COUNT}" \
+      "${CARGO_CHECK_PASSED}" "${GRADLE_TEST_PASSED}" "${APK_BUILT}" \
+      "${ADB_INSTALLED}" "${APP_LAUNCHED}" "${BEHAVIOR_RECEIPT_VERIFIED}" \
+      "${FIRST_MISSING}" "${UNVERIFIED_REASON}" "${RERUN_COMMAND}" <<'PY'
+import json, sys
+
+def b(v):
+    return v == "true"
+
+def opt(v):
+    return v if v else None
+
+payload = {
+    "implemented": b(sys.argv[1]),
+    "compiled": b(sys.argv[2]),
+    "executed": b(sys.argv[3]),
+    "behaviorPassed": b(sys.argv[4]),
+    "status": sys.argv[5],
+    "sdkPresent": b(sys.argv[6]),
+    "ndkPresent": b(sys.argv[7]),
+    "rustTargetInstalled": b(sys.argv[8]),
+    "adbAvailable": b(sys.argv[9]),
+    "connectedDeviceOrAvd": b(sys.argv[10]),
+    "connectedDeviceCount": int(sys.argv[11]),
+    "probes": {
+        "cargoCheckPassed": b(sys.argv[12]),
+        "gradleTestPassed": b(sys.argv[13]),
+        "apkBuilt": b(sys.argv[14]),
+        "adbInstalled": b(sys.argv[15]),
+        "appLaunched": b(sys.argv[16]),
+        "behaviorReceiptVerified": b(sys.argv[17]),
+    },
+    "firstMissing": opt(sys.argv[18]),
+    "unverifiedReason": opt(sys.argv[19]),
+    "rerunCommand": sys.argv[20],
+}
+print(json.dumps(payload))
+PY
+  else
+    local fm="null"
+    if [[ -n "${FIRST_MISSING}" ]]; then
+      fm="\"${FIRST_MISSING}\""
+    fi
+    local ur="null"
+    if [[ -n "${UNVERIFIED_REASON}" ]]; then
+      ur="\"${UNVERIFIED_REASON}\""
+    fi
+    printf '{"implemented":%s,"compiled":%s,"executed":%s,"behaviorPassed":%s,"status":"%s","sdkPresent":%s,"ndkPresent":%s,"rustTargetInstalled":%s,"adbAvailable":%s,"connectedDeviceOrAvd":%s,"connectedDeviceCount":%d,"probes":{"cargoCheckPassed":%s,"gradleTestPassed":%s,"apkBuilt":%s,"adbInstalled":%s,"appLaunched":%s,"behaviorReceiptVerified":%s},"firstMissing":%s,"unverifiedReason":%s,"rerunCommand":"%s"}\n' \
+      "${IMPLEMENTED}" "${COMPILED}" "${EXECUTED}" "${BEHAVIOR_PASSED}" "${STATUS}" \
+      "${SDK_PRESENT}" "${NDK_PRESENT}" "${RUST_TARGET_INSTALLED}" "${ADB_AVAILABLE}" \
+      "${CONNECTED_DEVICE_OR_AVD}" "${CONNECTED_DEVICE_COUNT}" \
+      "${CARGO_CHECK_PASSED}" "${GRADLE_TEST_PASSED}" "${APK_BUILT}" \
+      "${ADB_INSTALLED}" "${APP_LAUNCHED}" "${BEHAVIOR_RECEIPT_VERIFIED}" \
+      "${fm}" "${ur}" "${RERUN_COMMAND}"
+  fi
+}
+
 if [[ "${SDK_PRESENT}" != "true" ]]; then
   FIRST_MISSING="sdkPresent"
+  UNVERIFIED_REASON="Android SDK platforms directory not found via ANDROID_HOME or ANDROID_SDK_ROOT."
+  emit_json
+  exit 0
 elif [[ "${NDK_PRESENT}" != "true" ]]; then
   FIRST_MISSING="ndkPresent"
+  UNVERIFIED_REASON="Android NDK not found via ANDROID_NDK_HOME or ANDROID_HOME/ndk."
+  emit_json
+  exit 0
 elif [[ "${RUST_TARGET_INSTALLED}" != "true" ]]; then
   FIRST_MISSING="rustTargetInstalled"
+  UNVERIFIED_REASON="Rust target aarch64-linux-android is not installed via rustup."
+  emit_json
+  exit 0
 elif [[ "${CONNECTED_DEVICE_OR_AVD}" != "true" ]]; then
   FIRST_MISSING="connectedDeviceOrAvd"
-fi
-
-RERUN_COMMAND="bash ${SCRIPT_DIR}/probe-and-run.sh"
-
-if [[ -n "${FIRST_MISSING}" ]]; then
-  printf '{"status":"unverified","sdkPresent":%s,"ndkPresent":%s,"rustTargetInstalled":%s,"adbAvailable":%s,"connectedDeviceOrAvd":%s,"connectedDeviceCount":%d,"firstMissing":"%s","rerunCommand":"%s"}\n' \
-    "${SDK_PRESENT}" \
-    "${NDK_PRESENT}" \
-    "${RUST_TARGET_INSTALLED}" \
-    "${ADB_AVAILABLE}" \
-    "${CONNECTED_DEVICE_OR_AVD}" \
-    "${CONNECTED_DEVICE_COUNT}" \
-    "${FIRST_MISSING}" \
-    "${RERUN_COMMAND}"
+  UNVERIFIED_REASON="No online Android device or emulator found via adb devices."
+  emit_json
   exit 0
 fi
 
-# All 4 prerequisites are present: execute real Android build & verification.
-cargo check --manifest-path "${TAURI_DIR}/Cargo.toml" --target aarch64-linux-android
-if [[ -x "${SCRIPT_DIR}/gradlew" ]]; then
-  (cd "${SCRIPT_DIR}" && ./gradlew test)
+# Step 1: Rust Android target check (never marks compiled/executed/verified by itself).
+if cargo check --manifest-path "${TAURI_DIR}/Cargo.toml" --target aarch64-linux-android >/dev/null 2>&1; then
+  CARGO_CHECK_PASSED=true
+else
+  FIRST_MISSING="cargo_check_android_failed"
+  UNVERIFIED_REASON="cargo check --target aarch64-linux-android failed."
+  emit_json
+  exit 0
 fi
 
-printf '{"status":"verified","sdkPresent":true,"ndkPresent":true,"rustTargetInstalled":true,"adbAvailable":true,"connectedDeviceOrAvd":true,"connectedDeviceCount":%d,"firstMissing":null,"rerunCommand":"%s"}\n' \
-  "${CONNECTED_DEVICE_COUNT}" \
-  "${RERUN_COMMAND}"
+# Step 2: Optional Gradle unit tests (never marks compiled/executed/verified by itself).
+if [[ -x "${SCRIPT_DIR}/gradlew" ]]; then
+  if (cd "${SCRIPT_DIR}" && ./gradlew test >/dev/null 2>&1); then
+    GRADLE_TEST_PASSED=true
+  fi
+fi
+
+# Step 3: Build Android APK; only after APK compilation succeeds can compiled=true.
+if [[ ! -d "${ANDROID_GEN_DIR}" ]]; then
+  FIRST_MISSING="tauri_android_project_uninitialized"
+  UNVERIFIED_REASON="Android Rust target checked, but ${ANDROID_GEN_DIR} does not exist yet; run tauri android init first."
+  emit_json
+  exit 0
+fi
+
+if ! pnpm --dir "${REPO_ROOT}" exec tauri android build --apk >/dev/null 2>&1; then
+  FIRST_MISSING="android_apk_build_failed"
+  UNVERIFIED_REASON="tauri android build --apk failed; compiled remains false."
+  emit_json
+  exit 0
+fi
+
+APK_PATH="$(find "${ANDROID_GEN_DIR}/app/build/outputs/apk" -type f -name '*.apk' 2>/dev/null | head -n 1 || true)"
+if [[ -z "${APK_PATH}" || ! -f "${APK_PATH}" ]]; then
+  FIRST_MISSING="android_apk_missing"
+  UNVERIFIED_REASON="tauri android build completed, but no .apk artifact was produced."
+  emit_json
+  exit 0
+fi
+
+APK_BUILT=true
+COMPILED=true
+STATUS="compiled_not_executed"
+FIRST_MISSING="android_apk_not_executed"
+UNVERIFIED_REASON="Android Rust target and APK compiled, but adb install / app launch and behavior receipt have not been executed."
+
+# Step 4: Install APK and launch app process on connected device/AVD.
+if adb install -r "${APK_PATH}" >/dev/null 2>&1; then
+  ADB_INSTALLED=true
+  if adb shell monkey -p "${APP_PACKAGE_ID}" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; then
+    sleep 2
+    if adb shell pidof "${APP_PACKAGE_ID}" >/dev/null 2>&1; then
+      APP_LAUNCHED=true
+      EXECUTED=true
+      STATUS="executed_no_behavior_receipt"
+      FIRST_MISSING="behavior_receipt_missing"
+      UNVERIFIED_REASON="Android APK installed and app process launched, but no verified device-file-reader@1.1.0 behavior receipt (select, utf8Bytes read, cancel, release) was pulled from the running app."
+    fi
+  fi
+fi
+
+# Step 5: Pull and verify behavior receipt from running app (only path to verified).
+if [[ "${EXECUTED}" == "true" ]]; then
+  RECEIPT_TMP="$(mktemp)"
+  trap 'rm -f "${RECEIPT_TMP}"' EXIT
+  if adb shell run-as "${APP_PACKAGE_ID}" cat files/scoped-file-behavior-receipt.json > "${RECEIPT_TMP}" 2>/dev/null; then
+    if verify_android_behavior_receipt "${RECEIPT_TMP}"; then
+      BEHAVIOR_RECEIPT_VERIFIED=true
+      BEHAVIOR_PASSED=true
+      STATUS="verified"
+      FIRST_MISSING=""
+      UNVERIFIED_REASON=""
+    fi
+  fi
+fi
+
+emit_json

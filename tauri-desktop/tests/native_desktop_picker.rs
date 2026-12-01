@@ -4,8 +4,9 @@ use std::sync::Mutex;
 
 use tauri_desktop_lib::fs_desktop::DesktopFsAdapter;
 use tauri_desktop_lib::grant_registry::ScopedFileRegistry;
+use tauri_desktop_lib::native_bridge_registration_summary;
 use tauri_desktop_lib::platform_fs::{
-    AuthorizedTarget, NativeFsErrorCode, PlatformFsAdapter,
+    decode_base64, encode_base64, AuthorizedTarget, NativeFsErrorCode, PlatformFsAdapter,
 };
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -184,4 +185,47 @@ fn desktop_adapter_reads_utf8_bytes_and_rejects_directories() {
     assert_eq!(missing_err.code, NativeFsErrorCode::IoError);
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn native_bridge_registration_summary_lists_all_host_bridges() {
+    let summary = native_bridge_registration_summary();
+    assert!(!summary.is_empty());
+    assert!(summary.contains("scoped-file"));
+    assert!(summary.contains("com.aiapp.scopedfile.ScopedFilePlugin"));
+    assert!(summary.contains("init_plugin_scoped_file"));
+    assert!(summary.contains("DesktopFsAdapter"));
+}
+
+#[test]
+fn platform_fs_base64_roundtrip_and_validation() {
+    let vectors: &[(&[u8], &str)] = &[
+        (b"", ""),
+        (b"f", "Zg=="),
+        (b"fo", "Zm8="),
+        (b"foo", "Zm9v"),
+        (b"foob", "Zm9vYg=="),
+        (b"fooba", "Zm9vYmE="),
+        (b"foobar", "Zm9vYmFy"),
+    ];
+    for (raw, expected) in vectors {
+        let encoded = encode_base64(raw);
+        assert_eq!(encoded, *expected);
+        let decoded = decode_base64(&encoded).expect("valid base64 must decode");
+        assert_eq!(decoded, *raw);
+    }
+
+    let all_bytes: Vec<u8> = (0u8..=255).collect();
+    let encoded_bytes = encode_base64(&all_bytes);
+    let decoded_bytes = decode_base64(&encoded_bytes).expect("binary roundtrip must decode");
+    assert_eq!(decoded_bytes, all_bytes);
+
+    let utf8_sample = "你好世界🌍-aiapp-r7\n".as_bytes();
+    let encoded_utf8 = encode_base64(utf8_sample);
+    let decoded_utf8 = decode_base64(&encoded_utf8).expect("utf8 roundtrip must decode");
+    assert_eq!(decoded_utf8, utf8_sample);
+
+    assert!(decode_base64("abc").is_err());
+    assert!(decode_base64("ab$d").is_err());
+    assert!(decode_base64("a=cd").is_err());
 }

@@ -209,6 +209,6 @@ private struct ActiveBookmarkEntry {
 }
 
 @_cdecl("init_plugin_scoped_file")
-func initPlugin() -> Plugin {
+public func initPlugin() -> Plugin {
     return ScopedFilePlugin()
 }

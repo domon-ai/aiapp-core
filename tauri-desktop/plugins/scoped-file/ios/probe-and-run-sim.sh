@@ -30,25 +30,65 @@ fi
 
 AVAILABLE_SIMULATOR=false
 SIMULATOR_DEVICE=""
+SIMULATOR_UDID=""
 if command -v xcrun >/dev/null 2>&1; then
   if SIM_LIST="$(xcrun simctl list devices available 2>/dev/null)"; then
-    FIRST_IPHONE="$(printf '%s\n' "${SIM_LIST}" | grep -E "iPhone.*\((Booted|Shutdown)\)" | head -n 1 | sed -E 's/^[[:space:]]+//; s/[[:space:]]+\([^)]+\)[[:space:]]+\((Booted|Shutdown)\).*$//' || true)"
-    if [ -n "${FIRST_IPHONE}" ]; then
+    FIRST_IPHONE_LINE="$(printf '%s\n' "${SIM_LIST}" | grep -E "iPhone.*\((Booted|Shutdown)\)" | head -n 1 || true)"
+    if [ -n "${FIRST_IPHONE_LINE}" ]; then
       AVAILABLE_SIMULATOR=true
-      SIMULATOR_DEVICE="${FIRST_IPHONE}"
+      SIMULATOR_DEVICE="$(printf '%s' "${FIRST_IPHONE_LINE}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+\([^)]+\)[[:space:]]+\((Booted|Shutdown)\).*$//')"
+      SIMULATOR_UDID="$(printf '%s' "${FIRST_IPHONE_LINE}" | sed -nE 's/.*\(([0-9A-Fa-f-]{36})\)[[:space:]]+\((Booted|Shutdown)\).*/\1/p')"
     fi
   fi
 fi
 
 SIM_NAME_FOR_CMD="${SIMULATOR_DEVICE:-iPhone 16}"
-RERUN_COMMAND="rustup target add aarch64-apple-ios-sim && cargo check --manifest-path ${TAURI_MANIFEST} --target aarch64-apple-ios-sim && pnpm --dir ${REPO_ROOT} exec tauri ios init && xcodebuild -workspace ${APPLE_WORKSPACE} -scheme tauri-desktop_iOS -sdk iphonesimulator -destination 'platform=iOS Simulator,name=${SIM_NAME_FOR_CMD}' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build"
+RERUN_COMMAND="rustup target add aarch64-apple-ios-sim && cargo check --manifest-path ${TAURI_MANIFEST} --target aarch64-apple-ios-sim && pnpm --dir ${REPO_ROOT} exec tauri ios init && xcodebuild -workspace ${APPLE_WORKSPACE} -scheme tauri-desktop_iOS -sdk iphonesimulator -destination 'platform=iOS Simulator,name=${SIM_NAME_FOR_CMD}' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build && bash ${SCRIPT_DIR}/probe-and-run-sim.sh"
 
+# Status must be one of:
+#   "unverified" | "built_not_executed" | "executed_no_behavior_receipt" | "verified"
 STATUS="unverified"
 IMPLEMENTED=true
 COMPILED=false
 EXECUTED=false
+BEHAVIOR_PASSED=false
+SIMULATOR_BOOTED=false
+APP_INSTALLED=false
+APP_LAUNCHED=false
+BEHAVIOR_RECEIPT_VERIFIED=false
 FIRST_MISSING=""
 UNVERIFIED_REASON=""
+
+verify_behavior_receipt() {
+  local receipt_file="$1"
+  if [ -z "${receipt_file}" ] || [ ! -f "${receipt_file}" ]; then
+    return 1
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    return 1
+  fi
+  python3 - "${receipt_file}" <<'PY'
+import json, sys
+
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+
+required = ("select", "read", "cancel", "release")
+for key in required:
+    val = data.get(key)
+    if isinstance(val, dict):
+        ok = val.get("passed") is True or val.get("status") == "passed"
+    else:
+        ok = val is True or val == "passed"
+    if not ok:
+        sys.exit(1)
+sys.exit(0)
+PY
+}
 
 if [ "${IS_DARWIN}" = false ]; then
   FIRST_MISSING="hostOs_not_Darwin"
@@ -63,20 +103,76 @@ elif [ "${AVAILABLE_SIMULATOR}" = false ]; then
   FIRST_MISSING="ios_simulator_missing"
   UNVERIFIED_REASON="No available iPhone Simulator runtime found via xcrun simctl list devices available."
 else
-  # All four prerequisites are present: run unsigned iOS Simulator check/build.
+  # All four host prerequisites are present: check Rust target, then build Xcode project.
   if cargo check --manifest-path "${TAURI_MANIFEST}" --target aarch64-apple-ios-sim >/dev/null 2>&1; then
-    COMPILED=true
-    if [ -d "${APPLE_WORKSPACE}" ]; then
-      if xcodebuild -workspace "${APPLE_WORKSPACE}" -scheme "tauri-desktop_iOS" -sdk iphonesimulator -destination "platform=iOS Simulator,name=${SIM_NAME_FOR_CMD}" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build >/dev/null 2>&1; then
-        EXECUTED=true
-        STATUS="verified"
+    if [ ! -d "${APPLE_WORKSPACE}" ]; then
+      FIRST_MISSING="tauri_ios_project_uninitialized"
+      UNVERIFIED_REASON="Rust aarch64-apple-ios-sim target checked, but ${APPLE_WORKSPACE} does not exist yet; run tauri ios init first."
+    elif xcodebuild -workspace "${APPLE_WORKSPACE}" -scheme "tauri-desktop_iOS" -sdk iphonesimulator -destination "platform=iOS Simulator,name=${SIM_NAME_FOR_CMD}" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build >/dev/null 2>&1; then
+      # Strictly mark built_not_executed after xcodebuild build succeeds; never mark executed or verified here.
+      COMPILED=true
+      STATUS="built_not_executed"
+      FIRST_MISSING="simulator_not_executed"
+      UNVERIFIED_REASON="xcodebuild unsigned iOS Simulator build succeeded, but Simulator boot/install/launch and plugin behavior receipt have not been executed."
+
+      BUILD_SETTINGS="$(xcodebuild -workspace "${APPLE_WORKSPACE}" -scheme "tauri-desktop_iOS" -sdk iphonesimulator -destination "platform=iOS Simulator,name=${SIM_NAME_FOR_CMD}" -showBuildSettings 2>/dev/null || true)"
+      BUILT_PRODUCTS_DIR="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/BUILT_PRODUCTS_DIR =/{print $2; exit}' | tr -d '\r')"
+      FULL_PRODUCT_NAME="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/FULL_PRODUCT_NAME =/{print $2; exit}' | tr -d '\r')"
+      BUNDLE_ID="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/PRODUCT_BUNDLE_IDENTIFIER =/{print $2; exit}' | tr -d '\r')"
+      APP_PATH=""
+      if [ -n "${BUILT_PRODUCTS_DIR}" ] && [ -n "${FULL_PRODUCT_NAME}" ]; then
+        APP_PATH="${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}"
+      fi
+
+      if [ -z "${SIMULATOR_UDID}" ]; then
+        FIRST_MISSING="ios_simulator_udid_missing"
+        UNVERIFIED_REASON="xcodebuild build succeeded, but Simulator UDID could not be resolved for xcrun simctl boot."
+      elif [ -z "${APP_PATH}" ] || [ ! -d "${APP_PATH}" ] || [ -z "${BUNDLE_ID}" ]; then
+        FIRST_MISSING="simulator_app_bundle_not_found"
+        UNVERIFIED_REASON="xcodebuild build succeeded, but built .app bundle or bundle identifier was not found for simctl install."
       else
-        FIRST_MISSING="xcodebuild_simulator_failed"
-        UNVERIFIED_REASON="xcodebuild unsigned iOS Simulator build failed."
+        if xcrun simctl boot "${SIMULATOR_UDID}" >/dev/null 2>&1 || xcrun simctl bootstatus "${SIMULATOR_UDID}" -b >/dev/null 2>&1; then
+          SIMULATOR_BOOTED=true
+          if xcrun simctl install "${SIMULATOR_UDID}" "${APP_PATH}" >/dev/null 2>&1; then
+            APP_INSTALLED=true
+            if xcrun simctl launch "${SIMULATOR_UDID}" "${BUNDLE_ID}" >/dev/null 2>&1; then
+              APP_LAUNCHED=true
+              EXECUTED=true
+              STATUS="executed_no_behavior_receipt"
+              FIRST_MISSING="ios_behavior_receipt_missing"
+              UNVERIFIED_REASON="App built, installed, and launched on iOS Simulator, but no verified plugin behavior receipt (select/read/cancel/release) was collected."
+
+              RECEIPT_CANDIDATE="${IOS_BEHAVIOR_RECEIPT_PATH:-}"
+              if [ -z "${RECEIPT_CANDIDATE}" ]; then
+                APP_DATA_DIR="$(xcrun simctl get_app_container "${SIMULATOR_UDID}" "${BUNDLE_ID}" data 2>/dev/null || true)"
+                if [ -n "${APP_DATA_DIR}" ] && [ -f "${APP_DATA_DIR}/Documents/scoped-file-behavior-receipt.json" ]; then
+                  RECEIPT_CANDIDATE="${APP_DATA_DIR}/Documents/scoped-file-behavior-receipt.json"
+                fi
+              fi
+
+              if verify_behavior_receipt "${RECEIPT_CANDIDATE}"; then
+                BEHAVIOR_RECEIPT_VERIFIED=true
+                BEHAVIOR_PASSED=true
+                STATUS="verified"
+                FIRST_MISSING=""
+                UNVERIFIED_REASON=""
+              fi
+            else
+              FIRST_MISSING="simulator_launch_failed"
+              UNVERIFIED_REASON="App installed on iOS Simulator, but xcrun simctl launch failed."
+            fi
+          else
+            FIRST_MISSING="simulator_install_failed"
+            UNVERIFIED_REASON="iOS Simulator booted, but xcrun simctl install failed."
+          fi
+        else
+          FIRST_MISSING="simulator_boot_failed"
+          UNVERIFIED_REASON="xcodebuild build succeeded, but xcrun simctl boot failed."
+        fi
       fi
     else
-      FIRST_MISSING="tauri_ios_project_uninitialized"
-      UNVERIFIED_REASON="Rust aarch64-apple-ios-sim target compiled, but ${APPLE_WORKSPACE} does not exist yet; run tauri ios init first."
+      FIRST_MISSING="xcodebuild_simulator_failed"
+      UNVERIFIED_REASON="xcodebuild unsigned iOS Simulator build failed."
     fi
   else
     FIRST_MISSING="cargo_check_ios_sim_failed"
@@ -92,10 +188,15 @@ if command -v python3 >/dev/null 2>&1; then
   RUST_IOS_SIM_TARGET="${RUST_IOS_SIM_TARGET}" \
   AVAILABLE_SIMULATOR="${AVAILABLE_SIMULATOR}" \
   SIMULATOR_DEVICE="${SIMULATOR_DEVICE}" \
+  SIMULATOR_BOOTED="${SIMULATOR_BOOTED}" \
+  APP_INSTALLED="${APP_INSTALLED}" \
+  APP_LAUNCHED="${APP_LAUNCHED}" \
+  BEHAVIOR_RECEIPT_VERIFIED="${BEHAVIOR_RECEIPT_VERIFIED}" \
   STATUS="${STATUS}" \
   IMPLEMENTED="${IMPLEMENTED}" \
   COMPILED="${COMPILED}" \
   EXECUTED="${EXECUTED}" \
+  BEHAVIOR_PASSED="${BEHAVIOR_PASSED}" \
   FIRST_MISSING="${FIRST_MISSING}" \
   UNVERIFIED_REASON="${UNVERIFIED_REASON}" \
   RERUN_COMMAND="${RERUN_COMMAND}" \
@@ -111,6 +212,7 @@ payload = {
     "implemented": b("IMPLEMENTED"),
     "compiled": b("COMPILED"),
     "executed": b("EXECUTED"),
+    "behaviorPassed": b("BEHAVIOR_PASSED"),
     "probes": {
         "hostOs": os.environ["HOST_OS"],
         "isDarwin": b("IS_DARWIN"),
@@ -119,6 +221,10 @@ payload = {
         "rustIosSimTarget": b("RUST_IOS_SIM_TARGET"),
         "availableSimulator": b("AVAILABLE_SIMULATOR"),
         "simulatorDevice": os.environ["SIMULATOR_DEVICE"] or None,
+        "simulatorBooted": b("SIMULATOR_BOOTED"),
+        "appInstalled": b("APP_INSTALLED"),
+        "appLaunched": b("APP_LAUNCHED"),
+        "behaviorReceiptVerified": b("BEHAVIOR_RECEIPT_VERIFIED"),
     },
     "firstMissing": os.environ["FIRST_MISSING"] or None,
     "unverifiedReason": os.environ["UNVERIFIED_REASON"] or None,
@@ -129,8 +235,9 @@ payload = {
 print(json.dumps(payload, ensure_ascii=False, indent=2))
 PY
 else
-  printf '{"host":"tauri-ios","status":"%s","implemented":%s,"compiled":%s,"executed":%s,"probes":{"hostOs":"%s","isDarwin":%s,"xcodeAvailable":%s,"rustIosSimTarget":%s,"availableSimulator":%s},"firstMissing":"%s","unverifiedReason":"%s","signingRequired":false,"paidAccountRequired":false,"rerunCommand":"%s"}\n' \
-    "${STATUS}" "${IMPLEMENTED}" "${COMPILED}" "${EXECUTED}" \
+  printf '{"host":"tauri-ios","status":"%s","implemented":%s,"compiled":%s,"executed":%s,"behaviorPassed":%s,"probes":{"hostOs":"%s","isDarwin":%s,"xcodeAvailable":%s,"rustIosSimTarget":%s,"availableSimulator":%s,"simulatorBooted":%s,"appInstalled":%s,"appLaunched":%s,"behaviorReceiptVerified":%s},"firstMissing":"%s","unverifiedReason":"%s","signingRequired":false,"paidAccountRequired":false,"rerunCommand":"%s"}\n' \
+    "${STATUS}" "${IMPLEMENTED}" "${COMPILED}" "${EXECUTED}" "${BEHAVIOR_PASSED}" \
     "${HOST_OS}" "${IS_DARWIN}" "${XCODE_AVAILABLE}" "${RUST_IOS_SIM_TARGET}" "${AVAILABLE_SIMULATOR}" \
+    "${SIMULATOR_BOOTED}" "${APP_INSTALLED}" "${APP_LAUNCHED}" "${BEHAVIOR_RECEIPT_VERIFIED}" \
     "${FIRST_MISSING}" "${UNVERIFIED_REASON}" "${RERUN_COMMAND}"
 fi

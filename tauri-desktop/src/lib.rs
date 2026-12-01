@@ -55,6 +55,61 @@ pub struct HostCapabilitiesResponse {
     pub supports_device_file_read: bool,
     pub build_mode: &'static str,
     pub has_test_harness_commands: bool,
+    pub bridge_wired: bool,
+    pub bridge_mode: &'static str,
+}
+
+#[cfg(target_os = "ios")]
+tauri::ios_plugin_binding!(init_plugin_scoped_file);
+
+/// Returns a human-readable summary of the native bridge wiring registered at startup.
+pub fn native_bridge_registration_summary() -> &'static str {
+    "scoped-file plugin registered at startup: android=com.aiapp.scopedfile.ScopedFilePlugin, ios=init_plugin_scoped_file, desktop=DesktopFsAdapter"
+}
+
+fn active_bridge_mode() -> &'static str {
+    #[cfg(target_os = "android")]
+    {
+        "tauri-android-plugin"
+    }
+    #[cfg(target_os = "ios")]
+    {
+        "tauri-ios-plugin"
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        "desktop-native-adapter"
+    }
+}
+
+fn scoped_file_bridge_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    #[cfg(target_os = "android")]
+    {
+        tauri::plugin::Builder::new("scoped-file")
+            .setup(|_app, api| {
+                let handle =
+                    api.register_android_plugin("com.aiapp.scopedfile", "ScopedFilePlugin")?;
+                fs_android::register_tauri_android_plugin(handle)?;
+                Ok(())
+            })
+            .build()
+    }
+    #[cfg(target_os = "ios")]
+    {
+        tauri::plugin::Builder::new("scoped-file")
+            .setup(|_app, api| {
+                let handle = api.register_ios_plugin(init_plugin_scoped_file)?;
+                fs_ios::register_tauri_ios_plugin(handle)?;
+                Ok(())
+            })
+            .build()
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        tauri::plugin::Builder::new("scoped-file")
+            .setup(|_app, _api| Ok(()))
+            .build()
+    }
 }
 
 /// Returns the active platform adapter for the current compile target.
@@ -173,6 +228,8 @@ fn get_host_capabilities() -> HostCapabilitiesResponse {
         supports_device_file_read: true,
         build_mode: "normal",
         has_test_harness_commands: false,
+        bridge_wired: true,
+        bridge_mode: active_bridge_mode(),
     }
 }
 
@@ -198,6 +255,7 @@ fn update_window_status_title(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(scoped_file_bridge_plugin())
         .manage(AppState::default())
         .on_window_event(|window, event| {
             if let WindowEvent::Destroyed = event {
