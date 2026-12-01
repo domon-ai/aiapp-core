@@ -1,0 +1,310 @@
+// Control plane: owns the writable side of the catalog database.
+// - runMigrations: applies db/migrations/*.sql in filename-version order, one
+//   transaction per migration, recorded in schema_migrations.
+// - initHello: verify-before-write registration of a built hello release.
+//   Validation completes entirely before any row is written; the write itself is
+//   a single transaction and is strictly idempotent (never resets pointers,
+//   never resurrects revoked entries).
+// - adminReadState: management-side snapshot for acceptance comparisons.
+import { mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import type { Stats } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { ContractError, canonicalJson, digestOf, digestOfJson, parseCompositionLock } from '../contracts/index.js';
+import type { CompositionLock, Digest } from '../contracts/index.js';
+
+function errText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Create the catalog database if needed and apply every not-yet-applied
+ * migration from db/migrations/*.sql in filename-version order. Each migration
+ * runs in its own transaction together with its schema_migrations record, so a
+ * half-applied migration can never leave rows behind. Idempotent; an empty or
+ * missing database is fine (the file is created).
+ */
+export function runMigrations(dbPath: string, migrationsDir?: string): void {
+  const dir = migrationsDir ?? defaultMigrationsDir();
+  mkdirSync(dirname(dbPath), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  try {
+    // Tracking table must exist before pending versions can be determined.
+    // Same DDL as 0001_init.sql; idempotent.
+    db.exec('CREATE TABLE IF NOT EXISTS schema_migrations(version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)');
+    const applied = new Set<string>();
+    for (const row of db.prepare('SELECT version FROM schema_migrations').all()) {
+      const version = row['version'];
+      if (typeof version === 'string') applied.add(version);
+    }
+    const pending = listMigrations(dir).filter((migration) => !applied.has(migration.version));
+    for (const migration of pending) {
+      applyMigration(db, migration.version, readFileSync(migration.path, 'utf8'));
+    }
+  } finally {
+    db.close();
+  }
+}
+
+interface MigrationFile {
+  version: string;
+  path: string;
+}
+
+function defaultMigrationsDir(): string {
+  // src/control/index.ts -> repo root -> db/migrations
+  return fileURLToPath(new URL('../../db/migrations/', import.meta.url));
+}
+
+function listMigrations(dir: string): MigrationFile[] {
+  const files = readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.sql'))
+    .map((entry): MigrationFile => ({ version: entry.name.replace(/\.sql$/, ''), path: join(dir, entry.name) }));
+  files.sort((a, b) => {
+    const av = numericPrefix(a.version);
+    const bv = numericPrefix(b.version);
+    if (av !== bv) return av - bv;
+    return a.version < b.version ? -1 : a.version > b.version ? 1 : 0;
+  });
+  return files;
+}
+
+function numericPrefix(version: string): number {
+  const match = /^\d+/.exec(version);
+  return match === null ? Number.POSITIVE_INFINITY : Number(match[0]);
+}
+
+function applyMigration(db: DatabaseSync, version: string, sql: string): void {
+  const appliedAt = new Date().toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(sql);
+    db.prepare('INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)').run(version, appliedAt);
+    db.exec('COMMIT');
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Transaction may already be gone; report the original failure below.
+    }
+    throw new Error(`migration ${version} failed; rolled back`, { cause: err });
+  }
+}
+
+export interface InitHelloOptions {
+  dbPath: string;
+  workDir: string;
+  allowedOrigins: string[];
+}
+
+export interface InitHelloResult {
+  releaseId: Digest;
+  releaseCreated: boolean;
+  entriesRegistered: string[];
+}
+
+/**
+ * Register the built release in `workDir` (lock.json + artifacts/<hex>) into the
+ * catalog at `dbPath`.
+ *
+ * Phase 1 (no writes at all): parse and validate lock.json, recompute releaseId
+ * via digestOfJson, verify every artifact file exists with matching byte size and
+ * digest, and admit every lock.app.domains entry against `allowedOrigins`. Any
+ * failure throws (ContractError for contract/admission violations) and leaves the
+ * database untouched.
+ *
+ * Phase 2: run migrations, then a single transaction that inserts only what is
+ * missing. Existing rows are never modified: an app_environments pointer is set
+ * only while it is still empty, existing entries (including revoked ones) are
+ * left exactly as they are.
+ */
+export function initHello(opts: InitHelloOptions): InitHelloResult {
+  const { dbPath, workDir, allowedOrigins } = opts;
+  const lock = verifyWorkDir(workDir, allowedOrigins);
+  const releaseId = digestOfJson(lock);
+
+  runMigrations(dbPath);
+
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const now = new Date().toISOString();
+
+      const appRow = db.prepare('SELECT 1 FROM apps WHERE id = ?').get(lock.app.id);
+      if (appRow === undefined) {
+        // The composition lock carries no display name; the app id doubles as name.
+        db.prepare('INSERT INTO apps(id, name, created_at) VALUES (?, ?, ?)').run(lock.app.id, lock.app.id, now);
+      }
+
+      let releaseCreated = false;
+      const releaseRow = db.prepare('SELECT 1 FROM releases WHERE id = ?').get(releaseId);
+      if (releaseRow === undefined) {
+        // lock_json is stored in canonical form so byte comparisons stay stable.
+        db.prepare(
+          'INSERT INTO releases(id, app_id, environment, kernel_version, lock_digest, lock_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        ).run(releaseId, lock.app.id, lock.app.environment, lock.kernel.version, releaseId, canonicalJson(lock), now);
+        releaseCreated = true;
+      }
+
+      for (const artifact of lock.artifacts) {
+        const artifactRow = db
+          .prepare('SELECT 1 FROM release_artifacts WHERE release_id = ? AND role = ?')
+          .get(releaseId, artifact.role);
+        if (artifactRow === undefined) {
+          db.prepare('INSERT INTO release_artifacts(release_id, role, digest, media_type, byte_size) VALUES (?, ?, ?, ?, ?)').run(
+            releaseId,
+            artifact.role,
+            artifact.digest,
+            artifact.mediaType,
+            artifact.byteSize,
+          );
+        }
+      }
+
+      const envRow = db
+        .prepare('SELECT active_release_id FROM app_environments WHERE app_id = ? AND environment = ?')
+        .get(lock.app.id, lock.app.environment);
+      if (envRow === undefined) {
+        db.prepare('INSERT INTO app_environments(app_id, environment, active_release_id, release_generation) VALUES (?, ?, ?, 0)').run(
+          lock.app.id,
+          lock.app.environment,
+          releaseId,
+        );
+      } else if (envRow['active_release_id'] === null) {
+        // Only fill an empty pointer; an existing pointer (to any release) is never reset.
+        db.prepare('UPDATE app_environments SET active_release_id = ? WHERE app_id = ? AND environment = ?').run(
+          releaseId,
+          lock.app.id,
+          lock.app.environment,
+        );
+      }
+
+      const entriesRegistered: string[] = [];
+      for (const origin of lock.app.domains) {
+        const entryRow = db.prepare('SELECT 1 FROM entries WHERE origin = ?').get(origin);
+        if (entryRow === undefined) {
+          db.prepare('INSERT INTO entries(origin, app_id, environment, revoked, created_at) VALUES (?, ?, ?, 0, ?)').run(
+            origin,
+            lock.app.id,
+            lock.app.environment,
+            now,
+          );
+          entriesRegistered.push(origin);
+        }
+      }
+
+      db.exec('COMMIT');
+      return { releaseId, releaseCreated, entriesRegistered };
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Transaction may already be gone; report the original failure below.
+      }
+      throw err;
+    }
+  } finally {
+    db.close();
+  }
+}
+
+/** Phase 1 of initHello: full read-only verification of a build workDir. */
+function verifyWorkDir(workDir: string, allowedOrigins: string[]): CompositionLock {
+  const lockPath = join(workDir, 'lock.json');
+  let raw: string;
+  try {
+    raw = readFileSync(lockPath, 'utf8');
+  } catch (err) {
+    throw new ContractError(`initHello: cannot read lock.json at ${lockPath} (was the app built?): ${errText(err)}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new ContractError(`initHello: lock.json at ${lockPath} is not valid JSON: ${errText(err)}`);
+  }
+  const lock = parseCompositionLock(parsed);
+
+  for (const artifact of lock.artifacts) {
+    // parseCompositionLock guarantees digest = "sha256:" + 64 hex and unique roles.
+    const hex = artifact.digest.slice('sha256:'.length);
+    const artifactPath = join(workDir, 'artifacts', hex);
+    let stat: Stats;
+    try {
+      stat = statSync(artifactPath);
+    } catch (err) {
+      throw new ContractError(
+        `initHello: artifact file for role "${artifact.role}" is missing at ${artifactPath}: ${errText(err)}`,
+      );
+    }
+    if (!stat.isFile()) {
+      throw new ContractError(`initHello: artifact path for role "${artifact.role}" is not a regular file: ${artifactPath}`);
+    }
+    if (stat.size !== artifact.byteSize) {
+      throw new ContractError(
+        `initHello: artifact role "${artifact.role}" byte size mismatch at ${artifactPath}: lock says ${artifact.byteSize}, file has ${stat.size}`,
+      );
+    }
+    const actual = digestOf(readFileSync(artifactPath));
+    if (actual !== artifact.digest) {
+      throw new ContractError(
+        `initHello: artifact role "${artifact.role}" digest mismatch at ${artifactPath}: lock says ${artifact.digest}, file hashes to ${actual}`,
+      );
+    }
+  }
+
+  const disallowed = lock.app.domains.filter((origin) => !allowedOrigins.includes(origin));
+  if (disallowed.length > 0) {
+    throw new ContractError(
+      `initHello: requested origin(s) not admitted: ${disallowed.map((o) => `"${o}"`).join(', ')}; allowedOrigins = [${allowedOrigins.join(', ')}]`,
+    );
+  }
+
+  return lock;
+}
+
+export interface AdminReadState {
+  apps: unknown[];
+  entries: unknown[];
+  releases: unknown[];
+  releaseArtifacts: unknown[];
+  appEnvironments: unknown[];
+  migrations: unknown[];
+}
+
+/**
+ * Management-side snapshot of every catalog table, for acceptance comparisons.
+ * Opens the database read-only; tables that do not exist yet read as empty arrays.
+ * Throws if the database file itself cannot be opened.
+ */
+export function adminReadState(dbPath: string): AdminReadState {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const existing = new Set(
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
+        .map((row) => row['name'])
+        .filter((name): name is string => typeof name === 'string'),
+    );
+    const readTable = (table: string): unknown[] => {
+      if (!existing.has(table)) return [];
+      return db.prepare(`SELECT * FROM ${table}`).all();
+    };
+    return {
+      apps: readTable('apps'),
+      entries: readTable('entries'),
+      releases: readTable('releases'),
+      releaseArtifacts: readTable('release_artifacts'),
+      appEnvironments: readTable('app_environments'),
+      migrations: readTable('schema_migrations'),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+// Re-exported for typing convenience of control-plane consumers.
+export type { CompositionLock, Digest };

@@ -1,0 +1,217 @@
+// Runtime catalog: read-only view over the release catalog database.
+// Depends only on node builtins and src/contracts — never on src/control.
+// Every call opens a fresh read-only DatabaseSync (SQLite default journal mode,
+// no pragmas are issued) and closes it before returning. If the database cannot
+// be opened or read, CatalogUnavailableError is thrown: that is the runtime's
+// signal to answer 503.
+import { DatabaseSync } from 'node:sqlite';
+import { parseCompositionLock } from '../contracts/index.js';
+import type { CompositionLock, Digest } from '../contracts/index.js';
+
+export type EntryResolution =
+  | { status: 'ok'; appId: string; environment: string; releaseId: Digest; lock: CompositionLock }
+  | { status: 'not-found' }
+  | { status: 'revoked' };
+
+/** Thrown when the catalog database cannot be opened or read (runtime answers 503). */
+export class CatalogUnavailableError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'CatalogUnavailableError';
+  }
+}
+
+/** Shape of values returned by node:sqlite for a result row. */
+type Row = Record<string, null | number | bigint | string | Uint8Array>;
+
+interface EntryRow {
+  appId: string;
+  environment: string;
+  revoked: number;
+  activeReleaseId: string | null;
+}
+
+interface ReleaseRow {
+  lockJson: string;
+}
+
+interface ActiveReleaseRow {
+  appId: string;
+  environment: string;
+  releaseId: string;
+  lockJson: string;
+}
+
+function readString(row: Row, column: string): string {
+  const value = row[column];
+  if (typeof value !== 'string') {
+    throw new CatalogUnavailableError(`catalog read failed: column ${column} is not a string`);
+  }
+  return value;
+}
+
+function readStringOrNull(row: Row, column: string): string | null {
+  const value = row[column];
+  if (value === null) return null;
+  if (typeof value !== 'string') {
+    throw new CatalogUnavailableError(`catalog read failed: column ${column} is neither string nor null`);
+  }
+  return value;
+}
+
+function readInt(row: Row, column: string): number {
+  const value = row[column];
+  if (typeof value !== 'number' && typeof value !== 'bigint') {
+    throw new CatalogUnavailableError(`catalog read failed: column ${column} is not an integer`);
+  }
+  return Number(value);
+}
+
+function readEntryRow(row: Row): EntryRow {
+  return {
+    appId: readString(row, 'appId'),
+    environment: readString(row, 'environment'),
+    revoked: readInt(row, 'revoked'),
+    activeReleaseId: readStringOrNull(row, 'activeReleaseId'),
+  };
+}
+
+function readActiveReleaseRow(row: Row): ActiveReleaseRow {
+  return {
+    appId: readString(row, 'appId'),
+    environment: readString(row, 'environment'),
+    releaseId: readString(row, 'releaseId'),
+    lockJson: readString(row, 'lockJson'),
+  };
+}
+
+/**
+ * Open the catalog database with exactly the runtime's permissions: read-only.
+ * If the file does not exist or cannot be opened, throws CatalogUnavailableError.
+ * The connection never writes: SQLite refuses writes on it ("attempt to write a
+ * readonly database"), and no journal/WAL mode is changed.
+ */
+export function openRuntimeReadOnly(dbPath: string): DatabaseSync {
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+  } catch (err) {
+    throw new CatalogUnavailableError(`catalog unavailable: cannot open database at ${dbPath}`, { cause: err });
+  }
+  return db;
+}
+
+function closeQuietly(db: DatabaseSync): void {
+  try {
+    db.close();
+  } catch {
+    // A read-only connection that already did its job must not mask the
+    // original result or error with a secondary close failure.
+  }
+}
+
+function parseLockJson(lockJson: string, releaseId: string): CompositionLock {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(lockJson);
+  } catch (err) {
+    throw new CatalogUnavailableError(`catalog inconsistent: lock_json of release ${releaseId} is not valid JSON`, { cause: err });
+  }
+  try {
+    return parseCompositionLock(parsed);
+  } catch (err) {
+    throw new CatalogUnavailableError(`catalog inconsistent: lock_json of release ${releaseId} violates the composition lock contract`, { cause: err });
+  }
+}
+
+/**
+ * Resolve the active entry for `origin`.
+ *
+ * Semantics:
+ * - no entries row for `origin`, or the entry's app_environments.active_release_id
+ *   is empty -> { status: 'not-found' }
+ * - entries.revoked = 1 -> { status: 'revoked' } (revocation takes precedence over
+ *   a stale/empty pointer: a revoked entry is never served)
+ * - otherwise join releases, parse lock_json and return { status: 'ok', ... }
+ *
+ * Opens and closes its own read-only connection on every call.
+ */
+export function resolveActiveEntry(dbPath: string, origin: string): EntryResolution {
+  const db = openRuntimeReadOnly(dbPath);
+  try {
+    const row = db
+      .prepare(
+        `SELECT e.app_id AS appId,
+                e.environment AS environment,
+                e.revoked AS revoked,
+                ae.active_release_id AS activeReleaseId
+         FROM entries e
+         LEFT JOIN app_environments ae
+                ON ae.app_id = e.app_id AND ae.environment = e.environment
+         WHERE e.origin = ?`,
+      )
+      .get(origin);
+    if (row === undefined) return { status: 'not-found' };
+    const entry = readEntryRow(row);
+    if (entry.revoked !== 0) return { status: 'revoked' };
+    const releaseId = entry.activeReleaseId;
+    if (releaseId === null || releaseId === '') return { status: 'not-found' };
+    const release = db.prepare('SELECT lock_json AS lockJson FROM releases WHERE id = ?').get(releaseId);
+    if (release === undefined) {
+      throw new CatalogUnavailableError(
+        `catalog inconsistent: active entry for origin ${origin} points to missing release ${releaseId}`,
+      );
+    }
+    const lock = parseLockJson(readString(release, 'lockJson'), releaseId);
+    return {
+      status: 'ok',
+      appId: entry.appId,
+      environment: entry.environment,
+      releaseId,
+      lock,
+    };
+  } catch (err) {
+    if (err instanceof CatalogUnavailableError) throw err;
+    throw new CatalogUnavailableError(`catalog unavailable: failed to resolve entry for origin ${origin}`, { cause: err });
+  } finally {
+    closeQuietly(db);
+  }
+}
+
+/**
+ * List the current active release for every (app, environment) that has one.
+ * Rows with an empty active_release_id are skipped. Opens and closes its own
+ * read-only connection; failures throw CatalogUnavailableError.
+ */
+export function listActiveReleases(dbPath: string): Array<{ appId: string; environment: string; releaseId: Digest; lock: CompositionLock }> {
+  const db = openRuntimeReadOnly(dbPath);
+  try {
+    const rows = db
+      .prepare(
+        `SELECT ae.app_id AS appId,
+                ae.environment AS environment,
+                ae.active_release_id AS releaseId,
+                r.lock_json AS lockJson
+         FROM app_environments ae
+         JOIN releases r ON r.id = ae.active_release_id
+         WHERE ae.active_release_id IS NOT NULL
+         ORDER BY ae.app_id ASC, ae.environment ASC`,
+      )
+      .all();
+    return rows.map((row) => {
+      const active = readActiveReleaseRow(row);
+      const lock = parseLockJson(active.lockJson, active.releaseId);
+      return {
+        appId: active.appId,
+        environment: active.environment,
+        releaseId: active.releaseId,
+        lock,
+      };
+    });
+  } catch (err) {
+    if (err instanceof CatalogUnavailableError) throw err;
+    throw new CatalogUnavailableError('catalog unavailable: failed to list active releases', { cause: err });
+  } finally {
+    closeQuietly(db);
+  }
+}

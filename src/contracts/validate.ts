@@ -1,0 +1,179 @@
+/**
+ * Internal validation helpers shared by the parse* functions.
+ *
+ * Not part of the public contract surface: nothing here is re-exported from
+ * `index.ts`. Every helper throws a ContractError with a concrete field path
+ * and the offending value; no data is ever silently repaired.
+ */
+import { posix } from 'node:path';
+
+import { ContractError } from './errors.js';
+
+export const ID_PATTERN = /^[a-z][a-z0-9-]*$/;
+export const VERSION_PATTERN = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+export const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+export const LOCAL_ORIGIN_PATTERN = /^http:\/\/(127\.0\.0\.1|localhost):\d+$/;
+
+/** Compact, deterministic rendering of a value for error messages. */
+export function fmt(value: unknown): string {
+  let rendered: string;
+  if (typeof value === 'string') {
+    rendered = JSON.stringify(value);
+  } else {
+    try {
+      rendered = JSON.stringify(value) ?? String(value);
+    } catch {
+      rendered = String(value);
+    }
+  }
+  return rendered.length > 120 ? `${rendered.slice(0, 117)}...` : rendered;
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function expectObject(value: unknown, where: string): Record<string, unknown> {
+  if (!isRecord(value)) {
+    throw new ContractError(`${where}: expected an object, got ${fmt(value)}`);
+  }
+  return value;
+}
+
+export function expectArray(value: unknown, where: string): unknown[] {
+  if (!Array.isArray(value)) {
+    throw new ContractError(`${where}: expected an array, got ${fmt(value)}`);
+  }
+  return value;
+}
+
+export function expectString(value: unknown, where: string): string {
+  if (typeof value !== 'string') {
+    throw new ContractError(`${where}: expected a string, got ${fmt(value)}`);
+  }
+  return value;
+}
+
+export function expectNonEmptyString(value: unknown, where: string): string {
+  const s = expectString(value, where);
+  if (s.length === 0) {
+    throw new ContractError(`${where}: expected a non-empty string, got ""`);
+  }
+  return s;
+}
+
+export function expectPattern(value: unknown, where: string, pattern: RegExp, description: string): string {
+  const s = expectString(value, where);
+  if (!pattern.test(s)) {
+    throw new ContractError(`${where}: expected ${description}, got ${JSON.stringify(s)}`);
+  }
+  return s;
+}
+
+/**
+ * Non-empty array of strings, each an exact local origin
+ * (`http://127.0.0.1:<port>` or `http://localhost:<port>`, no path/query,
+ * port in 1..65535).
+ */
+export function expectLocalOriginList(value: unknown, where: string): string[] {
+  const arr = expectArray(value, where);
+  if (arr.length === 0) {
+    throw new ContractError(`${where}: must be a non-empty array of local origins`);
+  }
+  return arr.map((item, index) => expectLocalOrigin(item, `${where}[${index}]`));
+}
+
+/** Non-empty array of unique, non-empty strings. */
+export function expectUniqueStringList(value: unknown, where: string): string[] {
+  const arr = expectArray(value, where);
+  if (arr.length === 0) {
+    throw new ContractError(`${where}: must be a non-empty array of strings`);
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const [index, item] of arr.entries()) {
+    const s = expectNonEmptyString(item, `${where}[${index}]`);
+    if (seen.has(s)) {
+      throw new ContractError(`${where}[${index}]: duplicate entry ${JSON.stringify(s)} (must be unique)`);
+    }
+    seen.add(s);
+    out.push(s);
+  }
+  return out;
+}
+
+export function expectNonNegativeInt(value: unknown, where: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new ContractError(`${where}: expected a non-negative integer, got ${fmt(value)}`);
+  }
+  return value;
+}
+
+/**
+ * A plugin export entry: non-empty string starting with `./` that, after
+ * `path.posix.normalize`, still resolves inside the plugin directory.
+ *
+ * Segment discipline (no empty segments, no dot-prefixed segments such as
+ * `..`, `.git`, `.env` or hidden files; 200-char cap) is adapted from
+ * `/home/whc/pnpm_repos/laimon-comfy` `published-apps/source-tree.ts`
+ * (`appSourcePath`; source repo carries no LICENSE file — internal reference
+ * reuse within the same author's repositories).
+ */
+export function expectSafePluginEntry(value: unknown, where: string): string {
+  const entry = expectNonEmptyString(value, where);
+  if (entry.length > 200) {
+    throw new ContractError(`${where}: entry must be at most 200 characters (got ${entry.length})`);
+  }
+  if (!entry.startsWith('./')) {
+    throw new ContractError(`${where}: entry must start with "./" (got ${JSON.stringify(entry)})`);
+  }
+  if (entry.includes('\\')) {
+    throw new ContractError(`${where}: entry must use "/" separators (got ${JSON.stringify(entry)})`);
+  }
+  for (const segment of entry.slice(2).split('/')) {
+    if (segment.length === 0) {
+      throw new ContractError(
+        `${where}: entry must not contain empty path segments (got ${JSON.stringify(entry)})`,
+      );
+    }
+    if (segment.startsWith('.')) {
+      throw new ContractError(
+        `${where}: entry must not contain dot-prefixed path segments such as "..", ".git", ".env" or hidden files (got ${JSON.stringify(entry)})`,
+      );
+    }
+  }
+  const normalized = posix.normalize(entry);
+  if (posix.isAbsolute(normalized) || normalized === '..' || normalized.startsWith('../')) {
+    // Defense in depth: the segment checks above already reject every input
+    // that could land here, but keep the containment verdict explicit.
+    throw new ContractError(
+      `${where}: entry must stay inside the plugin directory (got ${JSON.stringify(entry)}, normalizes to ${JSON.stringify(normalized)})`,
+    );
+  }
+  if (normalized === '.' || normalized === './') {
+    throw new ContractError(
+      `${where}: entry must point to a file inside the plugin directory (got ${JSON.stringify(entry)})`,
+    );
+  }
+  return entry;
+}
+
+/**
+ * One exact local origin: `http://127.0.0.1:<port>` or
+ * `http://localhost:<port>`, no path, no query. The port must be a valid
+ * TCP port in 1..65535 (e.g. 0, 65536 and 99999 are refused).
+ */
+export function expectLocalOrigin(value: unknown, where: string): string {
+  const s = expectPattern(
+    value,
+    where,
+    LOCAL_ORIGIN_PATTERN,
+    'an exact local origin "http://127.0.0.1:<port>" or "http://localhost:<port>" (no path, no query)',
+  );
+  const portText = s.slice(s.lastIndexOf(':') + 1);
+  const port = Number(portText);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new ContractError(`${where}: port must be in 1..65535, got ${portText} (in ${JSON.stringify(s)})`);
+  }
+  return s;
+}
