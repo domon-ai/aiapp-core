@@ -4,6 +4,9 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+patchedDependencies:
+  lexical@0.49.0: 54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356
+
 importers:
 
   .:
@@ -16,7 +19,7 @@ importers:
         version: file:upstream/cosmokit
       '@deepseek-ai/dsh-client-ui-conversation':
         specifier: file:./upstream/ui-conversation
-        version: file:upstream/ui-conversation(@deepseek-ai/cordis@file:upstream/cordis)(@deepseek-ai/dsh-client-ui-primitives@file:upstream/ui-primitives(react@19.3.1))(clsx@2.1.1)(lexical@0.49.0)(react@19.3.1)
+        version: file:upstream/ui-conversation(@deepseek-ai/cordis@file:upstream/cordis)(@deepseek-ai/dsh-client-ui-primitives@file:upstream/ui-primitives(react@19.3.1))(clsx@2.1.1)(lexical@0.49.0(patch_hash=54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356))(react@19.3.1)
       '@deepseek-ai/dsh-client-ui-primitives':
         specifier: file:./upstream/ui-primitives
         version: file:upstream/ui-primitives(react@19.3.1)
@@ -40,7 +43,7 @@ importers:
         version: 2.1.1
       lexical:
         specifier: 0.49.0
-        version: 0.49.0
+        version: 0.49.0(patch_hash=54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356)
       react:
         specifier: 19.3.1
         version: 19.3.1
@@ -218,12 +221,12 @@ snapshots:
 
   '@deepseek-ai/cosmokit@file:upstream/cosmokit': {}
 
-  '@deepseek-ai/dsh-client-ui-conversation@file:upstream/ui-conversation(@deepseek-ai/cordis@file:upstream/cordis)(@deepseek-ai/dsh-client-ui-primitives@file:upstream/ui-primitives(react@19.3.1))(clsx@2.1.1)(lexical@0.49.0)(react@19.3.1)':
+  '@deepseek-ai/dsh-client-ui-conversation@file:upstream/ui-conversation(@deepseek-ai/cordis@file:upstream/cordis)(@deepseek-ai/dsh-client-ui-primitives@file:upstream/ui-primitives(react@19.3.1))(clsx@2.1.1)(lexical@0.49.0(patch_hash=54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356))(react@19.3.1)':
     dependencies:
       '@deepseek-ai/cordis': file:upstream/cordis
       '@deepseek-ai/dsh-client-ui-primitives': file:upstream/ui-primitives(react@19.3.1)
       clsx: 2.1.1
-      lexical: 0.49.0
+      lexical: 0.49.0(patch_hash=54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356)
       react: 19.3.1
 
   '@deepseek-ai/dsh-client-ui-primitives@file:upstream/ui-primitives(react@19.3.1)':
@@ -243,25 +246,25 @@ snapshots:
       '@lexical/selection': 0.49.0
       '@lexical/utils': 0.49.0
       '@types/trusted-types': 2.0.7
-      lexical: 0.49.0
+      lexical: 0.49.0(patch_hash=54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356)
 
   '@lexical/dragon@0.49.0':
     dependencies:
       '@lexical/extension': 0.49.0
-      lexical: 0.49.0
+      lexical: 0.49.0(patch_hash=54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356)
 
   '@lexical/extension@0.49.0':
     dependencies:
       '@lexical/internal': 0.49.0
       '@lexical/utils': 0.49.0
       '@preact/signals-core': 1.14.5
-      lexical: 0.49.0
+      lexical: 0.49.0(patch_hash=54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356)
 
   '@lexical/history@0.49.0':
     dependencies:
       '@lexical/extension': 0.49.0
       '@lexical/utils': 0.49.0
-      lexical: 0.49.0
+      lexical: 0.49.0(patch_hash=54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356)
 
   '@lexical/html@0.49.0':
     dependencies:
@@ -269,7 +272,7 @@ snapshots:
       '@lexical/internal': 0.49.0
       '@lexical/selection': 0.49.0
       '@lexical/utils': 0.49.0
-      lexical: 0.49.0
+      lexical: 0.49.0(patch_hash=54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356)
 
   '@lexical/internal@0.49.0': {}
 
@@ -279,7 +282,7 @@ snapshots:
       '@lexical/html': 0.49.0
       '@lexical/internal': 0.49.0
       '@lexical/utils': 0.49.0
-      lexical: 0.49.0
+      lexical: 0.49.0(patch_hash=54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356)
 
   '@lexical/plain-text@0.49.0':
     dependencies:
@@ -288,18 +291,18 @@ snapshots:
       '@lexical/extension': 0.49.0
       '@lexical/selection': 0.49.0
       '@lexical/utils': 0.49.0
-      lexical: 0.49.0
+      lexical: 0.49.0(patch_hash=54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356)
 
   '@lexical/selection@0.49.0':
     dependencies:
       '@lexical/internal': 0.49.0
-      lexical: 0.49.0
+      lexical: 0.49.0(patch_hash=54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356)
 
   '@lexical/utils@0.49.0':
     dependencies:
       '@lexical/internal': 0.49.0
       '@lexical/selection': 0.49.0
-      lexical: 0.49.0
+      lexical: 0.49.0(patch_hash=54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356)
 
   '@preact/signals-core@1.14.5': {}
 
@@ -317,7 +320,7 @@ snapshots:
 
   csstype@3.2.4: {}
 
-  lexical@0.49.0:
+  lexical@0.49.0(patch_hash=54c4413db208cf234cb68c6a837f2523d3b319aa17911f1da385af08362e1356):
     dependencies:
       '@lexical/internal': 0.49.0
 
