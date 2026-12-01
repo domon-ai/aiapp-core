@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Scoped Host Lifecycle — aiapp-core</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: flex-start;
+        justify-content: center;
+        background: #f6f7f9;
+        color: #1c2430;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        line-height: 1.5;
+      }
+      main {
+        width: 100%;
+        max-width: 48rem;
+        margin: 2rem 1rem;
+        padding: 1.75rem;
+        border: 1px solid #d7dce3;
+        border-radius: 12px;
+        background: #ffffff;
+        box-sizing: border-box;
+      }
+      h1 {
+        margin: 0 0 0.5rem;
+        font-size: 1.5rem;
+      }
+      .subtitle {
+        margin: 0 0 1.25rem;
+        color: #5b6675;
+        font-size: 0.95rem;
+      }
+      section {
+        margin-top: 1.25rem;
+        padding-top: 1rem;
+        border-top: 1px solid #e5e9f0;
+      }
+      .status-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.75rem;
+        margin-bottom: 0.75rem;
+      }
+      .status-badge {
+        display: inline-block;
+        padding: 0.25rem 0.65rem;
+        border-radius: 6px;
+        border: 1px solid #cfd6e0;
+        background: #f0f3f7;
+        font-weight: 600;
+        font-size: 0.9rem;
+      }
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.5rem;
+        margin-top: 0.75rem;
+      }
+      label {
+        display: block;
+        font-weight: 600;
+        margin-bottom: 0.4rem;
+      }
+      textarea {
+        width: 100%;
+        min-height: 5rem;
+        padding: 0.65rem 0.75rem;
+        border: 1px solid #cfd6e0;
+        border-radius: 8px;
+        font: inherit;
+        box-sizing: border-box;
+        background: #ffffff;
+        color: inherit;
+      }
+      button {
+        font: inherit;
+        padding: 0.45rem 0.95rem;
+        border: 1px solid #2b6cb0;
+        border-radius: 8px;
+        background: #2b6cb0;
+        color: #ffffff;
+        cursor: pointer;
+      }
+      button.secondary {
+        border-color: #64748b;
+        background: #475569;
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
+      pre {
+        margin: 0.75rem 0 0;
+        padding: 0.85rem 1rem;
+        border: 1px dashed #b9c2cd;
+        border-radius: 8px;
+        background: #f0f3f7;
+        overflow-x: auto;
+        font-size: 0.85rem;
+        min-height: 3rem;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #14181d;
+          color: #e6eaf0;
+        }
+        main {
+          border-color: #2c3440;
+          background: #1b2129;
+        }
+        .subtitle {
+          color: #9aa6b5;
+        }
+        section {
+          border-top-color: #2c3440;
+        }
+        .status-badge,
+        pre {
+          border-color: #39434f;
+          background: #222a34;
+        }
+        textarea {
+          border-color: #39434f;
+          background: #14181d;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main id="scoped-host-shell">
+      <h1>Scoped Host Lifecycle</h1>
+      <p class="subtitle">
+        静态壳冷启动不触发任何 <code>/host/*</code> 请求；所有状态读取、启用/禁用切换与插件执行均在点击后按需发起。
+      </p>
+
+      <section aria-label="Group Selection">
+        <div class="status-row">
+          <span>Contribution Group (<code>text-format-pack</code>):</span>
+          <span class="status-badge" data-testid="group-status" role="status">未查询（按需读取）</span>
+        </div>
+        <div class="controls">
+          <button type="button" class="secondary" data-testid="refresh-selection">
+            读取当前状态 (getSelection)
+          </button>
+          <button type="button" data-testid="toggle-disable">
+            禁用 text-format-pack
+          </button>
+          <button type="button" data-testid="toggle-enable">
+            启用 text-format-pack
+          </button>
+        </div>
+      </section>
+
+      <section aria-label="Host Actions">
+        <label for="scoped-text-input">输入文本</label>
+        <textarea id="scoped-text-input" data-testid="text-input">  hello   scoped   host  </textarea>
+        <div class="controls">
+          <button type="button" data-testid="run-format-pack">
+            执行 Format Pack (runFormatPack)
+          </button>
+          <button type="button" data-testid="run-normalize-only">
+            仅标准化 (normalizeOnly)
+          </button>
+          <button type="button" class="secondary" data-testid="run-count-text">
+            独立计数 (countText)
+          </button>
+        </div>
+      </section>
+
+      <section aria-label="Action Output">
+        <strong>Host 响应输出</strong>
+        <pre data-testid="action-output" role="region" aria-live="polite">尚未执行任何请求。</pre>
+      </section>
+    </main>
+  </body>
+</html>
