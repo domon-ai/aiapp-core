@@ -12,7 +12,7 @@ This example mounts the **real upstream DSH official composer** (`DraftEditor`, 
 Install dependencies offline using the frozen lockfile:
 
 ```bash
-pnpm --dir examples/dsh-official-composer install --frozen-lockfile --ignore-workspace --offline
+pnpm --dir examples/dsh-official-composer install --frozen-lockfile --offline
 ```
 
 Typecheck the example:

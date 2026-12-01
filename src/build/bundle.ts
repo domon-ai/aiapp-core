@@ -159,8 +159,16 @@ async function resolvePluginTsconfig(pluginDir: string): Promise<string | undefi
   let nearestTsconfig: string | undefined;
   let dir = path.dirname(absPluginDir);
   while (true) {
-    if (path.basename(dir) === 'node_modules' || dir === KERNEL_REPO_ROOT) {
-      return undefined;
+    // Boundary stops merely end the upward SEARCH; a tsconfig already found in
+    // an enclosing declared directory (e.g. an example folder owning its own
+    // tsconfig.json without a package.json) remains valid — examples may live
+    // directly inside the kernel repo root.
+    const isHardBoundary =
+      path.basename(dir) === 'node_modules' ||
+      dir === KERNEL_REPO_ROOT ||
+      (await isRegularFile(path.join(dir, 'pnpm-workspace.yaml')));
+    if (isHardBoundary) {
+      return nearestTsconfig;
     }
 
     const candidateTsconfig = path.join(dir, 'tsconfig.json');
@@ -177,15 +185,9 @@ async function resolvePluginTsconfig(pluginDir: string): Promise<string | undefi
       return nearestTsconfig;
     }
 
-    // A workspace file WITHOUT a package.json beside it marks a pure workspace
-    // root boundary — stop without adopting anything above it.
-    if (await isRegularFile(path.join(dir, 'pnpm-workspace.yaml'))) {
-      return undefined;
-    }
-
     const parent = path.dirname(dir);
     if (parent === dir) {
-      return undefined;
+      return nearestTsconfig;
     }
     dir = parent;
   }
