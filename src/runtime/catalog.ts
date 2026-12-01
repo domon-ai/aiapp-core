@@ -9,7 +9,26 @@ import { parseCompositionLock } from '../contracts/index.js';
 import type { CompositionLock, Digest } from '../contracts/index.js';
 
 export type EntryResolution =
-  | { status: 'ok'; appId: string; environment: string; releaseId: Digest; lock: CompositionLock }
+  | {
+      status: 'ok';
+      appId: string;
+      environment: string;
+      releaseId: Digest;
+      lock: CompositionLock;
+      /**
+       * Origin of the tuple's canonical entry: the (app, environment) row with
+       * is_canonical=1 AND revoked=0 (lowest rowid if several ever qualify).
+       * null when no such entry exists — in particular after the canonical
+       * entry itself was revoked; resolution never falls back to another
+       * origin, the field merely reports the (possibly absent) primary.
+       */
+      canonicalOrigin: string | null;
+      /**
+       * Every origin of the same (app, environment) with revoked=0, in
+       * insertion (rowid) order — the public fallback list of live entries.
+       */
+      publicOrigins: string[];
+    }
   | { status: 'not-found' }
   | { status: 'revoked' };
 
@@ -133,6 +152,9 @@ function parseLockJson(lockJson: string, releaseId: string): CompositionLock {
  * - entries.revoked = 1 -> { status: 'revoked' } (revocation takes precedence over
  *   a stale/empty pointer: a revoked entry is never served)
  * - otherwise join releases, parse lock_json and return { status: 'ok', ... }
+ *   together with the tuple-level origin view: canonicalOrigin (is_canonical=1
+ *   ∧ revoked=0 row of the same (app, environment), else null) and
+ *   publicOrigins (all revoked=0 origins of the tuple, rowid order).
  *
  * Opens and closes its own read-only connection on every call.
  */
@@ -163,12 +185,33 @@ export function resolveActiveEntry(dbPath: string, origin: string): EntryResolut
       );
     }
     const lock = parseLockJson(readString(release, 'lockJson'), releaseId);
+    const canonicalRow = db
+      .prepare(
+        `SELECT origin AS origin
+         FROM entries
+         WHERE app_id = ? AND environment = ? AND is_canonical = 1 AND revoked = 0
+         ORDER BY rowid ASC
+         LIMIT 1`,
+      )
+      .get(entry.appId, entry.environment);
+    const canonicalOrigin = canonicalRow === undefined ? null : readString(canonicalRow, 'origin');
+    const publicOrigins = db
+      .prepare(
+        `SELECT origin AS origin
+         FROM entries
+         WHERE app_id = ? AND environment = ? AND revoked = 0
+         ORDER BY rowid ASC`,
+      )
+      .all(entry.appId, entry.environment)
+      .map((row) => readString(row, 'origin'));
     return {
       status: 'ok',
       appId: entry.appId,
       environment: entry.environment,
       releaseId,
       lock,
+      canonicalOrigin,
+      publicOrigins,
     };
   } catch (err) {
     if (err instanceof CatalogUnavailableError) throw err;
