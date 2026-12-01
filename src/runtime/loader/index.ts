@@ -3,6 +3,43 @@ import { Miniflare } from 'miniflare';
 import { canonicalJson, sha256Hex } from '../../contracts/index.js';
 import type { Digest, DshKernelPin } from '../../contracts/index.js';
 import type { SyntheticUser } from '../identity.js';
+import {
+  CONTRACT_VIOLATION_PREFIX,
+  DEFAULT_DSH_ADAPTER_GRAPH_DIGEST,
+  DEFAULT_HOST_MODULE_ADAPTER_GRAPH_DIGEST,
+  materializeWorkerdModuleGraph,
+} from './module-graph.js';
+import type {
+  MaterializedWorkerdGraph,
+  WorkerModuleGraphDigest,
+  WorkerModuleRole,
+  WorkerModuleSnapshot,
+} from './module-graph.js';
+
+export {
+  CONTRACT_VIOLATION_PREFIX,
+  CORDIS_SHIM_SOURCE,
+  DEFAULT_DSH_ADAPTER_GRAPH_DIGEST,
+  DEFAULT_HOST_MODULE_ADAPTER_GRAPH_DIGEST,
+  DEVICE_FS_UNSUPPORTED_STUB_SOURCE,
+  DSH_WRAPPER_SOURCE,
+  HOST_NODE_FS_PROMISES_GUARD,
+  WORKERD_IMPORT_META_URL_TRANSFORM_ID,
+  WRAPPER_SOURCE,
+  computeAdapterGraphDigest,
+  computeGraphDigest,
+  inferWorkerModuleRole,
+  materializeDshKernelForWorkerd,
+  materializeWorkerdModuleGraph,
+} from './module-graph.js';
+export type {
+  MaterializedKernelResult,
+  MaterializedWorkerdGraph,
+  MaterializeWorkerdGraphInput,
+  WorkerModuleGraphDigest,
+  WorkerModuleRole,
+  WorkerModuleSnapshot,
+} from './module-graph.js';
 
 export interface HostCallContext {
   user: SyntheticUser | null;
@@ -11,8 +48,8 @@ export interface HostCallContext {
 }
 
 export interface HostRunConfig {
-  compatibilityDate: '2026-07-12';
-  compatibilityFlags: ['nodejs_compat'];
+  compatibilityDate: string;
+  compatibilityFlags: readonly string[];
   limits: { cpuMs: number; subRequests: number };
   globalOutbound: null;
 }
@@ -35,32 +72,91 @@ export interface HostKeyInit {
   hostArtifactDigest: Digest;
   hostInterfaceVersion: number;
   runConfig: HostRunConfig;
+  /**
+   * Digest of the ACTUAL executed DSH kernel module (`dsh-kernel-base.js`).
+   * Preferred over `dshKernelDigest`; takes precedence if both are provided.
+   */
+  executedKernelDigest?: Digest;
+  /**
+   * Backward-compatible alias for `executedKernelDigest` (used by existing
+   * `server.ts` call sites).
+   */
   dshKernelDigest?: Digest;
+  /**
+   * Canonical digest over semantic adapter/wrapper/shim/stub/asset modules.
+   * Defaults to the active built-in adapter graph digest for DSH or HostModule mode.
+   */
+  adapterGraphDigest?: Digest;
+  /**
+   * Optional canonical digest over the entire finalized module graph handed to
+   * `env.LOADER.get`.
+   */
+  moduleGraphDigest?: Digest;
+  /** Optional policy digest beyond `runConfig`. */
+  policyDigest?: Digest;
+  /**
+   * Optional guard only: never hashed into the cache key. Throws if equal to
+   * `executedKernelDigest` so an SDK digest can never spoof execution identity.
+   */
+  sdkSha256?: Digest;
 }
 
 /**
- * Compute a deterministic dynamic-worker key from the host tuple and run config.
- * Independent of request origin, aliases, static themes, or releaseId.
+ * Compute a deterministic dynamic-worker cache key from:
+ * - app/environment/core kernel tuple
+ * - host artifact digest & interface version
+ * - ACTUAL executed DSH kernel digest (when DSH mode is active)
+ * - semantic adapter/wrapper/shim graph digest (+ optional full module graph digest)
+ * - runtime execution policy (`runConfig` + optional `policyDigest`)
+ *
+ * Strictly independent of request origin, aliases, static themes, `releaseId`,
+ * `sdkSha256`, or display-only pin metadata (`upstreamTag`, `version`, `commit`).
  */
 export function computeHostKey(init: HostKeyInit): string {
-  const normalizedInit: HostKeyInit = {
+  const executedKernelDigest = init.executedKernelDigest ?? init.dshKernelDigest;
+  if (init.sdkSha256 !== undefined) {
+    if (
+      (executedKernelDigest !== undefined && executedKernelDigest === init.sdkSha256) ||
+      init.hostArtifactDigest === init.sdkSha256 ||
+      (init.moduleGraphDigest !== undefined && init.moduleGraphDigest === init.sdkSha256)
+    ) {
+      throw new Error(
+        'aiapp-core: sdkSha256 must not equal any execution artifact digest (SDK digest cannot substitute execution identity)',
+      );
+    }
+  }
+  const executionMode: 'dsh' | 'host-module' =
+    executedKernelDigest !== undefined ? 'dsh' : 'host-module';
+  const adapterGraphDigest =
+    init.adapterGraphDigest ??
+    (executionMode === 'dsh'
+      ? DEFAULT_DSH_ADAPTER_GRAPH_DIGEST
+      : DEFAULT_HOST_MODULE_ADAPTER_GRAPH_DIGEST);
+
+  const sortedFlags = [...new Set(init.runConfig.compatibilityFlags)].sort();
+  const normalizedKeyMaterial = {
+    schemaVersion: 2,
     appId: init.appId,
     environment: init.environment,
     kernel: init.kernel,
+    executionMode,
     hostArtifactDigest: init.hostArtifactDigest,
     hostInterfaceVersion: init.hostInterfaceVersion,
+    ...(executedKernelDigest !== undefined ? { executedKernelDigest } : {}),
+    adapterGraphDigest,
+    ...(init.moduleGraphDigest !== undefined ? { moduleGraphDigest: init.moduleGraphDigest } : {}),
     runConfig: {
       compatibilityDate: init.runConfig.compatibilityDate,
-      compatibilityFlags: [...init.runConfig.compatibilityFlags] as ['nodejs_compat'],
+      compatibilityFlags: sortedFlags,
       limits: {
         cpuMs: init.runConfig.limits.cpuMs,
         subRequests: init.runConfig.limits.subRequests,
       },
       globalOutbound: init.runConfig.globalOutbound,
     },
-    ...(init.dshKernelDigest !== undefined ? { dshKernelDigest: init.dshKernelDigest } : {}),
+    ...(init.policyDigest !== undefined ? { policyDigest: init.policyDigest } : {}),
   };
-  return `aiapp-host:${sha256Hex(canonicalJson(normalizedInit))}`;
+  return `aiapp-host:${sha256Hex(canonicalJson(normalizedKeyMaterial))}`;
 }
 
 export interface LoaderDispatchRequest {
@@ -71,6 +167,69 @@ export interface LoaderDispatchRequest {
   context?: HostCallContext;
   dshKernelSource?: string;
   dshKernelPin?: DshKernelPin;
+  /** Optional pre-materialized module graph (used by HostExecutor / Z3 integration). */
+  materializedGraph?: MaterializedWorkerdGraph;
+  /** Optional pre-built final module map passed verbatim to `env.LOADER.get`. */
+  preBuiltModules?: Record<string, string>;
+  /** Optional additional semantic modules (adapters/VFS assets) to include in the graph. */
+  extraModules?: Record<string, string>;
+  /** Optional explicit role overrides for `preBuiltModules` / `extraModules`. */
+  moduleRoles?: Record<string, WorkerModuleRole>;
+  /** Optional runConfig override (defaults to `HOST_RUN_CONFIG`). */
+  runConfig?: HostRunConfig;
+  /** Optional flag to disallow legacy workerd kernel normalization (default true). */
+  allowKernelWorkerdCompat?: boolean;
+}
+
+/** Gateway-verified digest audit of the actual modules handed to `env.LOADER.get`. */
+export interface LastDispatchModuleAudit {
+  hostKey: string;
+  service: string;
+  status: number;
+  isDsh: boolean;
+  didBind: boolean;
+  businessHandlerInvoked: boolean;
+  executedKernelDigest: Digest | null;
+  executedKernelByteSize: number | null;
+  graphDigest: Digest;
+  adapterGraphDigest: Digest;
+  modules: WorkerModuleSnapshot[];
+  targetTransforms: string[];
+  transformedForWorkerd: boolean;
+  sourceArtifactSha256: Digest | null;
+  verifiedInGateway: true;
+}
+
+/**
+ * Self-proving raw module byte sample from the most recent loader dispatch.
+ * Allows external auditors (e.g. Z6) to independently hash `sample.modules[name]`
+ * and verify equality against HTTP/stats observations.
+ */
+export interface LastDispatchModuleSample {
+  hostKey: string;
+  service: string;
+  status: number;
+  isDsh: boolean;
+  businessHandlerInvoked: boolean;
+  /** Defensive copy of the exact UTF-8 module strings handed to `env.LOADER.get`. */
+  modules: Record<string, string>;
+  /** Gateway-verified digest audit for those exact bytes. */
+  audit: LastDispatchModuleAudit;
+}
+
+/** Boundary event emitted right before modules cross into `env.LOADER.get`. */
+export interface LoaderAuditBoundaryEvent {
+  hostKey: string;
+  service: string;
+  isDsh: boolean;
+  modules: Readonly<Record<string, string>>;
+  moduleGraph: WorkerModuleGraphDigest;
+  runConfig: HostRunConfig;
+}
+
+export interface CreateLoaderGatewayOptions {
+  /** Optional audit hook called right before modules are sent to `env.LOADER.get`. */
+  onBeforeLoaderGet?: (event: LoaderAuditBoundaryEvent) => void;
 }
 
 export interface LoaderDispatchResult {
@@ -79,6 +238,12 @@ export interface LoaderDispatchResult {
   loaderGets: number;
   loaderBinds: number;
   codeFetches: number;
+  businessDispatches: number;
+  unregisteredRejects: number;
+  contractViolations: number;
+  digestFailures: number;
+  businessHandlerInvoked: boolean;
+  actualAudit: LastDispatchModuleAudit | null;
 }
 
 export interface LoaderGatewayStats {
@@ -86,299 +251,314 @@ export interface LoaderGatewayStats {
   loaderBinds: number;
   codeFetches: number;
   boundKeys: string[];
+  /** Count of dispatches where an actual registered business handler executed. */
+  businessDispatches: number;
+  /** Count of 404 dispatches where zero business handler executed. */
+  unregisteredRejects: number;
+  /** Count of HostModule contract violation failures (no bind, no business dispatch). */
+  contractViolations: number;
+  /** Count of pre-load module digest verification failures (rejected before `env.LOADER.get`). */
+  digestFailures: number;
+  /** Gateway-verified actual module digest audit of the most recent dispatch. */
+  lastDispatchAudit: LastDispatchModuleAudit | null;
 }
 
 export interface LoaderGateway {
   dispatch(req: LoaderDispatchRequest): Promise<LoaderDispatchResult>;
   stats(): LoaderGatewayStats;
+  /** Return a defensive copy of the most recent dispatch's exact module bytes + digests. */
+  lastDispatchModuleSample(): LastDispatchModuleSample | null;
   dispose(): Promise<void>;
 }
 
-const CONTRACT_VIOLATION_PREFIX = '{"error":"host bundle violates the HostModule contract:';
+/**
+ * Module-level audit slot recording the most recent dispatch's exact module
+ * bytes handed to `env.LOADER.get`, so black-box tests using `startDevServer` /
+ * `launchDev` can independently re-hash the real bytes without touching internals.
+ */
+let latestProcessDispatchSample: LastDispatchModuleSample | null = null;
 
-const WRAPPER_SOURCE = `
-export default {
-  async fetch(req) {
-    const url = new URL(req.url);
-    const service = decodeURIComponent(url.pathname.replace(/^\\/+/, ''));
-    let host;
-    try {
-      const mod = await import('./host.js');
-      host = mod.default;
-    } catch (err) {
-      return Response.json(
-        {
-          error:
-            'host bundle violates the HostModule contract: default export must expose a "services" record (artifact import failed: ' +
-            ((err && err.message) || String(err)) +
-            ')',
-        },
-        { status: 500 },
-      );
-    }
-    if (
-      !host ||
-      typeof host !== 'object' ||
-      typeof host.services !== 'object' ||
-      host.services === null ||
-      Array.isArray(host.services)
-    ) {
-      return Response.json(
-        { error: 'host bundle violates the HostModule contract: default export must expose a "services" record' },
-        { status: 500 },
-      );
-    }
-    const fn = Object.hasOwn(host.services, service) ? host.services[service] : undefined;
-    if (typeof fn !== 'function') {
-      return Response.json({ error: 'host service not found: ' + service }, { status: 404 });
-    }
-    let input;
-    try {
-      input = await req.json();
-    } catch {
-      return Response.json({ error: 'invalid JSON body' }, { status: 400 });
-    }
-    const rawContext = req.headers.get('x-aiapp-internal-context');
-    let trustedContext = null;
-    if (rawContext) {
-      try {
-        trustedContext = JSON.parse(rawContext);
-      } catch {
-        return Response.json({ error: 'invalid internal context' }, { status: 400 });
-      }
-    }
-    try {
-      const result = await fn(input, trustedContext);
-      if (result === undefined) {
-        return new Response('', { status: 200, headers: { 'content-type': 'application/json' } });
-      }
-      return Response.json(result);
-    } catch (err) {
-      return Response.json(
-        { error: 'host service error: ' + ((err && err.message) || String(err)) },
-        { status: 500 },
-      );
-    }
-  },
-};
-`;
-
-const CORDIS_SHIM_SOURCE = "export { Context, Service, symbols } from './dsh-kernel-base.js';\n";
-
-const HOST_NODE_FS_PROMISES_GUARD = `
-function unsupported(op) {
-  const err = new Error('node:fs/promises.' + op + ' is not supported on cloudflare-workers');
-  err.code = 'host_unsupported';
-  err.host = 'cloudflare-workers';
-  err.capability = 'device-file-read';
-  throw err;
+function cloneDispatchSample(sample: LastDispatchModuleSample | null): LastDispatchModuleSample | null {
+  if (sample === null) return null;
+  return {
+    hostKey: sample.hostKey,
+    service: sample.service,
+    status: sample.status,
+    isDsh: sample.isDsh,
+    businessHandlerInvoked: sample.businessHandlerInvoked,
+    modules: { ...sample.modules },
+    audit: {
+      ...sample.audit,
+      modules: sample.audit.modules.map((m) => ({ ...m })),
+    },
+  };
 }
-export async function readFile() { unsupported('readFile'); }
-export async function stat() { unsupported('stat'); }
-export async function readdir() { unsupported('readdir'); }
-export default { readFile, stat, readdir };
-`;
 
-const DSH_WRAPPER_SOURCE = `
-import { openTrustedAppBaseContext, hostLoaderStatus } from './dsh-kernel-base.js';
+/** Return a defensive copy of the most recent dispatch's raw module bytes + verified digests. */
+export function getLastLoaderDispatchSample(): LastDispatchModuleSample | null {
+  return cloneDispatchSample(latestProcessDispatchSample);
+}
 
-export default {
-  async fetch(req) {
-    const url = new URL(req.url);
-    const service = decodeURIComponent(url.pathname.replace(/^\\/+/, ''));
-    let input;
-    try {
-      input = await req.json();
-    } catch {
-      return Response.json({ error: 'invalid JSON body' }, { status: 400 });
-    }
-    const rawContext = req.headers.get('x-aiapp-internal-context');
-    let trustedContext = null;
-    if (rawContext) {
-      try {
-        trustedContext = JSON.parse(rawContext);
-      } catch {
-        return Response.json({ error: 'invalid internal context' }, { status: 400 });
-      }
-    }
-    const rawPin = req.headers.get('x-aiapp-dsh-kernel-pin');
-    let dshKernelPin = null;
-    if (rawPin) {
-      try {
-        dshKernelPin = JSON.parse(rawPin);
-      } catch {
-        return Response.json({ error: 'invalid dsh kernel pin' }, { status: 400 });
-      }
-    }
+/** Reset the module-level last-dispatch audit slot (useful between isolated test cases). */
+export function resetLastLoaderDispatchSample(): void {
+  latestProcessDispatchSample = null;
+}
 
-    let plugin;
-    try {
-      plugin = await import('./host.js');
-    } catch (err) {
-      return Response.json(
-        { error: 'dsh plugin import failed: ' + ((err && err.message) || String(err)) },
-        { status: 500 },
-      );
-    }
-
-    const { ctx, mount } = await openTrustedAppBaseContext();
-    try {
-      await mount.batch([{ id: 'app-host', plugin }]);
-      const loaderStatus = hostLoaderStatus(ctx);
-      const loaderActive = Array.isArray(loaderStatus && loaderStatus.entries)
-        ? loaderStatus.entries.some((entry) => entry && entry.id === 'app-host' && entry.active === true)
-        : false;
-      const dshKernel = dshKernelPin
-        ? {
-            upstreamTag: dshKernelPin.upstreamTag,
-            version: dshKernelPin.version,
-            commit: dshKernelPin.commit,
-            pluginInterfaceVersion: dshKernelPin.pluginInterfaceVersion,
-            runtimeArtifactSha256: dshKernelPin.runtimeArtifactSha256,
-            loaderActive,
-          }
-        : { loaderActive };
-
-      const aiappHost = ctx.aiappHost;
-      if (aiappHost && typeof aiappHost.services === 'object' && aiappHost.services !== null) {
-        const fn = Object.hasOwn(aiappHost.services, service) ? aiappHost.services[service] : undefined;
-        if (typeof fn !== 'function') {
-          return Response.json({ error: 'host service not found: ' + service }, { status: 404 });
-        }
-        try {
-          const result = await fn(input, trustedContext);
-          if (result && typeof result === 'object' && !Array.isArray(result)) {
-            return Response.json({ ...result, dshKernel });
-          }
-          return Response.json({ result: result === undefined ? null : result, dshKernel });
-        } catch (err) {
-          if (err && err.code === 'host_unsupported') {
-            return Response.json(
-              {
-                ok: false,
-                error: 'host_unsupported',
-                host: err.host || 'cloudflare-workers',
-                capability: err.capability || 'device-file-read',
-                message: (err && err.message) || String(err),
-                dshKernel,
-              },
-              { status: 501 },
-            );
-          }
-          return Response.json(
-            { error: 'host service error: ' + ((err && err.message) || String(err)) },
-            { status: 500 },
-          );
-        }
-      }
-
-      if (ctx.storage) {
-        try {
-          ctx.storage.backend.register('probe-mem', {
-            kv() {
-              throw new Error('probe backend kv not used');
-            },
-          });
-          ctx.storage.mount('probe', { backend: 'probe-mem' });
-          const resolvedForm = ctx.storage.form('probe');
-          let duplicateMountErrorCode = null;
-          try {
-            ctx.storage.mount('probe', { backend: 'probe-mem' });
-          } catch (dupErr) {
-            duplicateMountErrorCode = dupErr && dupErr.code ? String(dupErr.code) : null;
-          }
-          const backendNames = ctx.storage.backend.names();
-          const resolvedBackend =
-            Array.isArray(backendNames) && backendNames.length > 0
-              ? backendNames[0]
-              : resolvedForm && resolvedForm.backend
-                ? resolvedForm.backend
-                : 'probe-mem';
-          return Response.json({
-            ok: true,
-            plugin: '@deepseek-ai/dsh-storage',
-            storageMounted: true,
-            resolvedBackend,
-            duplicateMountErrorCode,
-            backendNames,
-            dshKernel,
-          });
-        } catch (err) {
-          return Response.json(
-            { error: 'dsh storage probe error: ' + ((err && err.message) || String(err)) },
-            { status: 500 },
-          );
-        }
-      }
-
-      return Response.json(
-        { error: 'dsh_plugin_service_not_registered: ' + service },
-        { status: 500 },
-      );
-    } finally {
-      await ctx.fiber.dispose();
-    }
-  },
-};
-`;
-
+/**
+ * Parent workerd gateway script.
+ *
+ * Guarantees:
+ * - ZERO text replacement or mutation of any module string inside the gateway.
+ * - Independently computes SHA-256 (Web Crypto) on every `workerCode.modules[name].js`
+ *   string AND canonical `graphDigest` / `adapterGraphDigest` before `env.LOADER.get`.
+ * - Rejects before `env.LOADER.get` if any module digest, graph digest, or bound
+ *   hostKey graph diverges.
+ * - Passes gateway-verified actual execution digests to the dynamic worker via
+ *   `x-aiapp-executed-module-graph` (pin digests are stripped before forwarding).
+ * - Separates loader counters (`loaderGets`, `loaderBinds`, `codeFetches`) from
+ *   business execution counters (`businessDispatches`, `unregisteredRejects`).
+ */
 const GATEWAY_SOURCE = `
 let loaderGets = 0;
 let loaderBinds = 0;
 let codeFetches = 0;
-const WRAPPER = ${JSON.stringify(WRAPPER_SOURCE)};
-const DSH_WRAPPER = ${JSON.stringify(DSH_WRAPPER_SOURCE)};
-const CORDIS_SHIM = ${JSON.stringify(CORDIS_SHIM_SOURCE)};
-const HOST_NODE_FS_GUARD = ${JSON.stringify(HOST_NODE_FS_PROMISES_GUARD)};
-const RUN_CONFIG = ${JSON.stringify(HOST_RUN_CONFIG)};
+let businessDispatches = 0;
+let unregisteredRejects = 0;
+let contractViolations = 0;
+let digestFailures = 0;
+const boundAudits = new Map();
 const CONTRACT_VIOLATION_PREFIX = ${JSON.stringify(CONTRACT_VIOLATION_PREFIX)};
+const encoder = new TextEncoder();
+
+function compareName(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function canonicalJson(value) {
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (t === 'boolean' || t === 'number' || t === 'string') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+  const keys = Object.keys(value).sort();
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(value[k])).join(',') + '}';
+}
+
+async function sha256Digest(text) {
+  const bytes = encoder.encode(text);
+  const hashBuf = await crypto.subtle.digest('SHA-256', bytes);
+  const arr = new Uint8Array(hashBuf);
+  let hex = '';
+  for (let i = 0; i < arr.length; i += 1) {
+    hex += arr[i].toString(16).padStart(2, '0');
+  }
+  return { digest: 'sha256:' + hex, byteSize: bytes.byteLength };
+}
 
 export default {
   async fetch(req, env) {
-    const { hostKey, hostSource, service, input, context, dshKernelSource, dshKernelPin } = await req.json();
+    const payload = await req.json();
+    const {
+      hostKey,
+      modules,
+      moduleRoles,
+      expectedModuleDigests,
+      expectedGraphDigest,
+      expectedAdapterGraphDigest,
+      expectedExecutedKernelDigest,
+      runConfig,
+      service,
+      input,
+      context,
+      dshKernelMeta,
+      targetTransforms,
+      transformedForWorkerd,
+      sourceArtifactSha256,
+    } = payload;
+
+    if (!modules || typeof modules !== 'object' || typeof modules['main.js'] !== 'string' || typeof modules['host.js'] !== 'string') {
+      digestFailures += 1;
+      return Response.json({
+        status: 500,
+        body: JSON.stringify({ error: 'module_digest_verification_failed: invalid finalized module map' }),
+        loaderGets,
+        loaderBinds,
+        codeFetches,
+        businessDispatches,
+        unregisteredRejects,
+        contractViolations,
+        digestFailures,
+        didBind: false,
+        businessHandlerInvoked: false,
+        actualAudit: null,
+      });
+    }
+
+    const sortedNames = Object.keys(modules).sort(compareName);
+    const workerModules = {};
+    const actualSnapshots = [];
+    for (const name of sortedNames) {
+      const src = modules[name];
+      if (typeof src !== 'string') {
+        digestFailures += 1;
+        return Response.json({
+          status: 500,
+          body: JSON.stringify({ error: 'module_digest_verification_failed: non-string module ' + name }),
+          loaderGets,
+          loaderBinds,
+          codeFetches,
+          businessDispatches,
+          unregisteredRejects,
+          contractViolations,
+          digestFailures,
+          didBind: false,
+          businessHandlerInvoked: false,
+          actualAudit: null,
+        });
+      }
+      const { digest, byteSize } = await sha256Digest(src);
+      if (!expectedModuleDigests || expectedModuleDigests[name] !== digest) {
+        digestFailures += 1;
+        return Response.json({
+          status: 500,
+          body: JSON.stringify({
+            error: 'module_digest_verification_failed: module "' + name + '" expected ' +
+              String(expectedModuleDigests && expectedModuleDigests[name]) + ' got ' + digest,
+          }),
+          loaderGets,
+          loaderBinds,
+          codeFetches,
+          businessDispatches,
+          unregisteredRejects,
+          contractViolations,
+          digestFailures,
+          didBind: false,
+          businessHandlerInvoked: false,
+          actualAudit: null,
+        });
+      }
+      const role = (moduleRoles && moduleRoles[name]) || 'plugin-dep';
+      workerModules[name] = { js: src };
+      actualSnapshots.push({ name, role, sha256: digest, digest, byteSize });
+    }
+
+    const graphHash = await sha256Digest(
+      canonicalJson({
+        schema: 'aiapp-kernel-module-graph-v1',
+        modules: actualSnapshots.map((m) => ({
+          name: m.name,
+          role: m.role,
+          sha256: m.sha256,
+          byteSize: m.byteSize,
+        })),
+      }),
+    );
+    const adapterSnapshots = actualSnapshots.filter((m) => m.role !== 'plugin-host' && m.role !== 'kernel-base');
+    const adapterHash = await sha256Digest(
+      canonicalJson({
+        schema: 'aiapp-kernel-adapter-graph-v1',
+        adapters: adapterSnapshots.map((m) => ({
+          name: m.name,
+          role: m.role,
+          sha256: m.sha256,
+          byteSize: m.byteSize,
+        })),
+      }),
+    );
+    const kernelSnap = actualSnapshots.find((m) => m.name === 'dsh-kernel-base.js') || null;
+    const isDsh = kernelSnap !== null;
+    const actualExecutedKernelDigest = kernelSnap ? kernelSnap.sha256 : null;
+    const actualExecutedKernelByteSize = kernelSnap ? kernelSnap.byteSize : null;
+
+    if (
+      graphHash.digest !== expectedGraphDigest ||
+      adapterHash.digest !== expectedAdapterGraphDigest ||
+      actualExecutedKernelDigest !== (expectedExecutedKernelDigest ?? null)
+    ) {
+      digestFailures += 1;
+      return Response.json({
+        status: 500,
+        body: JSON.stringify({
+          error: 'module_digest_verification_failed: graph digest mismatch',
+        }),
+        loaderGets,
+        loaderBinds,
+        codeFetches,
+        businessDispatches,
+        unregisteredRejects,
+        contractViolations,
+        digestFailures,
+        didBind: false,
+        businessHandlerInvoked: false,
+        actualAudit: null,
+      });
+    }
+
+    const existingBound = boundAudits.get(hostKey);
+    if (existingBound && existingBound.graphDigest !== graphHash.digest) {
+      digestFailures += 1;
+      return Response.json({
+        status: 500,
+        body: JSON.stringify({
+          error: 'host_key_module_graph_collision: hostKey already bound to ' +
+            existingBound.graphDigest + ' but received ' + graphHash.digest,
+        }),
+        loaderGets,
+        loaderBinds,
+        codeFetches,
+        businessDispatches,
+        unregisteredRejects,
+        contractViolations,
+        digestFailures,
+        didBind: false,
+        businessHandlerInvoked: false,
+        actualAudit: null,
+      });
+    }
+
+    const verifiedModuleSummary = {
+      executedKernelDigest: actualExecutedKernelDigest,
+      executedKernelByteSize: actualExecutedKernelByteSize,
+      graphDigest: graphHash.digest,
+      adapterGraphDigest: adapterHash.digest,
+      modules: actualSnapshots,
+      targetTransforms: Array.isArray(targetTransforms) ? targetTransforms : [],
+      transformedForWorkerd: Boolean(transformedForWorkerd),
+      sourceArtifactSha256: sourceArtifactSha256 || null,
+    };
+
+    const workerCode = {
+      compatibilityDate: runConfig.compatibilityDate,
+      compatibilityFlags: runConfig.compatibilityFlags,
+      mainModule: 'main.js',
+      modules: workerModules,
+      env: {},
+      globalOutbound: runConfig.globalOutbound,
+      limits: runConfig.limits,
+    };
+
     let didLoad = false;
     loaderGets += 1;
-    const isDsh = typeof dshKernelSource === 'string' && dshKernelSource.length > 0;
-    const workerdDshKernel = isDsh
-      ? dshKernelSource.replace(
-          'createRequire(import.meta.url)',
-          'createRequire(import.meta.url || "file:///dsh-kernel-base.js")',
-        )
-      : '';
-    const workerCode = {
-      compatibilityDate: RUN_CONFIG.compatibilityDate,
-      compatibilityFlags: RUN_CONFIG.compatibilityFlags,
-      mainModule: 'main.js',
-      modules: isDsh
-        ? {
-            'dsh-kernel-base.js': { js: workerdDshKernel },
-            'cordis.js': { js: CORDIS_SHIM },
-            'host-node-fs-promises.js': { js: HOST_NODE_FS_GUARD },
-            'host.js': { js: hostSource },
-            'main.js': { js: DSH_WRAPPER },
-          }
-        : {
-            'host.js': { js: hostSource },
-            'main.js': { js: WRAPPER },
-          },
-      env: {},
-      globalOutbound: RUN_CONFIG.globalOutbound,
-      limits: RUN_CONFIG.limits,
-    };
     const stub = env.LOADER.get(hostKey, async () => {
       codeFetches += 1;
       didLoad = true;
+      boundAudits.set(hostKey, verifiedModuleSummary);
       return workerCode;
     });
+
+    const activeSummary = boundAudits.get(hostKey) || verifiedModuleSummary;
+
     let res;
     let body;
     try {
-      const headers = { 'content-type': 'application/json' };
+      const headers = {
+        'content-type': 'application/json',
+        'x-aiapp-executed-module-graph': JSON.stringify(activeSummary),
+      };
       if (context !== undefined) {
         headers['x-aiapp-internal-context'] = JSON.stringify(context);
       }
-      if (dshKernelPin !== undefined) {
-        headers['x-aiapp-dsh-kernel-pin'] = JSON.stringify(dshKernelPin);
+      if (dshKernelMeta !== undefined) {
+        headers['x-aiapp-dsh-kernel-pin'] = JSON.stringify(dshKernelMeta);
       }
       res = await stub.getEntrypoint().fetch(
         'https://host.invalid/' + encodeURIComponent(service),
@@ -391,6 +571,7 @@ export default {
       body = await res.text();
     } catch (err) {
       const msg = (err && err.message) || String(err);
+      contractViolations += 1;
       return Response.json({
         status: 500,
         body: JSON.stringify({
@@ -402,22 +583,64 @@ export default {
         loaderGets,
         loaderBinds,
         codeFetches,
+        businessDispatches,
+        unregisteredRejects,
+        contractViolations,
+        digestFailures,
         didBind: false,
+        businessHandlerInvoked: false,
+        actualAudit: null,
       });
     }
+
     const isContractViolation =
       res.status === 500 && body.startsWith(CONTRACT_VIOLATION_PREFIX);
+    if (isContractViolation) {
+      contractViolations += 1;
+    }
     const didBind = didLoad && !isContractViolation;
     if (didBind) {
       loaderBinds += 1;
     }
+    const businessHandlerInvoked =
+      !isContractViolation && res.headers.get('x-aiapp-business-invoked') === '1';
+    if (businessHandlerInvoked) {
+      businessDispatches += 1;
+    } else if (res.status === 404 && !isContractViolation) {
+      unregisteredRejects += 1;
+    }
+
+    const actualAudit = {
+      hostKey,
+      service,
+      status: res.status,
+      isDsh,
+      didBind,
+      businessHandlerInvoked,
+      executedKernelDigest: activeSummary.executedKernelDigest,
+      executedKernelByteSize: activeSummary.executedKernelByteSize,
+      graphDigest: activeSummary.graphDigest,
+      adapterGraphDigest: activeSummary.adapterGraphDigest,
+      modules: activeSummary.modules,
+      targetTransforms: activeSummary.targetTransforms,
+      transformedForWorkerd: activeSummary.transformedForWorkerd,
+      sourceArtifactSha256: activeSummary.sourceArtifactSha256,
+      verifiedInGateway: true,
+    };
+
     return Response.json({
       status: res.status,
       body,
       loaderGets,
       loaderBinds,
       codeFetches,
+      businessDispatches,
+      unregisteredRejects,
+      contractViolations,
+      digestFailures,
       didBind,
+      businessHandlerInvoked,
+      actualAudit,
     });
   },
 };
@@ -429,14 +652,22 @@ interface GatewayWireResponse {
   loaderGets: number;
   loaderBinds: number;
   codeFetches: number;
+  businessDispatches: number;
+  unregisteredRejects: number;
+  contractViolations: number;
+  digestFailures: number;
   didBind: boolean;
+  businessHandlerInvoked: boolean;
+  actualAudit: LastDispatchModuleAudit | null;
 }
 
 /**
  * Create a single-Miniflare-instance Worker Loader gateway.
  * All dynamic host isolates are loaded and cached inside this parent instance.
  */
-export async function createLoaderGateway(): Promise<LoaderGateway> {
+export async function createLoaderGateway(
+  opts?: CreateLoaderGatewayOptions,
+): Promise<LoaderGateway> {
   const mf = new Miniflare({
     modules: [{ type: 'ESModule', path: 'gateway.mjs', contents: GATEWAY_SOURCE }],
     compatibilityDate: '2026-07-12',
@@ -454,7 +685,13 @@ export async function createLoaderGateway(): Promise<LoaderGateway> {
   let loaderGets = 0;
   let loaderBinds = 0;
   let codeFetches = 0;
+  let businessDispatches = 0;
+  let unregisteredRejects = 0;
+  let contractViolations = 0;
+  let digestFailures = 0;
   const boundKeys = new Set<string>();
+  let lastDispatchAudit: LastDispatchModuleAudit | null = null;
+  let lastDispatchSample: LastDispatchModuleSample | null = null;
 
   return {
     async dispatch(req: LoaderDispatchRequest): Promise<LoaderDispatchResult> {
@@ -462,17 +699,90 @@ export async function createLoaderGateway(): Promise<LoaderGateway> {
         throw new Error('aiapp-core: loader gateway has been disposed');
       }
 
+      if (
+        req.dshKernelPin !== undefined &&
+        req.dshKernelPin.sdkSha256 !== undefined &&
+        req.dshKernelPin.sdkSha256 === req.dshKernelPin.runtimeArtifactSha256
+      ) {
+        throw new Error(
+          'aiapp-core: dshKernel.sdkSha256 must not equal runtimeArtifactSha256 (SDK digest cannot substitute runtime artifact)',
+        );
+      }
+
+      const graph =
+        req.materializedGraph ??
+        materializeWorkerdModuleGraph({
+          hostSource: req.hostSource,
+          ...(req.dshKernelSource !== undefined ? { dshKernelSource: req.dshKernelSource } : {}),
+          ...(req.preBuiltModules !== undefined ? { preBuiltModules: req.preBuiltModules } : {}),
+          ...(req.extraModules !== undefined ? { extraModules: req.extraModules } : {}),
+          ...(req.moduleRoles !== undefined ? { moduleRoles: req.moduleRoles } : {}),
+          ...(req.allowKernelWorkerdCompat !== undefined
+            ? { allowKernelWorkerdCompat: req.allowKernelWorkerdCompat }
+            : {}),
+        });
+
+      const runConfig = req.runConfig ?? HOST_RUN_CONFIG;
+      const expectedModuleDigests: Record<string, Digest> = {};
+      for (const snap of graph.digest.modules) {
+        expectedModuleDigests[snap.name] = snap.digest;
+      }
+
+      // Emit boundary event with the exact raw module strings before IPC handoff.
+      opts?.onBeforeLoaderGet?.({
+        hostKey: req.hostKey,
+        service: req.service,
+        isDsh: graph.isDsh,
+        modules: { ...graph.modules },
+        moduleGraph: {
+          ...graph.digest,
+          modules: graph.digest.modules.map((m) => ({ ...m })),
+        },
+        runConfig,
+      });
+
+      // Only pass provenance labels (never runtimeArtifactSha256 or sdkSha256)
+      // to the dynamic worker — execution digests are injected exclusively from
+      // the gateway's independent Web Crypto verification over workerCode.modules.
+      const dshKernelMeta =
+        req.dshKernelPin !== undefined
+          ? {
+              upstreamTag: req.dshKernelPin.upstreamTag,
+              version: req.dshKernelPin.version,
+              commit: req.dshKernelPin.commit,
+              pluginInterfaceVersion: req.dshKernelPin.pluginInterfaceVersion,
+            }
+          : undefined;
+
       const res = await mf.dispatchFetch('https://gateway.invalid/dispatch', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           hostKey: req.hostKey,
-          hostSource: req.hostSource,
+          modules: graph.modules,
+          moduleRoles: graph.moduleRoles,
+          expectedModuleDigests,
+          expectedGraphDigest: graph.digest.graphDigest,
+          expectedAdapterGraphDigest: graph.digest.adapterGraphDigest,
+          expectedExecutedKernelDigest: graph.digest.executedKernelDigest,
+          runConfig: {
+            compatibilityDate: runConfig.compatibilityDate,
+            compatibilityFlags: [...runConfig.compatibilityFlags],
+            limits: {
+              cpuMs: runConfig.limits.cpuMs,
+              subRequests: runConfig.limits.subRequests,
+            },
+            globalOutbound: runConfig.globalOutbound,
+          },
           service: req.service,
           input: req.input,
           ...(req.context !== undefined ? { context: req.context } : {}),
-          ...(req.dshKernelSource !== undefined ? { dshKernelSource: req.dshKernelSource } : {}),
-          ...(req.dshKernelPin !== undefined ? { dshKernelPin: req.dshKernelPin } : {}),
+          ...(dshKernelMeta !== undefined ? { dshKernelMeta } : {}),
+          targetTransforms: graph.kernelMaterialization?.targetTransforms ?? [],
+          transformedForWorkerd: graph.kernelMaterialization?.transformedForWorkerd ?? false,
+          sourceArtifactSha256: graph.kernelMaterialization?.transformedForWorkerd
+            ? graph.kernelMaterialization.inputDigest
+            : null,
         }),
       });
 
@@ -480,8 +790,25 @@ export async function createLoaderGateway(): Promise<LoaderGateway> {
       loaderGets = Math.max(loaderGets, payload.loaderGets);
       loaderBinds = Math.max(loaderBinds, payload.loaderBinds);
       codeFetches = Math.max(codeFetches, payload.codeFetches);
+      businessDispatches = Math.max(businessDispatches, payload.businessDispatches);
+      unregisteredRejects = Math.max(unregisteredRejects, payload.unregisteredRejects);
+      contractViolations = Math.max(contractViolations, payload.contractViolations);
+      digestFailures = Math.max(digestFailures, payload.digestFailures);
       if (payload.didBind) {
         boundKeys.add(req.hostKey);
+      }
+      if (payload.actualAudit !== null) {
+        lastDispatchAudit = payload.actualAudit;
+        lastDispatchSample = {
+          hostKey: req.hostKey,
+          service: req.service,
+          status: payload.status,
+          isDsh: graph.isDsh,
+          businessHandlerInvoked: payload.businessHandlerInvoked,
+          modules: { ...graph.modules },
+          audit: payload.actualAudit,
+        };
+        latestProcessDispatchSample = cloneDispatchSample(lastDispatchSample);
       }
 
       return {
@@ -490,6 +817,12 @@ export async function createLoaderGateway(): Promise<LoaderGateway> {
         loaderGets: payload.loaderGets,
         loaderBinds: payload.loaderBinds,
         codeFetches: payload.codeFetches,
+        businessDispatches: payload.businessDispatches,
+        unregisteredRejects: payload.unregisteredRejects,
+        contractViolations: payload.contractViolations,
+        digestFailures: payload.digestFailures,
+        businessHandlerInvoked: payload.businessHandlerInvoked,
+        actualAudit: payload.actualAudit,
       };
     },
 
@@ -499,7 +832,21 @@ export async function createLoaderGateway(): Promise<LoaderGateway> {
         loaderBinds,
         codeFetches,
         boundKeys: [...boundKeys],
+        businessDispatches,
+        unregisteredRejects,
+        contractViolations,
+        digestFailures,
+        lastDispatchAudit: lastDispatchAudit
+          ? {
+              ...lastDispatchAudit,
+              modules: lastDispatchAudit.modules.map((m) => ({ ...m })),
+            }
+          : null,
       };
+    },
+
+    lastDispatchModuleSample(): LastDispatchModuleSample | null {
+      return cloneDispatchSample(lastDispatchSample);
     },
 
     async dispose(): Promise<void> {
