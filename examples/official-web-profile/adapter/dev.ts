@@ -12,8 +12,96 @@ import { evaluateOfficialWebInventory } from '../inventory/evaluate.js';
 const ADAPTER_DIR = dirname(fileURLToPath(import.meta.url));
 const EXAMPLE_ROOT = resolve(ADAPTER_DIR, '..');
 const REPO_ROOT = resolve(EXAMPLE_ROOT, '..', '..');
+const ADAPTER_NODE_MODULES = join(ADAPTER_DIR, 'node_modules');
 const IDLE_STARTUP_NODE_MODULES = resolve(EXAMPLE_ROOT, '..', 'official-idle-startup', 'node_modules');
 const COMPOSER_HOST_ENTRY = resolve(EXAMPLE_ROOT, '..', 'dsh-official-composer', 'action', 'host.ts');
+
+const STANDALONE_DEFERRED_LOADER_SCRIPT = `
+    <script>
+      (function () {
+        var loading = false;
+        var attempt = 0;
+        function clearRetry() {
+          var slot = document.getElementById('shell-retry-slot');
+          if (slot) {
+            slot.replaceChildren();
+          }
+        }
+        function renderRetry(onRetry) {
+          var slot = document.getElementById('shell-retry-slot');
+          if (!slot) return;
+          slot.replaceChildren();
+          var btn = document.createElement('button');
+          btn.id = 'shell-retry-btn';
+          btn.setAttribute('data-testid', 'shell-retry');
+          btn.type = 'button';
+          btn.textContent = 'Retry loading interactive view';
+          btn.addEventListener('click', function () {
+            btn.disabled = true;
+            onRetry();
+          }, { once: true });
+          slot.appendChild(btn);
+        }
+        function loadViewBundle(nextAttempt) {
+          if (loading) return;
+          loading = true;
+          attempt = nextAttempt;
+          clearRetry();
+          var errEl = document.getElementById('shell-error');
+          if (errEl) {
+            errEl.hidden = true;
+            errEl.textContent = '';
+          }
+          var statusEl = document.getElementById('shell-status');
+          if (statusEl && attempt > 0) {
+            statusEl.textContent = 'Retrying deferred interactive view bundle (attempt ' + (attempt + 1) + ')...';
+          }
+          var script = document.createElement('script');
+          script.type = 'module';
+          script.src = attempt > 0 ? '/view.js?retry=' + attempt : '/view.js';
+          script.onload = function () {
+            loading = false;
+          };
+          script.onerror = function () {
+            loading = false;
+            document.documentElement.dataset.viewPhase = 'view-error';
+            var st = document.getElementById('shell-status');
+            if (st) {
+              st.textContent = 'Failed to load interactive view bundle. Use Retry below or reload this page.';
+            }
+            var err = document.getElementById('shell-error');
+            if (err) {
+              err.textContent = 'Failed to load deferred interactive view bundle (/view.js). Click Retry or reload this page.';
+              err.hidden = false;
+            }
+            renderRetry(function () {
+              loadViewBundle(attempt + 1);
+            });
+          };
+          document.body.appendChild(script);
+        }
+        function scheduleDeferredLoad() {
+          if (typeof window.requestIdleCallback === 'function') {
+            window.requestIdleCallback(function () { loadViewBundle(0); }, { timeout: 150 });
+          } else {
+            window.setTimeout(function () { loadViewBundle(0); }, 0);
+          }
+        }
+        if (typeof window.requestAnimationFrame === 'function') {
+          window.requestAnimationFrame(scheduleDeferredLoad);
+        } else {
+          scheduleDeferredLoad();
+        }
+      })();
+    </script>`;
+
+function injectStandaloneLoader(staticShellHtml: string): string {
+  const closeBodyIdx = staticShellHtml.lastIndexOf('</body>');
+  if (closeBodyIdx === -1) {
+    return `${staticShellHtml}\n${STANDALONE_DEFERRED_LOADER_SCRIPT}\n`;
+  }
+  return `${staticShellHtml.slice(0, closeBodyIdx)}${STANDALONE_DEFERRED_LOADER_SCRIPT}\n  ${staticShellHtml.slice(closeBodyIdx)}`;
+}
 
 export interface StartOfficialWebProfileAdapterServerOptions {
   port?: number;
@@ -29,7 +117,7 @@ export interface OfficialWebProfileAdapterServerHandle {
 
 async function bundleBrowserView(): Promise<string> {
   const result = await esbuild.build({
-    entryPoints: [join(ADAPTER_DIR, 'boot.ts')],
+    entryPoints: [join(ADAPTER_DIR, 'standalone-entry.ts')],
     bundle: true,
     format: 'esm',
     platform: 'browser',
@@ -37,14 +125,14 @@ async function bundleBrowserView(): Promise<string> {
     jsx: 'automatic',
     write: false,
     absWorkingDir: REPO_ROOT,
-    nodePaths: [IDLE_STARTUP_NODE_MODULES],
+    nodePaths: [ADAPTER_NODE_MODULES, IDLE_STARTUP_NODE_MODULES],
     define: {
       'process.env.NODE_ENV': '"production"',
     },
   });
   const output = result.outputFiles?.[0];
   if (output === undefined) {
-    throw new Error('esbuild produced no output for official-web-profile boot.ts');
+    throw new Error('esbuild produced no output for official-web-profile standalone-entry.ts');
   }
   return output.text;
 }
@@ -63,7 +151,7 @@ async function bundleWorkerdHost(): Promise<string> {
     target: ['es2022'],
     write: false,
     absWorkingDir: REPO_ROOT,
-    nodePaths: [IDLE_STARTUP_NODE_MODULES],
+    nodePaths: [ADAPTER_NODE_MODULES, IDLE_STARTUP_NODE_MODULES],
   });
   const output = result.outputFiles?.[0];
   if (output === undefined) {
@@ -122,7 +210,8 @@ function sendJson(res: ServerResponse, status: number, body: string): void {
 export async function startOfficialWebProfileAdapterServer(
   options?: StartOfficialWebProfileAdapterServerOptions,
 ): Promise<OfficialWebProfileAdapterServerHandle> {
-  const shellHtml = readFileSync(join(ADAPTER_DIR, 'shell.html'), 'utf8');
+  const staticShellHtml = readFileSync(join(ADAPTER_DIR, 'shell.html'), 'utf8');
+  const shellHtml = injectStandaloneLoader(staticShellHtml);
   const [viewBundleJs, hostSource, inventoryPayload] = await Promise.all([
     bundleBrowserView(),
     bundleWorkerdHost(),

@@ -1,0 +1,56 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": [
+      "ES2023",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [
+      "node"
+    ],
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": false,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "forceConsistentCasingInFileNames": true,
+    "baseUrl": ".",
+    "paths": {
+      "@deepseek-ai/cordis": [
+        "../../dsh-official-composer/upstream/types/cordis.d.ts"
+      ],
+      "@deepseek-ai/cosmokit": [
+        "../../dsh-official-composer/upstream/types/cosmokit.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-slots": [
+        "../../dsh-official-composer/upstream/types/ui-slots.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-renderer": [
+        "../../dsh-official-composer/upstream/types/ui-renderer.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-renderer/client": [
+        "../../dsh-official-composer/upstream/types/ui-renderer.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-primitives": [
+        "../../dsh-official-composer/upstream/types/ui-primitives.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-conversation": [
+        "../../dsh-official-composer/upstream/types/ui-conversation.d.ts"
+      ]
+    }
+  },
+  "include": [
+    "./**/*.ts",
+    "./**/*.tsx",
+    "../../dsh-official-composer/upstream/types/*.d.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    ".local"
+  ]
+}

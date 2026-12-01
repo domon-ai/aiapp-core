@@ -1,0 +1,2 @@
+patchedDependencies:
+  lexical@0.49.0: ../../dsh-official-composer/patches/lexical@0.49.0.patch

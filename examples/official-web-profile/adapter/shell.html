@@ -1,5 +1,10 @@
 <!doctype html>
-<html lang="en" data-shell-phase="shell-ready" data-view-phase="pending">
+<html
+  lang="en"
+  data-shell-phase="shell-ready"
+  data-view-phase="pending"
+  data-adapter-boundary="reference-harness"
+>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -29,6 +34,17 @@
         background: #ffffff;
         box-sizing: border-box;
       }
+      .shell-brand {
+        display: inline-block;
+        margin: 0 0 0.5rem;
+        padding: 0.15rem 0.55rem;
+        border-radius: 999px;
+        background: #e2e8f0;
+        color: #334155;
+        font-size: 0.78rem;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+      }
       h1 {
         margin: 0 0 0.5rem;
         font-size: 1.35rem;
@@ -36,6 +52,14 @@
       .shell-note {
         margin: 0 0 0.75rem;
         color: #4b5563;
+      }
+      .shell-boundary {
+        margin: 0 0 0.75rem;
+        padding: 0.55rem 0.75rem;
+        border-left: 3px solid #94a3b8;
+        background: #f8fafc;
+        color: #334155;
+        font-size: 0.88rem;
       }
       #shell-status {
         margin: 0;
@@ -51,8 +75,31 @@
         color: #991b1b;
         font-size: 0.92rem;
       }
+      #shell-retry-slot {
+        margin-top: 0.75rem;
+      }
+      #shell-retry-slot:empty {
+        display: none;
+      }
+      #shell-retry-btn {
+        font: inherit;
+        padding: 0.5rem 1rem;
+        border: 1px solid #2b6cb0;
+        border-radius: 8px;
+        background: #2b6cb0;
+        color: #ffffff;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      #shell-retry-btn:disabled {
+        opacity: 0.65;
+        cursor: not-allowed;
+      }
       #view-mount {
         margin-top: 1.25rem;
+      }
+      #view-mount:empty {
+        display: none;
       }
       @media (prefers-color-scheme: dark) {
         body {
@@ -62,6 +109,15 @@
         #app-shell {
           background: #1e293b;
           border-color: #334155;
+        }
+        .shell-brand {
+          background: #334155;
+          color: #cbd5e1;
+        }
+        .shell-boundary {
+          background: #0f172a;
+          border-left-color: #64748b;
+          color: #cbd5e1;
         }
         .shell-note,
         #shell-status {
@@ -81,49 +137,28 @@
         id="static-shell"
         data-shell-phase="shell-ready"
         data-testid="shell-ready"
+        data-adapter-boundary="reference-harness"
       >
+        <p class="shell-brand">aiapp-core Reference Harness Adapter · Web Profile</p>
         <h1>DSH Official Web Profile (Static Shell)</h1>
         <p class="shell-note">
-          Static shell painted immediately. Interactive Web profile view and composer hydrate on idle.
+          Pure static shell rendered immediately with zero inline scripts and zero host dispatches.
+          When an app explicitly selects browser exports, the interactive view mounts on idle into
+          the view mount below; if an interactive module fails to load while offline, reload this
+          page once connectivity returns.
+        </p>
+        <p class="shell-boundary" data-testid="adapter-boundary-note">
+          Boundary: this shell belongs to the <strong>official-web-profile-adapter</strong>
+          reference harness layer sharing the pinned 6-layer Web profile denominator; it is not an
+          official DSH runtime compatibility claim.
         </p>
         <p id="shell-status" role="status">
-          Static shell ready. Deferring interactive view bundle...
+          Static shell ready. Interactive view mounts only when browser exports are selected.
         </p>
         <p id="shell-error" role="alert" hidden></p>
+        <div id="shell-retry-slot"></div>
       </section>
       <div id="view-mount"></div>
     </main>
-    <script>
-      (function () {
-        var loaded = false;
-        function loadViewBundle() {
-          if (loaded) return;
-          loaded = true;
-          var script = document.createElement('script');
-          script.type = 'module';
-          script.src = '/view.js';
-          script.onerror = function () {
-            var errEl = document.getElementById('shell-error');
-            if (errEl) {
-              errEl.textContent = 'Failed to load deferred interactive view bundle (/view.js).';
-              errEl.hidden = false;
-            }
-          };
-          document.body.appendChild(script);
-        }
-        function scheduleDeferredLoad() {
-          if (typeof window.requestIdleCallback === 'function') {
-            window.requestIdleCallback(loadViewBundle, { timeout: 150 });
-          } else {
-            window.setTimeout(loadViewBundle, 0);
-          }
-        }
-        if (typeof window.requestAnimationFrame === 'function') {
-          window.requestAnimationFrame(scheduleDeferredLoad);
-        } else {
-          scheduleDeferredLoad();
-        }
-      })();
-    </script>
   </body>
 </html>

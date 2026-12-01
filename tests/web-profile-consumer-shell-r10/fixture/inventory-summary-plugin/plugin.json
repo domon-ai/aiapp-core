@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "r10-consumer-inventory-summary",
+  "version": "1.0.0",
+  "exports": {
+    "summary": {
+      "kind": "view",
+      "entry": "./inventory-summary.ts"
+    }
+  }
+}

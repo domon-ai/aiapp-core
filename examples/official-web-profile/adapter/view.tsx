@@ -34,40 +34,22 @@ import type {
   ComposerHostResult,
   SubmissionSource,
 } from '../../dsh-official-composer/action/types.js';
+import type {
+  InventoryAnnotatedRow,
+  InventoryLayerSummary,
+  OfficialWebInventorySummary,
+  WebProfileConfigPayload,
+} from './types.js';
 
-export interface InventoryLayerSummary {
-  id: string;
-  layerName: string;
-  upstreamPath?: string;
-  ruleCount?: number;
-}
-
-export interface InventoryAnnotatedRow {
-  id: string;
-  name?: string;
-  packageName?: string;
-  openAt?: string;
-  status?: string;
-  tag?: string;
-  offlineExcluded?: boolean;
-  reason?: string;
-}
-
-export interface OfficialWebInventorySummary {
-  layers: InventoryLayerSummary[];
-  totalEffectiveRows: number;
-  counts: {
-    active: number;
-    deferred: number;
-    disabled: number;
-    offlineExcluded: number;
-  };
-  sessionQuerySqliteTag: string;
-  rows?: InventoryAnnotatedRow[];
-}
+export type {
+  InventoryAnnotatedRow,
+  InventoryLayerSummary,
+  OfficialWebInventorySummary,
+};
 
 export interface WebProfileViewMountOptions {
-  inventory: OfficialWebInventorySummary;
+  inventory?: OfficialWebInventorySummary;
+  config?: WebProfileConfigPayload;
   hostEndpoint?: string;
 }
 
@@ -497,8 +479,15 @@ function OfficialWebProfileRoot({
 
 export async function mountOfficialWebProfileView(
   rootEl: HTMLElement,
-  options: WebProfileViewMountOptions,
+  options?: WebProfileViewMountOptions,
 ): Promise<MountedWebProfileViewHandle> {
+  const inventory = options?.inventory ?? options?.config?.inventory;
+  if (inventory === undefined) {
+    throw new Error(
+      'Missing inventory summary for official-web-profile-adapter#view (provide a public summary view export such as id "inventory-summary" or "web-profile-config" in app.views, or pass options.inventory).',
+    );
+  }
+
   const ctx = new Context();
   await ctx.plugin({ apply: applyUiRenderer });
 
@@ -536,8 +525,10 @@ export async function mountOfficialWebProfileView(
   const disposeSlot = ctx.slots.register({ name: 'root' }, () => (
     <OfficialWebProfileRoot
       editor={editor}
-      inventory={options.inventory}
-      hostEndpoint={options.hostEndpoint ?? DEFAULT_COMPOSER_HOST_ENDPOINT}
+      inventory={inventory}
+      hostEndpoint={
+        options?.hostEndpoint ?? options?.config?.hostEndpoint ?? DEFAULT_COMPOSER_HOST_ENDPOINT
+      }
       onMounted={() => {
         resolveMounted?.();
       }}
@@ -565,4 +556,5 @@ export async function mountOfficialWebProfileView(
   };
 }
 
+export const mountWebProfileView = mountOfficialWebProfileView;
 export const mount = mountOfficialWebProfileView;

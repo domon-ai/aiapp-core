@@ -6,6 +6,8 @@
   "exports": {
     "shell": { "kind": "shell", "entry": "./shell.html" },
     "client": { "kind": "client", "entry": "./boot.ts" },
+    "profileConfig": { "kind": "view", "entry": "./profile-config.ts" },
+    "referenceView": { "kind": "view", "entry": "./reference-view.ts" },
     "view": { "kind": "view", "entry": "./view.tsx" }
   }
 }
