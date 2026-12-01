@@ -170,3 +170,67 @@ pnpm kernel:admin prepare --db .local/demo/db.sqlite --work-dir .local/demo --ve
 pnpm kernel:admin list --db .local/demo/db.sqlite
 cargo build --offline --manifest-path tauri-desktop/Cargo.toml
 ```
+
+## Dual-version DSH kernel walkthrough (rc.4 & rc.5 from an empty directory)
+
+Run two independent Apps sharing the same real `@deepseek-ai/dsh-storage` plugin export on
+two distinct DSH minimal kernel releases (`0.2.2-rc.4` and `0.2.2-rc.5`) starting from a
+brand-new empty temporary directory. The CLI verifies distilled kernel artifacts, prepares
+and registers the `cloudflare-workers` execution targets, builds and registers both Apps,
+checks cold-open zero-host loading (`loaderGets === 0`), executes `POST /host/storage-probe`
+and `POST /host/round7-unregistered` (HTTP 404), independently SHA-256 hashes the actual
+`dsh-kernel-base.js` bytes handed to `env.LOADER.get`, and prints a summary table (`App`,
+`Upstream Tag`, `Commit`, `Execution Target`, `Source Base SHA-256`,
+`Actual Executed SHA-256`, `Module Graph SHA-256`, `hostKey`, `Result`):
+
+```bash
+# Automated empty-dir walkthrough (exits after printing the verification table):
+pnpm exec tsx scripts/dual-version-demo.ts --versions 0.2.2-rc.4,0.2.2-rc.5
+
+# Keep both servers alive for manual browser clicks (Ctrl-C to stop):
+pnpm exec tsx scripts/dual-version-demo.ts --versions 0.2.2-rc.4,0.2.2-rc.5 --ports 8794,8795 --serve
+
+# Machine-readable JSON output + remove temp directory on exit:
+pnpm exec tsx scripts/dual-version-demo.ts --versions 0.2.2-rc.4,0.2.2-rc.5 --json --cleanup
+
+# Single-version check (e.g. rc.4 only before rc.5 is registered):
+pnpm exec tsx scripts/dual-version-demo.ts --versions 0.2.2-rc.4 --cleanup
+```
+
+To run the underlying CLI commands step-by-step manually from an empty directory:
+
+```bash
+WORK=$(mktemp -d /tmp/aiapp-dual-kernel-XXXXXX)
+mkdir -p "$WORK/artifacts" "$WORK/apps/storage-rc4" "$WORK/apps/storage-rc5"
+printf '{"allowedOrigins":["http://127.0.0.1:8794","http://127.0.0.1:8795"]}\n' > "$WORK/origins.json"
+
+# 1. Verify distilled vendor kernel artifacts (or run `tools/dsh-distill/cli.ts distill --git-dir <git>` first)
+pnpm exec tsx tools/dsh-distill/cli.ts verify --version 0.2.2-rc.4
+pnpm exec tsx tools/dsh-distill/cli.ts verify --version 0.2.2-rc.5
+
+# 2. Prepare kernel bases and register + verify cloudflare-workers execution targets
+pnpm exec tsx scripts/kernel-admin.ts "$WORK/db.sqlite" "$WORK" prepare --version 0.2.2-rc.4
+pnpm exec tsx scripts/kernel-admin.ts "$WORK/db.sqlite" "$WORK" register --version 0.2.2-rc.4 --target cloudflare-workers
+pnpm exec tsx scripts/kernel-admin.ts "$WORK/db.sqlite" "$WORK" verify --version 0.2.2-rc.4 --target cloudflare-workers
+
+pnpm exec tsx scripts/kernel-admin.ts "$WORK/db.sqlite" "$WORK" prepare --version 0.2.2-rc.5
+pnpm exec tsx scripts/kernel-admin.ts "$WORK/db.sqlite" "$WORK" register --version 0.2.2-rc.5 --target cloudflare-workers
+pnpm exec tsx scripts/kernel-admin.ts "$WORK/db.sqlite" "$WORK" verify --version 0.2.2-rc.5 --target cloudflare-workers
+
+# 3. Build & register both Apps sharing official-dsh-storage (using examples/dual-kernel/rc4|rc5 declarations or generated app.json)
+pnpm exec tsx scripts/build.ts "$WORK/apps/storage-rc4/app.json" "$WORK/apps/storage-rc4" --catalog "$WORK/db.sqlite" --plugin official-dsh-storage=examples/dsh-plugins/official-dsh-storage
+cp -r "$WORK/apps/storage-rc4/artifacts/." "$WORK/artifacts/"
+pnpm exec tsx scripts/db-init.ts "$WORK/db.sqlite" "$WORK/apps/storage-rc4" --origins "$WORK/origins.json"
+
+pnpm exec tsx scripts/build.ts "$WORK/apps/storage-rc5/app.json" "$WORK/apps/storage-rc5" --catalog "$WORK/db.sqlite" --plugin official-dsh-storage=examples/dsh-plugins/official-dsh-storage
+cp -r "$WORK/apps/storage-rc5/artifacts/." "$WORK/artifacts/"
+pnpm exec tsx scripts/db-init.ts "$WORK/db.sqlite" "$WORK/apps/storage-rc5" --origins "$WORK/origins.json"
+
+# 4. Serve both Apps read-only and invoke real storage-probe + 404 guard
+pnpm exec tsx scripts/dev.ts "$WORK/db.sqlite" "$WORK" --ports 8794,8795
+# In another terminal:
+# curl -sS http://127.0.0.1:8794/ >/dev/null
+# curl -sS -X POST http://127.0.0.1:8794/host/storage-probe -H 'content-type: application/json' -d '{}'
+# curl -sS -X POST http://127.0.0.1:8795/host/storage-probe -H 'content-type: application/json' -d '{}'
+```
+
