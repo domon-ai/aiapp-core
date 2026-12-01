@@ -225,12 +225,19 @@ function verifyLeafDependencies(exampleDir) {
 }
 
 function runFrozenInstall(exampleDir, relPath, opts) {
+  // Leaf packages that carry their own pnpm-workspace.yaml (e.g. the composer example,
+  // whose workspace config declares patchedDependencies) MUST be installed WITHOUT
+  // --ignore-workspace: pnpm needs the leaf's own workspace config for the frozen
+  // lockfile config check to match. Leaf packages without their own workspace file
+  // keep --ignore-workspace so pnpm never leaks upward into the repository root.
+  const leafOwnsWorkspace = existsSync(resolve(exampleDir, 'pnpm-workspace.yaml'));
+  const workspaceFlags = leafOwnsWorkspace ? [] : ['--ignore-workspace'];
   const args = [
     '--dir',
     exampleDir,
     'install',
     '--frozen-lockfile',
-    '--ignore-workspace',
+    ...workspaceFlags,
   ];
   if (opts.offline) {
     args.push('--offline');
@@ -266,7 +273,7 @@ function runFrozenInstall(exampleDir, relPath, opts) {
     relPath,
     'install',
     '--frozen-lockfile',
-    '--ignore-workspace',
+    ...workspaceFlags,
     ...(opts.offline ? ['--offline'] : []),
     ...(opts.storeDir !== null ? ['--store-dir', opts.storeDir] : []),
   ].join(' ');
@@ -289,11 +296,13 @@ function excerptLines(text, maxLines = 12) {
 }
 
 function remediationCommands(relPath) {
+  const leafOwnsWorkspace = existsSync(resolve(REPO_ROOT, relPath, 'pnpm-workspace.yaml'));
+  const workspaceFlags = leafOwnsWorkspace ? '' : ' --ignore-workspace';
   return {
     firstTimeOnline: `node scripts/prepare-first-screen-examples.mjs --only ${relPath}`,
     offlinePrewarmed: `node scripts/prepare-first-screen-examples.mjs --only ${relPath} --offline`,
-    rawPnpmOnline: `pnpm --dir ${relPath} install --frozen-lockfile --ignore-workspace`,
-    rawPnpmOffline: `pnpm --dir ${relPath} install --frozen-lockfile --ignore-workspace --offline`,
+    rawPnpmOnline: `pnpm --dir ${relPath} install --frozen-lockfile${workspaceFlags}`,
+    rawPnpmOffline: `pnpm --dir ${relPath} install --frozen-lockfile${workspaceFlags} --offline`,
   };
 }
 
