@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "hello-alt",
+  "name": "hello-alt-legacy",
+  "environment": "local",
+  "domains": ["http://127.0.0.1:8790"],
+  "plugins": [
+    { "id": "hello-alt-pkg", "version": "1.0.0", "exports": ["ui", "host-legacy"] }
+  ]
+}

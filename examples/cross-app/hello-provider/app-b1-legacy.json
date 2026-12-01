@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "hello",
+  "name": "hello-provider-b1-legacy",
+  "environment": "local",
+  "domains": ["http://127.0.0.1:8787"],
+  "plugins": [
+    { "id": "hello-provider-pkg", "version": "1.0.0", "exports": ["ui", "host-legacy"] }
+  ]
+}

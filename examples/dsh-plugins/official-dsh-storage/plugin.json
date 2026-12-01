@@ -4,6 +4,7 @@
   "version": "0.2.2-rc.4",
   "exports": {
     "shell": { "kind": "shell", "entry": "./shell.html" },
-    "host": { "kind": "host", "interfaceVersion": 1, "entry": "./src/index.ts" }
+    "host": { "kind": "host", "interfaceVersion": 1, "entry": "./adapter-host.ts" },
+    "storage-service": { "kind": "host", "interfaceVersion": 1, "entry": "./src/index.ts" }
   }
 }

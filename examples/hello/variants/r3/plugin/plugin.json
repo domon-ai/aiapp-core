@@ -3,8 +3,9 @@
   "id": "hello-plugin",
   "version": "1.0.2",
   "exports": {
-    "shell":  { "kind": "shell",  "entry": "./shell.html" },
-    "client": { "kind": "client", "entry": "./client.ts" },
-    "host":   { "kind": "host",   "entry": "./host.ts", "interfaceVersion": 2 }
+    "shell":       { "kind": "shell",  "entry": "./shell.html" },
+    "client":      { "kind": "client", "entry": "./client.ts" },
+    "host":        { "kind": "host",   "entry": "./host.ts", "interfaceVersion": 2 },
+    "host-legacy": { "kind": "host",   "entry": "./host-legacy.ts", "interfaceVersion": 2 }
   }
 }
