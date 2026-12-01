@@ -17,6 +17,8 @@
     "entry:admin": "tsx scripts/entry-admin.ts .local/hello/db.sqlite",
     "export:admin": "tsx scripts/export-admin.ts .local/hello/db.sqlite .local/hello",
     "kernel:admin": "tsx scripts/kernel-admin.ts",
+    "demo:dual-kernel": "tsx scripts/dual-version-demo.ts --versions 0.2.2-rc.4,0.2.2-rc.5",
+    "distill:dsh": "tsx tools/dsh-distill/cli.ts",
     "release:admin": "tsx scripts/release-admin.ts .local/hello/db.sqlite .local/hello",
     "test:e2e": "playwright test",
     "typecheck": "tsc --noEmit"
