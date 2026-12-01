@@ -540,7 +540,8 @@ export async function buildAndLaunchStandardConsumer(
     const entryMod = (await import(pathToFileURL(z36EntryPath).href)) as Z36EntryModule;
     if (typeof entryMod.launchStandardWebProfileConsumer === 'function') {
       const handle = await entryMod.launchStandardWebProfileConsumer({
-        port: 0,
+        // Omit port: the entry resolves ephemeral ports itself (port:0 is not a
+        // valid declared origin and would be rejected by parseAppDeclaration).
         tempPrefix: `aiapp-z37-standard-${prefix}-`,
       });
       try {

@@ -432,7 +432,10 @@ test.describe('Official Web Profile — Standard Consumer App (Z36 / F13)', () =
             runtime: 'workerd',
             service: 'analyzeComposerDraft',
             status: 200,
-            snippetContains: sha256Hex(draftText),
+            // responseSnippet is capped at 120 bytes by the runtime; the host
+            // payload's own sha256 was already asserted verbatim above, so the
+            // snippet check only pins the stable prefix actually retained.
+            snippetContains: "\"sha256\":\"" + sha256Hex(draftText).slice(0, 16),
           });
           expect(lastDispatch?.releaseId).toBe(releaseId);
 
