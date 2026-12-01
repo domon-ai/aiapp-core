@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "dsh-boot-handoff-adapter",
+  "name": "dsh-boot-handoff-adapter",
+  "environment": "local",
+  "domains": ["http://127.0.0.1:8788"],
+  "dshKernel": {
+    "upstreamTag": "dsh-v0.2.2-rc.4",
+    "version": "0.2.2-rc.4",
+    "commit": "3f321d32bfe382212a8ed8785c1d47a5a300aa23",
+    "pluginInterfaceVersion": 1,
+    "runtimeArtifactSha256": "sha256:3db187610e8a1d2d7b25feb58ed98aeedb6cac1ae8834029b05ef81b2b80e0b8",
+    "sdkSha256": "sha256:007ab5b09cfd0b4b361d89025af8d934b4887dd6e4d21ee2183cb6f3f51154b1"
+  },
+  "plugins": [
+    { "id": "dsh-boot-adapter", "version": "1.0.0", "exports": ["shell", "client", "adapterBoot"] },
+    { "id": "dsh-boot-action", "version": "1.0.0", "exports": ["host", "autoOutline", "autoShortcuts", "onDemandInspector"] }
+  ],
+  "views": {
+    "default": "adapter-boot",
+    "items": [
+      { "id": "adapter-boot", "label": "DSH Boot Adapter", "plugin": "dsh-boot-adapter", "export": "adapterBoot" },
+      { "id": "auto-outline", "label": "Auto Outline", "plugin": "dsh-boot-action", "export": "autoOutline" },
+      { "id": "auto-shortcuts", "label": "Auto Shortcuts", "plugin": "dsh-boot-action", "export": "autoShortcuts" },
+      { "id": "ondemand-inspector", "label": "On-Demand Inspector", "plugin": "dsh-boot-action", "export": "onDemandInspector" }
+    ]
+  }
+}

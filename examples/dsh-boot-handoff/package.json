@@ -1,0 +1,19 @@
+{
+  "name": "aiapp-example-dsh-boot-handoff",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@deepseek-ai/cordis": "file:./upstream/cordis",
+    "@deepseek-ai/cosmokit": "file:./upstream/cosmokit",
+    "@deepseek-ai/dsh-client-ui-renderer": "file:./upstream/ui-renderer",
+    "@deepseek-ai/dsh-client-ui-slots": "file:./upstream/ui-slots",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "use-sync-external-store": "1.7.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.7"
+  }
+}

@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en" data-aiapp-boot-phase="static-shell" data-aiapp-handoff-leg="adapter">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DSH First-Screen Workspace — Adapter</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #f6f7f9;
+        color: #1c2430;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        line-height: 1.5;
+      }
+      #app-shell {
+        width: 100%;
+        max-width: 44rem;
+        margin: 2rem 1rem;
+        padding: 1.75rem;
+        border: 1px solid #d7dce3;
+        border-radius: 12px;
+        background: #ffffff;
+        box-sizing: border-box;
+      }
+      h1 {
+        margin: 0 0 0.5rem;
+        font-size: 1.45rem;
+      }
+      .shell-note {
+        margin: 0 0 1rem;
+        color: #4b5563;
+      }
+      label {
+        display: block;
+        margin-bottom: 0.35rem;
+        font-weight: 600;
+      }
+      textarea {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 0.65rem 0.75rem;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        font: inherit;
+        resize: vertical;
+        margin-bottom: 0.9rem;
+      }
+      button {
+        font: inherit;
+        padding: 0.5rem 1.1rem;
+        border: 1px solid #2b6cb0;
+        border-radius: 8px;
+        background: #2b6cb0;
+        color: #ffffff;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.65;
+        cursor: not-allowed;
+        background: #64748b;
+        border-color: #64748b;
+      }
+      #boot-status {
+        margin: 0.9rem 0 0;
+        color: #475569;
+        font-size: 0.92rem;
+      }
+      #retry-slot {
+        margin-top: 0.75rem;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #0f172a;
+          color: #e2e8f0;
+        }
+        #app-shell {
+          background: #1e293b;
+          border-color: #334155;
+        }
+        .shell-note,
+        #boot-status {
+          color: #94a3b8;
+        }
+        textarea {
+          background: #0f172a;
+          color: #e2e8f0;
+          border-color: #475569;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main id="app-shell">
+      <section id="static-shell" data-aiapp-shell="static">
+        <h1>DSH First-Screen Workspace (Static Shell)</h1>
+        <p class="shell-note">
+          Workspace layout is visible immediately, while interactive DSH actions are not ready yet.
+          You may type your draft below while the DSH UI adapter loads.
+        </p>
+        <label for="draft-input">Draft</label>
+        <textarea
+          id="draft-input"
+          name="draft"
+          rows="4"
+          placeholder="Type your draft before DSH UI handoff..."
+        ></textarea>
+        <button id="first-action-btn" type="button" disabled aria-disabled="true">
+          Analyze Draft (Layout visible — awaiting DSH handoff)
+        </button>
+        <p id="boot-status" role="status">Static shell rendered; awaiting DSH adapter...</p>
+        <div id="retry-slot" aria-live="polite"></div>
+      </section>
+      <div id="dsh-adapter-mount" data-aiapp-mount="dsh-ui-renderer"></div>
+    </main>
+  </body>
+</html>

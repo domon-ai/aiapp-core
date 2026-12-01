@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "dsh-boot-reference",
+  "version": "1.0.0",
+  "exports": {
+    "shell": { "kind": "shell", "entry": "./shell.html" },
+    "client": { "kind": "client", "entry": "./client.ts" },
+    "dshBoot": { "kind": "view", "entry": "./dsh-boot.tsx" }
+  }
+}

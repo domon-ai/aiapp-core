@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "dsh-boot-action",
+  "version": "1.0.0",
+  "exports": {
+    "host": {
+      "kind": "host",
+      "entry": "./host.ts",
+      "interfaceVersion": 1
+    },
+    "autoOutline": {
+      "kind": "view",
+      "entry": "./auto-outline.ts"
+    },
+    "autoShortcuts": {
+      "kind": "view",
+      "entry": "./auto-shortcuts.ts"
+    },
+    "onDemandInspector": {
+      "kind": "view",
+      "entry": "./ondemand-inspector.ts"
+    }
+  }
+}

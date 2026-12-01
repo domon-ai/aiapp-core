@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DSH Boot Reference — aiapp-core</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: #f6f7f9;
+        color: #1c2430;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        line-height: 1.5;
+      }
+      .boot {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        background: #f6f7f9;
+        text-align: center;
+        padding: 1.5rem;
+      }
+      .spinner {
+        width: 2rem;
+        height: 2rem;
+        margin: 0 auto 0.75rem;
+        border: 3px solid #cbd5e1;
+        border-top-color: #2563eb;
+        border-radius: 50%;
+        animation: dsh-spin 0.8s linear infinite;
+      }
+      @keyframes dsh-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+      #dsh-workspace {
+        max-width: 44rem;
+        margin: 2rem auto;
+        padding: 1.5rem;
+        border: 1px solid #d7dce3;
+        border-radius: 12px;
+        background: #ffffff;
+      }
+      textarea {
+        width: 100%;
+        box-sizing: border-box;
+        font: inherit;
+        padding: 0.625rem;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+      }
+      button {
+        font: inherit;
+        padding: 0.5rem 1rem;
+        border: 1px solid #2563eb;
+        border-radius: 8px;
+        background: #2563eb;
+        color: #ffffff;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
+      .deferred-grid {
+        display: grid;
+        gap: 0.75rem;
+        margin-top: 1rem;
+      }
+      .deferred-card {
+        padding: 0.75rem 1rem;
+        border: 1px solid #e2e8f0;
+        border-radius: 8px;
+        background: #f8fafc;
+      }
+      #host-result {
+        margin-top: 1rem;
+        padding: 0.75rem 1rem;
+        border: 1px dashed #94a3b8;
+        border-radius: 8px;
+        background: #f8fafc;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+    </style>
+  </head>
+  <body>
+    <main id="dsh-root"><div class="boot" data-dsh-boot=""><div><div class="spinner" data-dsh-boot-spinner=""></div><p id="boot-status" role="status">Loading DSH plugins…</p></div></div></main>
+  </body>
+</html>
