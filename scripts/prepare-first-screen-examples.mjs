@@ -28,6 +28,7 @@ export const APPROVED_EXAMPLES = Object.freeze([
   'examples/react-first-screen',
   'examples/dsh-boot-handoff',
   'examples/dsh-official-composer',
+  'examples/official-idle-startup',
 ]);
 
 const EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
