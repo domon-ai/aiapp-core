@@ -29,6 +29,18 @@ import { startDevServer } from '../runtime/server.js';
 export interface LaunchedEntry {
   origin: string;
   port: number;
+  /** Catalog `app_id` owning this entry. */
+  appId: string;
+  /** Catalog `environment` owning this entry. */
+  environment: string;
+  /**
+   * Live canonical origin for this entry's `(appId, environment)` tuple
+   * (`is_canonical = 1 AND revoked = 0`, lowest rowid), or `null` when absent
+   * or revoked. Mirrors `resolveActiveEntry().canonicalOrigin`.
+   */
+  canonicalOrigin: string | null;
+  /** True iff this running entry is the live canonical entry for its `(appId, environment)`. */
+  isCanonical: boolean;
   close(): Promise<void>;
   /**
    * Live in-process kernel counters, a passthrough of the internal dev
@@ -40,15 +52,41 @@ export interface LaunchedEntry {
   stats(): RuntimeStats;
 }
 
+/** Per-`(appId, environment)` summary of launched servers and their canonical origin. */
+export interface LaunchedAppSummary {
+  appId: string;
+  environment: string;
+  /**
+   * Live canonical origin of this `(appId, environment)` tuple
+   * (`is_canonical = 1 AND revoked = 0`), or `null` when absent/revoked
+   * (revocation never promotes an alias or borrows another app's canonical).
+   */
+  canonicalOrigin: string | null;
+  /** Launched (active, non-revoked) entries for this tuple, in launch order. */
+  entries: LaunchedEntry[];
+  /** Every registered origin of this tuple in catalog rowid order, including revoked ones. */
+  registeredOrigins: string[];
+}
+
 /** Result of a successful all-or-nothing launch. */
 export interface LaunchResult {
   /** Started servers (registered, non-revoked origins only). */
   entries: LaunchedEntry[];
   /**
-   * Canonical origin as read from the catalog and passed through unchanged:
-   * an explicit canonical entry row when the catalog marks one, otherwise the
-   * first declared domain of the active release's composition lock (the
-   * declaration-order primary entry). `null` when the catalog provides none.
+   * Per-`(appId, environment)` launch summaries in catalog insertion order,
+   * each carrying its own independent `canonicalOrigin` and launched entries.
+   */
+  apps: LaunchedAppSummary[];
+  /**
+   * Single-app backward-compatible canonical origin:
+   * - When the catalog registers a single `(appId, environment)` tuple, this is
+   *   that tuple's live canonical origin (explicit `is_canonical = 1 AND revoked = 0`
+   *   row, or declaration-order primary fallback on pre-0002 schemas; `null` when
+   *   absent/revoked).
+   * - When the catalog registers multiple `(appId, environment)` tuples, this is
+   *   `null` so flat callers never mislabel one app's origin as a global canonical
+   *   across distinct apps; inspect `apps` or each entry's `canonicalOrigin` /
+   *   `isCanonical` instead.
    */
   canonicalOrigin: string | null;
   /** Every origin registered in the catalog, including revoked ones. */
@@ -95,15 +133,50 @@ export class LaunchError extends Error {
 /** One row of the catalog's `entries` table. */
 export interface RegisteredEntry {
   origin: string;
+  appId: string;
+  environment: string;
   revoked: boolean;
+  /**
+   * Whether the catalog marks this row as canonical (`is_canonical = 1`, or
+   * declaration-order primary fallback on pre-0002 schemas). A revoked row
+   * preserves its historical flag while its group's live `canonicalOrigin`
+   * becomes `null`.
+   */
+  isCanonical: boolean;
 }
 
-interface CatalogView {
+/** Per-`(appId, environment)` read-only view of catalog entries and live canonical origin. */
+export interface CatalogAppView {
+  appId: string;
+  environment: string;
+  /** Live canonical origin (`is_canonical = 1 AND revoked = 0`), or `null`. */
+  canonicalOrigin: string | null;
+  /** Registered entries belonging to this tuple in catalog rowid order. */
   registered: RegisteredEntry[];
+}
+
+export interface CatalogView {
+  registered: RegisteredEntry[];
+  /** Per-`(appId, environment)` breakdown in catalog insertion order. */
+  apps: CatalogAppView[];
+  /**
+   * Single-app backward-compatible canonical origin: the live canonical origin
+   * when the catalog contains exactly one `(appId, environment)` tuple, else
+   * `null` (multi-app catalogs have no single global canonical; read `apps`).
+   */
   canonicalOrigin: string | null;
 }
 
+export interface FormatLaunchSummaryOptions {
+  /** First header line. Defaults to `'aiapp-core dev server'`. */
+  header?: string;
+}
+
 const LOCAL_ORIGIN_PATTERN = /^http:\/\/127\.0\.0\.1:(\d+)$/;
+
+function tupleKey(appId: string, environment: string): string {
+  return `${appId}\0${environment}`;
+}
 
 /** Extract the port of a supported local origin, or null for other forms. */
 export function portOfOrigin(origin: string): number | null {
@@ -114,10 +187,10 @@ export function portOfOrigin(origin: string): number | null {
 }
 
 /**
- * Read every registered entry and the canonical origin from the catalog using
- * only a read-only connection. Opens and closes its own connection; any read
- * failure surfaces as a {@link LaunchError} (the launcher cannot proceed
- * without an authoritative view of the catalog).
+ * Read every registered entry and per-`(appId, environment)` canonical origin
+ * from the catalog using only a read-only connection. Opens and closes its own
+ * connection; any read failure surfaces as a {@link LaunchError} (the launcher
+ * cannot proceed without an authoritative view of the catalog).
  */
 export function listEntries(dbPath: string): CatalogView {
   let db: DatabaseSync;
@@ -140,18 +213,54 @@ export function listEntries(dbPath: string): CatalogView {
           `nothing is registered and nothing to launch.`,
       );
     }
+    const columns = db.prepare("SELECT name FROM pragma_table_info('entries')").all();
+    const hasCanonicalColumn = columns.some((row) => row['name'] === 'is_canonical');
+
     const rows = db
-      .prepare('SELECT origin AS origin, revoked AS revoked FROM entries ORDER BY rowid ASC')
+      .prepare(
+        hasCanonicalColumn
+          ? 'SELECT origin AS origin, app_id AS appId, environment AS environment, revoked AS revoked, is_canonical AS isCanonical FROM entries ORDER BY rowid ASC'
+          : 'SELECT origin AS origin, app_id AS appId, environment AS environment, revoked AS revoked FROM entries ORDER BY rowid ASC',
+      )
       .all();
+
+    let declaredPrimaryByTuple: Map<string, string> | undefined;
+    if (!hasCanonicalColumn) {
+      declaredPrimaryByTuple = new Map<string, string>();
+      for (const active of listActiveReleases(dbPath)) {
+        const declared = active.lock.app.domains[0];
+        if (declared !== undefined) {
+          declaredPrimaryByTuple.set(tupleKey(active.appId, active.environment), declared);
+        }
+      }
+    }
+
     const registered: RegisteredEntry[] = rows.map((row) => {
       const origin = row['origin'];
+      const appId = row['appId'];
+      const environment = row['environment'];
       const revoked = row['revoked'];
       if (typeof origin !== 'string') {
         throw new LaunchError(`aiapp-core launcher: catalog entries.origin is not a string`);
       }
-      return { origin, revoked: Number(revoked) !== 0 };
+      if (typeof appId !== 'string' || typeof environment !== 'string') {
+        throw new LaunchError(`aiapp-core launcher: catalog entries.app_id/environment is not a string`);
+      }
+      const isCanonical = hasCanonicalColumn
+        ? Number(row['isCanonical']) !== 0
+        : declaredPrimaryByTuple?.get(tupleKey(appId, environment)) === origin;
+      return {
+        origin,
+        appId,
+        environment,
+        revoked: Number(revoked) !== 0,
+        isCanonical,
+      };
     });
-    return { registered, canonicalOrigin: readCanonicalOrigin(db, dbPath, registered) };
+
+    const apps = groupCatalogApps(registered);
+    const canonicalOrigin = apps.length === 1 ? apps[0]!.canonicalOrigin : null;
+    return { registered, apps, canonicalOrigin };
   } finally {
     try {
       db.close();
@@ -162,36 +271,70 @@ export function listEntries(dbPath: string): CatalogView {
 }
 
 /**
- * Canonical origin, read from the catalog and passed through:
- * 1. If the catalog explicitly marks a canonical entry (an `is_canonical`
- *    column — the control plane's binding model), that row's origin wins.
- * 2. Otherwise the first declared domain of the active release's composition
- *    lock (declaration order = primary entry candidate) is used, provided it is
- *    a registered origin at all.
- * 3. Otherwise null.
+ * Group registered entries by `(appId, environment)` in first-seen catalog
+ * rowid order and resolve each group's live canonical origin using the exact
+ * same semantics as `resolveActiveEntry()`:
+ * - the lowest-rowid non-revoked entry marked canonical (`isCanonical && !revoked`)
+ * - `null` when absent or revoked (revocation never falls back to another entry
+ *   or borrows another app's canonical origin).
  */
-function readCanonicalOrigin(db: DatabaseSync, dbPath: string, registered: RegisteredEntry[]): string | null {
-  const columns = db.prepare("SELECT name FROM pragma_table_info('entries')").all();
-  const hasCanonicalColumn = columns.some(
-    (row) => row['name'] === 'is_canonical',
-  );
-  if (hasCanonicalColumn) {
-    // Same semantics as the runtime catalog: the canonical entry is the
-    // is_canonical=1 row that is not revoked (lowest rowid if several ever
-    // qualify); revocation never falls back to another origin.
-    const row = db
-      .prepare('SELECT origin AS origin FROM entries WHERE is_canonical = 1 AND revoked = 0 ORDER BY rowid ASC LIMIT 1')
-      .get();
-    const origin = row === undefined ? undefined : row['origin'];
-    return typeof origin === 'string' ? origin : null;
+function groupCatalogApps(registered: RegisteredEntry[]): CatalogAppView[] {
+  const byTuple = new Map<string, CatalogAppView>();
+  for (const entry of registered) {
+    const key = tupleKey(entry.appId, entry.environment);
+    let group = byTuple.get(key);
+    if (group === undefined) {
+      group = {
+        appId: entry.appId,
+        environment: entry.environment,
+        canonicalOrigin: null,
+        registered: [],
+      };
+      byTuple.set(key, group);
+    }
+    group.registered.push(entry);
+    if (group.canonicalOrigin === null && entry.isCanonical && !entry.revoked) {
+      group.canonicalOrigin = entry.origin;
+    }
   }
-  // No explicit canonical mark yet: fall back to the declaration order of the
-  // active release's composition lock stored in the catalog (first declared
-  // domain = primary entry candidate), provided it is a registered origin.
-  const active = listActiveReleases(dbPath);
-  const declared = active[0]?.lock.app.domains[0];
-  if (declared === undefined) return null;
-  return registered.some((entry) => entry.origin === declared) ? declared : null;
+  return [...byTuple.values()];
+}
+
+/**
+ * Format the human-readable local startup summary for CLI entrypoints
+ * (`scripts/dev.ts`, `scripts/dev-demo.ts`).
+ *
+ * - Single-app (<= 1 launched app group): emits the exact legacy flat layout
+ *   (`header`, indented `  <origin>` with ` (canonical)` on the app's live
+ *   canonical entry, and `AIAPP_DEV_URL=<firstOrigin>`), preserving byte-for-byte
+ *   compatibility with single-app CLI output.
+ * - Multi-app (>= 2 launched app groups): groups entries under each
+ *   `[<appId> / <environment>] canonical: <origin | (none)>` heading so each
+ *   app reports its own canonical origin independently rather than presenting
+ *   the first app's origin as a global canonical.
+ */
+export function formatLaunchSummary(
+  result: Pick<LaunchResult, 'entries' | 'apps'>,
+  options?: FormatLaunchSummaryOptions,
+): string {
+  const header = options?.header ?? 'aiapp-core dev server';
+  const lines: string[] = [header];
+  if (result.apps.length <= 1) {
+    for (const entry of result.entries) {
+      const marker = entry.isCanonical ? ' (canonical)' : '';
+      lines.push(`  ${entry.origin}${marker}`);
+    }
+  } else {
+    for (const app of result.apps) {
+      lines.push(`[${app.appId} / ${app.environment}] canonical: ${app.canonicalOrigin ?? '(none)'}`);
+      for (const entry of app.entries) {
+        const marker = entry.isCanonical ? ' (canonical)' : '';
+        lines.push(`  ${entry.origin}${marker}`);
+      }
+    }
+  }
+  lines.push(`AIAPP_DEV_URL=${result.entries[0]?.origin ?? ''}`);
+  return lines.join('\n');
 }
 
 /**
@@ -312,13 +455,18 @@ export async function launchDev(opts: LaunchOptions): Promise<LaunchResult> {
 
   const catalog = listEntries(dbPath);
   const origins = planLaunch(catalog, opts.ports);
+  const entryByOrigin = new Map(catalog.registered.map((entry) => [entry.origin, entry]));
+  const appCanonicalByTuple = new Map(
+    catalog.apps.map((app) => [tupleKey(app.appId, app.environment), app.canonicalOrigin]),
+  );
 
   const gateway = await createLoaderGateway();
   const entries: LaunchedEntry[] = [];
   try {
     for (const origin of origins) {
       const port = portOfOrigin(origin);
-      if (port === null) {
+      const registered = entryByOrigin.get(origin);
+      if (port === null || registered === undefined) {
         throw new LaunchError(`aiapp-core launcher: internal planning error for origin ${origin}`);
       }
       const server = await startDevServer({
@@ -329,9 +477,14 @@ export async function launchDev(opts: LaunchOptions): Promise<LaunchResult> {
         syntheticAuthSecret: opts.syntheticAuthSecret,
         demoSessionUser: opts.demoSessionUser,
       });
+      const tupleCanonical = appCanonicalByTuple.get(tupleKey(registered.appId, registered.environment)) ?? null;
       entries.push({
         origin: server.origin,
         port: server.port,
+        appId: registered.appId,
+        environment: registered.environment,
+        canonicalOrigin: tupleCanonical,
+        isCanonical: tupleCanonical !== null && server.origin === tupleCanonical,
         close: () => server.close(),
         stats: () => server.stats(),
       });
@@ -347,8 +500,32 @@ export async function launchDev(opts: LaunchOptions): Promise<LaunchResult> {
     );
   }
 
+  const launchedByTuple = new Map<string, LaunchedEntry[]>();
+  for (const entry of entries) {
+    const key = tupleKey(entry.appId, entry.environment);
+    let bucket = launchedByTuple.get(key);
+    if (bucket === undefined) {
+      bucket = [];
+      launchedByTuple.set(key, bucket);
+    }
+    bucket.push(entry);
+  }
+  const apps: LaunchedAppSummary[] = [];
+  for (const app of catalog.apps) {
+    const appEntries = launchedByTuple.get(tupleKey(app.appId, app.environment));
+    if (appEntries === undefined || appEntries.length === 0) continue;
+    apps.push({
+      appId: app.appId,
+      environment: app.environment,
+      canonicalOrigin: app.canonicalOrigin,
+      entries: appEntries,
+      registeredOrigins: app.registered.map((entry) => entry.origin),
+    });
+  }
+
   return {
     entries,
+    apps,
     canonicalOrigin: catalog.canonicalOrigin,
     registeredOrigins: catalog.registered.map((entry) => entry.origin),
     gatewayStats: () => gateway.stats(),
