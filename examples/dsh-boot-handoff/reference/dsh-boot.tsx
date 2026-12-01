@@ -1,4 +1,3 @@
-import './react-classic-shim.ts';
 import { useEffect, useRef, useState } from 'react';
 import { Context } from '@deepseek-ai/cordis';
 import {

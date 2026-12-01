@@ -1,4 +1,3 @@
-import './react-global.ts';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Context } from '@deepseek-ai/cordis';
 import * as uiRenderer from '@deepseek-ai/dsh-client-ui-renderer/client';

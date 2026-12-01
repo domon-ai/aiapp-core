@@ -15,7 +15,7 @@ This example compares two first-screen handoff paths against the **real upstream
   - React & DSH UI dependencies stay strictly isolated in `examples/dsh-boot-handoff/package.json` and `examples/dsh-boot-handoff/pnpm-lock.yaml` (zero React dependencies in the root `package.json` / `pnpm-lock.yaml`).
 - **What is NOT claimed**:
   - Full upstream DSH chat UI, layout, conversation store, sessions, or downstream workspace plugin graph are not mounted or accepted here; workspace UI components (`ReferenceWorkspace` / `AdapterWorkspace`) are explicit minimal public-example fixtures registered into `ctx.slots.register('root', ...)`.
-  - `reference/react-classic-shim.ts` and `adapter/react-global.ts` are still required while core view bundling uses classic JSX mode; do not remove them until core view bundling handles automatic JSX runtime.
+  - The former `reference/react-classic-shim.ts` / `adapter/react-global.ts` globalThis.React shims were removed after core view bundling became plugin-tsconfig aware (automatic JSX runtime is honored, including inside node_modules TSX).
   - **Single-window timing caveat**: `AIAPP_A02_COMPARISON_JSON` captures a single-window unified-clock comparison for structural verification only and must **not** be cited as a general speedup conclusion. (Likewise, in the earlier A01 example `examples/react-first-screen`, `shellVisibleMs` used the runner clock whereas `reactReadyMs` used the in-page clock—those two clocks are not directly comparable and cannot be cited as a first-screen speedup.)
 
 ## Reproducible Commands
