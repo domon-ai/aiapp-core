@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "shell-png-browser-r8",
+  "name": "Shell PNG Browser R8",
+  "environment": "local",
+  "domains": ["__ORIGIN__"],
+  "plugins": [
+    {
+      "id": "brand-mark-shell",
+      "version": "1.0.0",
+      "exports": ["shell"]
+    }
+  ]
+}

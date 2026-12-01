@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "brand-mark-shell",
+  "version": "1.0.0",
+  "exports": {
+    "shell": {
+      "kind": "shell",
+      "entry": "./shell.html"
+    }
+  }
+}

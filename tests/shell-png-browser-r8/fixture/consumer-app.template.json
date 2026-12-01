@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "shell-png-consumer-r8",
+  "name": "Shell PNG Consumer R8",
+  "environment": "local",
+  "domains": ["__ORIGIN__"],
+  "plugins": [],
+  "assembledExports": [
+    {
+      "packageId": "brand-mark-shell",
+      "version": "1.0.0",
+      "exportName": "shell",
+      "asRole": "shell"
+    }
+  ]
+}
