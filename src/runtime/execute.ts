@@ -1,58 +1,86 @@
 // Host executor: the Loader consumption layer of the runtime. Dispatches are
-// executed by the native loader gateway (src/runtime/loader, workerd-backed);
-// this module owns the per-host-key executor identity, the digest-verified
-// host artifact source, status classification onto typed errors, and the
-// counters/evidence the dev server reports.
+// executed exclusively by the native workerd-backed loader gateway
+// (`src/runtime/loader`, zero Node execution fallback and zero legacy
+// `services` fallback in DSH mode).
 //
-// Identity model (SPEC: Dynamic Worker ID): a host executor is keyed by the
-// loader's `computeHostKey` over (appId, environment, kernel, host artifact
-// digest, host interface version, run config). The key is stable across
-// aliases and static-theme-only releases (same host bytes + same interface
-// version => same key => the SAME executor is reused across releases), and
-// changes whenever the host artifact or the interface version changes (new
-// key => a new executor; the loader binds it as a fresh first hop).
+// Identity model (SPEC: Dynamic Worker ID): a host executor is keyed by
+// `computeHostKey` over (appId, environment, core kernel, executionMode,
+// host artifact digest, host interface version, ACTUAL executed DSH kernel
+// digest, semantic adapter/wrapper/shim graph digest, full module-graph digest,
+// and run policy). The key is stable across aliases, origins, releaseIds, and
+// static-theme-only releases, and MUST change whenever executed kernel bytes,
+// host artifact bytes, adapter/wrapper/shim bytes, interface version, or run
+// policy changes. SDK digests and pin labels can never substitute or spoof
+// execution identity.
 //
-// Dispatch structure mirrors the old app-backend transport's lazy loader
-// chain (loader.get -> getEntrypoint -> fetch): the artifact source is read
-// and re-hashed against the locked digest exactly once (on the first
-// dispatch), identity/shape errors are classified before any service result
-// is surfaced, and unexpected errors propagate unchanged.
-//
-// Counters and evidence (kept compatible with the round-2 dev server):
-//   - loads:       1 once a dispatch has been answered past the contract
-//                  check (capped per executor instance; binding failures do
-//                  not set it).
-//   - dispatches:  incremented for every gateway-answered dispatch past the
-//                  contract check — including missing-service 404s and
-//                  service-error 500s (a failed service call is still a real
-//                  call). A contract violation is a binding failure, not a
-//                  dispatch: it increments neither counter.
-//   - lastDispatch: the raw evidence of the most recent answered dispatch
-//                  (service, normalized status, first 120 characters of the
-//                  response body, runtime: 'workerd', hostKey, and the
-//                  releaseId of the request that produced it — injected by
-//                  the dev server per dispatch).
-//
-// Loader module import: directly imports `./loader/index.js` (workerd-backed
-// native loader gateway). `hostLoader()` and `requireHostLoader()` are kept as
-// thin synchronous/async facades for callers.
-//
-// Provenance: the lazy loader->entrypoint->fetch dispatch structure, the
-// status-carrying transport failure classification, and the refuse-before-
-// dispatch 409 semantics (a stale page/release conflict is answered before
-// any mount or send and is never auto-retried) are adapted from laimon-comfy
-// packages/api/src/lib/app-backend-transport.ts (TransportFailure /
-// loader.get -> getEntrypoint().fetch / dispatch-claim 409). laimon-comfy has
-// no LICENSE file; small-port by the same author for internal reference.
+// Separated counters:
+//   - loads:               0 -> 1 once the worker isolate has been loaded/bound
+//                          past contract & module-digest verification.
+//   - loaderCalls:         total gateway-answered calls past contract & digest
+//                          checks (including 404 unregistered-op lookups that
+//                          required loading to inspect registered exports).
+//   - dispatches /
+//     businessDispatches:  incremented ONLY when a registered business handler
+//                          actually executed (`businessHandlerInvoked === true`).
+//                          Unknown operations (404) execute ZERO business
+//                          handlers and do NOT increment `dispatches`.
+//   - unregisteredRejects: count of 404 unknown-operation rejections where zero
+//                          business handler ran.
+//   - lastDispatch:        raw evidence + gateway-verified module-graph digests
+//                          of the most recent answered dispatch.
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { sha256Hex } from '../contracts/index.js';
 import type { Digest, DshKernelPin } from '../contracts/index.js';
-import { computeHostKey, createLoaderGateway, HOST_RUN_CONFIG } from './loader/index.js';
-import type { HostCallContext, HostRunConfig, LoaderDispatchResult, LoaderGateway, LoaderGatewayStats } from './loader/index.js';
+import {
+  computeHostKey,
+  createLoaderGateway,
+  getLastLoaderDispatchSample,
+  HOST_RUN_CONFIG,
+  materializeDshKernelForWorkerd,
+  materializeWorkerdModuleGraph,
+  resetLastLoaderDispatchSample,
+} from './loader/index.js';
+import type {
+  CreateLoaderGatewayOptions,
+  HostCallContext,
+  HostKeyInit,
+  HostRunConfig,
+  LastDispatchModuleAudit,
+  LastDispatchModuleSample,
+  LoaderAuditBoundaryEvent,
+  LoaderDispatchResult,
+  LoaderGateway,
+  LoaderGatewayStats,
+  MaterializedWorkerdGraph,
+  WorkerModuleGraphDigest,
+  WorkerModuleRole,
+  WorkerModuleSnapshot,
+} from './loader/index.js';
 
-export type { HostCallContext, HostRunConfig, LoaderDispatchResult, LoaderGateway, LoaderGatewayStats };
+export {
+  getLastLoaderDispatchSample,
+  materializeDshKernelForWorkerd,
+  materializeWorkerdModuleGraph,
+  resetLastLoaderDispatchSample,
+};
+export type {
+  CreateLoaderGatewayOptions,
+  HostCallContext,
+  HostKeyInit,
+  HostRunConfig,
+  LastDispatchModuleAudit,
+  LastDispatchModuleSample,
+  LoaderAuditBoundaryEvent,
+  LoaderDispatchResult,
+  LoaderGateway,
+  LoaderGatewayStats,
+  MaterializedWorkerdGraph,
+  WorkerModuleGraphDigest,
+  WorkerModuleRole,
+  WorkerModuleSnapshot,
+};
 
 // ---------------------------------------------------------------------------
 // Loader contract (imported from src/runtime/loader/index.js)
@@ -64,19 +92,12 @@ export interface HostLoaderModule {
   HOST_RUN_CONFIG: HostRunConfig;
   /**
    * Stable dynamic worker id for the host tuple. Stable across aliases and
-   * static-theme-only releases; changes with artifact/interface/run config.
+   * static-theme-only releases; changes with executed kernel, host artifact,
+   * semantic adapter/module graph, interface version, or run policy.
    */
-  computeHostKey(init: {
-    appId: string;
-    environment: string;
-    kernel: string;
-    hostArtifactDigest: Digest;
-    hostInterfaceVersion: number;
-    runConfig: HostRunConfig;
-    dshKernelDigest?: Digest;
-  }): string;
+  computeHostKey(init: HostKeyInit): string;
   /** Create the gateway (one per dev server process, reused across releases). */
-  createLoaderGateway(): Promise<LoaderGateway>;
+  createLoaderGateway(opts?: CreateLoaderGatewayOptions): Promise<LoaderGateway>;
 }
 
 const STATIC_HOST_LOADER: HostLoaderModule = {
@@ -105,9 +126,18 @@ export function computeExecutorHostKey(init: {
   kernel: string;
   hostArtifactDigest: Digest;
   hostInterfaceVersion: number;
+  executedKernelDigest?: Digest;
   dshKernelDigest?: Digest;
+  adapterGraphDigest?: Digest;
+  moduleGraphDigest?: Digest;
+  policyDigest?: Digest;
+  sdkSha256?: Digest;
+  runConfig?: HostRunConfig;
 }): string {
-  return computeHostKey({ ...init, runConfig: HOST_RUN_CONFIG });
+  return computeHostKey({
+    ...init,
+    runConfig: init.runConfig ?? HOST_RUN_CONFIG,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -117,7 +147,14 @@ export function computeExecutorHostKey(init: {
 /** Load/dispatch counters plus last-dispatch evidence for one host executor. */
 export interface HostDispatchInfo {
   loads: number;
+  /** Business handler dispatches (does NOT increment on 404 unknown operations). */
   dispatches: number;
+  /** Explicit alias for `dispatches`, separated from loader-level counts. */
+  businessDispatches: number;
+  /** Total gateway-answered calls past contract & digest checks (includes 404 lookups). */
+  loaderCalls: number;
+  /** Count of 404 unregistered-operation rejections with zero business execution. */
+  unregisteredRejects: number;
   lastDispatch: null | {
     service: string;
     /** HTTP status of the dispatch response; any 2xx is normalized to 200. */
@@ -125,10 +162,20 @@ export interface HostDispatchInfo {
     /** First 120 characters of the response body text. */
     responseSnippet: string;
     runtime: 'workerd';
-    /** The executor's host key (dynamic worker id). */
+    /** The executor's effective host key (dynamic worker id). */
     hostKey: string;
     /** Release whose request produced this dispatch; null when not injected. */
     releaseId: string | null;
+    /** True only when a registered business handler actually executed. */
+    businessHandlerInvoked: boolean;
+    /** Gateway-verified canonical digest of the full final workerd module graph. */
+    moduleGraphDigest: Digest;
+    /** Gateway-verified canonical digest of the semantic adapter/shim module subset. */
+    adapterGraphDigest: Digest;
+    /** Gateway-verified SHA-256 of the actual executed `dsh-kernel-base.js`, or null. */
+    executedKernelDigest: Digest | null;
+    /** Gateway-verified per-module digest snapshots. */
+    modules: WorkerModuleSnapshot[];
   };
 }
 
@@ -150,6 +197,18 @@ export interface HostExecutorInit {
   hostInterfaceVersion: number;
   /** Optional DSH minimal kernel pin when the release uses a DSH kernel base. */
   dshKernelPin?: DshKernelPin;
+  /** Optional run policy override (defaults to `HOST_RUN_CONFIG`). */
+  runConfig?: HostRunConfig;
+  /** Optional extra policy digest folded into `hostKey`. */
+  policyDigest?: Digest;
+  /** Optional pre-built final workerd module map (e.g. Z3's `WorkerdModuleMap.byName`). */
+  preBuiltModules?: Record<string, string>;
+  /** Optional additional semantic modules (adapters/VFS assets) included in the graph. */
+  extraModules?: Record<string, string>;
+  /** Optional explicit role overrides for `preBuiltModules` / `extraModules`. */
+  moduleRoles?: Record<string, WorkerModuleRole>;
+  /** Optional strict toggle: set false to reject unadapted legacy DSH kernel artifacts. */
+  allowKernelWorkerdCompat?: boolean;
 }
 
 /**
@@ -221,7 +280,7 @@ export class HostExecutorDisposed extends Error {
  * Thrown when the loader answered a dispatch past the contract check, but the
  * call did not succeed: a service that threw (500) or any other non-404,
  * non-2xx status. Carries the loader-reported message verbatim. The dev server
- * maps it to HTTP 500, same as any other non-404 dispatch error.
+ * maps it to HTTP 500 (or 501 passthrough when `status === 501`).
  */
 export class HostDispatchFailed extends Error {
   readonly service: string;
@@ -241,13 +300,9 @@ export class HostDispatchFailed extends Error {
 // HostExecutor
 // ---------------------------------------------------------------------------
 
-/**
- * The wrapper/loader contract sentence that marks a contract violation (the
- * default export is not a HostModule). Matching the prefix — not a substring
- * — keeps service errors whose *message* mentions the contract from being
- * misread as contract violations.
- */
 const CONTRACT_VIOLATION_BODY_PREFIX = '{"error":"host bundle violates the HostModule contract:';
+const MODULE_DIGEST_FAILURE_PREFIX = '{"error":"module_digest_verification_failed:';
+const HOST_KEY_COLLISION_PREFIX = '{"error":"host_key_module_graph_collision:';
 
 /** Strip the `sha256:` prefix of a {@link Digest}, yielding the hex file name. */
 function digestHex(digest: Digest): string {
@@ -265,11 +320,6 @@ function normalizeStatus(status: number): number {
   return status >= 200 && status <= 299 ? 200 : status;
 }
 
-/**
- * Render a loader body onto the text form used for the response snippet and
- * classification: string bodies pass through, parsed JSON values are
- * re-serialized, undefined becomes ''.
- */
 function bodyToText(body: unknown): string {
   if (typeof body === 'string') return body;
   if (body === undefined) return '';
@@ -280,7 +330,6 @@ function bodyToText(body: unknown): string {
   }
 }
 
-/** Extract the loader's `error` field from a response body, if it parses. */
 function bodyErrorMessage(text: string): string {
   try {
     const parsed = JSON.parse(text) as { error?: unknown };
@@ -301,13 +350,23 @@ export class HostExecutor {
   readonly #interfaceVersion: number;
   readonly #dshKernelPin: DshKernelPin | undefined;
   readonly #dshKernelPath: string | undefined;
+  readonly #runConfig: HostRunConfig;
+  readonly #policyDigest: Digest | undefined;
+  readonly #preBuiltModules: Record<string, string> | undefined;
+  readonly #extraModules: Record<string, string> | undefined;
+  readonly #moduleRoles: Record<string, WorkerModuleRole> | undefined;
+  readonly #allowKernelWorkerdCompat: boolean | undefined;
   readonly #hostKey: string;
 
+  /** Effective host key incorporating the actual materialized module-graph digest. */
+  #effectiveHostKey: string | undefined;
   /** Digest-verified artifact source; memoized after the first successful read. */
   #sourcePromise: Promise<string> | undefined;
   #disposed = false;
   #loads = 0;
+  #loaderCalls = 0;
   #dispatches = 0;
+  #unregisteredRejects = 0;
   #lastDispatch: HostDispatchInfo['lastDispatch'] = null;
 
   constructor(init: HostExecutorInit) {
@@ -319,6 +378,12 @@ export class HostExecutor {
     this.#artifactPath = path.join(workDir, 'artifacts', digestHex(init.hostDigest));
     this.#digest = init.hostDigest;
     this.#interfaceVersion = init.hostInterfaceVersion;
+    this.#runConfig = init.runConfig ?? HOST_RUN_CONFIG;
+    this.#policyDigest = init.policyDigest;
+    this.#preBuiltModules = init.preBuiltModules;
+    this.#extraModules = init.extraModules;
+    this.#moduleRoles = init.moduleRoles;
+    this.#allowKernelWorkerdCompat = init.allowKernelWorkerdCompat;
     if (init.dshKernelPin !== undefined) {
       if (
         init.dshKernelPin.sdkSha256 !== undefined &&
@@ -331,49 +396,48 @@ export class HostExecutor {
       this.#dshKernelPin = init.dshKernelPin;
       this.#dshKernelPath = path.join(workDir, 'artifacts', digestHex(init.dshKernelPin.runtimeArtifactSha256));
     }
-    // Synchronous: requires the loader module to be primed (the dev server
-    // awaits hostLoader() before any executor can be constructed).
     this.#hostKey = computeExecutorHostKey({
       appId: this.#appId,
       environment: this.#environment,
       kernel: this.#kernel,
       hostArtifactDigest: this.#digest,
       hostInterfaceVersion: this.#interfaceVersion,
+      runConfig: this.#runConfig,
+      ...(this.#policyDigest !== undefined ? { policyDigest: this.#policyDigest } : {}),
       ...(this.#dshKernelPin !== undefined
-        ? { dshKernelDigest: this.#dshKernelPin.runtimeArtifactSha256 }
+        ? {
+            executedKernelDigest: this.#dshKernelPin.runtimeArtifactSha256,
+            ...(this.#dshKernelPin.sdkSha256 !== undefined
+              ? { sdkSha256: this.#dshKernelPin.sdkSha256 }
+              : {}),
+          }
         : {}),
     });
   }
 
   /** The stable dynamic worker id this executor is keyed by. */
   get hostKey(): string {
-    return this.#hostKey;
+    return this.#effectiveHostKey ?? this.#hostKey;
   }
 
   /**
-   * Dispatch one call against a host service through the loader gateway.
+   * Dispatch one call against a host service through the workerd loader gateway.
    *
-   * - The artifact source is read and digest-verified exactly once (first
-   *   dispatch); concurrent callers share the attempt. A failed read is not
-   *   cached — the next dispatch retries.
-   * - A missing service throws {@link HostServiceNotFound} (caller maps to
-   *   404); a contract violation throws {@link HostModuleInvalid} (caller
-   *   maps to 500); any other non-success status throws
-   *   {@link HostDispatchFailed} with the loader-reported message (caller
-   *   maps to 500).
-   * - A disposed executor throws {@link HostExecutorDisposed}.
-   * - On success the parsed JSON value of the response body is returned.
-   *
-   * @param releaseId release whose request is dispatching; recorded verbatim
-   *   on `lastDispatch` so per-request release attribution survives host-key
-   *   executor sharing across releases.
+   * - On-disk `host-module` and `dsh-kernel-base` bytes are SHA-256 verified
+   *   before materializing the final workerd module graph.
+   * - `effectiveHostKey` commits to the ACTUAL finalized kernel bytes, host
+   *   bytes, semantic adapter/shim graph, full module graph, and run policy.
+   * - Unknown operations return 404 (`HostServiceNotFound`), execute ZERO
+   *   business handlers, and do NOT increment `dispatches` / `businessDispatches`.
+   * - Zero fallback to Node execution or legacy `services` in DSH mode.
    */
-  async dispatch(service: string, input: unknown, releaseId?: string, context?: HostCallContext): Promise<unknown> {
+  async dispatch(
+    service: string,
+    input: unknown,
+    releaseId?: string,
+    context?: HostCallContext,
+  ): Promise<unknown> {
     if (this.#disposed) throw new HostExecutorDisposed();
-    // Serialize before anything else: an input JSON.stringify reject (BigInt,
-    // cycles) is a caller error — it must not consume a loader dispatch. The
-    // round-trip also normalizes `undefined` onto `null` (the JSON value the
-    // service actually receives).
     const serialized = JSON.stringify(input ?? null) ?? 'null';
     const jsonInput: unknown = JSON.parse(serialized);
     const hostSource = await this.#verifiedSource();
@@ -381,11 +445,45 @@ export class HostExecutor {
       this.#dshKernelPin !== undefined ? await this.#readVerifiedDshKernel() : undefined;
     if (this.#disposed) throw new HostExecutorDisposed();
 
+    const graph = materializeWorkerdModuleGraph({
+      hostSource,
+      ...(dshKernelSource !== undefined ? { dshKernelSource } : {}),
+      ...(this.#preBuiltModules !== undefined ? { preBuiltModules: this.#preBuiltModules } : {}),
+      ...(this.#extraModules !== undefined ? { extraModules: this.#extraModules } : {}),
+      ...(this.#moduleRoles !== undefined ? { moduleRoles: this.#moduleRoles } : {}),
+      ...(this.#allowKernelWorkerdCompat !== undefined
+        ? { allowKernelWorkerdCompat: this.#allowKernelWorkerdCompat }
+        : {}),
+    });
+
+    const effectiveHostKey = computeExecutorHostKey({
+      appId: this.#appId,
+      environment: this.#environment,
+      kernel: this.#kernel,
+      hostArtifactDigest: graph.digest.hostModuleDigest,
+      hostInterfaceVersion: this.#interfaceVersion,
+      adapterGraphDigest: graph.digest.adapterGraphDigest,
+      moduleGraphDigest: graph.digest.graphDigest,
+      runConfig: this.#runConfig,
+      ...(this.#policyDigest !== undefined ? { policyDigest: this.#policyDigest } : {}),
+      ...(graph.digest.executedKernelDigest !== null
+        ? {
+            executedKernelDigest: graph.digest.executedKernelDigest,
+            ...(this.#dshKernelPin?.sdkSha256 !== undefined
+              ? { sdkSha256: this.#dshKernelPin.sdkSha256 }
+              : {}),
+          }
+        : {}),
+    });
+    this.#effectiveHostKey = effectiveHostKey;
+
     const result = await this.#gateway.dispatch({
-      hostKey: this.#hostKey,
+      hostKey: effectiveHostKey,
       hostSource,
       service,
       input: jsonInput,
+      materializedGraph: graph,
+      runConfig: this.#runConfig,
       ...(context !== undefined ? { context } : {}),
       ...(dshKernelSource !== undefined
         ? { dshKernelSource, dshKernelPin: this.#dshKernelPin }
@@ -394,28 +492,56 @@ export class HostExecutor {
 
     const status = normalizeStatus(result.status);
     const text = bodyToText(result.body);
-    this.#lastDispatch = {
-      service,
-      status,
-      responseSnippet: text.slice(0, 120),
-      runtime: 'workerd',
-      hostKey: this.#hostKey,
-      releaseId: releaseId ?? null,
-    };
 
     if (status === 500 && text.startsWith(CONTRACT_VIOLATION_BODY_PREFIX)) {
-      // The loader refused the bundle before any service ran: the default
-      // export is not a HostModule. Binding failure — no counter increments.
+      // Binding failure: no counter increments and lastDispatch is untouched.
       throw new HostModuleInvalid(
         `aiapp-core: host bundle at ${this.#artifactPath} violates the HostModule contract: ` +
           `default export must expose a "services" record (loader answered: ${text})`,
       );
     }
 
-    // Past the contract check the dispatch was really answered and served.
-    this.#dispatches += 1;
+    if (
+      status === 500 &&
+      (text.startsWith(MODULE_DIGEST_FAILURE_PREFIX) || text.startsWith(HOST_KEY_COLLISION_PREFIX))
+    ) {
+      // Pre-load digest verification failure: rejected before env.LOADER.get.
+      throw new HostDispatchFailed(
+        service,
+        status,
+        `aiapp-core: loader refused dispatch for service ${service}: ${bodyErrorMessage(text)}`,
+        text,
+      );
+    }
+
+    const businessHandlerInvoked =
+      result.businessHandlerInvoked ?? (status !== 404 && status !== 400);
+    const verifiedModules = result.actualAudit?.modules ?? graph.digest.modules;
+
+    this.#lastDispatch = {
+      service,
+      status,
+      responseSnippet: text.slice(0, 120),
+      runtime: 'workerd',
+      hostKey: effectiveHostKey,
+      releaseId: releaseId ?? null,
+      businessHandlerInvoked,
+      moduleGraphDigest: result.actualAudit?.graphDigest ?? graph.digest.graphDigest,
+      adapterGraphDigest: result.actualAudit?.adapterGraphDigest ?? graph.digest.adapterGraphDigest,
+      executedKernelDigest:
+        result.actualAudit?.executedKernelDigest ?? graph.digest.executedKernelDigest,
+      modules: verifiedModules.map((m) => ({ ...m })),
+    };
+
+    // Past contract & digest checks: worker isolate answered the lookup/dispatch.
+    this.#loaderCalls += 1;
     if (this.#loads === 0) {
-      this.#loads = 1; // capped at one successful load per executor instance
+      this.#loads = 1;
+    }
+    if (businessHandlerInvoked) {
+      this.#dispatches += 1;
+    } else if (status === 404) {
+      this.#unregisteredRejects += 1;
     }
 
     if (status === 404) throw new HostServiceNotFound(service);
@@ -427,9 +553,6 @@ export class HostExecutor {
         text,
       );
     }
-    // The loader may hand back raw text or an already-parsed value; both are
-    // normalized onto the parsed JSON value (an empty text means the service
-    // legitimately resolved to `undefined`).
     if (typeof result.body === 'string') {
       if (result.body.trim() === '') return undefined;
       try {
@@ -446,33 +569,31 @@ export class HostExecutor {
     return result.body;
   }
 
-  /** Snapshot of this executor's counters and last-dispatch evidence. */
+  /** Snapshot of this executor's separated loader/business counters and last-dispatch evidence. */
   info(): HostDispatchInfo {
-    return { loads: this.#loads, dispatches: this.#dispatches, lastDispatch: this.#lastDispatch };
+    return {
+      loads: this.#loads,
+      dispatches: this.#dispatches,
+      businessDispatches: this.#dispatches,
+      loaderCalls: this.#loaderCalls,
+      unregisteredRejects: this.#unregisteredRejects,
+      lastDispatch: this.#lastDispatch
+        ? {
+            ...this.#lastDispatch,
+            modules: this.#lastDispatch.modules.map((m) => ({ ...m })),
+          }
+        : null,
+    };
   }
 
-  /**
-   * Retire this executor. The executor owns no runtime resources of its own
-   * (workerd lifetimes belong to the loader gateway, which the dev server
-   * disposes once for all executors); dispose only stops further dispatches.
-   * Idempotent.
-   */
+  /** Retire this executor. Idempotent. */
   async dispose(): Promise<void> {
     this.#disposed = true;
     this.#sourcePromise = undefined;
   }
 
-  /**
-   * Read the artifact bytes and re-hash them against the locked digest exactly
-   * once per executor; the verified source text is memoized (keyed by digest —
-   * an executor is per host key, and the host key pins the digest). A failed
-   * attempt is not memoized: the next dispatch retries from a fresh read.
-   */
   #verifiedSource(): Promise<string> {
     this.#sourcePromise ??= this.#readVerifiedSource().catch((err: unknown) => {
-      // A failed read is not memoized: clear the memo only while it still
-      // holds THIS attempt (a newer retry must not be invalidated by the
-      // late failure of an older one).
       if (this.#sourcePromise === memoized) this.#sourcePromise = undefined;
       throw err;
     });
