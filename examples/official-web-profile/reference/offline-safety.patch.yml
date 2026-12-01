@@ -1,0 +1,113 @@
+# Offline-safety overlay for dsh-v0.2.2-rc.4 (3f321d32bfe382212a8ed8785c1d47a5a300aa23)
+# Passed via `dsh --profile web --patch <path>` so loopback startup executes
+# no external network calls, telemetry exports, real LLM requests, or
+# terminal/device execution.
+
+# Keep session search in-memory and dormant at startup.
+- id: session-query-sqlite
+  config:
+    path: ':memory:'
+    openAt: never
+
+# ── Disable external network, web search/fetch, and remote gateways ──────────
+- id: web
+  disabled: true
+
+- id: web-search-deepseek
+  disabled: true
+
+- id: web-deepseek-api
+  disabled: true
+
+- id: web-fetch-http
+  disabled: true
+
+- id: tool-web
+  disabled: true
+
+- id: api-remotes
+  disabled: true
+
+- id: typert-gateway
+  disabled: true
+
+- id: remote-access
+  disabled: true
+
+- id: plugin-package-inventory-deepseek
+  disabled: true
+
+- id: plugin-manager
+  disabled: true
+
+# ── Disable telemetry and product analytics ──────────────────────────────────
+- id: otel
+  disabled: true
+
+- id: session-telemetry-otel
+  disabled: true
+
+- id: desktop-product-telemetry
+  disabled: true
+
+- id: product-analytics
+  disabled: true
+
+# ── Disable real LLM providers, accounts, and credential lookups ─────────────
+- id: llm-deepseek
+  disabled: true
+
+- id: llm-deepseek-account
+  disabled: true
+
+- id: llm-pi-ai
+  disabled: true
+
+- id: deepseek-account
+  disabled: true
+
+- id: authorization
+  disabled: true
+
+- id: credentials
+  disabled: true
+
+- id: session-title-llm
+  disabled: true
+
+# ── Disable terminal, sandbox, subprocess, and device/app execution ──────────
+- id: subprocess
+  disabled: true
+
+- id: sandbox
+  disabled: true
+
+- id: bash-sandbox
+  disabled: true
+
+- id: pwsh-sandbox
+  disabled: true
+
+- id: tool-bash
+  disabled: true
+
+- id: tool-pwsh
+  disabled: true
+
+- id: open-in-app
+  disabled: true
+
+- id: terminal-controller
+  disabled: true
+
+- id: ui-sidebar-terminal
+  disabled: true
+
+- id: ui-sidebar-browser
+  disabled: true
+
+- id: office-kit
+  disabled: true
+
+- id: skill-office
+  disabled: true

@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en" data-shell-phase="shell-ready" data-view-phase="pending">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DSH Official Web Profile (Static Shell)</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: #f6f7f9;
+        color: #1c2430;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        line-height: 1.5;
+      }
+      #app-shell {
+        width: 100%;
+        max-width: 56rem;
+        margin: 2rem auto;
+        padding: 1.5rem;
+        border: 1px solid #d7dce3;
+        border-radius: 12px;
+        background: #ffffff;
+        box-sizing: border-box;
+      }
+      h1 {
+        margin: 0 0 0.5rem;
+        font-size: 1.35rem;
+      }
+      .shell-note {
+        margin: 0 0 0.75rem;
+        color: #4b5563;
+      }
+      #shell-status {
+        margin: 0;
+        font-size: 0.92rem;
+        color: #334155;
+      }
+      #shell-error {
+        margin: 0.75rem 0 0;
+        padding: 0.65rem 0.8rem;
+        border: 1px solid #fca5a5;
+        border-radius: 8px;
+        background: #fef2f2;
+        color: #991b1b;
+        font-size: 0.92rem;
+      }
+      #view-mount {
+        margin-top: 1.25rem;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #0f172a;
+          color: #e2e8f0;
+        }
+        #app-shell {
+          background: #1e293b;
+          border-color: #334155;
+        }
+        .shell-note,
+        #shell-status {
+          color: #94a3b8;
+        }
+        #shell-error {
+          background: #450a0a;
+          border-color: #7f1d1d;
+          color: #fecaca;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main id="app-shell">
+      <section
+        id="static-shell"
+        data-shell-phase="shell-ready"
+        data-testid="shell-ready"
+      >
+        <h1>DSH Official Web Profile (Static Shell)</h1>
+        <p class="shell-note">
+          Static shell painted immediately. Interactive Web profile view and composer hydrate on idle.
+        </p>
+        <p id="shell-status" role="status">
+          Static shell ready. Deferring interactive view bundle...
+        </p>
+        <p id="shell-error" role="alert" hidden></p>
+      </section>
+      <div id="view-mount"></div>
+    </main>
+    <script>
+      (function () {
+        var loaded = false;
+        function loadViewBundle() {
+          if (loaded) return;
+          loaded = true;
+          var script = document.createElement('script');
+          script.type = 'module';
+          script.src = '/view.js';
+          script.onerror = function () {
+            var errEl = document.getElementById('shell-error');
+            if (errEl) {
+              errEl.textContent = 'Failed to load deferred interactive view bundle (/view.js).';
+              errEl.hidden = false;
+            }
+          };
+          document.body.appendChild(script);
+        }
+        function scheduleDeferredLoad() {
+          if (typeof window.requestIdleCallback === 'function') {
+            window.requestIdleCallback(loadViewBundle, { timeout: 150 });
+          } else {
+            window.setTimeout(loadViewBundle, 0);
+          }
+        }
+        if (typeof window.requestAnimationFrame === 'function') {
+          window.requestAnimationFrame(scheduleDeferredLoad);
+        } else {
+          scheduleDeferredLoad();
+        }
+      })();
+    </script>
+  </body>
+</html>

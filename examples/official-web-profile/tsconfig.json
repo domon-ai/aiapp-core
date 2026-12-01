@@ -1,0 +1,92 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": [
+      "ES2023",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": [
+      "node"
+    ],
+    "jsx": "react-jsx",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": false,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "forceConsistentCasingInFileNames": true,
+    "baseUrl": ".",
+    "paths": {
+      "react": [
+        "../official-idle-startup/node_modules/@types/react/index.d.ts"
+      ],
+      "react/jsx-runtime": [
+        "../official-idle-startup/node_modules/@types/react/jsx-runtime.d.ts"
+      ],
+      "react-dom": [
+        "../official-idle-startup/node_modules/@types/react-dom/index.d.ts"
+      ],
+      "react-dom/client": [
+        "../official-idle-startup/node_modules/@types/react-dom/client.d.ts"
+      ],
+      "lexical": [
+        "../official-idle-startup/node_modules/lexical/dist/index.d.ts"
+      ],
+      "@lexical/history": [
+        "../official-idle-startup/node_modules/@lexical/history/dist/index.d.ts"
+      ],
+      "@lexical/plain-text": [
+        "../official-idle-startup/node_modules/@lexical/plain-text/dist/index.d.ts"
+      ],
+      "@lexical/utils": [
+        "../official-idle-startup/node_modules/@lexical/utils/dist/index.d.ts"
+      ],
+      "@deepseek-ai/cordis": [
+        "../dsh-official-composer/upstream/types/cordis.d.ts"
+      ],
+      "@deepseek-ai/cosmokit": [
+        "../dsh-official-composer/upstream/types/cosmokit.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-slots": [
+        "../dsh-official-composer/upstream/types/ui-slots.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-renderer": [
+        "../dsh-official-composer/upstream/types/ui-renderer.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-renderer/client": [
+        "../dsh-official-composer/upstream/types/ui-renderer.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-primitives": [
+        "../dsh-official-composer/upstream/types/ui-primitives.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-ui-conversation": [
+        "../dsh-official-composer/upstream/types/ui-conversation.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-resources": [
+        "../official-idle-startup/provenance/types.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-resources/client": [
+        "../official-idle-startup/provenance/types.d.ts"
+      ],
+      "@deepseek-ai/dsh-client-store": [
+        "../official-idle-startup/provenance/types.d.ts"
+      ],
+      "@deepseek-ai/dsh-typert-protocol": [
+        "../official-idle-startup/provenance/types.d.ts"
+      ]
+    }
+  },
+  "include": [
+    "adapter/**/*.ts",
+    "adapter/**/*.tsx",
+    "../dsh-official-composer/upstream/types/*.d.ts",
+    "../official-idle-startup/provenance/types.d.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    ".local"
+  ]
+}

@@ -1,0 +1,110 @@
+{
+  "commit": "3f321d32bfe382212a8ed8785c1d47a5a300aa23",
+  "tag": "dsh-v0.2.2-rc.4",
+  "profile": "web",
+  "bundles": [
+    "@deepseek-ai/dsh-base",
+    "@deepseek-ai/dsh-web-app"
+  ],
+  "license": {
+    "upstreamPath": "LICENSE",
+    "localPath": "examples/official-web-profile/source/patches/LICENSE",
+    "gitBlobSha1": "c1f7a78e89e4e4dc7b86664c3b3c76eb5eee1785",
+    "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+    "byteSize": 1065
+  },
+  "patchLayers": [
+    {
+      "id": "base",
+      "layerName": "base",
+      "upstreamPath": "packages/bundle/base/cordis.patch.yml",
+      "localPath": "examples/official-web-profile/source/patches/base.cordis.patch.yml",
+      "gitBlobSha1": "18286618f9467bd886db043438a7b71bf7ea53a9",
+      "sha256": "026fa70d7746609549ea7607f5b60c76fd19476e13549729dc1171f0a1d96cc8",
+      "byteSize": 21537
+    },
+    {
+      "id": "web-app",
+      "layerName": "web-app",
+      "upstreamPath": "packages/bundle/web-app/cordis.patch.yml",
+      "localPath": "examples/official-web-profile/source/patches/web-app.cordis.patch.yml",
+      "gitBlobSha1": "e842d8e3e1a5c5d4399d85aefc045531ac39c88b",
+      "sha256": "58dffac57b73cd06b84fb81e6adcfcf3ba7175952e607c0753b5535712388afe",
+      "byteSize": 24174
+    },
+    {
+      "id": "standard",
+      "layerName": "presets/standard",
+      "upstreamPath": "packages/bundle/web-app/presets/standard.patch.yml",
+      "localPath": "examples/official-web-profile/source/patches/presets-standard.patch.yml",
+      "gitBlobSha1": "a3532d0f3af691e89bdea49643fe9dd72f074a32",
+      "sha256": "e40bb192ed3b835312c2acd2ccd64d3bc4b85f80a7bc95b132cb18fbee190b5d",
+      "byteSize": 7286
+    },
+    {
+      "id": "ptc",
+      "layerName": "presets/ptc",
+      "upstreamPath": "packages/bundle/web-app/presets/ptc.patch.yml",
+      "localPath": "examples/official-web-profile/source/patches/presets-ptc.patch.yml",
+      "gitBlobSha1": "7a9329e5dbd645fdd1fb28a22ebe1c63b79f2dc8",
+      "sha256": "838665e063dc8bcab4caf24e41ec848373c434df4262feb981306944e1cec7fd",
+      "byteSize": 7099
+    },
+    {
+      "id": "minimal",
+      "layerName": "presets/minimal",
+      "upstreamPath": "packages/bundle/web-app/presets/minimal.patch.yml",
+      "localPath": "examples/official-web-profile/source/patches/presets-minimal.patch.yml",
+      "gitBlobSha1": "043e34cb01c2d6b11f3009991c76492da3cfdd0c",
+      "sha256": "a2a9ba1c9c392a45466708f18bc0aefbf300577f9b544dc06049f73a8a5b3267",
+      "byteSize": 3724
+    },
+    {
+      "id": "cordis",
+      "layerName": "presets/cordis",
+      "upstreamPath": "packages/bundle/web-app/presets/cordis.patch.yml",
+      "localPath": "examples/official-web-profile/source/patches/presets-cordis.patch.yml",
+      "gitBlobSha1": "912fb7d3ac13cd5a751ab485b4a5b4db6898d4d1",
+      "sha256": "6be896c3d4885f395bf1856753f454cf725709ffdddcc57f1e6b8d8c07181f34",
+      "byteSize": 7480
+    }
+  ],
+  "shippingEntrypoints": [
+    {
+      "upstreamPath": "apps/cli/src/bin.ts",
+      "gitBlobSha1": "1ae0c4a59182c3ebe7dd38fcc17292e185332cdc",
+      "sha256": "7081b6503a635eb6c6d9c3e4619e740afe157252b246aa17acbf1a1ceec54c88",
+      "byteSize": 2800
+    },
+    {
+      "upstreamPath": "apps/cli/src/profile-boot.ts",
+      "gitBlobSha1": "2b1977deedd19dc9d7fdca871a3277837e8c858c",
+      "sha256": "4c8fc1b73ffe886e7b9683776fe305dcad056bd444c2e3e3caa0abe67f933f9c",
+      "byteSize": 16722
+    },
+    {
+      "upstreamPath": "packages/util/official-bundles/src/bundles.ts",
+      "gitBlobSha1": "1e22f36497d8362aeaccc8b2af2af70522ad45fe",
+      "sha256": "dc9f06ad9541a39284a28f509d8877413e2506037476d7c1e7b056f58e04f826",
+      "byteSize": 3543
+    },
+    {
+      "upstreamPath": "packages/bundle/web-app/src/index.ts",
+      "gitBlobSha1": "b93b559620fe9a064b6ff24e0b2ed3bf22b3f6dd",
+      "sha256": "3f0afba1922c1dc25fbb5528a29e83639956846f8b9f054b90fd4f7a6b37ab51",
+      "byteSize": 11300
+    },
+    {
+      "upstreamPath": "packages/bundle/web-app/src/startup.ts",
+      "gitBlobSha1": "3152e085fb5e736e324e34de0a3f94dce6ed3d9d",
+      "sha256": "dd04c1ef79fbc5e465f0a2124d20db639d8f249067edcc258a45c7cac5755ed8",
+      "byteSize": 5650
+    },
+    {
+      "upstreamPath": "apps/web/src/main.ts",
+      "gitBlobSha1": "5f4786acb78e8aff68919ec0dc529e93b81357ab",
+      "sha256": "fde2d8134e55b2f463c19453e255bb64fda2e46380ff405b6a6d27f1398e208c",
+      "byteSize": 1816
+    }
+  ]
+}
