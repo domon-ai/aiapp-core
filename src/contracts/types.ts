@@ -88,7 +88,14 @@ export interface AppServiceRef {
   interfaceVersion: number;
 }
 
-/** Pin to a distilled DSH minimal kernel base artifact. */
+/**
+ * Legacy R6 pin to a distilled DSH minimal kernel base artifact.
+ *
+ * Historical compatibility only: collapses upstream distilled bytes and
+ * target-prepared execution bytes into one `runtimeArtifactSha256` without a
+ * module-graph digest or wrapper/shim identity. New R7 releases MUST use
+ * {@link KernelIdentity} (`kernel-v1`).
+ */
 export interface DshKernelPin {
   upstreamTag: string;
   version: string;
@@ -96,6 +103,271 @@ export interface DshKernelPin {
   pluginInterfaceVersion: number;
   runtimeArtifactSha256: Digest;
   sdkSha256?: Digest;
+}
+
+/** Supported host execution target platforms for `kernel-v1`. */
+export type KernelExecutionPlatform =
+  | 'workerd'
+  | 'tauri-desktop'
+  | 'tauri-android'
+  | 'tauri-ios';
+
+/** Native filesystem adapter platforms aligned with `native-v1`. */
+export type NativeFsPlatform = 'linux' | 'android-saf' | 'ios-security-scoped';
+
+/**
+ * Behavioral role of a module in the final executable module graph.
+ *
+ * Behavior-altering components (`wrapper`, `shim`, `bridge`) are first-class
+ * entries in `finalModules` and always participate in `moduleGraphDigest`.
+ */
+export type KernelModuleRole =
+  | 'kernel-base'
+  | 'wrapper'
+  | 'shim'
+  | 'bridge'
+  | 'plugin-host'
+  | 'plugin-dep';
+
+/** One upstream source/provenance file hashed into Layer 1 (`upstream`). */
+export interface KernelUpstreamSourceFile {
+  /** Normalized POSIX relative path (no leading `/`, no `..`, no `\`). */
+  path: string;
+  /** SHA-256 content digest (`sha256:<64-hex>`). */
+  sha256: Digest;
+  /** Exact byte length of the upstream file (>= 0 safe integer). */
+  byteSize: number;
+}
+
+/**
+ * Layer 1 of `kernel-v1`: upstream distilled DSH provenance (上游提炼件).
+ *
+ * Records the portable upstream origin, tag, version, exact 40-char git commit,
+ * per-file upstream source digests, and the raw distilled artifact digest/size
+ * BEFORE any host-target adaptation.
+ */
+export interface KernelUpstreamIdentity {
+  /** Portable upstream identifier (e.g. `deepseek-ai/dsh`, never a local filesystem path). */
+  source: string;
+  /** Upstream git tag (e.g. `dsh-v0.2.2-rc.4`). */
+  tag: string;
+  /** Normalized semver version (e.g. `0.2.2-rc.4`). */
+  version: string;
+  /** Exact 40-character lowercase hex git commit SHA. */
+  commit: string;
+  /** SHA-256 digest of the raw distilled upstream kernel base artifact. */
+  distilledArtifactSha256: Digest;
+  /** Exact byte length of the raw distilled upstream kernel base artifact (>= 1). */
+  distilledByteSize: number;
+  /** Non-empty per-file upstream source digest list (unique normalized POSIX paths). */
+  sourceFiles: KernelUpstreamSourceFile[];
+}
+
+/**
+ * Layer 2 of `kernel-v1`: host execution target identity (宿主执行目标).
+ *
+ * Identifies the target runtime platform, the target-prepared kernel artifact
+ * digest/size actually loaded on that host, any explicit target transforms
+ * applied relative to Layer 1, and the deterministic `moduleGraphDigest` over
+ * Layer 3 (`finalModules`).
+ */
+export interface KernelExecutionTarget {
+  /** Target execution runtime platform. */
+  platform: KernelExecutionPlatform;
+  /**
+   * Native adapter platform identifier aligned with `native-v1`.
+   * Forbidden on `workerd`; when present on `tauri-*` targets, must match
+   * `tauri-desktop -> linux`, `tauri-android -> android-saf`,
+   * `tauri-ios -> ios-security-scoped`.
+   */
+  nativePlatform?: NativeFsPlatform;
+  /**
+   * SHA-256 digest of the target-prepared kernel base artifact actually
+   * executed on `platform` (must equal the `kernel-base` module in `finalModules`).
+   */
+  kernelArtifactSha256: Digest;
+  /** Exact byte size of the target-prepared kernel base artifact (>= 1). */
+  kernelByteSize: number;
+  /**
+   * Deterministic digest computed strictly from `finalModules` (normalized
+   * module names sorted lexicographically + role + sha256 + byteSize).
+   * Incorporates wrappers, shims, bridges, kernel-base, and plugin modules.
+   * Never depends on `releaseId`, origins, timestamps, or self-reference.
+   */
+  moduleGraphDigest: Digest;
+  /**
+   * Explicit identifiers of build/prepare-time transforms turning the upstream
+   * distilled artifact into the target kernel artifact. Required non-empty iff
+   * `kernelArtifactSha256 !== upstream.distilledArtifactSha256`; must be empty
+   * or omitted when target bytes equal upstream bytes.
+   */
+  targetTransforms?: string[];
+}
+
+/**
+ * Layer 3 of `kernel-v1`: one final executable module handed to the host runtime
+ * (最终执行模块).
+ */
+export interface KernelExecutionModule {
+  /**
+   * Canonical normalized POSIX module name (e.g. `dsh-kernel-base.js`,
+   * `main.js`, `cordis.js`, `host.js`). No leading `/` or `./`, no `..`, no `\`.
+   */
+  name: string;
+  /** Behavioral role of this module in the execution graph. */
+  role: KernelModuleRole;
+  /** SHA-256 digest of the exact module bytes handed to the runtime. */
+  sha256: Digest;
+  /** Exact byte size of the module (>= 0 safe integer; >= 1 for `kernel-base`). */
+  byteSize: number;
+}
+
+/** Raw module content input used to build canonical `KernelExecutionModule` records. */
+export interface KernelExecutionModuleInput {
+  /** Module specifier (a single leading `./` is normalized away). */
+  name: string;
+  role: KernelModuleRole;
+  /** Exact UTF-8 source text or raw bytes handed to the runtime. */
+  content: string | Uint8Array;
+}
+
+/** Interface ABI contract pinned by `kernel-v1`. */
+export interface KernelAbiIdentity {
+  /** DSH minimal kernel plugin interface version (positive safe integer >= 1). */
+  pluginInterfaceVersion: number;
+  /** Optional app host export interface version (>= 1, or null). */
+  hostInterfaceVersion?: number | null;
+  /**
+   * Native capability bridge contract version (`native-v1`).
+   * Forbidden (must be omitted or null) on `workerd`.
+   */
+  nativeBridgeContract?: 'native-v1' | null;
+}
+
+/**
+ * SDK / type-declaration metadata digest.
+ *
+ * Explicitly scoped as `role: 'metadata-only'`; strictly forbidden from
+ * substituting for any execution or upstream artifact digest.
+ */
+export interface KernelSdkMetadata {
+  digest: Digest;
+  role: 'metadata-only';
+}
+
+/**
+ * Complete `kernel-v1` execution identity for a DSH-backed composition release.
+ *
+ * Explicitly scoped to `lockScope: 'composition-release'` so release locks are
+ * never confused with development toolchain locks (`pnpm-lock.yaml`, `Cargo.lock`).
+ */
+export interface KernelIdentity {
+  contractVersion: 'kernel-v1';
+  lockScope: 'composition-release';
+  upstream: KernelUpstreamIdentity;
+  executionTarget: KernelExecutionTarget;
+  finalModules: KernelExecutionModule[];
+  abi: KernelAbiIdentity;
+  sdk?: KernelSdkMetadata;
+}
+
+/** Optional validation context for `kernel-v1` parsers and verifiers. */
+export interface KernelIdentityValidationOptions {
+  /**
+   * Known SDK metadata digests that MUST be rejected if supplied in any
+   * execution digest position even when the `sdk` field is omitted.
+   */
+  knownSdkDigests?: readonly Digest[];
+}
+
+/**
+ * Author-facing `kernel-v1` target declaration in `app.json` (before build
+ * materializes `finalModules` and `moduleGraphDigest`).
+ */
+export interface AppKernelTargetDecl {
+  contractVersion: 'kernel-v1';
+  upstream: {
+    source: string;
+    tag: string;
+    version: string;
+    commit: string;
+    distilledArtifactSha256: Digest;
+  };
+  executionTarget: {
+    platform: KernelExecutionPlatform;
+    nativePlatform?: NativeFsPlatform;
+    kernelArtifactSha256?: Digest;
+  };
+  abi: KernelAbiIdentity;
+  sdk?: KernelSdkMetadata;
+}
+
+/** Runtime execution config shape entering deterministic host cache keys. */
+export interface KernelHostRunConfig {
+  compatibilityDate: string;
+  compatibilityFlags: readonly string[];
+  limits: { cpuMs: number; subRequests: number };
+  globalOutbound: null | string;
+}
+
+/** Input to `computeKernelHostCacheKey` (purely execution-affecting material; never `releaseId` or `sdk`). */
+export interface KernelHostCacheKeyInput {
+  appId: string;
+  environment: string;
+  /** Orchestrator version identifier, e.g. `aiapp-core@0.1.0`. */
+  aiappKernel: string;
+  hostArtifactDigest: Digest;
+  hostInterfaceVersion: number;
+  runConfig: KernelHostRunConfig;
+  kernelIdentity: KernelIdentity;
+  /** Optional policy/binding digest when runtime bindings or policies vary. */
+  bindingPolicyDigest?: Digest;
+}
+
+/** Verification receipt returned when actual runtime modules match a `KernelIdentity`. */
+export interface VerifiedExecutionModulesResult {
+  platform: KernelExecutionPlatform;
+  verifiedKernelArtifactSha256: Digest;
+  verifiedModuleGraphDigest: Digest;
+  moduleCount: number;
+}
+
+/**
+ * Migration / provenance tier of a parsed `CompositionLock`.
+ *
+ * - `legacy-v0-no-dsh`: pre-R6 historical lock (only `aiapp-core` version, no DSH kernel).
+ * - `legacy-r6-dsh-pin`: historical R6 lock (`dshKernel` pin only, no 3-layer identity or module graph).
+ * - `kernel-v1`: full R7 3-layer `KernelIdentity` lock.
+ */
+export type CompositionLockContractTier =
+  | 'legacy-v0-no-dsh'
+  | 'legacy-r6-dsh-pin'
+  | 'kernel-v1';
+
+/** Structured classification explaining what a parsed lock proves and does not prove. */
+export interface CompositionLockClassification {
+  tier: CompositionLockContractTier;
+  /** True for `legacy-v0-no-dsh` and `legacy-r6-dsh-pin` (historical contracts only). */
+  historicalOnly: boolean;
+  /** True only for `kernel-v1` (three-layer upstream/target/finalModules separation). */
+  provesKernelExecutionIdentity: boolean;
+  /** True only for `kernel-v1` (wrapper/shim/bridge bytes bound into `moduleGraphDigest`). */
+  provesModuleGraphIdentity: boolean;
+  /** True when legacy R6 `dshKernel` pin is present. */
+  hasLegacyDshPin: boolean;
+  /** Human-readable provenance boundary description. */
+  summary: string;
+}
+
+/** Narrowed `CompositionLock` guaranteed to carry a validated `kernel-v1` identity. */
+export type KernelV1CompositionLock = CompositionLock & {
+  kernelIdentity: KernelIdentity;
+};
+
+/** Return shape of `parseCompositionLockWithMigration`. */
+export interface ParsedCompositionLockWithClassification {
+  lock: CompositionLock;
+  classification: CompositionLockClassification;
 }
 
 /** Parsed and validated shape of an `app.json` file. */
@@ -111,6 +383,7 @@ export interface AppDeclaration {
   assembledExports?: AppAssembledExportRef[];
   serviceRefs?: AppServiceRef[];
   dshKernel?: DshKernelPin;
+  kernelTarget?: AppKernelTargetDecl;
 }
 
 /** Role of a produced build artifact. Each role appears at most once per lock. */
@@ -120,6 +393,8 @@ export type ArtifactRole =
   | 'client-script'
   | 'host-module'
   | 'dsh-kernel-base'
+  | 'dsh-kernel-upstream'
+  | `kernel-module:${string}`
   | `view-module:${string}`;
 
 /** A content-addressed record of one produced artifact. */
@@ -203,7 +478,10 @@ export interface CompositionLock {
   views?: CompositionLockViews;
   serviceRefs?: AppServiceRef[];
   exportDeps?: CompositionLockExportDep[];
+  /** Legacy R6 DSH pin (historical compatibility only; superseded by `kernelIdentity`). */
   dshKernel?: DshKernelPin;
+  /** R7 `kernel-v1` three-layer execution identity (upstream + target + finalModules + ABI + metadata-only SDK). */
+  kernelIdentity?: KernelIdentity;
 }
 
 /**

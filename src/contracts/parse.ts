@@ -8,6 +8,14 @@
  */
 import { ContractError } from './errors.js';
 import {
+  classifyCompositionLock,
+  parseAppKernelTargetDecl,
+  parseKernelIdentity,
+} from './kernel.js';
+import {
+  COMMIT_SHA1_DESCRIPTION,
+  COMMIT_SHA1_PATTERN,
+  DIGEST_DESCRIPTION,
   DIGEST_PATTERN,
   ID_PATTERN,
   VERSION_PATTERN,
@@ -23,6 +31,7 @@ import {
   expectSafePluginEntry,
   expectUniqueStringList,
   fmt,
+  isCanonicalRelativePath,
 } from './validate.js';
 import type {
   AppAssembledExportRef,
@@ -41,6 +50,8 @@ import type {
   DshKernelPin,
   ExportDependencyDecl,
   ExportKind,
+  KernelIdentityValidationOptions,
+  ParsedCompositionLockWithClassification,
   PluginExportDecl,
   PluginManifest,
 } from './types.js';
@@ -49,9 +60,8 @@ const ID_DESCRIPTION = 'an id matching /^[a-z][a-z0-9-]*$/ (lowercase letters, d
 const VIEW_ID_DESCRIPTION =
   'a view id matching /^[a-z0-9][a-z0-9_-]*$/ (lowercase letters, digits, underscores, hyphens; starts with a letter or digit)';
 const VERSION_DESCRIPTION = 'a semver version like "1.2.3" with optional "-prerelease"';
-const DIGEST_DESCRIPTION = 'a digest "sha256:" followed by 64 lowercase hex characters';
 const VIEW_ROLE_PREFIX = 'view-module:';
-const COMMIT_SHA1_PATTERN = /^[0-9a-f]{40}$/;
+const KERNEL_MODULE_ROLE_PREFIX = 'kernel-module:';
 
 function isExportKind(value: unknown): value is ExportKind {
   return (
@@ -69,12 +79,18 @@ function isArtifactRole(value: unknown): value is ArtifactRecord['role'] {
     value === 'index-html' ||
     value === 'client-script' ||
     value === 'host-module' ||
-    value === 'dsh-kernel-base'
+    value === 'dsh-kernel-base' ||
+    value === 'dsh-kernel-upstream'
   ) {
     return true;
   }
   if (typeof value === 'string' && value.startsWith(VIEW_ROLE_PREFIX)) {
     return VIEW_ID_PATTERN.test(value.slice(VIEW_ROLE_PREFIX.length));
+  }
+  if (typeof value === 'string' && value.startsWith(KERNEL_MODULE_ROLE_PREFIX)) {
+    return isCanonicalRelativePath(value.slice(KERNEL_MODULE_ROLE_PREFIX.length), {
+      forbidDevLocks: true,
+    });
   }
   return false;
 }
@@ -134,7 +150,10 @@ export function parsePluginManifest(input: unknown): PluginManifest {
 }
 
 /** Parse and validate an `app.json` document. */
-export function parseAppDeclaration(input: unknown): AppDeclaration {
+export function parseAppDeclaration(
+  input: unknown,
+  options?: KernelIdentityValidationOptions,
+): AppDeclaration {
   const root = expectObject(input, 'app.json');
   expectSchemaVersion(root.schemaVersion, 'app.json');
   const id = expectPattern(root.id, 'app.json.id', ID_PATTERN, ID_DESCRIPTION);
@@ -180,7 +199,51 @@ export function parseAppDeclaration(input: unknown): AppDeclaration {
   const dshKernel =
     root.dshKernel === undefined
       ? undefined
-      : parseDshKernelPin(root.dshKernel, 'app.json.dshKernel');
+      : parseDshKernelPin(root.dshKernel, 'app.json.dshKernel', options);
+  const kernelTarget =
+    root.kernelTarget === undefined
+      ? undefined
+      : parseAppKernelTargetDecl(root.kernelTarget, options, 'app.json.kernelTarget');
+
+  if (dshKernel !== undefined && kernelTarget !== undefined) {
+    if (dshKernel.upstreamTag !== kernelTarget.upstream.tag) {
+      throw new ContractError(
+        `app.json: dshKernel.upstreamTag (${dshKernel.upstreamTag}) does not match kernelTarget.upstream.tag (${kernelTarget.upstream.tag})`,
+      );
+    }
+    if (dshKernel.version !== kernelTarget.upstream.version) {
+      throw new ContractError(
+        `app.json: dshKernel.version (${dshKernel.version}) does not match kernelTarget.upstream.version (${kernelTarget.upstream.version})`,
+      );
+    }
+    if (dshKernel.commit !== kernelTarget.upstream.commit) {
+      throw new ContractError(
+        `app.json: dshKernel.commit (${dshKernel.commit}) does not match kernelTarget.upstream.commit (${kernelTarget.upstream.commit})`,
+      );
+    }
+    if (dshKernel.pluginInterfaceVersion !== kernelTarget.abi.pluginInterfaceVersion) {
+      throw new ContractError(
+        `app.json: dshKernel.pluginInterfaceVersion (${dshKernel.pluginInterfaceVersion}) does not match kernelTarget.abi.pluginInterfaceVersion (${kernelTarget.abi.pluginInterfaceVersion})`,
+      );
+    }
+    if (
+      kernelTarget.executionTarget.kernelArtifactSha256 !== undefined &&
+      dshKernel.runtimeArtifactSha256 !== kernelTarget.executionTarget.kernelArtifactSha256
+    ) {
+      throw new ContractError(
+        `app.json: dshKernel.runtimeArtifactSha256 (${dshKernel.runtimeArtifactSha256}) does not match kernelTarget.executionTarget.kernelArtifactSha256 (${kernelTarget.executionTarget.kernelArtifactSha256})`,
+      );
+    }
+    if (
+      dshKernel.sdkSha256 !== undefined &&
+      kernelTarget.sdk !== undefined &&
+      dshKernel.sdkSha256 !== kernelTarget.sdk.digest
+    ) {
+      throw new ContractError(
+        `app.json: dshKernel.sdkSha256 (${dshKernel.sdkSha256}) does not match kernelTarget.sdk.digest (${kernelTarget.sdk.digest})`,
+      );
+    }
+  }
 
   return {
     schemaVersion: 1,
@@ -193,6 +256,7 @@ export function parseAppDeclaration(input: unknown): AppDeclaration {
     ...(assembledExports !== undefined ? { assembledExports } : {}),
     ...(serviceRefs !== undefined ? { serviceRefs } : {}),
     ...(dshKernel !== undefined ? { dshKernel } : {}),
+    ...(kernelTarget !== undefined ? { kernelTarget } : {}),
   };
 }
 
@@ -225,8 +289,22 @@ function parseAppViews(input: unknown, where: string): AppViewsDecl {
   return { default: defaultId, items };
 }
 
-/** Parse and validate a composition lock document. */
-export function parseCompositionLock(input: unknown): CompositionLock {
+/**
+ * Parse and validate a composition lock document.
+ *
+ * Backward-compatible migration:
+ * - Legacy v0 locks (no `dshKernel`, no `kernelIdentity`) parse cleanly and are
+ *   classified as `legacy-v0-no-dsh` (`historicalOnly: true`).
+ * - Legacy R6 locks (`dshKernel` without `kernelIdentity`) parse cleanly and
+ *   are classified as `legacy-r6-dsh-pin` (`historicalOnly: true`).
+ * - R7 `kernel-v1` locks (`kernelIdentity` present) enforce three-layer digest
+ *   separation, artifact consistency, and `moduleGraphDigest` verification, and
+ *   are classified as `kernel-v1` (`historicalOnly: false`).
+ */
+export function parseCompositionLock(
+  input: unknown,
+  options?: KernelIdentityValidationOptions,
+): CompositionLock {
   const root = expectObject(input, 'composition-lock');
   expectSchemaVersion(root.schemaVersion, 'composition-lock');
 
@@ -291,7 +369,7 @@ export function parseCompositionLock(input: unknown): CompositionLock {
     const artifactRaw = expectObject(raw, where);
     if (!isArtifactRole(artifactRaw.role)) {
       throw new ContractError(
-        `${where}.role: expected one of "shell-source" | "index-html" | "client-script" | "host-module" | "dsh-kernel-base" | "view-module:<id>", got ${fmt(artifactRaw.role)}`,
+        `${where}.role: expected one of "shell-source" | "index-html" | "client-script" | "host-module" | "dsh-kernel-base" | "dsh-kernel-upstream" | "kernel-module:<name>" | "view-module:<id>", got ${fmt(artifactRaw.role)}`,
       );
     }
     const role = artifactRaw.role;
@@ -305,7 +383,7 @@ export function parseCompositionLock(input: unknown): CompositionLock {
       artifactRaw.digest,
       `${where}.digest`,
       DIGEST_PATTERN,
-      'a digest "sha256:" followed by 64 lowercase hex characters',
+      DIGEST_DESCRIPTION,
     );
     const mediaType = expectNonEmptyString(artifactRaw.mediaType, `${where}.mediaType`);
     const byteSize = expectNonNegativeInt(artifactRaw.byteSize, `${where}.byteSize`);
@@ -327,24 +405,191 @@ export function parseCompositionLock(input: unknown): CompositionLock {
   const dshKernel =
     root.dshKernel === undefined
       ? undefined
-      : parseDshKernelPin(root.dshKernel, 'composition-lock.dshKernel');
+      : parseDshKernelPin(root.dshKernel, 'composition-lock.dshKernel', options);
+  const kernelIdentity =
+    root.kernelIdentity === undefined
+      ? undefined
+      : parseKernelIdentity(root.kernelIdentity, options, 'composition-lock.kernelIdentity');
 
   const dshKernelArtifact = artifacts.find((a) => a.role === 'dsh-kernel-base');
-  if (dshKernel !== undefined) {
-    if (dshKernelArtifact === undefined) {
+  const dshUpstreamArtifact = artifacts.find((a) => a.role === 'dsh-kernel-upstream');
+  const hostModuleArtifact = artifacts.find((a) => a.role === 'host-module');
+  const kernelModuleArtifacts = artifacts.filter((a) => a.role.startsWith(KERNEL_MODULE_ROLE_PREFIX));
+
+  if (kernelIdentity !== undefined) {
+    if (hostInterfaceVersion === null) {
       throw new ContractError(
-        'composition-lock: dshKernel is declared but artifacts is missing role "dsh-kernel-base"',
+        'composition-lock: shell-only release (hostInterfaceVersion === null) must not declare kernelIdentity',
       );
     }
-    if (dshKernelArtifact.digest !== dshKernel.runtimeArtifactSha256) {
+    if (
+      kernelIdentity.abi.hostInterfaceVersion !== undefined &&
+      kernelIdentity.abi.hostInterfaceVersion !== null &&
+      kernelIdentity.abi.hostInterfaceVersion !== hostInterfaceVersion
+    ) {
       throw new ContractError(
-        `composition-lock: "dsh-kernel-base" artifact digest (${dshKernelArtifact.digest}) does not match dshKernel.runtimeArtifactSha256 (${dshKernel.runtimeArtifactSha256})`,
+        `composition-lock: kernelIdentity.abi.hostInterfaceVersion (${kernelIdentity.abi.hostInterfaceVersion}) does not match lock.hostInterfaceVersion (${hostInterfaceVersion})`,
       );
     }
-  } else if (dshKernelArtifact !== undefined) {
-    throw new ContractError(
-      'composition-lock: artifacts contains role "dsh-kernel-base" but lock.dshKernel is missing',
+
+    const kernelBaseModule = kernelIdentity.finalModules.find((m) => m.role === 'kernel-base')!;
+    const kernelBaseModuleArtifact = artifacts.find(
+      (a) => a.role === `${KERNEL_MODULE_ROLE_PREFIX}${kernelBaseModule.name}`,
     );
+    if (dshKernelArtifact === undefined && kernelBaseModuleArtifact === undefined) {
+      throw new ContractError(
+        `composition-lock: kernelIdentity is declared but artifacts is missing both "dsh-kernel-base" and "${KERNEL_MODULE_ROLE_PREFIX}${kernelBaseModule.name}"`,
+      );
+    }
+    if (dshKernelArtifact !== undefined) {
+      if (dshKernelArtifact.digest !== kernelIdentity.executionTarget.kernelArtifactSha256) {
+        throw new ContractError(
+          `composition-lock: "dsh-kernel-base" artifact digest (${dshKernelArtifact.digest}) does not match kernelIdentity.executionTarget.kernelArtifactSha256 (${kernelIdentity.executionTarget.kernelArtifactSha256})`,
+        );
+      }
+      if (dshKernelArtifact.byteSize !== kernelIdentity.executionTarget.kernelByteSize) {
+        throw new ContractError(
+          `composition-lock: "dsh-kernel-base" artifact byteSize (${dshKernelArtifact.byteSize}) does not match kernelIdentity.executionTarget.kernelByteSize (${kernelIdentity.executionTarget.kernelByteSize})`,
+        );
+      }
+    }
+    if (dshUpstreamArtifact !== undefined) {
+      if (dshUpstreamArtifact.digest !== kernelIdentity.upstream.distilledArtifactSha256) {
+        throw new ContractError(
+          `composition-lock: "dsh-kernel-upstream" artifact digest (${dshUpstreamArtifact.digest}) does not match kernelIdentity.upstream.distilledArtifactSha256 (${kernelIdentity.upstream.distilledArtifactSha256})`,
+        );
+      }
+      if (dshUpstreamArtifact.byteSize !== kernelIdentity.upstream.distilledByteSize) {
+        throw new ContractError(
+          `composition-lock: "dsh-kernel-upstream" artifact byteSize (${dshUpstreamArtifact.byteSize}) does not match kernelIdentity.upstream.distilledByteSize (${kernelIdentity.upstream.distilledByteSize})`,
+        );
+      }
+    }
+
+    const finalModulesByName = new Map(kernelIdentity.finalModules.map((m) => [m.name, m]));
+    for (const artifact of kernelModuleArtifacts) {
+      const modName = artifact.role.slice(KERNEL_MODULE_ROLE_PREFIX.length);
+      const declared = finalModulesByName.get(modName);
+      if (declared === undefined) {
+        throw new ContractError(
+          `composition-lock: artifact role "${artifact.role}" does not match any entry in kernelIdentity.finalModules`,
+        );
+      }
+      if (artifact.digest !== declared.sha256) {
+        throw new ContractError(
+          `composition-lock: artifact "${artifact.role}" digest (${artifact.digest}) does not match kernelIdentity.finalModules["${modName}"].sha256 (${declared.sha256})`,
+        );
+      }
+      if (artifact.byteSize !== declared.byteSize) {
+        throw new ContractError(
+          `composition-lock: artifact "${artifact.role}" byteSize (${artifact.byteSize}) does not match kernelIdentity.finalModules["${modName}"].byteSize (${declared.byteSize})`,
+        );
+      }
+    }
+
+    const pluginHostModule = kernelIdentity.finalModules.find((m) => m.role === 'plugin-host');
+    if (hostModuleArtifact !== undefined) {
+      if (pluginHostModule === undefined) {
+        throw new ContractError(
+          'composition-lock: artifacts contains "host-module" but kernelIdentity.finalModules is missing a "plugin-host" module',
+        );
+      }
+      if (pluginHostModule.sha256 !== hostModuleArtifact.digest) {
+        throw new ContractError(
+          `composition-lock: "host-module" artifact digest (${hostModuleArtifact.digest}) does not match kernelIdentity.finalModules plugin-host "${pluginHostModule.name}" sha256 (${pluginHostModule.sha256})`,
+        );
+      }
+      if (pluginHostModule.byteSize !== hostModuleArtifact.byteSize) {
+        throw new ContractError(
+          `composition-lock: "host-module" artifact byteSize (${hostModuleArtifact.byteSize}) does not match kernelIdentity.finalModules plugin-host "${pluginHostModule.name}" byteSize (${pluginHostModule.byteSize})`,
+        );
+      }
+    } else if (pluginHostModule !== undefined) {
+      const pluginHostModuleArtifact = artifacts.find(
+        (a) => a.role === `${KERNEL_MODULE_ROLE_PREFIX}${pluginHostModule.name}`,
+      );
+      if (pluginHostModuleArtifact === undefined) {
+        throw new ContractError(
+          `composition-lock: kernelIdentity.finalModules declares plugin-host "${pluginHostModule.name}" but artifacts is missing both "host-module" and "${KERNEL_MODULE_ROLE_PREFIX}${pluginHostModule.name}"`,
+        );
+      }
+    }
+
+    if (dshKernel !== undefined) {
+      if (dshKernelArtifact === undefined) {
+        throw new ContractError(
+          'composition-lock: dshKernel is declared but artifacts is missing role "dsh-kernel-base"',
+        );
+      }
+      if (dshKernel.upstreamTag !== kernelIdentity.upstream.tag) {
+        throw new ContractError(
+          `composition-lock: dshKernel.upstreamTag (${dshKernel.upstreamTag}) does not match kernelIdentity.upstream.tag (${kernelIdentity.upstream.tag})`,
+        );
+      }
+      if (dshKernel.version !== kernelIdentity.upstream.version) {
+        throw new ContractError(
+          `composition-lock: dshKernel.version (${dshKernel.version}) does not match kernelIdentity.upstream.version (${kernelIdentity.upstream.version})`,
+        );
+      }
+      if (dshKernel.commit !== kernelIdentity.upstream.commit) {
+        throw new ContractError(
+          `composition-lock: dshKernel.commit (${dshKernel.commit}) does not match kernelIdentity.upstream.commit (${kernelIdentity.upstream.commit})`,
+        );
+      }
+      if (dshKernel.pluginInterfaceVersion !== kernelIdentity.abi.pluginInterfaceVersion) {
+        throw new ContractError(
+          `composition-lock: dshKernel.pluginInterfaceVersion (${dshKernel.pluginInterfaceVersion}) does not match kernelIdentity.abi.pluginInterfaceVersion (${kernelIdentity.abi.pluginInterfaceVersion})`,
+        );
+      }
+      if (dshKernel.runtimeArtifactSha256 !== kernelIdentity.executionTarget.kernelArtifactSha256) {
+        throw new ContractError(
+          `composition-lock: dshKernel.runtimeArtifactSha256 (${dshKernel.runtimeArtifactSha256}) does not match kernelIdentity.executionTarget.kernelArtifactSha256 (${kernelIdentity.executionTarget.kernelArtifactSha256})`,
+        );
+      }
+      if (dshKernel.sdkSha256 !== undefined) {
+        if (kernelIdentity.sdk !== undefined && dshKernel.sdkSha256 !== kernelIdentity.sdk.digest) {
+          throw new ContractError(
+            `composition-lock: dshKernel.sdkSha256 (${dshKernel.sdkSha256}) does not match kernelIdentity.sdk.digest (${kernelIdentity.sdk.digest})`,
+          );
+        }
+        if (
+          dshKernel.sdkSha256 === kernelIdentity.upstream.distilledArtifactSha256 ||
+          dshKernel.sdkSha256 === kernelIdentity.executionTarget.moduleGraphDigest ||
+          kernelIdentity.finalModules.some((m) => m.sha256 === dshKernel.sdkSha256)
+        ) {
+          throw new ContractError(
+            `composition-lock: dshKernel.sdkSha256 (${dshKernel.sdkSha256}) must not match any kernelIdentity execution or upstream artifact digest`,
+          );
+        }
+      }
+    }
+  } else {
+    if (dshUpstreamArtifact !== undefined) {
+      throw new ContractError(
+        'composition-lock: artifacts contains role "dsh-kernel-upstream" but lock.kernelIdentity is missing',
+      );
+    }
+    if (kernelModuleArtifacts.length > 0) {
+      throw new ContractError(
+        `composition-lock: artifacts contains "${kernelModuleArtifacts[0]!.role}" but lock.kernelIdentity is missing`,
+      );
+    }
+    if (dshKernel !== undefined) {
+      if (dshKernelArtifact === undefined) {
+        throw new ContractError(
+          'composition-lock: dshKernel is declared but artifacts is missing role "dsh-kernel-base"',
+        );
+      }
+      if (dshKernelArtifact.digest !== dshKernel.runtimeArtifactSha256) {
+        throw new ContractError(
+          `composition-lock: "dsh-kernel-base" artifact digest (${dshKernelArtifact.digest}) does not match dshKernel.runtimeArtifactSha256 (${dshKernel.runtimeArtifactSha256})`,
+        );
+      }
+    } else if (dshKernelArtifact !== undefined) {
+      throw new ContractError(
+        'composition-lock: artifacts contains role "dsh-kernel-base" but lock.dshKernel and lock.kernelIdentity are both missing',
+      );
+    }
   }
 
   return {
@@ -358,10 +603,31 @@ export function parseCompositionLock(input: unknown): CompositionLock {
     ...(serviceRefs !== undefined ? { serviceRefs } : {}),
     ...(exportDeps !== undefined ? { exportDeps } : {}),
     ...(dshKernel !== undefined ? { dshKernel } : {}),
+    ...(kernelIdentity !== undefined ? { kernelIdentity } : {}),
   };
 }
 
-function parseDshKernelPin(input: unknown, where: string): DshKernelPin {
+/**
+ * Parse a composition lock and immediately classify its contract migration tier
+ * (`legacy-v0-no-dsh` | `legacy-r6-dsh-pin` | `kernel-v1`) so callers can
+ * distinguish historical contracts from `kernel-v1` without ad-hoc checks.
+ */
+export function parseCompositionLockWithMigration(
+  input: unknown,
+  options?: KernelIdentityValidationOptions,
+): ParsedCompositionLockWithClassification {
+  const lock = parseCompositionLock(input, options);
+  return {
+    lock,
+    classification: classifyCompositionLock(lock),
+  };
+}
+
+function parseDshKernelPin(
+  input: unknown,
+  where: string,
+  options?: KernelIdentityValidationOptions,
+): DshKernelPin {
   const obj = expectObject(input, where);
   const upstreamTag = expectNonEmptyString(obj.upstreamTag, `${where}.upstreamTag`);
   const version = expectPattern(obj.version, `${where}.version`, VERSION_PATTERN, VERSION_DESCRIPTION);
@@ -369,7 +635,7 @@ function parseDshKernelPin(input: unknown, where: string): DshKernelPin {
     obj.commit,
     `${where}.commit`,
     COMMIT_SHA1_PATTERN,
-    'a 40-character lowercase hex git commit SHA',
+    COMMIT_SHA1_DESCRIPTION,
   );
   const pluginInterfaceVersion = expectPositiveSafeInt(
     obj.pluginInterfaceVersion,
@@ -379,7 +645,7 @@ function parseDshKernelPin(input: unknown, where: string): DshKernelPin {
     obj.runtimeArtifactSha256,
     `${where}.runtimeArtifactSha256`,
     DIGEST_PATTERN,
-    'a digest "sha256:" followed by 64 lowercase hex characters',
+    DIGEST_DESCRIPTION,
   ) as Digest;
 
   let sdkSha256: Digest | undefined;
@@ -388,12 +654,27 @@ function parseDshKernelPin(input: unknown, where: string): DshKernelPin {
       obj.sdkSha256,
       `${where}.sdkSha256`,
       DIGEST_PATTERN,
-      'a digest "sha256:" followed by 64 lowercase hex characters',
+      DIGEST_DESCRIPTION,
     ) as Digest;
     if (sdkSha256 === runtimeArtifactSha256) {
       throw new ContractError(
         `${where}.sdkSha256: SDK digest must not equal runtimeArtifactSha256 (SDK digest cannot substitute for the runtime artifact)`,
       );
+    }
+  }
+  if (options?.knownSdkDigests !== undefined) {
+    for (const [index, knownSdk] of options.knownSdkDigests.entries()) {
+      const validSdk = expectPattern(
+        knownSdk,
+        `${where}(options.knownSdkDigests[${index}])`,
+        DIGEST_PATTERN,
+        DIGEST_DESCRIPTION,
+      );
+      if (runtimeArtifactSha256 === validSdk) {
+        throw new ContractError(
+          `${where}.runtimeArtifactSha256: digest ${runtimeArtifactSha256} is a known SDK digest and cannot substitute for the runtime artifact`,
+        );
+      }
     }
   }
 
