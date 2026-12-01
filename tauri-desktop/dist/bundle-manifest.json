@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "buildMode": "normal",
+  "pluginId": "device-file-reader",
+  "pluginVersion": "1.1.0",
+  "pluginSourcePath": "examples/dsh-plugins/device-file-reader-v1_1/host.ts",
+  "pluginSourceSha256": "sha256:7a3cd8139ac11c426e5048214d9286ce66453c00dbea4e7930202ca1a13ff44e",
+  "bundledHostPath": "tauri-desktop/dist/device-file-reader-host.js",
+  "bundledHostSha256": "sha256:c089fa7c80b573c566a7d03294a43baf537efdc381a152628ba153523ad6ef33",
+  "kernelVersion": "0.2.2-rc.4",
+  "kernelPath": "vendor/dsh-kernel/0.2.2-rc.4/base.mjs",
+  "kernelSha256": "sha256:3db187610e8a1d2d7b25feb58ed98aeedb6cac1ae8834029b05ef81b2b80e0b8",
+  "purityCheck": {
+    "clean": true,
+    "forbiddenSymbolsChecked": [
+      "hello-provider",
+      "dsh-host",
+      "select_test_file",
+      "report_verification_result",
+      "AIAPP_TAURI_TEST_FILE",
+      "AIAPP_TAURI_SELECT_CANCEL",
+      "AIAPP_TAURI_REPORT_PATH",
+      "AIAPP_TAURI_AUTO_EXIT"
+    ],
+    "forbiddenSymbolsFound": []
+  },
+  "files": {
+    "app.js": {
+      "sha256": "sha256:59d160bf2929f477a084e945209480bbe5647895b6a9a9662be997f3b718b0aa",
+      "bytes": 7354
+    },
+    "cordis.js": {
+      "sha256": "sha256:d284f99257ec2af23b9b7ff2becb57b98635cecedf1160df0aed33c8071dde9f",
+      "bytes": 66
+    },
+    "device-file-reader-host.js": {
+      "sha256": "sha256:c089fa7c80b573c566a7d03294a43baf537efdc381a152628ba153523ad6ef33",
+      "bytes": 1245
+    },
+    "dsh-kernel-base.js": {
+      "sha256": "sha256:3db187610e8a1d2d7b25feb58ed98aeedb6cac1ae8834029b05ef81b2b80e0b8",
+      "bytes": 109798
+    },
+    "index.html": {
+      "sha256": "sha256:ae83e60bd6d3bb5d6d05278b432dd1c07a70923a84dfca2405af46a91bbd528a",
+      "bytes": 2517
+    },
+    "tauri-node-fs-promises.js": {
+      "sha256": "sha256:006cf34253091d6a0bcc26729ff4eea6c7a80bd1cf9c5e574ac2445e852a3f33",
+      "bytes": 1096
+    },
+    "tauri-node-stub.js": {
+      "sha256": "sha256:ccbbe7df81814759aa3618f081f15f77074a295405d8c90fdd664aa87041bcef",
+      "bytes": 712
+    }
+  }
+}

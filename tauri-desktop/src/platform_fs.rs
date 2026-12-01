@@ -1,134 +1,99 @@
-use std::path::{Path, PathBuf};
+use std::fmt;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// Machine-readable error codes for native scoped file authorization and access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeFsErrorCode {
+    Unsupported,
+    Cancelled,
+    PickerUnavailable,
+    Unauthorized,
+    HandleReleased,
+    ScopeMismatch,
+    InvalidInput,
+    IoError,
+}
+
+/// Structured error returned by native file adapters, registry, and Tauri commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeFsError {
+    pub code: NativeFsErrorCode,
+    pub platform: String,
+    pub message: String,
+}
+
+impl NativeFsError {
+    pub fn new(
+        code: NativeFsErrorCode,
+        platform: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            platform: platform.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for NativeFsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{:?}:{}] {}", self.code, self.platform, self.message)
+    }
+}
+
+impl std::error::Error for NativeFsError {}
 
 /// Platform-specific authorized file target stored inside the in-process registry.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthorizedTarget {
-    DesktopPath(PathBuf),
+    DesktopPath {
+        path: PathBuf,
+    },
     #[allow(dead_code)]
-    AndroidSafUri(String),
+    AndroidSafUri {
+        uri: String,
+        display_name: Option<String>,
+    },
     #[allow(dead_code)]
     IosSecurityScopedBookmark {
-        path: PathBuf,
         bookmark_data: Vec<u8>,
+        display_name: Option<String>,
     },
+}
+
+impl AuthorizedTarget {
+    /// Extract a human-readable display name (filename only, never full path) when available.
+    pub fn display_name(&self) -> Option<String> {
+        match self {
+            AuthorizedTarget::DesktopPath { path } => path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.to_string()),
+            AuthorizedTarget::AndroidSafUri { display_name, .. } => display_name.clone(),
+            AuthorizedTarget::IosSecurityScopedBookmark { display_name, .. } => {
+                display_name.clone()
+            }
+        }
+    }
+}
+
+/// Result of an interactive native file selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeFileSelection {
+    pub target: AuthorizedTarget,
+    pub display_name: Option<String>,
 }
 
 /// Cross-platform file access adapter interface.
 /// Desktop uses canonicalized `std::fs` paths; Android uses SAF `content://` URIs;
 /// iOS uses security-scoped bookmarks (`startAccessingSecurityScopedResource`).
-pub trait PlatformFsAdapter {
+pub trait PlatformFsAdapter: Send + Sync {
     fn platform_name(&self) -> &'static str;
-    fn read_authorized(&self, target: &AuthorizedTarget) -> Result<String, String>;
-}
-
-/// Desktop (Linux / macOS / Windows) file adapter.
-#[derive(Debug, Default)]
-pub struct DesktopFsAdapter;
-
-impl PlatformFsAdapter for DesktopFsAdapter {
-    fn platform_name(&self) -> &'static str {
-        "desktop"
-    }
-
-    fn read_authorized(&self, target: &AuthorizedTarget) -> Result<String, String> {
-        match target {
-            AuthorizedTarget::DesktopPath(path) => {
-                std::fs::read_to_string(path).map_err(|e| format!("desktop read failed: {e}"))
-            }
-            _ => Err("unsupported target variant on desktop".to_string()),
-        }
-    }
-}
-
-/// Android Storage Access Framework (SAF) adapter interface (`content://` URIs).
-#[derive(Debug, Default)]
-pub struct AndroidSafAdapter;
-
-impl PlatformFsAdapter for AndroidSafAdapter {
-    fn platform_name(&self) -> &'static str {
-        "android-saf"
-    }
-
-    fn read_authorized(&self, target: &AuthorizedTarget) -> Result<String, String> {
-        match target {
-            AuthorizedTarget::AndroidSafUri(uri) => {
-                if !uri.starts_with("content://") {
-                    return Err("android-saf: expected content:// URI".to_string());
-                }
-                Err("android-saf: ContentResolver.openInputStream bridge must be invoked on Android".to_string())
-            }
-            _ => Err("unsupported target variant on android-saf".to_string()),
-        }
-    }
-}
-
-/// iOS Security-Scoped Bookmark adapter interface.
-#[derive(Debug, Default)]
-pub struct IosSecurityScopedAdapter;
-
-impl PlatformFsAdapter for IosSecurityScopedAdapter {
-    fn platform_name(&self) -> &'static str {
-        "ios-security-scoped"
-    }
-
-    fn read_authorized(&self, target: &AuthorizedTarget) -> Result<String, String> {
-        match target {
-            AuthorizedTarget::IosSecurityScopedBookmark { path, bookmark_data } => {
-                if bookmark_data.is_empty() {
-                    return Err("ios-security-scoped: empty bookmark data".to_string());
-                }
-                let _ = path;
-                Err("ios-security-scoped: NSURL.startAccessingSecurityScopedResource bridge must be invoked on iOS".to_string())
-            }
-            _ => Err("unsupported target variant on ios-security-scoped".to_string()),
-        }
-    }
-}
-
-/// Returns the active platform adapter for the current compile target.
-pub fn active_adapter() -> Box<dyn PlatformFsAdapter> {
-    #[cfg(target_os = "android")]
-    {
-        Box::new(AndroidSafAdapter)
-    }
-    #[cfg(target_os = "ios")]
-    {
-        Box::new(IosSecurityScopedAdapter)
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        Box::new(DesktopFsAdapter)
-    }
-}
-
-/// Canonicalize a user-selected desktop file path, verifying it exists and is a regular file.
-pub fn authorize_desktop_file(raw_path: &Path) -> Result<AuthorizedTarget, String> {
-    let canonical = std::fs::canonicalize(raw_path)
-        .map_err(|e| format!("failed to canonicalize selected path: {e}"))?;
-    let meta = std::fs::metadata(&canonical)
-        .map_err(|e| format!("failed to stat selected path: {e}"))?;
-    if !meta.is_file() {
-        return Err("selected path is not a regular file".to_string());
-    }
-    Ok(AuthorizedTarget::DesktopPath(canonical))
-}
-
-/// Invoke the desktop native file picker (zenity/kdialog) when no explicit test path is provided.
-/// Returns `Ok(None)` when the user cancels the dialog.
-pub fn pick_file_desktop_interactive() -> Result<Option<PathBuf>, String> {
-    if let Ok(output) = std::process::Command::new("zenity")
-        .arg("--file-selection")
-        .arg("--title=Select File")
-        .output()
-    {
-        if !output.status.success() {
-            return Ok(None);
-        }
-        let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if selected.is_empty() {
-            return Ok(None);
-        }
-        return Ok(Some(PathBuf::from(selected)));
-    }
-    Ok(None)
+    fn pick_file(&self) -> Result<Option<NativeFileSelection>, NativeFsError>;
+    fn read_authorized(&self, target: &AuthorizedTarget) -> Result<Vec<u8>, NativeFsError>;
+    fn release_authorized(&self, target: &AuthorizedTarget) -> Result<(), NativeFsError>;
 }

@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>aiapp-core Tauri Desktop (DSH + device-file-reader)</title>
+    <title>aiapp-core Tauri Desktop | initializing</title>
     <script type="importmap">
       {
         "imports": {
@@ -16,131 +16,72 @@
       }
     </script>
     <style>
-      body {
+      :root {
+        color-scheme: light;
         font-family: system-ui, -apple-system, sans-serif;
+      }
+      body {
         margin: 2rem;
         background: #f8fafc;
         color: #0f172a;
       }
-      pre {
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+        margin: 1rem 0 1.25rem;
+      }
+      button {
+        padding: 0.55rem 0.9rem;
+        border: 1px solid #cbd5e1;
+        border-radius: 6px;
+        background: #ffffff;
+        color: #0f172a;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #f1f5f9;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      .status-bar {
+        padding: 0.75rem 1rem;
+        border-radius: 8px;
         background: #e2e8f0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.9rem;
+        margin-bottom: 1rem;
+      }
+      pre {
+        background: #0f172a;
+        color: #f8fafc;
         padding: 1rem;
         border-radius: 8px;
         overflow-x: auto;
+        font-size: 0.85rem;
+        line-height: 1.45;
       }
     </style>
   </head>
   <body>
-    <h1>aiapp-core Tauri v2 Desktop</h1>
-    <p>Loads real DSH kernel <code>0.2.2-rc.4</code> + <code>device-file-reader@1.0.0</code>.</p>
-    <div>
-      <button id="run-verify-btn" type="button">Run Verification</button>
-    </div>
-    <pre id="verify-output">Initializing...</pre>
+    <main>
+      <h1>aiapp-core Tauri Desktop</h1>
+      <p>DSH Kernel <code>0.2.2-rc.4</code> + <code>device-file-reader@1.1.0</code></p>
 
-    <script type="module">
-      const outputEl = document.getElementById('verify-output');
+      <div class="toolbar">
+        <button id="btn-ping" type="button" accesskey="p">Ping Plugin (Alt+P)</button>
+        <button id="btn-select-read" type="button" accesskey="s">Select &amp; Read File (Alt+S)</button>
+        <button id="btn-release" type="button" accesskey="r">Release Handle (Alt+R)</button>
+        <button id="btn-check-unauth" type="button" accesskey="u">Check Unauth Guards (Alt+U)</button>
+      </div>
 
-      async function invoke(cmd, args = {}) {
-        const fn = globalThis.__TAURI__?.core?.invoke;
-        if (typeof fn !== 'function') {
-          throw new Error('__TAURI__.core.invoke not available');
-        }
-        return await fn(cmd, args);
-      }
+      <div id="status-summary" class="status-bar">Initializing...</div>
+      <pre id="details-output">Waiting for user action.</pre>
+    </main>
 
-      async function runVerification() {
-        if (typeof globalThis.process === 'undefined') {
-          globalThis.process = {
-            env: {},
-            argv: [],
-            execArgv: [],
-            platform: 'linux',
-            versions: { node: '22.0.0' },
-            nextTick: (fn, ...args) => queueMicrotask(() => fn(...args)),
-          };
-        }
-        const { openTrustedAppBaseContext } = await import('./dsh-kernel-base.js');
-        const deviceFileReaderPlugin = await import('./device-file-reader-host.js');
-
-        const report = {
-          ok: false,
-          host: 'tauri-desktop',
-          dshVersion: '0.2.2-rc.4',
-          plugin: 'device-file-reader@1.0.0',
-          ping: null,
-          arbitraryPathRejected: false,
-          arbitraryPathError: null,
-          unauthorizedHandleRejected: false,
-          unauthorizedHandleError: null,
-          cancelReturnedNull: false,
-          selectedHandle: null,
-          readResult: null,
-          autoExit: true,
-        };
-
-        const { ctx, mount } = await openTrustedAppBaseContext();
-        try {
-          await mount.batch([{ id: 'device-file-reader', plugin: deviceFileReaderPlugin }]);
-          const services = ctx.aiappHost?.services;
-          if (!services) {
-            throw new Error('aiappHost.services not registered by device-file-reader');
-          }
-
-          report.ping = await services.ping();
-
-          try {
-            await invoke('read_scoped_file', { fileRef: '/etc/passwd' });
-          } catch (err) {
-            report.arbitraryPathRejected = true;
-            report.arbitraryPathError = String(err);
-          }
-
-          try {
-            await invoke('read_scoped_file', { fileRef: 'aiapp-file-ref://unauthorized-token' });
-          } catch (err) {
-            report.unauthorizedHandleRejected = true;
-            report.unauthorizedHandleError = String(err);
-          }
-
-          const cancelled = await invoke('select_test_file', { cancel: true });
-          report.cancelReturnedNull = cancelled === null;
-
-          const handle = await invoke('select_test_file', {});
-          report.selectedHandle = handle;
-          if (typeof handle === 'string' && handle.startsWith('aiapp-file-ref://')) {
-            report.readResult = await services.readSelectedFile({ fileRef: handle });
-          }
-
-          report.ok =
-            Boolean(report.ping?.ok) &&
-            report.arbitraryPathRejected &&
-            report.unauthorizedHandleRejected &&
-            report.cancelReturnedNull &&
-            Boolean(report.readResult?.ok);
-        } finally {
-          await ctx.fiber.dispose();
-        }
-
-        outputEl.textContent = JSON.stringify(report, null, 2);
-        await invoke('report_verification_result', { report });
-      }
-
-      document.getElementById('run-verify-btn')?.addEventListener('click', () => {
-        void runVerification();
-      });
-
-      if (globalThis.__TAURI__?.core?.invoke) {
-        void runVerification().catch(async (err) => {
-          const errorReport = { ok: false, error: String(err), autoExit: true };
-          outputEl.textContent = JSON.stringify(errorReport, null, 2);
-          try {
-            await invoke('report_verification_result', { report: errorReport });
-          } catch {
-            // ignore
-          }
-        });
-      }
-    </script>
+    <script type="module" src="./app.js"></script>
   </body>
 </html>
