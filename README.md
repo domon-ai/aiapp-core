@@ -20,7 +20,10 @@ pnpm db:init:hello    # migrate + verify + register the hello release (idempoten
 pnpm dev:hello        # serve every registered, non-revoked entry (read-only runtime)
 pnpm test:e2e         # black-box acceptance: full hello, shell-only, dual-entry revoke
 pnpm typecheck        # tsc --noEmit over src, scripts and tests
+pnpm test:live:official # strict live gate for the full official Web profile (exits non-zero without external dsh inputs)
 ```
+`pnpm test:e2e` runs offline local regressions only; for the full official Web live gate, supply `DSH_UPSTREAM_GIT_DIR` and `DSH_DISTRIBUTION_INDEX_DIR` (or `DSH_PNPM_ARTIFACT_DIR`) and run `pnpm test:live:official`.
+
 
 All commands share one explicit sample working directory (default `.local/hello`).
 `build` never writes the database; `dev` never writes or migrates — if the catalog DB is
