@@ -12,16 +12,18 @@
 //   tsx examples/public-detail/demo.ts [options]
 //
 // Options:
-//   --work-dir <dir>     Empty working directory (default: fresh temp dir)
-//   --allow-existing     Allow reusing a non-empty --work-dir
+//   --work-dir <dir>     Working directory (empty unless --allow-existing; default: auto-created temp subdir)
+//   --allow-existing     Allow reusing a non-empty --work-dir (never recursively deleted)
 //   --ports <p1,p2>      Two explicit loopback ports (default: two ephemeral free ports)
 //   --serve              Keep both entry servers running after verification (Ctrl-C to stop)
 //   --no-host-check      Skip optional POST /host/greet DSH contrast dispatch
 //   --print-commands     Print equivalent step-by-step shell commands
 //   --json               Print structured JSON summary
-//   --keep               Keep auto-created temp workDir on exit
-//   --cleanup            Remove workDir on exit (ignored with --serve)
-import { createHash } from 'node:crypto';
+//   --keep               Keep auto-created temp workDir on exit (overridden by --cleanup)
+//   --cleanup            Remove auto-created temp workDir on exit; for an explicit --work-dir,
+//                        never recursively removes the directory and only deletes this run's marker file
+//                        (ignored with --serve)
+import { createHash, randomBytes } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -33,7 +35,7 @@ import {
 } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { buildApp } from '../../src/build/index.js';
@@ -66,6 +68,26 @@ const LINK_CANONICAL_RE = /<([^>]+)>\s*;\s*rel="canonical"/i;
 const LOC_TAG_RE = /<loc>([^<]+)<\/loc>/g;
 const TITLE_TAG_RE = /<title>([^<]+)<\/title>/i;
 const H1_TAG_RE = /<h1[^>]*>([^<]+)<\/h1>/i;
+const TEMP_DIR_PREFIX = 'aiapp-public-detail-';
+const RUN_MARKER_OWNER = 'examples/public-detail/demo.ts';
+const RUN_MARKER_PREFIX = '.aiapp-public-detail-run-';
+
+interface PreparedWorkDir {
+  workDir: string;
+  runId: string;
+  markerPath: string;
+  ownedTempDir: boolean;
+  existedBefore: boolean;
+}
+
+interface RunMarkerPayload {
+  owner: string;
+  runId: string;
+  ownedTempDir: boolean;
+  existedBefore: boolean;
+  workDir: string;
+  createdAt: string;
+}
 
 interface CliOptions {
   workDir?: string;
@@ -125,6 +147,12 @@ interface DemoReport {
   dshKernelPin: DshKernelPin;
   canonicalOrigin: string | null;
   workDir: string;
+  workDirOwnership: {
+    ownedTempDir: boolean;
+    existedBefore: boolean;
+    runMarkerFile: string;
+    cleanupActionOnExit: 'remove-owned-temp-dir' | 'remove-run-marker-only' | 'preserve';
+  };
   entries: EntryReport[];
   checks: {
     detailSameBytes: boolean;
@@ -174,15 +202,17 @@ interface DemoReport {
 function usage(): never {
   console.error(
     'usage: tsx examples/public-detail/demo.ts [options]\n' +
-      '  --work-dir <dir>     Empty working directory (default: fresh temp dir)\n' +
-      '  --allow-existing     Allow reusing a non-empty --work-dir\n' +
+      '  --work-dir <dir>     Working directory (empty unless --allow-existing; default: auto-created temp subdir)\n' +
+      '  --allow-existing     Allow reusing a non-empty --work-dir (never recursively deleted)\n' +
       '  --ports <p1,p2>      Two explicit loopback ports (default: two free ports)\n' +
       '  --serve              Keep both servers running after verification\n' +
       '  --no-host-check      Skip optional POST /host/greet DSH contrast dispatch\n' +
       '  --print-commands     Print equivalent step-by-step shell commands\n' +
       '  --json               Print structured JSON summary\n' +
-      '  --keep               Keep auto-created temp workDir on exit\n' +
-      '  --cleanup            Remove workDir on exit (ignored with --serve)',
+      '  --keep               Keep auto-created temp workDir on exit (overridden by --cleanup)\n' +
+      '  --cleanup            Remove auto-created temp workDir on exit; for an explicit --work-dir,\n' +
+      '                       never recursively deletes the directory and only removes this run\'s marker file\n' +
+      '                       (ignored with --serve)',
   );
   process.exit(2);
 }
@@ -273,27 +303,119 @@ async function pickTwoDistinctFreePorts(): Promise<[number, number]> {
   throw new Error('failed to allocate two distinct ephemeral loopback ports');
 }
 
-function prepareWorkDir(workDirOpt: string | undefined, allowExisting: boolean): {
-  workDir: string;
-  ephemeral: boolean;
-} {
+function prepareWorkDir(workDirOpt: string | undefined, allowExisting: boolean): PreparedWorkDir {
+  const runId = randomBytes(8).toString('hex');
   if (workDirOpt === undefined) {
+    const workDir = resolve(mkdtempSync(join(tmpdir(), TEMP_DIR_PREFIX)));
+    const markerPath = join(workDir, `${RUN_MARKER_PREFIX}${runId}.json`);
+    const marker: RunMarkerPayload = {
+      owner: RUN_MARKER_OWNER,
+      runId,
+      ownedTempDir: true,
+      existedBefore: false,
+      workDir,
+      createdAt: new Date().toISOString(),
+    };
+    writeFileSync(markerPath, `${JSON.stringify(marker, null, 2)}\n`, 'utf8');
     return {
-      workDir: mkdtempSync(join(tmpdir(), 'aiapp-public-detail-')),
-      ephemeral: true,
+      workDir,
+      runId,
+      markerPath,
+      ownedTempDir: true,
+      existedBefore: false,
     };
   }
-  if (existsSync(workDirOpt)) {
-    const entries = readdirSync(workDirOpt);
+
+  const resolvedWorkDir = resolve(workDirOpt);
+  const existedBefore = existsSync(resolvedWorkDir);
+  if (existedBefore) {
+    const entries = readdirSync(resolvedWorkDir);
     if (entries.length > 0 && !allowExisting) {
       throw new Error(
-        `workDir ${workDirOpt} is not empty (${entries.length} entries); pass an empty directory or --allow-existing`,
+        `workDir ${resolvedWorkDir} is not empty (${entries.length} entries); pass an empty directory or --allow-existing`,
       );
     }
   } else {
-    mkdirSync(workDirOpt, { recursive: true });
+    mkdirSync(resolvedWorkDir, { recursive: true });
   }
-  return { workDir: workDirOpt, ephemeral: false };
+  const markerPath = join(resolvedWorkDir, `${RUN_MARKER_PREFIX}${runId}.json`);
+  const marker: RunMarkerPayload = {
+    owner: RUN_MARKER_OWNER,
+    runId,
+    ownedTempDir: false,
+    existedBefore,
+    workDir: resolvedWorkDir,
+    createdAt: new Date().toISOString(),
+  };
+  writeFileSync(markerPath, `${JSON.stringify(marker, null, 2)}\n`, 'utf8');
+  return {
+    workDir: resolvedWorkDir,
+    runId,
+    markerPath,
+    ownedTempDir: false,
+    existedBefore,
+  };
+}
+
+function readVerifiedRunMarker(prepared: PreparedWorkDir): RunMarkerPayload | null {
+  if (!existsSync(prepared.markerPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(prepared.markerPath, 'utf8')) as Partial<RunMarkerPayload>;
+    if (
+      parsed.owner === RUN_MARKER_OWNER &&
+      parsed.runId === prepared.runId &&
+      parsed.ownedTempDir === prepared.ownedTempDir &&
+      parsed.workDir === prepared.workDir
+    ) {
+      return parsed as RunMarkerPayload;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function determineCleanupAction(
+  prepared: PreparedWorkDir,
+  opts: Pick<CliOptions, 'serve' | 'keep' | 'cleanup'>,
+): 'remove-owned-temp-dir' | 'remove-run-marker-only' | 'preserve' {
+  if (opts.serve) return 'preserve';
+  if (prepared.ownedTempDir) {
+    return opts.cleanup || !opts.keep ? 'remove-owned-temp-dir' : 'preserve';
+  }
+  return opts.cleanup ? 'remove-run-marker-only' : 'preserve';
+}
+
+function cleanupWorkDir(
+  prepared: PreparedWorkDir,
+  opts: Pick<CliOptions, 'serve' | 'keep' | 'cleanup'>,
+  shouldKeepServing: boolean,
+): void {
+  if (shouldKeepServing) return;
+  const action = determineCleanupAction(prepared, opts);
+  if (action === 'preserve') return;
+
+  const verifiedMarker = readVerifiedRunMarker(prepared);
+  if (verifiedMarker === null) return;
+
+  if (action === 'remove-owned-temp-dir') {
+    // Defense-in-depth: only recursively remove a temp subdir created by THIS run under os.tmpdir().
+    const tmpRoot = resolve(tmpdir());
+    const tmpRootWithSep = tmpRoot.endsWith(sep) ? tmpRoot : `${tmpRoot}${sep}`;
+    const isOwnedTempSubdir =
+      prepared.ownedTempDir &&
+      !prepared.existedBefore &&
+      verifiedMarker.ownedTempDir === true &&
+      prepared.workDir.startsWith(tmpRootWithSep) &&
+      basename(prepared.workDir).startsWith(TEMP_DIR_PREFIX);
+    if (isOwnedTempSubdir) {
+      rmSync(prepared.workDir, { recursive: true, force: true });
+    }
+    return;
+  }
+
+  // Explicit --work-dir: NEVER recursively remove the directory; only remove this run's marker file.
+  rmSync(prepared.markerPath, { force: true });
 }
 
 function sha256Bytes(bytes: Buffer): string {
@@ -432,32 +554,33 @@ async function main(): Promise<void> {
     printStepCommands();
   }
 
-  const { workDir, ephemeral } = prepareWorkDir(opts.workDir, opts.allowExisting);
-  const ports = opts.ports ?? (await pickTwoDistinctFreePorts());
-  const origins: [string, string] = [
-    `http://127.0.0.1:${ports[0]}`,
-    `http://127.0.0.1:${ports[1]}`,
-  ];
-
-  // Stage a copy of examples/public-detail/app.json bound to the selected loopback ports
-  // so the checked-in template remains untouched while buildApp/initHello run against real origins.
-  const baseApp = JSON.parse(readFileSync(sourceAppJsonPath, 'utf8')) as Record<string, unknown>;
-  const stagedAppRaw = { ...baseApp, domains: origins };
-  const stagedApp = parseAppDeclaration(stagedAppRaw);
-  assertCondition(
-    stagedApp.dshKernel !== undefined,
-    'examples/public-detail/app.json must pin dshKernel (legacy host fallback is forbidden)',
-  );
-  const pinnedDshKernel = stagedApp.dshKernel!;
-
-  const stagedAppPath = join(workDir, 'app.json');
-  writeFileSync(stagedAppPath, `${JSON.stringify(stagedAppRaw, null, 2)}\n`, 'utf8');
-
-  const dbPath = join(workDir, 'db.sqlite');
+  const preparedWorkDir = prepareWorkDir(opts.workDir, opts.allowExisting);
+  const { workDir } = preparedWorkDir;
   let launched: Awaited<ReturnType<typeof launchDev>> | undefined;
   let shouldKeepServing = false;
 
   try {
+    const ports = opts.ports ?? (await pickTwoDistinctFreePorts());
+    const origins: [string, string] = [
+      `http://127.0.0.1:${ports[0]}`,
+      `http://127.0.0.1:${ports[1]}`,
+    ];
+
+    // Stage a copy of examples/public-detail/app.json bound to the selected loopback ports
+    // so the checked-in template remains untouched while buildApp/initHello run against real origins.
+    const baseApp = JSON.parse(readFileSync(sourceAppJsonPath, 'utf8')) as Record<string, unknown>;
+    const stagedAppRaw = { ...baseApp, domains: origins };
+    const stagedApp = parseAppDeclaration(stagedAppRaw);
+    assertCondition(
+      stagedApp.dshKernel !== undefined,
+      'examples/public-detail/app.json must pin dshKernel (legacy host fallback is forbidden)',
+    );
+    const pinnedDshKernel = stagedApp.dshKernel!;
+
+    const stagedAppPath = join(workDir, 'app.json');
+    writeFileSync(stagedAppPath, `${JSON.stringify(stagedAppRaw, null, 2)}\n`, 'utf8');
+
+    const dbPath = join(workDir, 'db.sqlite');
     // 0. Prepare and verify the pinned DSH minimal kernel base & workerd execution target
     //    (same control-plane chain as `scripts/kernel-admin.ts prepare` & `verify`).
     const preparedKernel = prepareDshKernel({
@@ -867,6 +990,12 @@ async function main(): Promise<void> {
       dshKernelPin: pinnedDshKernel,
       canonicalOrigin,
       workDir,
+      workDirOwnership: {
+        ownedTempDir: preparedWorkDir.ownedTempDir,
+        existedBefore: preparedWorkDir.existedBefore,
+        runMarkerFile: preparedWorkDir.markerPath,
+        cleanupActionOnExit: determineCleanupAction(preparedWorkDir, opts),
+      },
       entries: [
         {
           role: 'primary (canonical)',
@@ -939,10 +1068,7 @@ async function main(): Promise<void> {
     if (!shouldKeepServing && launched !== undefined) {
       await launched.close();
     }
-    const shouldRemove = !shouldKeepServing && (opts.cleanup || (ephemeral && !opts.keep));
-    if (shouldRemove) {
-      rmSync(workDir, { recursive: true, force: true });
-    }
+    cleanupWorkDir(preparedWorkDir, opts, shouldKeepServing);
   }
 }
 
