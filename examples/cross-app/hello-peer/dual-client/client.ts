@@ -217,8 +217,14 @@ async function callManagedService(
     const callerAppId = asString(payload.callerAppId);
     const callerReleaseId = asString(payload.callerReleaseId);
     const userId = asString(payload.userId);
+    const kernelTag = asString(payload.dshKernel?.upstreamTag);
+    const kernelSha = asString(payload.dshKernel?.runtimeArtifactSha256);
+    const kernelSuffix =
+      kernelTag.length > 0 && kernelSha.length > 0
+        ? `, dshKernel=${kernelTag} (${kernelSha})`
+        : "";
 
-    setText(responseEl, `${message} (providerVersion=${providerVersion})`);
+    setText(responseEl, `${message} (providerVersion=${providerVersion}${kernelSuffix})`);
     setText(execAppEl, executingAppId);
     setText(releaseEl, servedByReleaseId);
     setText(versionEl, providerVersion);

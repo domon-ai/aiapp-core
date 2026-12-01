@@ -19,6 +19,10 @@ interface ProviderGreetPayload {
   callerAppId?: unknown;
   callerReleaseId?: unknown;
   userId?: unknown;
+  dshKernel?: {
+    upstreamTag?: unknown;
+    runtimeArtifactSha256?: unknown;
+  };
   error?: unknown;
 }
 
@@ -114,8 +118,18 @@ async function callProvider(
     const callerReleaseId =
       typeof payload.callerReleaseId === "string" ? payload.callerReleaseId : "";
     const userId = typeof payload.userId === "string" ? payload.userId : "";
+    const kernelTag =
+      typeof payload.dshKernel?.upstreamTag === "string" ? payload.dshKernel.upstreamTag : "";
+    const kernelSha =
+      typeof payload.dshKernel?.runtimeArtifactSha256 === "string"
+        ? payload.dshKernel.runtimeArtifactSha256
+        : "";
+    const kernelSuffix =
+      kernelTag.length > 0 && kernelSha.length > 0
+        ? `, dshKernel=${kernelTag} (${kernelSha})`
+        : "";
 
-    setText(responseEl, `${message} (providerVersion=${providerVersion})`);
+    setText(responseEl, `${message} (providerVersion=${providerVersion}${kernelSuffix})`);
     setText(releaseEl, servedByReleaseId);
     setText(
       callerEl,
