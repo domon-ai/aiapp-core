@@ -1,32 +1,42 @@
 /**
- * Black-box acceptance, round 8 — public-detail dual-entry, canonical, sitemap,
- * private-sentinel non-leakage, 404, hot-cache revocation / 503, and zero
- * first-screen host dispatch.
+ * Black-box acceptance, round 8 (Z9 hardened) — public-detail dual-entry,
+ * full-URL canonical, sitemap, private-sentinel non-leakage, 404, hot-cache
+ * revocation / 503, and zero first-screen host dispatch.
  *
  * Placement note: verified `playwright.config.ts` (`testDir: 'tests'`, default
  * recursive discovery) collects files under `tests/public-r8/`.
  *
- * Fixture strategy:
- * - Prefers `examples/public-detail/` (delivered by Z5) when present in the
- *   working tree; otherwise materializes a shape-compatible isolated fixture
- *   inside the scenario temp dir (`shell` + `public-detail` + `client` + `host`
- *   on DSH minimal kernel `0.2.2-rc.4`).
- * - Sentinel test builds a dedicated isolated copy with a private sentinel
- *   string (`PRIVATE-SENTINEL-R8-...`) placed inside the host implementation
- *   and in build-trace / non-public metadata, asserting that GET `/detail`,
- *   GET `/`, GET `/sitemap.xml`, and GET `/assets/<hex>.js` never leak it.
+ * Product-path strictness (Z01-F2 / Z9):
+ * - The product acceptance suite (`R8.0`–`R8.5` below) MUST build and serve the
+ *   shipped Z5 example at `examples/public-detail/app.json` and its plugin
+ *   source files. It NEVER silently falls back to a synthetic fixture: if the
+ *   shipped Z5 example is missing or incomplete, the product-path test MUST
+ *   fail explicitly naming the missing Z5 example path.
+ * - Synthetic fixture generation is strictly confined to the dedicated
+ *   private-sentinel counter-evidence suite (`R8.3 专用反证`), clearly labeled
+ *   as counter-evidence only and never substituting for the product-path suite.
  *
- * Contract exercised (aligned with Z2/Z3/Z4/Z5):
- * - ExportKind `'public-detail'`, lock artifact role `'public-detail'`
- * - Route `GET /detail` (entry check first, purely static, zero host dispatch)
- * - RFC 6596 `Link: <canonicalOrigin/>; rel="canonical"` on both `/` and
- *   `/detail` across both admitted entries
- * - `GET /sitemap.xml` lists exactly one `<loc>` = canonical primary entry
- *   (no `/detail`, no secondary alias)
- * - `Server-Timing` carries `aiapppage;desc="<releaseId>"`
- * - Unknown paths (including `/detail/<sub>`) return real 404
- * - Warm cache revocation returns 410; catalog outage returns 503 without
- *   leaking cached bytes and recovers to 200 without re-init
+ * Canonical & revocation contract (aligned with Z2/Z3/Z4/Z5/Z7):
+ * - ExportKind `'public-detail'`, lock artifact role `'public-detail'`.
+ * - Route `GET /detail`: entry check first, purely static, zero host dispatch.
+ * - While canonical entry A is active:
+ *   - `GET /` on both A and B emits `Link: <canonicalOrigin/>; rel="canonical"`
+ *     (exact URL `${originA}/`).
+ *   - `GET /detail` on both A and B emits `Link: <canonicalOrigin>/detail; rel="canonical"`
+ *     (exact full `/detail` URL `${originA}/detail`, NOT just origin or `/`).
+ *   - `GET /sitemap.xml` on both A and B lists exactly one `<loc>` = `${originA}/`
+ *     (no `/detail`, no secondary alias).
+ * - After revoking canonical entry A:
+ *   - Entry A returns 410 across `/`, `/detail`, `/sitemap.xml` (no `x-aiapp-release`,
+ *     no cached bytes leaked).
+ *   - Surviving entry B stays 200 and MUST NOT cite revoked A in any `Link` header
+ *     (`canonicalOrigin` is `null` -> `Link` header is omitted on both `/` and
+ *     `/detail`).
+ *   - DB `entries.is_canonical` flags MUST NOT be mutated by revocation (A remains
+ *     `isCanonical=1, revoked=1`; B remains `isCanonical=0, revoked=0`).
+ *   - `GET /sitemap.xml` on surviving B falls back to listing live origin `${originB}/`
+ *     (never A, never `/detail`), which is a sitemap live-origin fallback — NOT a
+ *     DB canonical promotion of B.
  */
 import {
   cpSync,
@@ -44,8 +54,8 @@ import { join } from 'node:path';
 
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 
-import type { ArtifactRecord, CompositionLock, Row, ServerStats } from '../helpers/contracts.js';
-import { revokeViaAdminCommand } from '../helpers/adminCommand.js';
+import type { ArtifactRecord, CompositionLock, ServerStats } from '../helpers/contracts.js';
+import { listEntriesViaModule, revokeViaAdminCommand } from '../helpers/adminCommand.js';
 import {
   launchScenarioServers,
   type LaunchedServers,
@@ -79,6 +89,8 @@ const DSH_KERNEL_PIN = {
 const SENTINEL_HOST_TOKEN = 'PRIVATE-SENTINEL-R8-HOST-SECRET-9f3a1c';
 const SENTINEL_LOCK_LABEL = 'PRIVATE-SENTINEL-R8-LOCK-TRACE-7b2e4d';
 
+const SHIPPED_EXAMPLE_REL = 'examples/public-detail/app.json';
+
 interface PublicDetailScenario {
   root: string;
   workDir: string;
@@ -87,19 +99,22 @@ interface PublicDetailScenario {
   pluginDirs: Record<string, string>;
   origins: [string, string];
   ports: [number, number];
-  source: 'example' | 'fallback-fixture';
+  /** True when `app.json` pins `dshKernel` (determines whether `prepareDshKernel` is needed). */
+  usesDshKernel: boolean;
+  /** Expected static detail HTML bytes on disk from the shipped Z5 example (for product-path identity proof). */
+  shippedDetailHtmlPath?: string;
 }
 
 function normalizeDigest(digest: string): string {
   return digest.startsWith('sha256:') ? digest.slice('sha256:'.length) : digest;
 }
 
-function parseCanonicalLink(header: string | undefined): URL | undefined {
+function parseCanonicalLink(header: string | undefined): { rawUrl: string; url: URL } | undefined {
   if (!header) return undefined;
   const match = LINK_CANONICAL_RE.exec(header);
   if (match === null || match[1] === undefined) return undefined;
   try {
-    return new URL(match[1]);
+    return { rawUrl: match[1], url: new URL(match[1]) };
   } catch {
     return undefined;
   }
@@ -129,26 +144,38 @@ function statsOf(server: ScenarioServer): ServerStats {
 }
 
 /**
- * Discover Z5's `examples/public-detail/` if it has landed; otherwise return
- * undefined so the suite creates a contract-identical isolated fixture.
+ * Strictly require the shipped Z5 example at `examples/public-detail/app.json`
+ * and resolve every declared plugin directory plus its `public-detail` HTML
+ * source file. Never falls back to synthetic fixtures — throws a clear error
+ * naming the missing Z5 example artifact when absent or incomplete.
  */
-function discoverZ5Example():
-  | { appJsonPath: string; pluginDirs: Record<string, string> }
-  | undefined {
+function requireShippedZ5Example(): {
+  appJsonPath: string;
+  pluginDirs: Record<string, string>;
+  usesDshKernel: boolean;
+  detailHtmlPath: string;
+} {
   const exampleDir = join(repoRoot, 'examples', 'public-detail');
   const appJsonPath = join(exampleDir, 'app.json');
   if (!existsSync(appJsonPath)) {
-    return undefined;
+    throw new Error(
+      `缺少 Z5 出货样例 ${SHIPPED_EXAMPLE_REL}（绝对路径：${appJsonPath}）。` +
+        '正式产品路径验收禁止用 fallback fixture 冒充，必须存在并真实构建 Z5 出货样例。',
+    );
   }
+
   const parsed = JSON.parse(readFileSync(appJsonPath, 'utf8')) as {
-    plugins?: Array<{ id?: string }>;
+    dshKernel?: unknown;
+    plugins?: Array<{ id?: string; exports?: string[] }>;
   };
   const plugins = Array.isArray(parsed.plugins) ? parsed.plugins : [];
-  const pluginDirs: Record<string, string> = {};
+  if (plugins.length === 0) {
+    throw new Error(
+      `Z5 出货样例 ${SHIPPED_EXAMPLE_REL} 的 plugins 声明为空，无法执行真实产品路径验收。`,
+    );
+  }
 
-  // Candidate layouts under examples/public-detail/:
-  // 1) examples/public-detail/plugin/plugin.json
-  // 2) examples/public-detail/plugins/<dir>/plugin.json
+  // Candidate plugin directories under examples/public-detail/ (plus hello plugin if reused)
   const candidates: string[] = [];
   const singlePluginDir = join(exampleDir, 'plugin');
   if (existsSync(join(singlePluginDir, 'plugin.json'))) {
@@ -165,48 +192,71 @@ function discoverZ5Example():
       }
     }
   }
-  // Always allow referencing examples/hello/plugin if the example reuses hello-plugin.
   if (existsSync(join(helloPluginDir(), 'plugin.json'))) {
     candidates.push(helloPluginDir());
   }
 
-  const byId = new Map<string, string>();
+  const byId = new Map<
+    string,
+    { dir: string; exports: Record<string, { kind?: string; entry?: string }> }
+  >();
   for (const dir of candidates) {
-    const manifest = JSON.parse(readFileSync(join(dir, 'plugin.json'), 'utf8')) as { id?: string };
+    const manifest = JSON.parse(readFileSync(join(dir, 'plugin.json'), 'utf8')) as {
+      id?: string;
+      exports?: Record<string, { kind?: string; entry?: string }>;
+    };
     if (typeof manifest.id === 'string' && !byId.has(manifest.id)) {
-      byId.set(manifest.id, dir);
+      byId.set(manifest.id, { dir, exports: manifest.exports ?? {} });
     }
   }
 
+  const pluginDirs: Record<string, string> = {};
+  let detailHtmlPath: string | undefined;
+
   for (const ref of plugins) {
-    if (typeof ref.id !== 'string') return undefined;
+    if (typeof ref.id !== 'string') {
+      throw new Error(`Z5 出货样例 ${SHIPPED_EXAMPLE_REL} 存在缺少 id 的插件引用。`);
+    }
     const found = byId.get(ref.id);
-    if (found === undefined) return undefined;
-    pluginDirs[ref.id] = found;
+    if (found === undefined) {
+      throw new Error(
+        `Z5 出货样例 ${SHIPPED_EXAMPLE_REL} 引用的插件 "${ref.id}" 在 examples/public-detail/ 下未找到对应 plugin.json。`,
+      );
+    }
+    pluginDirs[ref.id] = found.dir;
+    for (const exportName of ref.exports ?? []) {
+      const decl = found.exports[exportName];
+      if (decl?.kind === 'public-detail' && typeof decl.entry === 'string') {
+        detailHtmlPath = join(found.dir, decl.entry);
+      }
+    }
   }
-  if (Object.keys(pluginDirs).length === 0) {
-    return undefined;
+
+  if (detailHtmlPath === undefined || !existsSync(detailHtmlPath)) {
+    throw new Error(
+      `Z5 出货样例 ${SHIPPED_EXAMPLE_REL} 未声明有效的 public-detail 导出或其 HTML 文件缺失（解析路径：${detailHtmlPath ?? '未声明'}）。`,
+    );
   }
-  return { appJsonPath, pluginDirs };
+
+  return {
+    appJsonPath,
+    pluginDirs,
+    usesDshKernel: parsed.dshKernel !== undefined && parsed.dshKernel !== null,
+    detailHtmlPath,
+  };
 }
 
 /**
- * Create a self-contained, contract-identical public-detail fixture when Z5's
- * example is not yet merged, OR clone Z5's example into an isolated temp dir.
- *
- * When `injectSentinel` is true:
- * - Embeds `SENTINEL_HOST_TOKEN` in the host plugin implementation (server-side
- *   private secret that must never appear in /, /detail, /sitemap.xml, /assets/*).
- * - Places `SENTINEL_LOCK_LABEL` in the local plugin directory path so it enters
- *   `build-info.json` / build trace metadata (and tests lock portability + no
- *   public leakage), and in a private host-only constant/annotation.
+ * Prepare an isolated run directory for the REAL shipped Z5 example (copying
+ * only `app.json` with `domains` bound to the scenario's ephemeral ports; all
+ * plugin source files are built directly from `examples/public-detail/**`).
  */
-function createPublicDetailScenario(opts: {
+function createShippedProductScenario(opts: {
   name: string;
   ports: [number, number];
-  injectSentinel?: boolean;
 }): PublicDetailScenario {
-  const root = mkdtempSync(join(tmpdir(), `aiapp-r8-${opts.name}-`));
+  const shipped = requireShippedZ5Example();
+  const root = mkdtempSync(join(tmpdir(), `aiapp-r8-product-${opts.name}-`));
   const workDir = join(root, 'work');
   mkdirSync(workDir, { recursive: true });
   const dbPath = join(root, 'catalog.sqlite');
@@ -215,37 +265,52 @@ function createPublicDetailScenario(opts: {
     `http://127.0.0.1:${opts.ports[1]}`,
   ];
 
-  const discovered = opts.injectSentinel ? undefined : discoverZ5Example();
-  if (discovered !== undefined) {
-    const parsed = JSON.parse(readFileSync(discovered.appJsonPath, 'utf8')) as Record<
-      string,
-      unknown
-    >;
-    const appJsonPath = join(root, 'app.json');
-    writeFileSync(
-      appJsonPath,
-      `${JSON.stringify({ ...parsed, domains: [...origins] }, null, 2)}\n`,
-      'utf8',
-    );
-    return {
-      root,
-      workDir,
-      dbPath,
-      appJsonPath,
-      pluginDirs: discovered.pluginDirs,
-      origins,
-      ports: opts.ports,
-      source: 'example',
-    };
-  }
+  const parsed = JSON.parse(readFileSync(shipped.appJsonPath, 'utf8')) as Record<string, unknown>;
+  const appJsonPath = join(root, 'app.json');
+  writeFileSync(
+    appJsonPath,
+    `${JSON.stringify({ ...parsed, domains: [...origins] }, null, 2)}\n`,
+    'utf8',
+  );
 
-  // Fallback同形夹具（或哨兵专用隔离夹具）：复用 hello 插件的壳/客户端/宿主形态并增加 public-detail 导出。
-  const pluginDirName = opts.injectSentinel ? `plugin-${SENTINEL_LOCK_LABEL}` : 'plugin';
-  const pluginDir = join(root, pluginDirName);
+  return {
+    root,
+    workDir,
+    dbPath,
+    appJsonPath,
+    pluginDirs: shipped.pluginDirs,
+    origins,
+    ports: opts.ports,
+    usesDshKernel: shipped.usesDshKernel,
+    shippedDetailHtmlPath: shipped.detailHtmlPath,
+  };
+}
+
+/**
+ * Dedicated counter-evidence fixture ONLY for private-sentinel isolation
+ * (`R8.3`). Never used to satisfy product-path acceptance (`R8.0`–`R8.5`).
+ *
+ * Places `SENTINEL_HOST_TOKEN` in the host module source and
+ * `SENTINEL_LOCK_LABEL` in the local plugin directory path (build-info trace)
+ * and host source, so we can prove those private strings exist in private build
+ * artifacts/traces yet never leak into `lock.json`, `/`, `/detail`,
+ * `/sitemap.xml`, or `/assets/*.js`.
+ */
+function createSentinelCounterEvidenceScenario(opts: {
+  ports: [number, number];
+}): PublicDetailScenario {
+  const root = mkdtempSync(join(tmpdir(), 'aiapp-r8-sentinel-counterevidence-'));
+  const workDir = join(root, 'work');
+  mkdirSync(workDir, { recursive: true });
+  const dbPath = join(root, 'catalog.sqlite');
+  const origins: [string, string] = [
+    `http://127.0.0.1:${opts.ports[0]}`,
+    `http://127.0.0.1:${opts.ports[1]}`,
+  ];
+
+  const pluginDir = join(root, `plugin-${SENTINEL_LOCK_LABEL}`);
   mkdirSync(pluginDir, { recursive: true });
 
-  // Copy hello's client.ts & shell.html (keeping #hello-button / #hello-response semantics),
-  // and provide detail.html + host.ts (with optional private sentinel).
   cpSync(join(helloPluginDir(), 'shell.html'), join(pluginDir, 'shell.html'));
   cpSync(join(helloPluginDir(), 'client.ts'), join(pluginDir, 'client.ts'));
 
@@ -254,23 +319,12 @@ function createPublicDetailScenario(opts: {
     '<html lang="en">',
     '  <head>',
     '    <meta charset="utf-8" />',
-    '    <meta name="viewport" content="width=device-width, initial-scale=1" />',
-    '    <title>Public App Detail — aiapp-core R8</title>',
-    '    <style>',
-    '      body { font-family: system-ui, sans-serif; margin: 2rem; color: #1c2430; }',
-    '      main { max-width: 40rem; margin: 0 auto; }',
-    '    </style>',
+    '    <title>Sentinel Counter-Evidence Detail</title>',
     '  </head>',
     '  <body>',
     '    <main data-public-detail="true">',
-    '      <h1>Public App Detail</h1>',
-    '      <section id="app-detail-overview">',
-    '        <p>Public-facing overview for visitors and search indexing. Strictly static, zero JS required.</p>',
-    '        <dl>',
-    '          <dt>Capability</dt>',
-    '          <dd>Dual-entry canonical public detail page with zero first-screen host dispatch.</dd>',
-    '        </dl>',
-    '      </section>',
+    '      <h1>Sentinel Counter-Evidence Detail</h1>',
+    '      <section><p>Static public body used solely to prove private host/lock sentinels do not leak.</p></section>',
     '    </main>',
     '  </body>',
     '</html>',
@@ -278,39 +332,28 @@ function createPublicDetailScenario(opts: {
   ].join('\n');
   writeFileSync(join(pluginDir, 'detail.html'), detailHtml, 'utf8');
 
-  const sentinelComment = opts.injectSentinel
-    ? `\n// Private host-only credential sentinel (must never leak to public pages/assets/sitemap)\nconst INTERNAL_PRIVATE_SENTINEL = ${JSON.stringify(SENTINEL_HOST_TOKEN)};\nconst INTERNAL_LOCK_TRACE_SENTINEL = ${JSON.stringify(SENTINEL_LOCK_LABEL)};\n`
-    : '';
-  const hostSource = `// Host contribution for R8 public-detail acceptance fixture (DSH minimal kernel).
+  const hostSource = `// Private-sentinel counter-evidence host module (DSH minimal kernel).
 import { Context } from "@deepseek-ai/cordis";
-${sentinelComment}
-export const name = "public-detail-dsh-host";
+
+const INTERNAL_PRIVATE_SENTINEL = ${JSON.stringify(SENTINEL_HOST_TOKEN)};
+const INTERNAL_LOCK_TRACE_SENTINEL = ${JSON.stringify(SENTINEL_LOCK_LABEL)};
+
+export const name = "public-detail-sentinel-host";
 
 export function apply(ctx: Context): void {
   ctx.provide("aiappHost", {
     services: {
-      greet: async (input: unknown) => {
-        const rawName = (input as { name?: unknown } | null | undefined)?.name;
-        const targetName =
-          typeof rawName === "string" && rawName.trim().length > 0 ? rawName.trim() : "world";
-        return {
-          message: \`Hello, \${targetName}! — from aiapp-core host\`,
-          servedAt: new Date().toISOString(),
-          pid:
-            typeof process !== "undefined" && typeof process.pid === "number" && process.pid > 1
-              ? process.pid
-              : "workerd",
-          hostMode: "dsh-plugin",
-          hasPrivateConfig: ${opts.injectSentinel ? 'INTERNAL_PRIVATE_SENTINEL.length > 0 && INTERNAL_LOCK_TRACE_SENTINEL.length > 0' : 'false'},
-        };
-      },
+      greet: async () => ({
+        message: "sentinel-counter-evidence-ok",
+        hasPrivateConfig: INTERNAL_PRIVATE_SENTINEL.length > 0 && INTERNAL_LOCK_TRACE_SENTINEL.length > 0,
+      }),
     },
   });
 }
 `;
   writeFileSync(join(pluginDir, 'host.ts'), hostSource, 'utf8');
 
-  const pluginId = opts.injectSentinel ? 'public-detail-sentinel-plugin' : 'public-detail-plugin';
+  const pluginId = 'public-detail-sentinel-plugin';
   const pluginManifest = {
     schemaVersion: 1,
     id: pluginId,
@@ -330,8 +373,8 @@ export function apply(ctx: Context): void {
 
   const appDecl = {
     schemaVersion: 1,
-    id: opts.injectSentinel ? 'public-detail-sentinel' : 'public-detail-app',
-    name: opts.injectSentinel ? 'public-detail-sentinel' : 'public-detail-app',
+    id: 'public-detail-sentinel',
+    name: 'public-detail-sentinel',
     environment: 'local',
     domains: [...origins],
     dshKernel: { ...DSH_KERNEL_PIN },
@@ -354,7 +397,7 @@ export function apply(ctx: Context): void {
     pluginDirs: { [pluginId]: pluginDir },
     origins,
     ports: opts.ports,
-    source: 'fallback-fixture',
+    usesDshKernel: true,
   };
 }
 
@@ -364,7 +407,7 @@ function cleanupPublicDetailScenario(scenario: PublicDetailScenario | undefined)
   }
 }
 
-test.describe('R8 公开 App 详情黑盒验收（双入口、canonical、sitemap、哨兵隔离、404、热缓存撤销/503、首屏零派发）', () => {
+test.describe('R8 正式产品路径黑盒验收（必须使用 Z5 出货样例 examples/public-detail/，禁用 fallback 冒充）', () => {
   test.describe.configure({ mode: 'serial' });
 
   let scenario: PublicDetailScenario | undefined;
@@ -376,32 +419,25 @@ test.describe('R8 公开 App 详情黑盒验收（双入口、canonical、sitema
   let detailBytesA: Buffer | undefined;
   let clientAssetPath: string | undefined;
 
-  test.beforeAll(async () => {
-    const portA = await pickPort();
-    const portB = await pickPort();
-    scenario = createPublicDetailScenario({
-      name: 'dual-public-detail',
-      ports: [portA, portB],
-    });
-  });
-
   test.afterAll(async () => {
     if (launched) await launched.close().catch(() => {});
     cleanupPublicDetailScenario(scenario);
   });
 
-  test('R8.0 构建与双入口初始化：lock 含 public-detail 制品且双 server 经 launcher 启动', async () => {
-    expect(scenario, '前置：场景目录缺失').toBeTruthy();
-    test.info().annotations.push({
-      type: 'info',
-      description: `fixture 来源：${scenario!.source}`,
+  test('R8.0 真实构建 Z5 出货样例并双入口初始化：缺 examples/public-detail/app.json 必须明确失败', async () => {
+    const portA = await pickPort();
+    const portB = await pickPort();
+    // 严格要求 Z5 出货样例存在，缺失时直接抛错指出缺失的 Z5 样例（绝不静默造 fallback fixture）。
+    scenario = createShippedProductScenario({
+      name: 'dual-public-detail',
+      ports: [portA, portB],
     });
 
     const { buildApp } = await loadBuildModule();
     const result = await buildApp({
-      appJsonPath: scenario!.appJsonPath,
-      workDir: scenario!.workDir,
-      pluginDirs: scenario!.pluginDirs,
+      appJsonPath: scenario.appJsonPath,
+      workDir: scenario.workDir,
+      pluginDirs: scenario.pluginDirs,
     });
     releaseId = result.releaseId;
     lock = result.lock;
@@ -415,43 +451,64 @@ test.describe('R8 公开 App 详情黑盒验收（双入口、canonical、sitema
     ).toBeTruthy();
     expect(detailArtifact!.digest, 'public-detail 摘要格式非法').toMatch(DIGEST_RE);
 
+    // 真实制品对照：锁中的 public-detail 制品字节必须与 Z5 出货样例源码中的 detail HTML 逐字节一致
+    const shippedDetailBytes = readFileSync(scenario.shippedDetailHtmlPath!);
+    const builtDetailBytes = readFileSync(
+      join(scenario.workDir, 'artifacts', normalizeDigest(detailArtifact!.digest)),
+    );
+    expect(
+      builtDetailBytes.equals(shippedDetailBytes),
+      '构建出的 public-detail 制品字节必须与 Z5 出货样例 detail HTML 源文件一致',
+    ).toBe(true);
+
     const clientArtifact = artifacts.find((a) => a.role === 'client-script');
     if (clientArtifact !== undefined) {
       clientAssetPath = `/assets/${normalizeDigest(clientArtifact.digest)}.js`;
     }
 
     const control = await loadControlModule();
-    const { prepareDshKernel } = await loadKernelAdminModule();
-    prepareDshKernel({
-      dbPath: scenario!.dbPath,
-      workDir: scenario!.workDir,
-      version: '0.2.2-rc.4',
-    });
+    if (scenario.usesDshKernel) {
+      const { prepareDshKernel } = await loadKernelAdminModule();
+      prepareDshKernel({
+        dbPath: scenario.dbPath,
+        workDir: scenario.workDir,
+        version: '0.2.2-rc.4',
+      });
+    }
     const initResult = await control.initHello({
-      dbPath: scenario!.dbPath,
-      workDir: scenario!.workDir,
-      allowedOrigins: [...scenario!.origins],
+      dbPath: scenario.dbPath,
+      workDir: scenario.workDir,
+      allowedOrigins: [...scenario.origins],
     });
     expect(initResult.releaseCreated, '首次 initHello 应创建发布').toBe(true);
     expect(initResult.releaseId, 'initHello releaseId 应等于 buildApp releaseId').toBe(releaseId);
     expect(initResult.entriesRegistered, '应按声明顺序登记两个入口').toEqual([
-      ...scenario!.origins,
+      ...scenario.origins,
     ]);
 
+    // 校验初始 DB canonical 旗标：入口 A 为 is_canonical=1，入口 B 为 is_canonical=0
+    const initialEntries = await listEntriesViaModule(scenario.dbPath);
+    const initRowA = initialEntries.find((row) => row.origin === scenario!.origins[0]);
+    const initRowB = initialEntries.find((row) => row.origin === scenario!.origins[1]);
+    expect(initRowA, 'entries 缺少主入口 A').toBeTruthy();
+    expect(initRowB, 'entries 缺少副入口 B').toBeTruthy();
+    expect(Number(initRowA!.isCanonical), '初始状态入口 A is_canonical 应为 1').toBe(1);
+    expect(Number(initRowB!.isCanonical), '初始状态入口 B is_canonical 应为 0').toBe(0);
+
     launched = await launchScenarioServers({
-      dbPath: scenario!.dbPath,
-      workDir: scenario!.workDir,
-      ports: [...scenario!.ports],
+      dbPath: scenario.dbPath,
+      workDir: scenario.workDir,
+      ports: [...scenario.ports],
       requireProcessStats: true,
     });
     expect(launched.via, '双入口应经由 launchDev 启动').toBe('launcher');
     serverA = launched.servers[0];
     serverB = launched.servers[1];
-    expect(serverA?.origin).toBe(scenario!.origins[0]);
-    expect(serverB?.origin).toBe(scenario!.origins[1]);
+    expect(serverA?.origin).toBe(scenario.origins[0]);
+    expect(serverB?.origin).toBe(scenario.origins[1]);
   });
 
-  test('R8.1 双入口 GET /detail：字节全等、200、同 x-aiapp-release、Server-Timing aiapppage=releaseId、禁 JS 正文可见', async ({
+  test('R8.1 双入口 GET /detail：与出货样例逐字节全等、200、同 x-aiapp-release、Server-Timing aiapppage=releaseId、禁 JS 正文可见', async ({
     browser,
     request,
   }) => {
@@ -489,8 +546,13 @@ test.describe('R8 公开 App 详情黑盒验收（双入口、canonical、sitema
 
     const bodyA = await resA.body();
     const bodyB = await resB.body();
+    const shippedDetailBytes = readFileSync(scenario!.shippedDetailHtmlPath!);
     expect(bodyA.byteLength, '/detail 响应体不应为空').toBeGreaterThan(0);
     expect(bodyB.equals(bodyA), '双入口 GET /detail 响应字节必须完全相等').toBe(true);
+    expect(
+      bodyA.equals(shippedDetailBytes),
+      '在线 GET /detail 字节必须与 Z5 出货样例 detail HTML 逐字节一致',
+    ).toBe(true);
     expect(bodyA.toString('utf8').toLowerCase(), '/detail 必须为纯静态 HTML，不含 <script').not.toContain(
       '<script',
     );
@@ -507,7 +569,6 @@ test.describe('R8 公开 App 详情黑盒验收（双入口、canonical、sitema
         await expect(h1, `${origin}/detail 禁 JS 时 h1 应可见`).toBeVisible();
         expect(((await h1.textContent()) ?? '').trim().length, 'h1 文本不应为空').toBeGreaterThan(0);
 
-        // 详情块：优先匹配 main / section / article / [data-public-detail] 的非空正文
         const detailBlock = page
           .locator('[data-public-detail], main, article, section')
           .first();
@@ -521,34 +582,48 @@ test.describe('R8 公开 App 详情黑盒验收（双入口、canonical、sitema
     }
   });
 
-  test('R8.2 同 canonical 与 sitemap：双入口 / 与 /detail 的 Link 都指主入口；sitemap 恰一条 <loc>=主入口', async ({
+  test('R8.2 同完整 canonical URL 与 sitemap：双入口 / 指 <A>/、/detail 指完整 <A>/detail；sitemap 恰一条 <loc>=<A>/', async ({
     request,
   }) => {
     expect(scenario && serverA && serverB, '前置：双入口 server 未就绪').toBeTruthy();
     const [originA, originB] = scenario!.origins;
 
-    for (const origin of [originA, originB]) {
-      for (const route of ['/', '/detail'] as const) {
+    // 强断言（与 Z7 对齐）：
+    // - 首页 `/` 在主入口 A 与副入口 B 的 Link canonical 都是完整的 `${originA}/`
+    // - 详情页 `/detail` 在主入口 A 与副入口 B 的 Link canonical 都是同一个完整的 `${originA}/detail`（不能只比 origin，也不得回落成 `/`）
+    const expectedCanonicalByRoute: Record<'/' | '/detail', string> = {
+      '/': `${originA}/`,
+      '/detail': `${originA}/detail`,
+    };
+
+    for (const route of ['/', '/detail'] as const) {
+      const seenRawUrls: string[] = [];
+      for (const origin of [originA, originB]) {
         const res = await request.get(`${origin}${route}`);
         expect(res.status(), `${origin}${route} 应返回 200`).toBe(200);
         const linkHeader = res.headers()['link'];
-        const canonical = parseCanonicalLink(linkHeader);
+        const parsed = parseCanonicalLink(linkHeader);
         expect(
-          canonical,
+          parsed,
           `${origin}${route} 应返回 RFC 6596 Link rel="canonical" 头，实际：${JSON.stringify(linkHeader)}`,
         ).toBeTruthy();
         expect(
-          canonical!.origin,
-          `${origin}${route} 的 canonical origin 必须指向主入口 ${originA}`,
-        ).toBe(originA);
+          parsed!.url.href,
+          `${origin}${route} 的 canonical 完整 URL 必须精确等于 ${expectedCanonicalByRoute[route]}，实际 Link=${JSON.stringify(linkHeader)}`,
+        ).toBe(expectedCanonicalByRoute[route]);
         expect(
-          canonical!.pathname,
-          `${origin}${route} 的 canonical 应指向主入口根路径 /`,
-        ).toBe('/');
+          parsed!.rawUrl,
+          `${origin}${route} 的 Link 目标串必须精确等于 ${expectedCanonicalByRoute[route]}`,
+        ).toBe(expectedCanonicalByRoute[route]);
+        seenRawUrls.push(parsed!.url.href);
       }
+      expect(
+        seenRawUrls[0],
+        `主入口与副入口的 ${route} 必须指向同一个完整 canonical URL`,
+      ).toBe(seenRawUrls[1]);
     }
 
-    // 两个入口各自的 /sitemap.xml 都必须恰好只列 1 条 <loc> = 主入口（不含 /detail、不含副入口）
+    // 两个入口各自的 /sitemap.xml 都必须恰好只列 1 条 <loc> = 主入口根路径（不含 /detail、不含副入口）
     for (const origin of [originA, originB]) {
       const sitemapRes = await request.get(`${origin}/sitemap.xml`);
       expect(sitemapRes.status(), `${origin}/sitemap.xml 应返回 200`).toBe(200);
@@ -569,7 +644,6 @@ test.describe('R8 公开 App 详情黑盒验收（双入口、canonical、sitema
     expect(scenario && serverA && serverB, '前置：双入口 server 未就绪').toBeTruthy();
     const [originA, originB] = scenario!.origins;
 
-    // 确认进入本测试前（仅 GET /、/detail、/sitemap.xml）两入口均零加载零派发
     const preA = statsOf(serverA!);
     const preB = statsOf(serverB!);
     expect(preA.hostDispatches, '冷态入口 A hostDispatches 应为 0').toBe(0);
@@ -598,13 +672,13 @@ test.describe('R8 公开 App 详情黑盒验收（双入口、canonical、sitema
       expect(homeNav?.status()).toBe(200);
       await pageHome.waitForLoadState('networkidle');
 
-      const helloBtn = pageHome.locator('#hello-button');
-      const hasInteractiveButton = (await helloBtn.count()) > 0 && clientAssetPath !== undefined;
+      // 兼容 Z5 样例（#pd-host-button / #pd-host-response）或通用 data-client-ready 按钮
+      const readyBtn = pageHome.locator('button[data-client-ready="true"]').first();
+      const hasInteractiveButton = clientAssetPath !== undefined && (await pageHome.locator('button').count()) > 0;
       if (hasInteractiveButton) {
-        await expect(pageHome.locator('#hello-button[data-client-ready="true"]')).toBeVisible();
+        await expect(readyBtn, '首页交互按钮应完成客户端就绪接管').toBeVisible();
       }
 
-      // 断言冷开 / 与 /detail 后，/host/ 请求为 0，且 stats 中 hostDispatches=0、loaderBinds=0
       const hostReqsBeforeClick = requestsSeen.filter((p) => p.startsWith('/host/'));
       expect(
         hostReqsBeforeClick,
@@ -621,8 +695,12 @@ test.describe('R8 公开 App 详情黑盒验收（双入口、canonical、sitema
 
       // 若样例首页有可交互按钮，点击一次后才应产生 +1 真实宿主派发
       if (hasInteractiveButton) {
-        await helloBtn.click();
-        await expect(pageHome.locator('#hello-response')).toContainText('from aiapp-core host');
+        const hostResponsePromise = pageHome.waitForResponse(
+          (res) => new URL(res.url()).pathname.startsWith('/host/') && res.request().method() === 'POST',
+        );
+        await readyBtn.click();
+        const hostRes = await hostResponsePromise;
+        expect(hostRes.status(), '点击首页按钮触发的 /host/* 请求应返回 200').toBe(200);
         const afterClickA = statsOf(serverA!);
         expect(afterClickA.hostDispatches, '点击首页按钮后 A hostDispatches 应 +1').toBe(1);
         expect(afterClickA.loaderBinds ?? 0, '点击首页按钮后 A loaderBinds 应 >= 1').toBeGreaterThanOrEqual(1);
@@ -636,13 +714,13 @@ test.describe('R8 公开 App 详情黑盒验收（双入口、canonical、sitema
     }
   });
 
-  test('R8.4 未知路径 404（含 /detail/<sub>）、热缓存撤销 → 410、503 期不吐缓存并可恢复 200', async ({
+  test('R8.4 未知路径 404、热缓存撤销主入口 A（A=410、存活 B 不引用 A 且无 Link、DB is_canonical 不动、sitemap 存活回退）、503 不吐缓存并恢复 200', async ({
     request,
   }) => {
     expect(scenario && serverA && serverB, '前置：双入口 server 未就绪').toBeTruthy();
     const [originA, originB] = scenario!.origins;
 
-    // 4a. 未知路径（含 /detail/<sub>、/detail/、/nonexistent）真实 404
+    // 4a. 未知路径（含 /detail/<sub>、/no-such-public-page）真实 404
     for (const unknownPath of ['/detail/sub', '/detail/nested/path', '/no-such-public-page']) {
       const resA = await request.get(`${originA}${unknownPath}`);
       expect(resA.status(), `${originA}${unknownPath} 应返回 404`).toBe(404);
@@ -652,13 +730,13 @@ test.describe('R8 公开 App 详情黑盒验收（双入口、canonical、sitema
       expect(resB.status(), `${originB}${unknownPath} 应返回 404`).toBe(404);
     }
 
-    // 4b. 先对两入口预热 GET /detail（确认命中热缓存且 200）
+    // 4b. 预热双入口 GET /detail（命中热缓存且 200）
     const warmA = await request.get(`${originA}/detail`);
     expect(warmA.status(), '预热 A /detail 应为 200').toBe(200);
     const warmB = await request.get(`${originB}/detail`);
     expect(warmB.status(), '预热 B /detail 应为 200').toBe(200);
 
-    // 4c. 撤销入口 A（保留热缓存）→ 入口 A 的 /detail 立即返回 410，不吐缓存、不带 x-aiapp-release
+    // 4c. 撤销主入口 A（热缓存已热）→ A 的 /detail 与 / 立即 410，不吐缓存、无 x-aiapp-release
     const dispatchesBeforeRevokeA = statsOf(serverA!).hostDispatches;
     await revokeViaAdminCommand(scenario!.dbPath, originA);
 
@@ -670,20 +748,54 @@ test.describe('R8 公开 App 详情黑盒验收（双入口、canonical、sitema
     ).toBeUndefined();
     const revokedTextA = await revokedDetailA.text();
     if (detailBytesA !== undefined) {
-      expect(revokedTextA, '撤销后 410 不得吐出热缓存的 /detail HTML').not.toContain('<!doctype html>');
+      expect(revokedTextA.toLowerCase(), '撤销后 410 不得吐出热缓存的 /detail HTML').not.toContain(
+        '<!doctype html>',
+      );
     }
     expect(statsOf(serverA!).hostDispatches, '撤销后 /detail 不得触发宿主派发').toBe(
       dispatchesBeforeRevokeA,
     );
 
-    // 入口 B 仍保持 200（且 canonical/sitemap 自动回退到存活的 B）
-    const stillOkB = await request.get(`${originB}/detail`);
-    expect(stillOkB.status(), '撤销 A 不得影响 B 的 GET /detail').toBe(200);
-    expect(stillOkB.headers()['x-aiapp-release']).toBe(releaseId);
-    const fallbackCanonical = parseCanonicalLink(stillOkB.headers()['link']);
-    expect(fallbackCanonical?.origin, '撤销 A 后 B /detail 的 canonical 应回退到 B').toBe(originB);
+    // 4d. 撤销主入口 A 后对存活入口 B 与 DB 权威旗标的精确校验（Z01-F2）：
+    // - catalog.resolveActiveEntry 返回 canonicalOrigin === null，因此 B 的 `/` 与 `/detail`
+    //   都不再引用已撤销的 A，且 Link 头应缺失（undefined），绝不能误断言 B 被升格为 canonical。
+    for (const route of ['/', '/detail'] as const) {
+      const stillOkB = await request.get(`${originB}${route}`);
+      expect(stillOkB.status(), `撤销 A 不得影响存活入口 B 的 GET ${route}`).toBe(200);
+      expect(stillOkB.headers()['x-aiapp-release']).toBe(releaseId);
+      const linkAfterRevoke = stillOkB.headers()['link'];
+      expect(
+        linkAfterRevoke,
+        `撤销主入口 A 后，存活 B 的 ${route} 不得再带 Link canonical 头（canonicalOrigin=null，也不得引用已撤销的 A），实际：${JSON.stringify(linkAfterRevoke)}`,
+      ).toBeUndefined();
+    }
 
-    // 4d. 503 期不吐缓存：rename db -> /detail 503（不吐热缓存字节、无 x-aiapp-release）-> 恢复 -> B 回到 200、A 维持 410
+    // - DB entries.is_canonical 旗标不得因撤销 A 而把 B 改为 canonical：
+    //   A 保持 isCanonical=1, revoked=1；B 保持 isCanonical=0, revoked=0。
+    const entriesAfterRevoke = await listEntriesViaModule(scenario!.dbPath);
+    const rowA = entriesAfterRevoke.find((row) => row.origin === originA);
+    const rowB = entriesAfterRevoke.find((row) => row.origin === originB);
+    expect(rowA, '撤销后 entries 仍应保留 A 历史行').toBeTruthy();
+    expect(rowB, '撤销后 entries 仍应保留 B 存活行').toBeTruthy();
+    expect(Number(rowA!.revoked), 'A 的 revoked 应为 1').toBe(1);
+    expect(Number(rowA!.isCanonical), '撤销不得改写 A 原有的 is_canonical=1 旗标').toBe(1);
+    expect(Number(rowB!.revoked), 'B 的 revoked 应保持 0').toBe(0);
+    expect(
+      Number(rowB!.isCanonical),
+      '撤销 A 不得将 DB 中 B 的 is_canonical 标为 1（sitemap 回退≠DB canonical 升格）',
+    ).toBe(0);
+
+    // - sitemap.xml（运行期公开存活入口回退）：存活 B 的 /sitemap.xml 列出 B 根路径且不含 A 与 /detail
+    const sitemapAfterRevoke = await request.get(`${originB}/sitemap.xml`);
+    expect(sitemapAfterRevoke.status(), '撤销 A 后存活 B 的 /sitemap.xml 应仍为 200').toBe(200);
+    const sitemapXmlAfter = await sitemapAfterRevoke.text();
+    expect(extractSitemapLocs(sitemapXmlAfter), '存活 B 的 sitemap 应回退列存活入口 B').toEqual([
+      `${originB}/`,
+    ]);
+    expect(sitemapXmlAfter, '存活 B 的 sitemap 不得再引用已撤销的 A').not.toContain(originA);
+    expect(sitemapXmlAfter, '存活 B 的 sitemap 不得包含 /detail').not.toContain('/detail');
+
+    // 4e. 503 期不吐缓存：rename db -> /detail 503 -> 恢复 -> B 回到 200、A 维持 410
     const beforeOutageB = statsOf(serverB!);
     renameSync(scenario!.dbPath, `${scenario!.dbPath}.gone`);
     try {
@@ -713,6 +825,10 @@ test.describe('R8 公开 App 详情黑盒验收（双入口、canonical、sitema
     const recoveredDetailB = await request.get(`${originB}/detail`);
     expect(recoveredDetailB.status(), '目录恢复后 B GET /detail 应恢复 200').toBe(200);
     expect(recoveredDetailB.headers()['x-aiapp-release']).toBe(releaseId);
+    expect(
+      recoveredDetailB.headers()['link'],
+      '目录恢复后存活 B 仍无有效 canonical，不得冒出 Link 头',
+    ).toBeUndefined();
     if (detailBytesA !== undefined) {
       expect((await recoveredDetailB.body()).equals(detailBytesA), '恢复后 /detail 字节应一致').toBe(
         true,
@@ -729,7 +845,7 @@ test.describe('R8 公开 App 详情黑盒验收（双入口、canonical、sitema
   });
 });
 
-test.describe('R8.3 私有哨兵不泄露（host 实现与 lock/build 轨迹含哨兵串）', () => {
+test.describe('R8.3 专用反证（仅哨兵隔离测试，不替代正式产品路径）：私有哨兵不泄露', () => {
   let sentinelScenario: PublicDetailScenario | undefined;
   let launched: LaunchedServers | undefined;
 
@@ -738,15 +854,19 @@ test.describe('R8.3 私有哨兵不泄露（host 实现与 lock/build 轨迹含�
     cleanupPublicDetailScenario(sentinelScenario);
   });
 
-  test('R8.3 /detail、/、/sitemap.xml、/assets/* 响应体均不得包含 host 或 lock 层私有哨兵串', async ({
+  test('R8.3 [仅反证夹具] /detail、/、/sitemap.xml、/assets/* 响应体均不得包含 host 或 lock 层私有哨兵串', async ({
     request,
   }) => {
+    test.info().annotations.push({
+      type: 'counter-evidence-only',
+      description:
+        '本用例使用含人工哨兵串的专用隔离夹具，仅用于反证私有宿主/构建轨迹不泄露；绝不替代 R8.0–R8.5 正式 Z5 出货样例验收。',
+    });
+
     const portA = await pickPort();
     const portB = await pickPort();
-    sentinelScenario = createPublicDetailScenario({
-      name: 'sentinel-isolation',
+    sentinelScenario = createSentinelCounterEvidenceScenario({
       ports: [portA, portB],
-      injectSentinel: true,
     });
 
     const { buildApp } = await loadBuildModule();
@@ -756,16 +876,12 @@ test.describe('R8.3 私有哨兵不泄露（host 实现与 lock/build 轨迹含�
       pluginDirs: sentinelScenario.pluginDirs,
     });
 
-    // 验证前置：哨兵确实存在于私有宿主制品与 build-info 轨迹中（证明不是空测试），且不进入 lock.json 公开便携字段
     const lockText = readFileSync(join(sentinelScenario.workDir, 'lock.json'), 'utf8');
     expect(
       lockText,
       'lock.json 本身不得泄露本地路径哨兵（发布身份可移植）',
     ).not.toContain(SENTINEL_LOCK_LABEL);
-    expect(
-      lockText,
-      'lock.json 不得包含宿主私有哨兵',
-    ).not.toContain(SENTINEL_HOST_TOKEN);
+    expect(lockText, 'lock.json 不得包含宿主私有哨兵').not.toContain(SENTINEL_HOST_TOKEN);
 
     const buildInfoPath = join(sentinelScenario.workDir, 'build-info.json');
     if (existsSync(buildInfoPath)) {
@@ -783,10 +899,9 @@ test.describe('R8.3 私有哨兵不泄露（host 实现与 lock/build 轨迹含�
       join(sentinelScenario.workDir, 'artifacts', normalizeDigest(hostArtifact!.digest)),
       'utf8',
     );
-    expect(
-      hostBytes,
-      '前置校验：宿主私有制品中必须实际包含私有哨兵串',
-    ).toContain(SENTINEL_HOST_TOKEN);
+    expect(hostBytes, '前置校验：宿主私有制品中必须实际包含私有哨兵串').toContain(
+      SENTINEL_HOST_TOKEN,
+    );
 
     const control = await loadControlModule();
     const { prepareDshKernel } = await loadKernelAdminModule();
@@ -815,9 +930,10 @@ test.describe('R8.3 私有哨兵不泄露（host 实现与 lock/build 轨迹含�
           (a.role === 'client-script' || String(a.role).startsWith('view-module:')),
       )
       .map((a) => `/assets/${normalizeDigest(a.digest)}.js`);
-    expect(jsAssets.length, '前置校验：应至少有 1 个 /assets/*.js 公开浏览器制品').toBeGreaterThanOrEqual(
-      1,
-    );
+    expect(
+      jsAssets.length,
+      '前置校验：应至少有 1 个 /assets/*.js 公开浏览器制品',
+    ).toBeGreaterThanOrEqual(1);
 
     const sentinels = [SENTINEL_HOST_TOKEN, SENTINEL_LOCK_LABEL];
     const publicPaths = ['/', '/detail', '/sitemap.xml', ...jsAssets];
@@ -828,22 +944,18 @@ test.describe('R8.3 私有哨兵不泄露（host 实现与 lock/build 轨迹含�
         expect(res.status(), `公开路由 ${origin}${route} 应返回 200`).toBe(200);
         const text = await res.text();
         for (const sentinel of sentinels) {
-          expect(
-            text,
-            `公开响应 ${origin}${route} 泄露了私有哨兵 ${sentinel}`,
-          ).not.toContain(sentinel);
+          expect(text, `公开响应 ${origin}${route} 泄露了私有哨兵 ${sentinel}`).not.toContain(
+            sentinel,
+          );
         }
       }
-      // 试图直接以 /assets/<hostDigest>.js 拉取私有宿主制品也必须返回 404（绝不暴露）
       const hostAssetAttempt = await request.get(
         `${origin}/assets/${normalizeDigest(hostArtifact!.digest)}.js`,
       );
-      expect(
-        hostAssetAttempt.status(),
-        '直接请求 /assets/<hostDigest>.js 必须被拒绝（404）',
-      ).toBe(404);
-      const hostAttemptText = await hostAssetAttempt.text();
-      expect(hostAttemptText).not.toContain(SENTINEL_HOST_TOKEN);
+      expect(hostAssetAttempt.status(), '直接请求 /assets/<hostDigest>.js 必须被拒绝（404）').toBe(
+        404,
+      );
+      expect(await hostAssetAttempt.text()).not.toContain(SENTINEL_HOST_TOKEN);
     }
 
     await launched.close();
