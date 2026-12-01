@@ -9,7 +9,7 @@ import { buildApp, buildPackageExport } from '../src/build/index.js';
 import { initHello } from '../src/control/index.js';
 import { publishExport, readPublishedExport } from '../src/control/exports-admin.js';
 import { prepareDshKernel, readDshKernelBase, SUPPORTED_DSH_KERNELS } from '../src/control/kernel-admin.js';
-import { launchDev } from '../src/launcher/index.js';
+import { formatLaunchSummary, launchDev } from '../src/launcher/index.js';
 
 function parsePorts(raw: string | undefined): number[] | undefined {
   if (raw === undefined) return undefined;
@@ -171,11 +171,7 @@ async function main(): Promise<void> {
     throw err;
   }
 
-  console.log(`aiapp-core dev-demo server (loopback 127.0.0.1 only, user=${user})`);
-  for (const entry of launched.entries) {
-    const marker = entry.origin === launched.canonicalOrigin ? ' (canonical)' : '';
-    console.log(`  ${entry.origin}${marker}`);
-  }
+  console.log(formatLaunchSummary(launched, { header: `aiapp-core dev-demo server (loopback 127.0.0.1 only, user=${user})` }));
   console.log(`AIAPP_DEV_URL=${launched.entries[0]?.origin ?? ''}`);
 
   let closing = false;

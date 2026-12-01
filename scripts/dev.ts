@@ -1,7 +1,7 @@
 // Dev CLI: serve every registered, non-revoked entry of the current release through the same
 // worker runtime the E2E suite uses. Prints each accessible URL; never writes the database.
 // Usage: tsx scripts/dev.ts <db.sqlite> <workDir> [--port <port>] [--ports <p1,p2,...>]
-import { launchDev } from '../src/launcher/index.js';
+import { formatLaunchSummary, launchDev } from '../src/launcher/index.js';
 
 function parsePorts(raw: string | undefined): number[] | undefined {
   if (raw === undefined) return undefined;
@@ -38,11 +38,7 @@ async function main(): Promise<void> {
     process.exit(2);
   }
   const launched = await launchDev({ dbPath, workDir, ports });
-  console.log(`aiapp-core dev server`);
-  for (const entry of launched.entries) {
-    const marker = entry.origin === launched.canonicalOrigin ? ' (canonical)' : '';
-    console.log(`  ${entry.origin}${marker}`);
-  }
+  console.log(formatLaunchSummary(launched));
   console.log(`AIAPP_DEV_URL=${launched.entries[0]?.origin ?? ''}`);
   const shutdown = (): void => {
     void launched.close().then(() => process.exit(0));
