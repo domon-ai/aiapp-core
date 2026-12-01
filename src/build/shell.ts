@@ -81,6 +81,13 @@ export interface ShellValidationOptions {
    * because no rewriting occurs and they would otherwise 404 at runtime.
    */
   allowLocalPngs?: boolean;
+  /**
+   * Optional set of declared same-origin route paths (e.g. `"/"`, `"/detail"`,
+   * `"/guide/start"`) that `<a href="...">` navigation links (with optional
+   * `#fragment`, no query string) may target. Resource-loading tags (`<link>`,
+   * `<img>`, `<script>`, etc.) and undeclared routes remain strictly rejected.
+   */
+  allowedNavigationPaths?: ReadonlySet<string>;
 }
 
 /** Portable summary of a local stylesheet statically inlined during shell assembly. */
@@ -589,6 +596,7 @@ export async function validateShellHtml(
   await inspectShellHtml(html, ctx, {
     allowLocalStylesheets: options?.allowLocalStylesheets ?? false,
     allowLocalPngs: options?.allowLocalPngs ?? false,
+    allowedNavigationPaths: options?.allowedNavigationPaths,
   });
 }
 
@@ -604,10 +612,12 @@ export async function validateShellHtml(
 export async function assembleShellAssets(
   html: string,
   ctx: ShellValidationContext,
+  options?: Pick<ShellValidationOptions, 'allowedNavigationPaths'>,
 ): Promise<AssembledShellAssets> {
   const replacements = await inspectShellHtml(html, ctx, {
     allowLocalStylesheets: true,
     allowLocalPngs: true,
+    allowedNavigationPaths: options?.allowedNavigationPaths,
   });
   if (replacements.length === 0) {
     return { html, inlinedStylesheets: [], inlinedPngs: [] };
@@ -656,7 +666,11 @@ export async function assembleShellStylesheets(
  * 3. Every decoded PNG passes canonical base64 + `validatePngBytes` + shell
  *    count/total-byte budgets, and the ordered digest + count exactly match the marker.
  */
-export function validateAssembledShellHtml(html: string, ctx: ShellSourceContext): void {
+export function validateAssembledShellHtml(
+  html: string,
+  ctx: ShellSourceContext,
+  options?: Pick<ShellValidationOptions, 'allowedNavigationPaths'>,
+): void {
   const violations: Violation[] = [];
 
   // 1. No <script / </script anywhere in the document.
@@ -764,7 +778,7 @@ export function validateAssembledShellHtml(html: string, ctx: ShellSourceContext
         continue;
       }
       if (attr.lowerName === 'href' || attr.lowerName === 'xlink:href') {
-        inspectNonLinkHrefAttrNoFs(tag.name, attr, violations);
+        inspectNonLinkHrefAttrNoFs(tag.name, attr, violations, options?.allowedNavigationPaths);
       }
     }
   }
@@ -816,7 +830,11 @@ export function validateAssembledShellHtml(html: string, ctx: ShellSourceContext
 async function inspectShellHtml(
   html: string,
   ctx: ShellValidationContext,
-  opts: { allowLocalStylesheets: boolean; allowLocalPngs: boolean },
+  opts: {
+    allowLocalStylesheets: boolean;
+    allowLocalPngs: boolean;
+    allowedNavigationPaths?: ReadonlySet<string>;
+  },
 ): Promise<HtmlReplacement[]> {
   const violations: Violation[] = [];
   const replacements: HtmlReplacement[] = [];
@@ -931,7 +949,14 @@ async function inspectShellHtml(
         continue;
       }
       if (attr.lowerName === 'href' || attr.lowerName === 'xlink:href') {
-        inspectNonLinkHrefAttr(tag.name, attr, pluginDirAbs, baseDir, violations);
+        inspectNonLinkHrefAttr(
+          tag.name,
+          attr,
+          pluginDirAbs,
+          baseDir,
+          violations,
+          opts.allowedNavigationPaths,
+        );
       }
     }
   }
@@ -2090,12 +2115,30 @@ function inspectUnsupportedSrcAttrNoFs(
   });
 }
 
+function isAllowedSameOriginNavigationHref(
+  tagName: string,
+  attr: AttrInfo,
+  value: string,
+  allowedNavigationPaths: ReadonlySet<string> | undefined,
+): boolean {
+  if (allowedNavigationPaths === undefined || tagName !== 'a' || attr.lowerName !== 'href') {
+    return false;
+  }
+  if (!value.startsWith('/') || value.startsWith('//') || value.includes('?')) {
+    return false;
+  }
+  const hashIdx = value.indexOf('#');
+  const routePath = hashIdx === -1 ? value : value.slice(0, hashIdx);
+  return allowedNavigationPaths.has(routePath);
+}
+
 function inspectNonLinkHrefAttr(
   tagName: string,
   attr: AttrInfo,
   pluginDirAbs: string,
   baseDir: string,
   violations: Violation[],
+  allowedNavigationPaths?: ReadonlySet<string>,
 ): void {
   const value = attr.value.trim();
   const external = findExternalPrefix(value);
@@ -2114,6 +2157,10 @@ function inspectNonLinkHrefAttr(
   }
   // Navigation schemes `mailto:` and `tel:` are allowed on standard `href`.
   if (attr.lowerName === 'href' && SAFE_NAV_SCHEME_RE.test(value)) {
+    return;
+  }
+  // Declared same-origin app route navigation links on `<a href="...">`.
+  if (isAllowedSameOriginNavigationHref(tagName, attr, value, allowedNavigationPaths)) {
     return;
   }
   if (SCHEME_RE.test(value)) {
@@ -2154,6 +2201,7 @@ function inspectNonLinkHrefAttrNoFs(
   tagName: string,
   attr: AttrInfo,
   violations: Violation[],
+  allowedNavigationPaths?: ReadonlySet<string>,
 ): void {
   const value = attr.value.trim();
   const external = findExternalPrefix(value);
@@ -2169,6 +2217,9 @@ function inspectNonLinkHrefAttrNoFs(
     return;
   }
   if (attr.lowerName === 'href' && SAFE_NAV_SCHEME_RE.test(value)) {
+    return;
+  }
+  if (isAllowedSameOriginNavigationHref(tagName, attr, value, allowedNavigationPaths)) {
     return;
   }
   if (SCHEME_RE.test(value)) {

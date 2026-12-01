@@ -22,7 +22,7 @@
 //   is not part of the lock and does not participate in any digest.
 // - Never touches any database and never reads or writes .sqlite files.
 import { readFileSync } from 'node:fs';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -82,6 +82,7 @@ import type {
 } from './module-map.js';
 import {
   assembleShellAssets,
+  hasExportedShellPngMarker,
   injectClientScript,
   injectServicesManifest,
   injectViewsManifest,
@@ -134,6 +135,12 @@ export interface BuildPackageExportOptions {
   publishedDeps?: PublishedExportInput[];
   /** Target host platform (`'workerd'` default, or `'device'`). */
   target?: BuildTarget;
+  /**
+   * Optional declared same-origin route paths (e.g. `"/"`, `"/detail"`, `"/guide/faq"`)
+   * permitted on `<a href="...">` inside exported static HTML. Consumer `buildApp`
+   * re-validates all links against the consumer app's own declared routes.
+   */
+  allowedNavigationPaths?: readonly string[];
 }
 
 export interface BuildPluginForTargetOptions {
@@ -165,9 +172,29 @@ export interface TargetPluginBundle {
   cloudHostExcluded: boolean;
 }
 
+export interface AppPublicPageDecl {
+  /** Normalized public route pathname, e.g. `"/guide/start"`. */
+  path: string;
+  /** Name of the plugin static `public-detail` export selected for this route. */
+  exportName: string;
+}
+
+export interface CompositionLockPublicPage {
+  /** Normalized public route pathname, e.g. `"/guide/start"`. */
+  path: string;
+  /** Content digest (`sha256:<64-hex>`) of the `public-page:<path>` artifact bytes. */
+  artifactDigest: Digest;
+  /** Optional explicit role (`public-page:<path>`); omitted by default. */
+  role?: `public-page:${string}`;
+}
+
+export type CompositionLockWithPublicPages = CompositionLock & {
+  publicPages?: CompositionLockPublicPage[];
+};
+
 export interface BuildResult {
   releaseId: Digest;
-  lock: CompositionLock;
+  lock: CompositionLockWithPublicPages;
   /** The build-info trace written to workDir (trace only, outside the identity). */
   buildInfo: BuildInfo;
   workDir: string;
@@ -182,12 +209,119 @@ export interface BuildResult {
 const DIGEST_PREFIX = 'sha256:';
 const KERNEL_NAME = 'aiapp-core';
 const PUBLIC_DETAIL_KIND = 'public-detail' as const;
+const PUBLIC_PAGE_ASSEMBLED_ROLE = 'public-page' as const;
+/** Maximum number of author-selected public pages per app declaration (aligned with Z27). */
+export const MAX_PUBLIC_PAGES = 4;
+export const PUBLIC_PAGE_ROLE_PREFIX = 'public-page:';
 const PUBLIC_DETAIL_EXPORT_KIND = PUBLIC_DETAIL_KIND as string as ExportKind;
 const PUBLIC_DETAIL_ROLE = PUBLIC_DETAIL_KIND as string as ArtifactRole;
 const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+const PUBLIC_PAGE_SEGMENT_RE = /^[a-z0-9-]+$/;
+const RESERVED_PUBLIC_PAGE_EXACT = new Set(['/detail', '/sitemap.xml']);
+const RESERVED_PUBLIC_PAGE_PREFIX_SEGMENTS = new Set(['assets', '_aiapp', 'host', 'service']);
 
-function isPublicDetailKind(kind: ExportKind | typeof PUBLIC_DETAIL_KIND): boolean {
+function isPublicDetailKind(kind: ExportKind | string): boolean {
   return kind === PUBLIC_DETAIL_KIND;
+}
+
+/** Format the canonical artifact role for a normalized public page route path. */
+export function publicPageArtifactRole(normalizedPath: string): ArtifactRole {
+  return `${PUBLIC_PAGE_ROLE_PREFIX}${normalizedPath}` as ArtifactRole;
+}
+
+/**
+ * Validate a canonical normalized public page route pathname (e.g. `"/guide/start"`),
+ * aligned with Z27's strict contract grammar:
+ * - Leading `/`, 1+ segments, each matching `/^[a-z0-9-]+$/`, length <= 200
+ * - Rejects non-canonical forms (trailing `/`, `//`, `.`/`..`, uppercase,
+ *   underscore, dots, query `?`, fragment `#`, `\`, `%`, whitespace/control chars)
+ * - Rejects kernel-reserved routes (`/`, `/detail`, `/sitemap.xml`,
+ *   `/assets/*`, `/_aiapp/*`, `/host/*`, `/service/*`).
+ */
+export function validatePublicPagePath(value: unknown, where: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new ContractError(
+      `${where}: path must be a non-empty string, got ${JSON.stringify(value)}`,
+    );
+  }
+  if (value.length > 200) {
+    throw new ContractError(`${where}: path must be at most 200 characters (got ${value.length})`);
+  }
+  if (!value.startsWith('/')) {
+    throw new ContractError(`${where}: path must start with "/" (got ${JSON.stringify(value)})`);
+  }
+  if (value === '/') {
+    throw new ContractError(`${where}: path "/" is reserved for the root index-html page`);
+  }
+  if (value.endsWith('/')) {
+    throw new ContractError(
+      `${where}: path must be in canonical normalized form without a trailing "/" (got ${JSON.stringify(value)})`,
+    );
+  }
+  if (
+    value.includes('\\') ||
+    value.includes('\0') ||
+    value.includes('?') ||
+    value.includes('#') ||
+    value.includes('%') ||
+    /[\x00-\x1f\x7f\s]/.test(value)
+  ) {
+    throw new ContractError(
+      `${where}: path must be a normalized URL pathname without whitespace, control chars, "\\", "?", "#", or "%" (got ${JSON.stringify(value)})`,
+    );
+  }
+  const segments = value.slice(1).split('/');
+  for (const segment of segments) {
+    if (segment.length === 0) {
+      throw new ContractError(
+        `${where}: path must not contain empty segments ("//") (got ${JSON.stringify(value)})`,
+      );
+    }
+    if (segment.startsWith('.')) {
+      throw new ContractError(
+        `${where}: path must not contain dot-prefixed segments such as ".", "..", or hidden paths (got ${JSON.stringify(value)})`,
+      );
+    }
+  }
+  const normalized = path.posix.normalize(value);
+  if (normalized !== value) {
+    throw new ContractError(
+      `${where}: path is not in canonical normalized form (got ${JSON.stringify(value)}, expected ${JSON.stringify(normalized)})`,
+    );
+  }
+  if (RESERVED_PUBLIC_PAGE_EXACT.has(value.toLowerCase())) {
+    throw new ContractError(`${where}: path ${JSON.stringify(value)} is reserved by the kernel`);
+  }
+  const firstSegment = segments[0]!;
+  if (RESERVED_PUBLIC_PAGE_PREFIX_SEGMENTS.has(firstSegment.toLowerCase())) {
+    throw new ContractError(
+      `${where}: path prefix "/${firstSegment}" in ${JSON.stringify(value)} is reserved by the kernel`,
+    );
+  }
+  for (const segment of segments) {
+    if (!PUBLIC_PAGE_SEGMENT_RE.test(segment)) {
+      throw new ContractError(
+        `${where}: path segment ${JSON.stringify(segment)} must match /^[a-z0-9-]+$/ (got ${JSON.stringify(value)})`,
+      );
+    }
+  }
+  return value;
+}
+
+type BuildAssembledRole = AppAssembledExportRef['asRole'] | 'public-detail' | 'public-page';
+
+interface BuildAssembledExportRef {
+  packageId: string;
+  version: string;
+  exportName: string;
+  asRole: BuildAssembledRole;
+  viewId?: string;
+  viewLabel?: string;
+}
+
+interface NormalizedAppPublicPageDecl {
+  path: string;
+  exportName: string;
 }
 
 /** One selected export with everything needed to build it. */
@@ -202,7 +336,7 @@ interface SelectedExport {
 }
 
 interface ResolvedAssembledExport {
-  ref: AppAssembledExportRef;
+  ref: BuildAssembledExportRef;
   pub: PublishedExportInput;
 }
 
@@ -219,6 +353,36 @@ interface Selection {
   clients: SelectedExport[];
   hosts: SelectedExport[];
   views: SelectedExport[];
+}
+
+type ResolvedPublicPageTarget =
+  | {
+      source: 'local';
+      path: string;
+      pluginId: string;
+      pluginVersion: string;
+      exportName: string;
+      exportKind: ExportKind;
+      pluginDir: string;
+      entryAbs: string;
+      dependencies?: ExportDependencyDecl[];
+    }
+  | {
+      source: 'assembled';
+      path: string;
+      pub: PublishedExportInput;
+    };
+
+interface BuiltPublicPage {
+  path: string;
+  role: ArtifactRole;
+  packageId: string;
+  version: string;
+  exportName: string;
+  exportKind: ExportKind;
+  dependencies: ExportDependencyDecl[];
+  bytes: Buffer;
+  artifactDigest: Digest;
 }
 
 /** An artifact produced in memory, pre-digest. */
@@ -249,6 +413,23 @@ export async function buildPackageExport(
   }
   if (opts.publishedDeps !== undefined && !Array.isArray(opts.publishedDeps)) {
     throw new ContractError('buildPackageExport: options.publishedDeps must be an array');
+  }
+  let exportAllowedNavPaths: ReadonlySet<string> | undefined;
+  if (opts.allowedNavigationPaths !== undefined) {
+    if (!Array.isArray(opts.allowedNavigationPaths)) {
+      throw new ContractError('buildPackageExport: options.allowedNavigationPaths must be an array');
+    }
+    const navSet = new Set<string>();
+    for (const [index, rawNav] of opts.allowedNavigationPaths.entries()) {
+      if (rawNav === '/' || rawNav === '/detail') {
+        navSet.add(rawNav);
+      } else {
+        navSet.add(
+          validatePublicPagePath(rawNav, `buildPackageExport.allowedNavigationPaths[${index}]`),
+        );
+      }
+    }
+    exportAllowedNavPaths = navSet;
   }
 
   const pluginDir = path.resolve(opts.pluginDir);
@@ -303,6 +484,11 @@ export async function buildPackageExport(
           `${decl.kind} exports cannot declare module dependencies`,
       );
     }
+    await verifyEntryInsidePluginDir(
+      pluginDir,
+      entryAbs,
+      `plugin "${manifest.id}" (version ${manifest.version}) export "${opts.exportName}"`,
+    );
     const rawBytes = await readFile(entryAbs);
     const validationCtx = {
       pluginId: manifest.id,
@@ -311,20 +497,21 @@ export async function buildPackageExport(
       sourcePath: entryAbs,
       pluginDir,
     };
-    if (decl.kind === 'shell') {
-      const assembled = await assembleShellAssets(rawBytes.toString('utf8'), validationCtx);
-      if (assembled.inlinedPngs.length > 0) {
-        bytes = Buffer.from(
-          insertExportedShellPngMarker(assembled.html, digestOf(rawBytes), assembled.inlinedPngs),
-          'utf8',
-        );
-      } else if (assembled.inlinedStylesheets.length > 0) {
-        bytes = Buffer.from(assembled.html, 'utf8');
-      } else {
-        bytes = rawBytes;
-      }
+    const assembled = await assembleShellAssets(
+      rawBytes.toString('utf8'),
+      validationCtx,
+      exportAllowedNavPaths !== undefined
+        ? { allowedNavigationPaths: exportAllowedNavPaths }
+        : undefined,
+    );
+    if (assembled.inlinedPngs.length > 0) {
+      bytes = Buffer.from(
+        insertExportedShellPngMarker(assembled.html, digestOf(rawBytes), assembled.inlinedPngs),
+        'utf8',
+      );
+    } else if (assembled.inlinedStylesheets.length > 0) {
+      bytes = Buffer.from(assembled.html, 'utf8');
     } else {
-      await validateShellHtml(rawBytes.toString('utf8'), validationCtx);
       bytes = rawBytes;
     }
     mediaType = 'text/html';
@@ -427,7 +614,8 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   const target: BuildTarget = opts.target ?? 'workerd';
 
   const appJsonAbs = path.resolve(opts.appJsonPath);
-  const app = parseAppDeclaration(await readJsonFile(appJsonAbs, 'app declaration'));
+  const { app, publicPages: appPublicPages, assembledExports: appAssembledExports } =
+    parseAppDeclarationForBuild(await readJsonFile(appJsonAbs, 'app declaration'));
   const workDir = path.resolve(opts.workDir);
   const kernelVersion = await readKernelVersion();
   const publishedMap = indexPublishedExports(opts.publishedExports);
@@ -436,8 +624,25 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   //    (Everything through step 5 runs before a single byte is written.)
   const plugins = await resolvePlugins(opts.pluginDirs, app);
   const selection = collectSelection(plugins);
-  const assembled = resolveAssembledExports(app, publishedMap);
-  enforceSlotConstraints(app, selection, plugins, assembled);
+  const assembled = resolveAssembledExports(app, appAssembledExports, publishedMap);
+  enforceSlotConstraints(app, selection, plugins, assembled, appPublicPages);
+  const resolvedPublicPages = await resolvePublicPageTargets(
+    app,
+    appPublicPages,
+    plugins,
+    assembled,
+  );
+  const hasPublicDetailSlot =
+    selection.publicDetails.length > 0 ||
+    assembled.some((a) => a.ref.asRole === PUBLIC_DETAIL_KIND);
+  const allowedNavigationPaths: ReadonlySet<string> | undefined =
+    resolvedPublicPages.length > 0
+      ? new Set<string>([
+          '/',
+          ...(hasPublicDetailSlot ? ['/detail'] : []),
+          ...resolvedPublicPages.map((p) => p.path),
+        ])
+      : undefined;
 
   // 2. Shell: read raw bytes (or reuse assembled shell), enforce static HTML
   //    constraints, and inline any validated local static `.css` stylesheets
@@ -450,13 +655,17 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   if (localShell !== undefined) {
     shellBytes = await readFile(localShell.entryAbs);
     const shellText = Buffer.from(shellBytes).toString('utf8');
-    const inlined = await assembleShellAssets(shellText, {
-      pluginId: localShell.ref.id,
-      pluginVersion: localShell.ref.version,
-      exportName: localShell.name,
-      sourcePath: localShell.entryAbs,
-      pluginDir: localShell.pluginDir,
-    });
+    const inlined = await assembleShellAssets(
+      shellText,
+      {
+        pluginId: localShell.ref.id,
+        pluginVersion: localShell.ref.version,
+        exportName: localShell.name,
+        sourcePath: localShell.entryAbs,
+        pluginDir: localShell.pluginDir,
+      },
+      allowedNavigationPaths !== undefined ? { allowedNavigationPaths } : undefined,
+    );
     shellAssembledInputText = inlined.html;
     shellCtx = {
       pluginId: localShell.ref.id,
@@ -477,7 +686,11 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
         assembledShell.pub.exportName,
       )}`,
     };
-    validateAssembledShellHtml(shellAssembledInputText, shellCtx);
+    validateAssembledShellHtml(
+      shellAssembledInputText,
+      shellCtx,
+      allowedNavigationPaths !== undefined ? { allowedNavigationPaths } : undefined,
+    );
   } else {
     // Unreachable: enforceSlotConstraints guarantees exactly one shell.
     throw new ContractError(`app "${app.id}": internal error, shell slot empty after validation`);
@@ -490,6 +703,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   //     no script injection, no manifests, no assembled marker, and no
   //     template execution or variable expansion.
   const localPublicDetail = selection.publicDetails[0];
+  const assembledPublicDetail = assembled.find((a) => a.ref.asRole === 'public-detail');
   let publicDetailBytes: Buffer | undefined;
   if (localPublicDetail !== undefined) {
     if (localPublicDetail.dependencies !== undefined && localPublicDetail.dependencies.length > 0) {
@@ -499,13 +713,115 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
       );
     }
     publicDetailBytes = await readFile(localPublicDetail.entryAbs);
-    await validateShellHtml(Buffer.from(publicDetailBytes).toString('utf8'), {
-      pluginId: localPublicDetail.ref.id,
-      pluginVersion: localPublicDetail.ref.version,
-      exportName: localPublicDetail.name,
-      sourcePath: localPublicDetail.entryAbs,
-      pluginDir: localPublicDetail.pluginDir,
-    });
+    await validateShellHtml(
+      Buffer.from(publicDetailBytes).toString('utf8'),
+      {
+        pluginId: localPublicDetail.ref.id,
+        pluginVersion: localPublicDetail.ref.version,
+        exportName: localPublicDetail.name,
+        sourcePath: localPublicDetail.entryAbs,
+        pluginDir: localPublicDetail.pluginDir,
+      },
+      allowedNavigationPaths !== undefined ? { allowedNavigationPaths } : undefined,
+    );
+  } else if (assembledPublicDetail !== undefined) {
+    if (assembledPublicDetail.pub.dependencies.length > 0) {
+      throw new ContractError(
+        `assembled "${assembledPublicDetail.pub.packageId}" (version ${assembledPublicDetail.pub.version}) ` +
+          `export "${assembledPublicDetail.pub.exportName}": public-detail exports cannot declare module dependencies`,
+      );
+    }
+    const detailHtml = Buffer.from(assembledPublicDetail.pub.bytes).toString('utf8');
+    if (hasExportedShellPngMarker(detailHtml)) {
+      throw new ContractError(
+        `app "${app.id}": assembled public-detail export "${publishedExportKey(
+          assembledPublicDetail.pub.packageId,
+          assembledPublicDetail.pub.version,
+          assembledPublicDetail.pub.exportName,
+        )}" contains an exported-shell-png marker and cannot be used in the verbatim public-detail slot (use asRole "public-page" with app.publicPages instead)`,
+      );
+    }
+    validateAssembledShellHtml(
+      detailHtml,
+      {
+        pluginId: assembledPublicDetail.pub.packageId,
+        pluginVersion: assembledPublicDetail.pub.version,
+        exportName: assembledPublicDetail.pub.exportName,
+        sourcePath: `published:${publishedExportKey(
+          assembledPublicDetail.pub.packageId,
+          assembledPublicDetail.pub.version,
+          assembledPublicDetail.pub.exportName,
+        )}`,
+      },
+      allowedNavigationPaths !== undefined ? { allowedNavigationPaths } : undefined,
+    );
+    publicDetailBytes = assembledPublicDetail.pub.bytes;
+  }
+
+  // 2c. Optional author-selected publicPages: validate every selected static HTML
+  //     page with the same static HTML constraints as shell (with Z18 CSS and Z23
+  //     PNG inlining enabled for local sources, and full assembled validation for
+  //     closed-source `buildPackageExport` exports). Never injects kernel scripts,
+  //     manifests, or assembled markers; unselected exports emit zero placeholders.
+  const builtPublicPages: BuiltPublicPage[] = [];
+  for (const page of resolvedPublicPages) {
+    if (page.source === 'local') {
+      const rawBytes = await readFile(page.entryAbs);
+      const assembledPage = await assembleShellAssets(
+        Buffer.from(rawBytes).toString('utf8'),
+        {
+          pluginId: page.pluginId,
+          pluginVersion: page.pluginVersion,
+          exportName: page.exportName,
+          sourcePath: page.entryAbs,
+          pluginDir: page.pluginDir,
+        },
+        allowedNavigationPaths !== undefined ? { allowedNavigationPaths } : undefined,
+      );
+      const bytes =
+        assembledPage.inlinedStylesheets.length > 0 || assembledPage.inlinedPngs.length > 0
+          ? Buffer.from(assembledPage.html, 'utf8')
+          : rawBytes;
+      const artifactDigest = digestOf(bytes);
+      builtPublicPages.push({
+        path: page.path,
+        role: publicPageArtifactRole(page.path),
+        packageId: page.pluginId,
+        version: page.pluginVersion,
+        exportName: page.exportName,
+        exportKind: page.exportKind,
+        dependencies: page.dependencies ?? [],
+        bytes,
+        artifactDigest,
+      });
+    } else {
+      const htmlText = Buffer.from(page.pub.bytes).toString('utf8');
+      validateAssembledShellHtml(
+        htmlText,
+        {
+          pluginId: page.pub.packageId,
+          pluginVersion: page.pub.version,
+          exportName: page.pub.exportName,
+          sourcePath: `published:${publishedExportKey(
+            page.pub.packageId,
+            page.pub.version,
+            page.pub.exportName,
+          )}`,
+        },
+        allowedNavigationPaths !== undefined ? { allowedNavigationPaths } : undefined,
+      );
+      builtPublicPages.push({
+        path: page.path,
+        role: publicPageArtifactRole(page.path),
+        packageId: page.pub.packageId,
+        version: page.pub.version,
+        exportName: page.pub.exportName,
+        exportKind: page.pub.exportKind,
+        dependencies: page.pub.dependencies,
+        bytes: page.pub.bytes,
+        artifactDigest: page.pub.artifactDigest,
+      });
+    }
   }
 
   // 3. Client, host, and view bundles.
@@ -633,6 +949,13 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
       mediaType: 'text/html',
     });
   }
+  for (const page of builtPublicPages) {
+    produced.push({
+      role: page.role,
+      bytes: page.bytes,
+      mediaType: 'text/html',
+    });
+  }
   if (clientBytes !== undefined) {
     produced.push({ role: 'client-script', bytes: clientBytes, mediaType: 'text/javascript' });
   }
@@ -708,7 +1031,9 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     assembledShell,
     shellDigest,
     localPublicDetail,
+    assembledPublicDetail,
     publicDetailDigest: publicDetailBytes === undefined ? undefined : digestOf(publicDetailBytes),
+    builtPublicPages,
     client,
     clientDigest: clientBytes === undefined ? undefined : digestOf(clientBytes),
     localHost,
@@ -717,7 +1042,14 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     bundledViews,
     publishedMap,
   });
-  const lock: CompositionLock = {
+  const lockPublicPages: CompositionLockPublicPage[] | undefined =
+    builtPublicPages.length === 0
+      ? undefined
+      : builtPublicPages.map((page) => ({
+          path: page.path,
+          artifactDigest: page.artifactDigest,
+        }));
+  const lock: CompositionLockWithPublicPages = {
     schemaVersion: 1,
     kernel: { name: KERNEL_NAME, version: kernelVersion },
     app: { id: app.id, environment: app.environment, domains: [...app.domains] },
@@ -729,6 +1061,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     })),
     hostInterfaceVersion,
     artifacts: withDigest.map((p) => p.record),
+    ...(lockPublicPages !== undefined ? { publicPages: lockPublicPages } : {}),
     ...(lockViews !== undefined ? { views: lockViews } : {}),
     ...(app.serviceRefs !== undefined && app.serviceRefs.length > 0
       ? { serviceRefs: app.serviceRefs.map((s) => ({ ...s })) }
@@ -989,13 +1322,32 @@ function collectSelection(plugins: ResolvedPlugin[]): Selection {
   return selection;
 }
 
+function isAssembledExportKindCompatible(
+  asRole: BuildAssembledRole,
+  exportKind: ExportKind | string,
+): boolean {
+  if (asRole === PUBLIC_PAGE_ASSEMBLED_ROLE) {
+    return isPublicDetailKind(exportKind);
+  }
+  return exportKind === asRole;
+}
+
 function resolveAssembledExports(
   app: AppDeclaration,
+  assembledExports: readonly BuildAssembledExportRef[],
   publishedMap: ReadonlyMap<string, PublishedExportInput>,
 ): ResolvedAssembledExport[] {
   const result: ResolvedAssembledExport[] = [];
-  for (const ref of app.assembledExports ?? []) {
+  const seenRoleKeys = new Set<string>();
+  for (const ref of assembledExports) {
     const key = publishedExportKey(ref.packageId, ref.version, ref.exportName);
+    const roleKey = `${ref.asRole}\0${key}`;
+    if (seenRoleKeys.has(roleKey)) {
+      throw new ContractError(
+        `app "${app.id}": duplicate assembledExport "${key}" with asRole "${ref.asRole}"`,
+      );
+    }
+    seenRoleKeys.add(roleKey);
     const pub = publishedMap.get(key);
     if (pub === undefined) {
       throw new ContractError(
@@ -1004,9 +1356,11 @@ function resolveAssembledExports(
       );
     }
     verifyPublishedExport(pub);
-    if (pub.exportKind !== ref.asRole) {
+    if (!isAssembledExportKindCompatible(ref.asRole, pub.exportKind)) {
+      const expected =
+        ref.asRole === PUBLIC_PAGE_ASSEMBLED_ROLE ? '"public-detail"' : `"${ref.asRole}"`;
       throw new ContractError(
-        `app "${app.id}": assembledExport "${key}" has exportKind "${pub.exportKind}" but asRole is "${ref.asRole}"`,
+        `app "${app.id}": assembledExport "${key}" has exportKind "${pub.exportKind}" but asRole is "${ref.asRole}" (expected ${expected})`,
       );
     }
     result.push({ ref, pub });
@@ -1014,12 +1368,187 @@ function resolveAssembledExports(
   return result;
 }
 
+async function verifyEntryInsidePluginDir(
+  pluginDir: string,
+  entryAbs: string,
+  label: string,
+): Promise<void> {
+  const baseReal = await realpath(pluginDir).catch(() => pluginDir);
+  const entryReal = await realpath(entryAbs).catch(() => undefined);
+  if (entryReal === undefined) {
+    throw new ContractError(`${label}: entry cannot be resolved on disk (${entryAbs})`);
+  }
+  const rel = path.relative(baseReal, entryReal);
+  if (rel.length === 0 || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    throw new ContractError(
+      `${label}: entry resolves through a symlink outside the plugin directory (${entryReal})`,
+    );
+  }
+}
+
+async function resolvePublicPageTargets(
+  app: AppDeclaration,
+  publicPageDecls: readonly NormalizedAppPublicPageDecl[] | undefined,
+  plugins: readonly ResolvedPlugin[],
+  assembled: readonly ResolvedAssembledExport[],
+): Promise<ResolvedPublicPageTarget[]> {
+  const assembledPublicPages = assembled.filter((a) => a.ref.asRole === PUBLIC_PAGE_ASSEMBLED_ROLE);
+  const assembledEligible = assembled.filter(
+    (a) => a.ref.asRole === PUBLIC_PAGE_ASSEMBLED_ROLE || a.ref.asRole === PUBLIC_DETAIL_KIND,
+  );
+
+  if (publicPageDecls === undefined || publicPageDecls.length === 0) {
+    return [];
+  }
+
+  const referencedAssembledPublicPages = new Set<string>();
+  const targets: ResolvedPublicPageTarget[] = [];
+
+  for (const decl of publicPageDecls) {
+    const localMatches: { plugin: ResolvedPlugin; entry: NonNullable<PluginManifest['exports'][string]> }[] = [];
+    for (const plugin of plugins) {
+      if (Object.prototype.hasOwnProperty.call(plugin.manifest.exports, decl.exportName)) {
+        localMatches.push({ plugin, entry: plugin.manifest.exports[decl.exportName]! });
+      }
+    }
+
+    const assembledMatches = assembledEligible.filter(
+      (a) => a.pub.exportName === decl.exportName,
+    );
+
+    if (localMatches.length > 0 && assembledMatches.length > 0) {
+      const localDesc = localMatches
+        .map((m) => `local plugin "${m.plugin.ref.id}" (version ${m.plugin.ref.version})`)
+        .join(', ');
+      const asmDesc = assembledMatches
+        .map((a) => `assembled "${a.pub.packageId}" (version ${a.pub.version}) asRole "${a.ref.asRole}"`)
+        .join(', ');
+      throw new ContractError(
+        `app "${app.id}" publicPage "${decl.path}": exportName "${decl.exportName}" is ambiguous between local plugins (${localDesc}) and assembledExports (${asmDesc})`,
+      );
+    }
+
+    if (localMatches.length === 0 && assembledMatches.length === 0) {
+      const otherAssembled = assembled.find((a) => a.pub.exportName === decl.exportName);
+      if (otherAssembled !== undefined) {
+        throw new ContractError(
+          `app "${app.id}" publicPage "${decl.path}": assembledExport "${publishedExportKey(
+            otherAssembled.pub.packageId,
+            otherAssembled.pub.version,
+            otherAssembled.pub.exportName,
+          )}" has asRole "${otherAssembled.ref.asRole}", expected "public-page" or "public-detail"`,
+        );
+      }
+      throw new ContractError(
+        `app "${app.id}" publicPage "${decl.path}": exportName "${decl.exportName}" was not found in any declared plugin manifest or assembledExports`,
+      );
+    }
+
+    if (localMatches.length > 1) {
+      const desc = localMatches
+        .map((m) => `"${m.plugin.ref.id}" (version ${m.plugin.ref.version})`)
+        .join(', ');
+      throw new ContractError(
+        `app "${app.id}" publicPage "${decl.path}": exportName "${decl.exportName}" is ambiguous across multiple plugins (${desc})`,
+      );
+    }
+
+    if (assembledMatches.length > 1) {
+      const desc = assembledMatches
+        .map((a) => `"${a.pub.packageId}" (version ${a.pub.version}, asRole "${a.ref.asRole}")`)
+        .join(', ');
+      throw new ContractError(
+        `app "${app.id}" publicPage "${decl.path}": exportName "${decl.exportName}" is ambiguous across multiple assembledExports (${desc})`,
+      );
+    }
+
+    if (localMatches.length === 1) {
+      const { plugin, entry } = localMatches[0]!;
+      if (!isPublicDetailKind(entry.kind)) {
+        throw new ContractError(
+          `app "${app.id}" publicPage "${decl.path}": plugin "${plugin.ref.id}" (version ${plugin.ref.version}) ` +
+            `export "${decl.exportName}" has kind "${entry.kind}", expected "public-detail"`,
+        );
+      }
+      if (entry.dependencies !== undefined && entry.dependencies.length > 0) {
+        throw new ContractError(
+          `plugin "${plugin.ref.id}" (version ${plugin.ref.version}) export "${decl.exportName}": ` +
+            `${entry.kind} exports cannot declare module dependencies`,
+        );
+      }
+      const entryAbs = path.resolve(plugin.pluginDir, entry.entry);
+      const st = await stat(entryAbs).catch(() => undefined);
+      if (st === undefined || !st.isFile()) {
+        throw new ContractError(
+          `plugin "${plugin.ref.id}" (version ${plugin.ref.version}): publicPage "${decl.path}" export "${decl.exportName}" entry does not exist ` +
+            `(plugin.json entry: "${entry.entry}", resolved: ${entryAbs})`,
+        );
+      }
+      await verifyEntryInsidePluginDir(
+        plugin.pluginDir,
+        entryAbs,
+        `plugin "${plugin.ref.id}" (version ${plugin.ref.version}) export "${decl.exportName}"`,
+      );
+      targets.push({
+        source: 'local',
+        path: decl.path,
+        pluginId: plugin.ref.id,
+        pluginVersion: plugin.ref.version,
+        exportName: decl.exportName,
+        exportKind: entry.kind,
+        pluginDir: plugin.pluginDir,
+        entryAbs,
+        ...(entry.dependencies !== undefined ? { dependencies: entry.dependencies } : {}),
+      });
+    } else {
+      const matched = assembledMatches[0]!;
+      if (!isPublicDetailKind(matched.pub.exportKind)) {
+        throw new ContractError(
+          `app "${app.id}" publicPage "${decl.path}": assembledExport "${publishedExportKey(
+            matched.pub.packageId,
+            matched.pub.version,
+            matched.pub.exportName,
+          )}" has exportKind "${matched.pub.exportKind}", expected "public-detail"`,
+        );
+      }
+      if (matched.pub.dependencies.length > 0) {
+        throw new ContractError(
+          `assembled "${matched.pub.packageId}" (version ${matched.pub.version}) export "${matched.pub.exportName}": ` +
+            `${matched.pub.exportKind} exports cannot declare module dependencies`,
+        );
+      }
+      referencedAssembledPublicPages.add(
+        `${matched.pub.packageId}\0${matched.pub.version}\0${matched.pub.exportName}`,
+      );
+      targets.push({
+        source: 'assembled',
+        path: decl.path,
+        pub: matched.pub,
+      });
+    }
+  }
+
+  for (const a of assembledPublicPages) {
+    const key = `${a.pub.packageId}\0${a.pub.version}\0${a.pub.exportName}`;
+    if (!referencedAssembledPublicPages.has(key)) {
+      throw new ContractError(
+        `app "${app.id}": assembled public-page export "${a.pub.exportName}" of package "${a.pub.packageId}" ` +
+          `(version ${a.pub.version}) is not referenced by any entry in app.publicPages`,
+      );
+    }
+  }
+
+  return targets;
+}
+
 function collectExportDeps(params: {
   localShell: SelectedExport | undefined;
   assembledShell: ResolvedAssembledExport | undefined;
   shellDigest: Digest;
   localPublicDetail: SelectedExport | undefined;
+  assembledPublicDetail: ResolvedAssembledExport | undefined;
   publicDetailDigest: Digest | undefined;
+  builtPublicPages: readonly BuiltPublicPage[];
   client: SelectedExport | undefined;
   clientDigest: Digest | undefined;
   localHost: SelectedExport | undefined;
@@ -1119,6 +1648,33 @@ function collectExportDeps(params: {
       direct: true,
     });
     walkTransitive(params.localPublicDetail.dependencies, 'static');
+  } else if (params.assembledPublicDetail !== undefined && params.publicDetailDigest !== undefined) {
+    const { pub } = params.assembledPublicDetail;
+    record({
+      sourceKind: 'local',
+      packageId: pub.packageId,
+      version: pub.version,
+      exportName: pub.exportName,
+      exportKind: pub.exportKind,
+      scope: 'static',
+      artifactDigest: params.publicDetailDigest,
+      direct: true,
+    });
+    walkTransitive(pub.dependencies, 'static');
+  }
+
+  for (const page of params.builtPublicPages) {
+    record({
+      sourceKind: 'local',
+      packageId: page.packageId,
+      version: page.version,
+      exportName: page.exportName,
+      exportKind: page.exportKind,
+      scope: 'static',
+      artifactDigest: page.artifactDigest,
+      direct: true,
+    });
+    walkTransitive(page.dependencies, 'static');
   }
 
   if (params.client !== undefined && params.clientDigest !== undefined) {
@@ -1195,8 +1751,11 @@ function enforceSlotConstraints(
   selection: Selection,
   plugins: ResolvedPlugin[],
   assembled: ResolvedAssembledExport[],
+  publicPages: readonly NormalizedAppPublicPageDecl[] | undefined,
 ): void {
   const assembledShells = assembled.filter((a) => a.ref.asRole === 'shell');
+  const assembledPublicDetails = assembled.filter((a) => a.ref.asRole === PUBLIC_DETAIL_KIND);
+  const assembledPublicPages = assembled.filter((a) => a.ref.asRole === PUBLIC_PAGE_ASSEMBLED_ROLE);
   const assembledHosts = assembled.filter((a) => a.ref.asRole === 'host');
   const assembledViews = assembled.filter((a) => a.ref.asRole === 'view');
 
@@ -1222,15 +1781,32 @@ function enforceSlotConstraints(
         `but each slot takes exactly one — make an explicit choice in app.json. Selected: ${desc}`,
     );
   }
-  if (selection.publicDetails.length > 1) {
-    const desc = selection.publicDetails
-      .map(
+  const totalPublicDetails = selection.publicDetails.length + assembledPublicDetails.length;
+  if (totalPublicDetails > 1) {
+    const desc = [
+      ...selection.publicDetails.map(
         (d) => `plugin "${d.ref.id}" (version ${d.ref.version}) export "${d.name}" -> ${d.entryAbs}`,
+      ),
+      ...assembledPublicDetails.map(
+        (a) =>
+          `assembled "${a.pub.packageId}" (version ${a.pub.version}) export "${a.pub.exportName}"`,
+      ),
+    ].join('; ');
+    throw new ContractError(
+      `public-detail slot conflict in app "${app.id}": ${totalPublicDetails} exports have kind "public-detail" ` +
+        `but each slot takes at most one — make an explicit choice in app.json. Selected: ${desc}`,
+    );
+  }
+  if (assembledPublicPages.length > 0 && (publicPages === undefined || publicPages.length === 0)) {
+    const list = assembledPublicPages
+      .map(
+        (a) =>
+          `assembled "${a.pub.packageId}" (version ${a.pub.version}) export "${a.pub.exportName}"`,
       )
       .join('; ');
     throw new ContractError(
-      `public-detail slot conflict in app "${app.id}": ${selection.publicDetails.length} exports have kind "public-detail" ` +
-        `but each slot takes at most one — make an explicit choice in app.json. Selected: ${desc}`,
+      `public-page selection conflict in app "${app.id}": ${assembledPublicPages.length} assembled export(s) have asRole "public-page" ` +
+        `but app.json does not declare non-empty "publicPages": ${list}`,
     );
   }
   if (selection.clients.length > 1) {
@@ -1509,6 +2085,124 @@ async function readKernelVersion(): Promise<string> {
   return version;
 }
 
+function parsePublicPagesForBuild(
+  input: unknown,
+  where: string,
+): NormalizedAppPublicPageDecl[] {
+  if (!Array.isArray(input)) {
+    throw new ContractError(`${where}: expected an array, got ${JSON.stringify(input)}`);
+  }
+  if (input.length > MAX_PUBLIC_PAGES) {
+    throw new ContractError(
+      `${where}: at most ${MAX_PUBLIC_PAGES} public pages may be declared (got ${input.length})`,
+    );
+  }
+  const seenPaths = new Set<string>();
+  const seenExports = new Set<string>();
+  return input.map((raw, index) => {
+    const itemWhere = `${where}[${index}]`;
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw new ContractError(`${itemWhere}: expected an object, got ${JSON.stringify(raw)}`);
+    }
+    const obj = raw as Record<string, unknown>;
+    const normalizedPath = validatePublicPagePath(obj['path'], `${itemWhere}.path`);
+    if (seenPaths.has(normalizedPath)) {
+      throw new ContractError(
+        `${itemWhere}.path: duplicate publicPages path ${JSON.stringify(normalizedPath)} (paths must be unique)`,
+      );
+    }
+    seenPaths.add(normalizedPath);
+    const exportNameRaw = obj['exportName'];
+    if (typeof exportNameRaw !== 'string' || exportNameRaw.length === 0) {
+      throw new ContractError(
+        `${itemWhere}.exportName: expected a non-empty string, got ${JSON.stringify(exportNameRaw)}`,
+      );
+    }
+    if (seenExports.has(exportNameRaw)) {
+      throw new ContractError(
+        `${itemWhere}.exportName: duplicate publicPages exportName ${JSON.stringify(exportNameRaw)} (exportNames must be unique)`,
+      );
+    }
+    seenExports.add(exportNameRaw);
+    return {
+      path: normalizedPath,
+      exportName: exportNameRaw,
+    };
+  });
+}
+
+function parseAppDeclarationForBuild(raw: unknown): {
+  app: AppDeclaration;
+  publicPages: NormalizedAppPublicPageDecl[] | undefined;
+  assembledExports: BuildAssembledExportRef[];
+} {
+  let app: AppDeclaration;
+  let assembledExports: BuildAssembledExportRef[];
+  try {
+    app = parseAppDeclaration(raw);
+    assembledExports = (app.assembledExports ?? []).map((e) => ({ ...e }));
+  } catch (err) {
+    if (!(err instanceof ContractError)) {
+      throw err;
+    }
+    // Compatibility bridge when src/contracts has not added 'public-page' /
+    // 'public-detail' to AppAssembledExportRef.asRole. When contracts accepts
+    // them directly, parseAppDeclaration(raw) succeeds on the fast path.
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw err;
+    }
+    const root = raw as Record<string, unknown>;
+    const rawAssembled = root['assembledExports'];
+    if (!Array.isArray(rawAssembled)) {
+      throw err;
+    }
+    const restoredRoles = new Map<number, BuildAssembledRole>();
+    const substitutedAssembled = rawAssembled.map((item, index) => {
+      if (typeof item === 'object' && item !== null && !Array.isArray(item)) {
+        const obj = item as Record<string, unknown>;
+        const role = obj['asRole'];
+        if (role === PUBLIC_PAGE_ASSEMBLED_ROLE || role === PUBLIC_DETAIL_KIND) {
+          if (obj['viewId'] !== undefined) {
+            throw new ContractError(
+              `app.json.assembledExports[${index}].viewId: only allowed when asRole is "view"`,
+            );
+          }
+          if (obj['viewLabel'] !== undefined) {
+            throw new ContractError(
+              `app.json.assembledExports[${index}].viewLabel: only allowed when asRole is "view"`,
+            );
+          }
+          restoredRoles.set(index, role);
+          return { ...obj, asRole: 'host' };
+        }
+      }
+      return item;
+    });
+    if (restoredRoles.size === 0) {
+      throw err;
+    }
+    app = parseAppDeclaration({ ...root, assembledExports: substitutedAssembled });
+    assembledExports = (app.assembledExports ?? []).map((e, index) => ({
+      ...e,
+      asRole: restoredRoles.get(index) ?? e.asRole,
+    }));
+  }
+
+  const parsedPublicPagesRaw = (app as unknown as Record<string, unknown>)['publicPages'];
+  const rawRootPublicPages =
+    typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)['publicPages']
+      : undefined;
+  const effectivePublicPagesRaw =
+    parsedPublicPagesRaw !== undefined ? parsedPublicPagesRaw : rawRootPublicPages;
+  const publicPages =
+    effectivePublicPagesRaw === undefined
+      ? undefined
+      : parsePublicPagesForBuild(effectivePublicPagesRaw, 'app.json.publicPages');
+
+  return { app, publicPages, assembledExports };
+}
+
 function parsePluginManifestForBuild(raw: unknown): PluginManifest {
   try {
     return parsePluginManifest(raw);
@@ -1517,8 +2211,7 @@ function parsePluginManifestForBuild(raw: unknown): PluginManifest {
       throw err;
     }
     // Pre-merge compatibility bridge when src/contracts has not yet added
-    // 'public-detail' to ExportKind. Once Z2 merges, parsePluginManifest(raw)
-    // succeeds directly and this branch is never entered.
+    // 'public-detail' to ExportKind (already landed in Z2; kept minimal).
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
       throw err;
     }
@@ -1558,7 +2251,96 @@ function parsePluginManifestForBuild(raw: unknown): PluginManifest {
   }
 }
 
-function verifyCompositionLockForBuild(lock: CompositionLock): void {
+function verifyPublicPagesLockConsistency(lock: CompositionLockWithPublicPages): void {
+  const publicPageArtifacts = lock.artifacts.filter((a) =>
+    (a.role as string).startsWith(PUBLIC_PAGE_ROLE_PREFIX),
+  );
+  const seenPageRoles = new Set<string>();
+  const artifactByPath = new Map<string, ArtifactRecord>();
+  for (const artifact of publicPageArtifacts) {
+    const roleStr = artifact.role as string;
+    if (seenPageRoles.has(roleStr)) {
+      throw new ContractError(
+        `composition-lock.artifacts: duplicate role ${JSON.stringify(roleStr)} (each role may appear at most once)`,
+      );
+    }
+    seenPageRoles.add(roleStr);
+    const pagePath = validatePublicPagePath(
+      roleStr.slice(PUBLIC_PAGE_ROLE_PREFIX.length),
+      `composition-lock.artifacts[${JSON.stringify(roleStr)}]`,
+    );
+    if (!SHA256_DIGEST_RE.test(artifact.digest)) {
+      throw new ContractError(
+        `composition-lock.artifacts[${JSON.stringify(roleStr)}].digest: invalid digest ${JSON.stringify(artifact.digest)}`,
+      );
+    }
+    if (artifact.mediaType !== 'text/html') {
+      throw new ContractError(
+        `composition-lock.artifacts[${JSON.stringify(roleStr)}].mediaType: expected "text/html", got ${JSON.stringify(artifact.mediaType)}`,
+      );
+    }
+    if (!Number.isInteger(artifact.byteSize) || artifact.byteSize < 0) {
+      throw new ContractError(
+        `composition-lock.artifacts[${JSON.stringify(roleStr)}].byteSize: expected non-negative integer`,
+      );
+    }
+    artifactByPath.set(pagePath, artifact);
+  }
+
+  if (lock.publicPages === undefined) {
+    if (publicPageArtifacts.length > 0) {
+      throw new ContractError(
+        `composition-lock: artifacts contains "${publicPageArtifacts[0]!.role}" but lock.publicPages is missing`,
+      );
+    }
+    return;
+  }
+
+  if (
+    !Array.isArray(lock.publicPages) ||
+    lock.publicPages.length === 0 ||
+    lock.publicPages.length > MAX_PUBLIC_PAGES
+  ) {
+    throw new ContractError(
+      `composition-lock.publicPages: must be an array of 1..${MAX_PUBLIC_PAGES} entries when present`,
+    );
+  }
+
+  const seenLockPaths = new Set<string>();
+  for (const [index, entry] of lock.publicPages.entries()) {
+    const where = `composition-lock.publicPages[${index}]`;
+    const pagePath = validatePublicPagePath(entry.path, `${where}.path`);
+    if (seenLockPaths.has(pagePath)) {
+      throw new ContractError(`${where}.path: duplicate path ${JSON.stringify(pagePath)}`);
+    }
+    seenLockPaths.add(pagePath);
+    if (!SHA256_DIGEST_RE.test(entry.artifactDigest)) {
+      throw new ContractError(
+        `${where}.artifactDigest: invalid digest ${JSON.stringify(entry.artifactDigest)}`,
+      );
+    }
+    const matchingArtifact = artifactByPath.get(pagePath);
+    if (matchingArtifact === undefined) {
+      throw new ContractError(
+        `${where}: missing matching artifact with role ${JSON.stringify(publicPageArtifactRole(pagePath))}`,
+      );
+    }
+    if (matchingArtifact.digest !== entry.artifactDigest) {
+      throw new ContractError(
+        `${where}.artifactDigest (${entry.artifactDigest}) does not match artifact "${matchingArtifact.role}" digest (${matchingArtifact.digest})`,
+      );
+    }
+  }
+
+  if (seenLockPaths.size !== artifactByPath.size) {
+    throw new ContractError(
+      `composition-lock: publicPages count (${seenLockPaths.size}) does not match public-page:* artifact count (${artifactByPath.size})`,
+    );
+  }
+}
+
+function verifyCompositionLockForBuild(lock: CompositionLockWithPublicPages): void {
+  verifyPublicPagesLockConsistency(lock);
   try {
     parseCompositionLock(lock);
     return;
@@ -1567,14 +2349,23 @@ function verifyCompositionLockForBuild(lock: CompositionLock): void {
       throw err;
     }
     // Pre-merge compatibility bridge when src/contracts has not yet added
-    // 'public-detail' to ArtifactRole / ExportKind. Once Z2 merges,
-    // parseCompositionLock(lock) succeeds directly and this branch is never entered.
+    // 'public-page:<normalized-path>' / 'publicPages' to ArtifactRole /
+    // CompositionLock. Once Z27 merges, parseCompositionLock(lock) succeeds
+    // directly and this branch is never entered.
     const publicDetailArtifacts = lock.artifacts.filter(
       (a) => (a.role as string) === PUBLIC_DETAIL_KIND,
     );
-    const hasPublicDetailDep =
-      lock.exportDeps?.some((d) => (d.exportKind as string) === PUBLIC_DETAIL_KIND) ?? false;
-    if (publicDetailArtifacts.length === 0 && !hasPublicDetailDep) {
+    const publicPageArtifacts = lock.artifacts.filter((a) =>
+      (a.role as string).startsWith(PUBLIC_PAGE_ROLE_PREFIX),
+    );
+    const hasBridgedDep =
+      lock.exportDeps?.some((d) => isPublicDetailKind(d.exportKind as string)) ?? false;
+    if (
+      publicDetailArtifacts.length === 0 &&
+      publicPageArtifacts.length === 0 &&
+      lock.publicPages === undefined &&
+      !hasBridgedDep
+    ) {
       throw err;
     }
     if (publicDetailArtifacts.length > 1) {
@@ -1600,20 +2391,25 @@ function verifyCompositionLockForBuild(lock: CompositionLock): void {
         );
       }
     }
-    const sanitized: CompositionLock = {
+    const sanitizedBase: Record<string, unknown> = {
       ...lock,
-      artifacts: lock.artifacts.filter((a) => (a.role as string) !== PUBLIC_DETAIL_KIND),
+      artifacts: lock.artifacts.filter(
+        (a) =>
+          (a.role as string) !== PUBLIC_DETAIL_KIND &&
+          !(a.role as string).startsWith(PUBLIC_PAGE_ROLE_PREFIX),
+      ),
       ...(lock.exportDeps !== undefined
         ? {
             exportDeps: lock.exportDeps.map((d) =>
-              (d.exportKind as string) === PUBLIC_DETAIL_KIND
+              isPublicDetailKind(d.exportKind as string)
                 ? { ...d, exportKind: 'shell' as ExportKind }
                 : d,
             ),
           }
         : {}),
     };
-    parseCompositionLock(sanitized);
+    delete sanitizedBase['publicPages'];
+    parseCompositionLock(sanitizedBase);
   }
 }
 
