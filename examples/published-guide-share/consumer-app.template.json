@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "guide-consumer-app",
+  "name": "Published Guide Consumer App",
+  "environment": "local",
+  "domains": ["http://127.0.0.1:8788"],
+  "plugins": [
+    {
+      "id": "published-guide-consumer",
+      "version": "1.0.0",
+      "exports": ["shell"]
+    }
+  ],
+  "publicPages": [
+    { "path": "/learn/start", "exportName": "guide" }
+  ],
+  "assembledExports": [
+    {
+      "packageId": "published-guide-provider",
+      "version": "1.0.0",
+      "exportName": "guide",
+      "asRole": "public-page",
+      "artifactDigest": "__PUBLISHED_GUIDE_DIGEST__"
+    }
+  ]
+}

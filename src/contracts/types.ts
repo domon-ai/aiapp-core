@@ -175,7 +175,8 @@ export interface AppAssembledExportRef {
   packageId: string;
   version: string;
   exportName: string;
-  asRole: 'shell' | 'view' | 'host';
+  asRole: 'shell' | 'view' | 'host' | 'public-detail' | 'public-page';
+  artifactDigest?: Digest;
   viewId?: string;
   viewLabel?: string;
 }

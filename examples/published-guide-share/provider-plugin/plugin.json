@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "published-guide-provider",
+  "version": "1.0.0",
+  "exports": {
+    "shell": {
+      "kind": "shell",
+      "entry": "./shell.html"
+    },
+    "guide": {
+      "kind": "public-detail",
+      "entry": "./guide.html"
+    }
+  }
+}

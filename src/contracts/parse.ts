@@ -991,10 +991,27 @@ function parseAssembledExports(input: unknown, where: string): AppAssembledExpor
     const packageId = expectPattern(obj.packageId, `${itemWhere}.packageId`, ID_PATTERN, ID_DESCRIPTION);
     const version = expectPattern(obj.version, `${itemWhere}.version`, VERSION_PATTERN, VERSION_DESCRIPTION);
     const exportName = expectNonEmptyString(obj.exportName, `${itemWhere}.exportName`);
-    if (obj.asRole !== 'shell' && obj.asRole !== 'view' && obj.asRole !== 'host') {
-      throw new ContractError(`${itemWhere}.asRole: expected "shell" | "view" | "host", got ${fmt(obj.asRole)}`);
+    if (
+      obj.asRole !== 'shell' &&
+      obj.asRole !== 'view' &&
+      obj.asRole !== 'host' &&
+      obj.asRole !== 'public-detail' &&
+      obj.asRole !== 'public-page'
+    ) {
+      throw new ContractError(
+        `${itemWhere}.asRole: expected "shell" | "view" | "host" | "public-detail" | "public-page", got ${fmt(obj.asRole)}`,
+      );
     }
     const asRole = obj.asRole;
+    const artifactDigest =
+      obj.artifactDigest === undefined
+        ? undefined
+        : expectPattern(
+            obj.artifactDigest,
+            `${itemWhere}.artifactDigest`,
+            DIGEST_PATTERN,
+            DIGEST_DESCRIPTION,
+          );
     let viewId: string | undefined;
     let viewLabel: string | undefined;
     if (obj.viewId !== undefined) {
@@ -1014,6 +1031,7 @@ function parseAssembledExports(input: unknown, where: string): AppAssembledExpor
       version,
       exportName,
       asRole,
+      ...(artifactDigest !== undefined ? { artifactDigest } : {}),
       ...(viewId !== undefined ? { viewId } : {}),
       ...(viewLabel !== undefined ? { viewLabel } : {}),
     };

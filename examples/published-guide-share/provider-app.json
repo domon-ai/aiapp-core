@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "guide-provider-app",
+  "name": "Published Guide Provider App",
+  "environment": "local",
+  "domains": ["http://127.0.0.1:8787"],
+  "plugins": [
+    {
+      "id": "published-guide-provider",
+      "version": "1.0.0",
+      "exports": ["shell", "guide"]
+    }
+  ],
+  "publicPages": [
+    { "path": "/docs/guide", "exportName": "guide" }
+  ]
+}

@@ -13,11 +13,11 @@
  *     `publishExport` -> delete provider source -> `assembledExports` `asRole:
  *     'shell'` across two concurrent Apps on 4 loopback entries; canonical
  *     never crosses between Apps, dual entries byte-identical, 0 host dispatch).
- *   - R9.1b: Executable proof of the EXACT boundary — cross-App selection of a
- *     published static export by `artifactDigest` into another App's
- *     `publicPages` route is CURRENTLY NOT SUPPORTED (zero false positives).
- *     Pins all 4 concrete missing pieces across `exports-admin.ts`,
- *     `contracts/parse.ts`, and `build/index.ts`.
+ *   - R9.1b: Cross-App selection of a published `public-detail` export by
+ *     `artifactDigest` into another App's `publicPages` (`asRole: 'public-page'`)
+ *     after physical deletion of provider source (positive end-to-end HTTP +
+ *     JS-disabled Chromium verification, plus negative boundary checks for
+ *     wrong digest, kind mismatch, and digest-only `publicPages`).
  * - R9.2 (Task 2 — Same-App `publicPages` Rollout & Rollback, pre-integration red):
  *   - R1 (selects `/guide/start` + `/guide/notes`) -> warm cache ->
  *     formal `release-admin prepare/activate` -> R2 (drops `/guide/start`, keeps
@@ -114,13 +114,6 @@ async function loadContractsSurface(): Promise<ContractsSurface> {
     parseAppDeclaration: parseAppDeclaration as (input: unknown) => Record<string, unknown>,
     parsePluginManifest: parsePluginManifest as (input: unknown) => Record<string, unknown>,
   };
-}
-
-async function inspectExportsAdminKeys(): Promise<string[]> {
-  const mod = (await import(
-    pathToFileURL(join(repoRoot, 'src/control/exports-admin.ts')).href
-  )) as Record<string, unknown>;
-  return Object.keys(mod).sort();
 }
 
 function sha256Digest(bytes: Buffer): string {
@@ -462,8 +455,14 @@ test.describe('R9.1 跨 App 静态导出发布与复用边界实证（任务 1�
     }
   });
 
-  test('R9.1b [边界实证：当前不支持] 跨 App 静态导出按摘要选入另一 App 的 publicPages 路径：明确验证 4 个真实缺口（绝不假阳性）', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'aiapp-r9-cross-boundary-'));
+  test('R9.1b [跨 App public-detail 复用实证] 已发布 public-detail 导出在物理删源码后按 artifactDigest 选入另一 App 的 publicPages（含正反边界校验）', async ({
+    browser,
+    request,
+  }) => {
+    const [consPort] = await allocateDistinctPorts(1);
+    const consOrigin = `http://127.0.0.1:${consPort!}`;
+
+    const root = mkdtempSync(join(tmpdir(), 'aiapp-r9-cross-public-detail-'));
     const catalogWorkDir = join(root, 'catalog-work');
     const dbPath = join(root, 'catalog.sqlite');
     const providerSrcDir = join(root, 'provider-src');
@@ -476,15 +475,15 @@ test.describe('R9.1 跨 App 静态导出发布与复用边界实证（任务 1�
     cpSync(PROVIDER_PLUGIN_FIXTURE, providerPluginDir, { recursive: true });
     cpSync(CONSUMER_PLUGIN_FIXTURE, consumerPluginDir, { recursive: true });
 
+    let launched: LaunchedServers | undefined;
     try {
-      const { ContractError, parseAppDeclaration, parsePluginManifest } =
-        await loadContractsSurface();
+      const { ContractError, parsePluginManifest } = await loadContractsSurface();
       const { buildApp, buildPackageExport } = await loadBuildModule();
+      const { initHello } = await loadControlModule();
       const { publishExport, readPublishedExport } = await loadExportsAdminModule();
 
-      // Gap 1: `buildPackageExport` builds `kind: "public-detail"` cleanly,
-      //        but `publishExport` (`src/control/exports-admin.ts:VALID_EXPORT_KINDS`)
-      //        explicitly rejects `exportKind: "public-detail"`!
+      // 1. Provider builds & publishes `guide` (`kind: 'public-detail'`) and `shell`
+      const guideBytes = readFileSync(join(providerPluginDir, 'guide.html'));
       const builtGuide = await buildPackageExport({
         pluginDir: providerPluginDir,
         exportName: 'guide',
@@ -493,113 +492,15 @@ test.describe('R9.1 跨 App 静态导出发布与复用边界实证（任务 1�
       expect(builtGuide.mediaType).toBe('text/html');
       expect(builtGuide.artifactDigest).toMatch(DIGEST_RE);
 
-      let publishGuideErr: unknown;
-      try {
-        await publishExport({
-          dbPath,
-          workDir: catalogWorkDir,
-          item: builtGuide,
-          providerAppId: 'guide-provider-app',
-        });
-      } catch (err) {
-        publishGuideErr = err;
-      }
-      expect(
-        publishGuideErr,
-        '当前目录 publishExport 应明确拒绝 public-detail 类导出（VALID_EXPORT_KINDS 仅含 shell/client/host/view/library）',
-      ).toBeInstanceOf(ContractError);
-      expect((publishGuideErr as Error).message).toMatch(
-        /publishExport: invalid item\.exportKind "public-detail"/,
-      );
-
-      // Also check `kind: "public-page"` at manifest contract layer (pre-Z27/Z27 both do not add ExportKind 'public-page')
-      let publicPageManifestRejected = false;
-      try {
-        parsePluginManifest({
-          schemaVersion: 1,
-          id: 'probe-public-page-plugin',
-          version: '1.0.0',
-          exports: {
-            start: { kind: 'public-page', entry: './start.html' },
-          },
-        });
-      } catch (err) {
-        if (err instanceof ContractError) {
-          publicPageManifestRejected = true;
-        }
-      }
-
-      // Gap 2: `src/control/exports-admin.ts` exposes NO digest-based lookup API;
-      //        `published_exports` can only be queried by `(packageId, version, exportName)`.
-      const exportsAdminSymbols = await inspectExportsAdminKeys();
-      expect(
-        exportsAdminSymbols.some((name) => /digest/i.test(name)),
-        `exports-admin.ts 当前不应存在按摘要读取接口，实际导出：${exportsAdminSymbols.join(', ')}`,
-      ).toBe(false);
-
-      // Gap 3: `AppAssembledExportRef` (`src/contracts/parse.ts`) only accepts
-      //        `asRole: 'shell' | 'view' | 'host'` (rejects 'public-detail' & 'public-page')
-      //        and strips any `artifactDigest` field (no digest pinning on assembledExports).
-      for (const role of ['public-detail', 'public-page'] as const) {
-        let roleErr: unknown;
-        try {
-          parseAppDeclaration({
-            schemaVersion: 1,
-            id: 'guide-consumer-boundary',
-            name: 'Guide Consumer Boundary',
-            environment: 'local',
-            domains: ['http://127.0.0.1:8787'],
-            plugins: [{ id: 'guide-consumer-plugin', version: '1.0.0', exports: ['shell'] }],
-            assembledExports: [
-              {
-                packageId: 'guide-provider-plugin',
-                version: '1.0.0',
-                exportName: 'guide',
-                asRole: role,
-                artifactDigest: builtGuide.artifactDigest,
-              },
-            ],
-          });
-        } catch (err) {
-          roleErr = err;
-        }
-        expect(
-          roleErr,
-          `parseAppDeclaration 应拒绝 assembledExports.asRole="${role}"`,
-        ).toBeInstanceOf(ContractError);
-        expect((roleErr as Error).message).toMatch(/asRole: expected "shell" \| "view" \| "host"/);
-      }
-
-      const parsedShellAssembled = parseAppDeclaration({
-        schemaVersion: 1,
-        id: 'guide-consumer-digest-strip',
-        name: 'Guide Consumer Digest Strip',
-        environment: 'local',
-        domains: ['http://127.0.0.1:8787'],
-        plugins: [],
-        assembledExports: [
-          {
-            packageId: 'guide-provider-plugin',
-            version: '1.0.0',
-            exportName: 'shell',
-            asRole: 'shell',
-            artifactDigest: builtGuide.artifactDigest,
-          },
-        ],
+      const pubGuide = await publishExport({
+        dbPath,
+        workDir: catalogWorkDir,
+        item: builtGuide,
+        providerAppId: 'guide-provider-app',
       });
-      const assembledArr = parsedShellAssembled['assembledExports'] as
-        | Array<Record<string, unknown>>
-        | undefined;
-      expect(assembledArr).toHaveLength(1);
-      expect(
-        assembledArr?.[0]?.['artifactDigest'],
-        'AppAssembledExportRef 契约无 artifactDigest 选定字段（被 parseAssembledExports 丢弃）',
-      ).toBeUndefined();
+      expect(pubGuide.created).toBe(true);
+      expect(pubGuide.artifactDigest).toBe(builtGuide.artifactDigest);
 
-      // Gap 4: Even for provider's published `shell` export (which DOES pass
-      //        buildPackageExport -> publishExport -> readPublishedExport), a consumer
-      //        App with its own local `shell` cannot mount that published export into
-      //        a consumer `publicPages` path by digest (nor via `assembledExports`).
       const builtShell = await buildPackageExport({
         pluginDir: providerPluginDir,
         exportName: 'shell',
@@ -610,35 +511,47 @@ test.describe('R9.1 跨 App 静态导出发布与复用边界实证（任务 1�
         item: builtShell,
         providerAppId: 'guide-provider-app',
       });
+
+      // 2. Physically delete provider source directory
       rmSync(providerSrcDir, { recursive: true, force: true });
       expect(existsSync(providerSrcDir)).toBe(false);
 
-      const publishedShell = await readPublishedExport({
+      const { readPublishedExport: readPublishedExportDirect } = await import(
+        pathToFileURL(join(repoRoot, 'src/control/exports-admin.ts')).href
+      ) as typeof import('../../src/control/exports-admin.js');
+
+      // 3. Read published `guide` with expectedDigest verification
+      const publishedGuide = readPublishedExportDirect({
         dbPath,
         workDir: catalogWorkDir,
         packageId: 'guide-provider-plugin',
         version: '1.0.0',
-        exportName: 'shell',
+        exportName: 'guide',
+        expectedDigest: builtGuide.artifactDigest,
       });
+      expect(publishedGuide.exportKind).toBe('public-detail');
+      expect(publishedGuide.artifactDigest).toBe(builtGuide.artifactDigest);
 
-      // 4a. Combining consumer local shell + provider published shell in assembledExports triggers shell slot conflict
-      const slotConflictAppJson = join(consumerSrcDir, 'slot-conflict.app.json');
+      // 4. Positive: Consumer App selects published `guide` via `asRole: 'public-page'` + `artifactDigest` -> `publicPages`
+      const consumerAppJson = join(consumerSrcDir, 'consumer.app.json');
       writeFileSync(
-        slotConflictAppJson,
+        consumerAppJson,
         `${JSON.stringify(
           {
             schemaVersion: 1,
-            id: 'guide-consumer-slot-conflict',
-            name: 'Guide Consumer Slot Conflict',
+            id: 'guide-consumer-public-page-app',
+            name: 'Guide Consumer Public Page App',
             environment: 'local',
-            domains: ['http://127.0.0.1:8791'],
+            domains: [consOrigin],
             plugins: [{ id: 'guide-consumer-plugin', version: '1.0.0', exports: ['shell'] }],
+            publicPages: [{ path: '/guide/shared', exportName: 'guide' }],
             assembledExports: [
               {
                 packageId: 'guide-provider-plugin',
                 version: '1.0.0',
-                exportName: 'shell',
-                asRole: 'shell',
+                exportName: 'guide',
+                asRole: 'public-page',
+                artifactDigest: builtGuide.artifactDigest,
               },
             ],
           },
@@ -647,37 +560,144 @@ test.describe('R9.1 跨 App 静态导出发布与复用边界实证（任务 1�
         )}\n`,
         'utf8',
       );
-      let slotConflictErr: unknown;
+      const consumerWorkDir = join(root, 'consumer-work');
+      const consumerBuild = await buildApp({
+        appJsonPath: consumerAppJson,
+        workDir: consumerWorkDir,
+        pluginDirs: { 'guide-consumer-plugin': consumerPluginDir },
+        publishedExports: [publishedGuide],
+      });
+      expect(readLockPublicPages(consumerBuild.lock)).toEqual([
+        { path: '/guide/shared', artifactDigest: builtGuide.artifactDigest },
+      ]);
+      expect(
+        (consumerBuild.lock.artifacts as ArtifactRecord[]).some(
+          (a) => a.role === 'public-page:/guide/shared' && a.digest === builtGuide.artifactDigest,
+        ),
+      ).toBe(true);
+
+      await initHello({
+        dbPath,
+        workDir: consumerWorkDir,
+        allowedOrigins: [consOrigin],
+      });
+
+      await expectPortBindable(consPort!);
+      launched = await launchScenarioServers({
+        dbPath,
+        workDir: consumerWorkDir,
+        ports: [consPort!],
+        requireProcessStats: true,
+      });
+
+      const res = await request.get(`${consOrigin}/guide/shared`);
+      expect(res.status()).toBe(200);
+      const resBody = await res.body();
+      expect(resBody.equals(guideBytes)).toBe(true);
+      expect(sha256Digest(resBody)).toBe(builtGuide.artifactDigest);
+      const canonical = parseCanonicalLink(res.headers()['link']);
+      expect(canonical?.rawUrl).toBe(`${consOrigin}/guide/shared`);
+
+      const jsOffCtx = await browser.newContext({ javaScriptEnabled: false });
       try {
-        await buildApp({
-          appJsonPath: slotConflictAppJson,
-          workDir: join(root, 'work-slot-conflict'),
-          pluginDirs: { 'guide-consumer-plugin': consumerPluginDir },
-          publishedExports: [publishedShell],
+        const page = await jsOffCtx.newPage();
+        await page.goto(`${consOrigin}/guide/shared`, { waitUntil: 'domcontentloaded' });
+        await expect(page.locator('[data-provider-guide="r9"]')).toBeVisible();
+        expect(await page.locator('script').count()).toBe(0);
+      } finally {
+        await jsOffCtx.close();
+      }
+
+      assertZeroHostDispatchStats(statsOf(launched.servers[0]!), 'R9.1b consumer');
+
+      // 5. Negative boundary checks:
+      // 5a. Wrong `expectedDigest` in `readPublishedExport` rejects with ContractError
+      let wrongReadDigestErr: unknown;
+      try {
+        readPublishedExportDirect({
+          dbPath,
+          workDir: catalogWorkDir,
+          packageId: 'guide-provider-plugin',
+          version: '1.0.0',
+          exportName: 'guide',
+          expectedDigest: `sha256:${'0'.repeat(64)}`,
         });
       } catch (err) {
-        slotConflictErr = err;
+        wrongReadDigestErr = err;
       }
-      expect(slotConflictErr).toBeInstanceOf(ContractError);
-      expect((slotConflictErr as Error).message).toMatch(/shell slot conflict/i);
+      expect(wrongReadDigestErr, 'readPublishedExport 错误摘要应抛 ContractError').toBeInstanceOf(
+        ContractError,
+      );
 
-      // 4b. Declaring `publicPages` by `artifactDigest` (without provider source / local exportName)
-      //     NEVER succeeds in locking `public-page:/guide/shared` (either throws ContractError post-Z27
-      //     or ignores `publicPages` pre-Z27).
-      const digestSelectAppJson = join(consumerSrcDir, 'digest-select.app.json');
+      // 5b. Wrong `artifactDigest` in `assembledExports` rejects in `buildApp`
+      const wrongDigestAppJson = join(consumerSrcDir, 'wrong-digest.app.json');
       writeFileSync(
-        digestSelectAppJson,
+        wrongDigestAppJson,
         `${JSON.stringify(
           {
             schemaVersion: 1,
-            id: 'guide-consumer-digest-select',
-            name: 'Guide Consumer Digest Select',
+            id: 'guide-consumer-wrong-digest',
+            name: 'Guide Consumer Wrong Digest',
             environment: 'local',
-            domains: ['http://127.0.0.1:8792'],
+            domains: [consOrigin],
             plugins: [{ id: 'guide-consumer-plugin', version: '1.0.0', exports: ['shell'] }],
-            publicPages: [
+            publicPages: [{ path: '/guide/shared', exportName: 'guide' }],
+            assembledExports: [
               {
-                path: '/guide/shared',
+                packageId: 'guide-provider-plugin',
+                version: '1.0.0',
+                exportName: 'guide',
+                asRole: 'public-page',
+                artifactDigest: `sha256:${'f'.repeat(64)}`,
+              },
+            ],
+          },
+          null,
+          2,
+        )}\n`,
+        'utf8',
+      );
+      let wrongBuildDigestErr: unknown;
+      try {
+        await buildApp({
+          appJsonPath: wrongDigestAppJson,
+          workDir: join(root, 'work-wrong-digest'),
+          pluginDirs: { 'guide-consumer-plugin': consumerPluginDir },
+          publishedExports: [publishedGuide],
+        });
+      } catch (err) {
+        wrongBuildDigestErr = err;
+      }
+      expect(wrongBuildDigestErr, 'buildApp 错误 artifactDigest 应抛 ContractError').toBeInstanceOf(
+        ContractError,
+      );
+
+      // 5c. Kind mismatch: published `shell` cannot be mounted as `asRole: 'public-page'`
+      const publishedShell = await readPublishedExport({
+        dbPath,
+        workDir: catalogWorkDir,
+        packageId: 'guide-provider-plugin',
+        version: '1.0.0',
+        exportName: 'shell',
+      });
+      const kindMismatchAppJson = join(consumerSrcDir, 'kind-mismatch.app.json');
+      writeFileSync(
+        kindMismatchAppJson,
+        `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            id: 'guide-consumer-kind-mismatch',
+            name: 'Guide Consumer Kind Mismatch',
+            environment: 'local',
+            domains: [consOrigin],
+            plugins: [{ id: 'guide-consumer-plugin', version: '1.0.0', exports: ['shell'] }],
+            publicPages: [{ path: '/guide/shared', exportName: 'shell' }],
+            assembledExports: [
+              {
+                packageId: 'guide-provider-plugin',
+                version: '1.0.0',
+                exportName: 'shell',
+                asRole: 'public-page',
                 artifactDigest: publishedShell.artifactDigest,
               },
             ],
@@ -687,48 +707,76 @@ test.describe('R9.1 跨 App 静态导出发布与复用边界实证（任务 1�
         )}\n`,
         'utf8',
       );
-      let digestSelectRejected = false;
-      let digestSelectProducedSharedPage = false;
+      let kindMismatchErr: unknown;
       try {
-        const built = await buildApp({
-          appJsonPath: digestSelectAppJson,
-          workDir: join(root, 'work-digest-select'),
+        await buildApp({
+          appJsonPath: kindMismatchAppJson,
+          workDir: join(root, 'work-kind-mismatch'),
           pluginDirs: { 'guide-consumer-plugin': consumerPluginDir },
           publishedExports: [publishedShell],
         });
-        const lockPages = readLockPublicPages(built.lock);
-        const artifacts = (built.lock.artifacts ?? []) as ArtifactRecord[];
-        const hasArtifact = artifacts.some(
-          (a) => a.role === 'public-page:/guide/shared' && a.digest === publishedShell.artifactDigest,
-        );
-        const hasLockEntry =
-          lockPages?.some(
-            (p) =>
-              p.path === '/guide/shared' && p.artifactDigest === publishedShell.artifactDigest,
-          ) ?? false;
-        digestSelectProducedSharedPage = hasArtifact && hasLockEntry;
       } catch (err) {
-        if (err instanceof ContractError) {
-          digestSelectRejected = true;
-        } else {
-          throw err;
-        }
+        kindMismatchErr = err;
       }
-      expect(
-        digestSelectProducedSharedPage,
-        '当前不支持按 artifactDigest 将另一 App 已发布静态导出选入本 App 的 publicPages 路径',
-      ).toBe(false);
+      expect(kindMismatchErr, 'shell 导出以 asRole: public-page 挂载应抛 ContractError').toBeInstanceOf(
+        ContractError,
+      );
 
-      test.info().annotations.push({
-        type: 'boundary-verdict',
-        description:
-          `NOT_SUPPORTED: ` +
-          `1) exports-admin VALID_EXPORT_KINDS rejects public-detail (public-page manifest rejected=${publicPageManifestRejected}); ` +
-          `2) exports-admin has no digest lookup API (exports=[${exportsAdminSymbols.join(',')}]); ` +
-          `3) AppAssembledExportRef.asRole only allows shell|view|host and strips artifactDigest; ` +
-          `4) published shell cannot mount at publicPages (slot conflict; digest-only publicPages rejected=${digestSelectRejected}, producedSharedPage=${digestSelectProducedSharedPage}).`,
-      });
+      // 5d. `plugin.json` manifest `kind: 'public-page'` remains rejected, and `publicPages` without `exportName` remains rejected
+      let publicPageManifestErr: unknown;
+      try {
+        parsePluginManifest({
+          schemaVersion: 1,
+          id: 'probe-public-page-plugin',
+          version: '1.0.0',
+          exports: {
+            start: { kind: 'public-page', entry: './start.html' },
+          },
+        });
+      } catch (err) {
+        publicPageManifestErr = err;
+      }
+      expect(publicPageManifestErr).toBeInstanceOf(ContractError);
+
+      const digestOnlyAppJson = join(consumerSrcDir, 'digest-only.app.json');
+      writeFileSync(
+        digestOnlyAppJson,
+        `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            id: 'guide-consumer-digest-only',
+            name: 'Guide Consumer Digest Only',
+            environment: 'local',
+            domains: [consOrigin],
+            plugins: [{ id: 'guide-consumer-plugin', version: '1.0.0', exports: ['shell'] }],
+            publicPages: [
+              {
+                path: '/guide/shared',
+                artifactDigest: builtGuide.artifactDigest,
+              },
+            ],
+          },
+          null,
+          2,
+        )}\n`,
+        'utf8',
+      );
+      let digestOnlyErr: unknown;
+      try {
+        await buildApp({
+          appJsonPath: digestOnlyAppJson,
+          workDir: join(root, 'work-digest-only'),
+          pluginDirs: { 'guide-consumer-plugin': consumerPluginDir },
+          publishedExports: [publishedGuide],
+        });
+      } catch (err) {
+        digestOnlyErr = err;
+      }
+      expect(digestOnlyErr).toBeInstanceOf(ContractError);
     } finally {
+      if (launched !== undefined) {
+        await launched.close();
+      }
       cleanupDir(root);
     }
   });

@@ -21,7 +21,7 @@ import { ReleaseLockTimeoutError } from './release-admin.js';
 
 const DEFAULT_BUSY_TIMEOUT_MS = 2000;
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
-const VALID_EXPORT_KINDS = new Set<string>(['shell', 'client', 'host', 'view', 'library']);
+const VALID_EXPORT_KINDS = new Set<string>(['shell', 'public-detail', 'client', 'host', 'view', 'library']);
 
 export interface PublishExportOptions {
   dbPath: string;
@@ -43,6 +43,7 @@ export interface ReadPublishedExportOptions {
   packageId: string;
   version: string;
   exportName: string;
+  expectedDigest?: Digest;
 }
 
 export interface RevokePublishedExportOptions {
@@ -136,6 +137,35 @@ function rollbackQuietly(db: DatabaseSync): void {
   }
 }
 
+function validatePublicDetailInvariants(
+  params: {
+    mediaType: string;
+    interfaceVersion: number | null;
+    dependenciesLength: number;
+    byteSize: number;
+  },
+  operation: string,
+): void {
+  if (params.mediaType !== 'text/html') {
+    throw new ContractError(
+      `${operation}: public-detail export mediaType must be "text/html", got "${params.mediaType}"`,
+    );
+  }
+  if (params.interfaceVersion !== null) {
+    throw new ContractError(
+      `${operation}: public-detail export interfaceVersion must be null, got ${String(params.interfaceVersion)}`,
+    );
+  }
+  if (params.dependenciesLength !== 0) {
+    throw new ContractError(
+      `${operation}: public-detail export cannot declare dependencies (got ${params.dependenciesLength})`,
+    );
+  }
+  if (params.byteSize <= 0) {
+    throw new ContractError(`${operation}: public-detail export bytes must be non-empty`);
+  }
+}
+
 function validateAndNormalizeInput(
   item: PublishedExportInput,
   providerAppId: string | null | undefined,
@@ -215,6 +245,18 @@ function validateAndNormalizeInput(
     };
   });
   const depsJson = canonicalJson(normalizedDeps);
+
+  if (item.exportKind === 'public-detail') {
+    validatePublicDetailInvariants(
+      {
+        mediaType: item.mediaType,
+        interfaceVersion: item.interfaceVersion,
+        dependenciesLength: normalizedDeps.length,
+        byteSize: item.byteSize,
+      },
+      operation,
+    );
+  }
 
   let normalizedProviderAppId: string | null = null;
   if (providerAppId !== undefined && providerAppId !== null) {
@@ -437,6 +479,18 @@ export function readPublishedExport(opts: ReadPublishedExportOptions): Published
       );
     }
 
+    if (exportKind === 'public-detail') {
+      validatePublicDetailInvariants(
+        {
+          mediaType,
+          interfaceVersion,
+          dependenciesLength: dependencies.length,
+          byteSize,
+        },
+        'readPublishedExport',
+      );
+    }
+
     const hex = artifactDigest.slice('sha256:'.length);
     let artifactPath: string;
     if (opts.artifactDir !== undefined) {
@@ -474,6 +528,12 @@ export function readPublishedExport(opts: ReadPublishedExportOptions): Published
     if (actualDigest !== artifactDigest) {
       throw new ContractError(
         `readPublishedExport: artifact digest mismatch at ${artifactPath}: expected ${artifactDigest}, got ${actualDigest}`,
+      );
+    }
+
+    if (opts.expectedDigest !== undefined && artifactDigest !== opts.expectedDigest) {
+      throw new ContractError(
+        `readPublishedExport: artifactDigest mismatch: expected ${opts.expectedDigest}, got ${artifactDigest}`,
       );
     }
 
