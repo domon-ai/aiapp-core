@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "id": "official-idle-startup-demo",
+  "name": "DSH Official Idle Startup Demo",
+  "environment": "local",
+  "domains": ["http://127.0.0.1:0"],
+  "dshKernel": {
+    "upstreamTag": "dsh-v0.2.2-rc.4",
+    "version": "0.2.2-rc.4",
+    "commit": "3f321d32bfe382212a8ed8785c1d47a5a300aa23",
+    "pluginInterfaceVersion": 1,
+    "runtimeArtifactSha256": "sha256:3db187610e8a1d2d7b25feb58ed98aeedb6cac1ae8834029b05ef81b2b80e0b8",
+    "sdkSha256": "sha256:007ab5b09cfd0b4b361d89025af8d934b4887dd6e4d21ee2183cb6f3f51154b1"
+  },
+  "plugins": [
+    {
+      "id": "official-idle-startup-adapter",
+      "version": "1.0.0",
+      "exports": ["shell", "client", "composerView"]
+    },
+    {
+      "id": "official-idle-resources-contrib",
+      "version": "1.0.0",
+      "exports": ["idleResources"]
+    },
+    {
+      "id": "dsh-official-composer-host",
+      "version": "1.0.0",
+      "exports": ["host"]
+    }
+  ],
+  "views": {
+    "default": "composer-critical",
+    "items": [
+      {
+        "id": "composer-critical",
+        "label": "官版编辑器首屏",
+        "plugin": "official-idle-startup-adapter",
+        "export": "composerView"
+      },
+      {
+        "id": "idle-resources-plugin",
+        "label": "官版自动资源插件",
+        "plugin": "official-idle-resources-contrib",
+        "export": "idleResources"
+      }
+    ]
+  }
+}

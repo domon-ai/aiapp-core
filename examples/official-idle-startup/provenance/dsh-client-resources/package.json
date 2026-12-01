@@ -1,0 +1,9 @@
+{
+  "name": "@deepseek-ai/dsh-client-resources",
+  "version": "0.2.2-rc.4",
+  "type": "module",
+  "exports": {
+    ".": "./src/client/index.ts",
+    "./client": "./src/client/index.ts"
+  }
+}

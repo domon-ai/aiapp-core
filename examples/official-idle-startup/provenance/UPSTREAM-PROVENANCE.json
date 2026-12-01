@@ -1,0 +1,87 @@
+{
+  "upstreamRepo": "https://github.com/deepseek-ai/deepseek-harness.git",
+  "upstreamTag": "dsh-v0.2.2-rc.4",
+  "upstreamCommit": "3f321d32bfe382212a8ed8785c1d47a5a300aa23",
+  "license": "MIT",
+  "officialProfileCitations": [
+    {
+      "upstreamPath": "packages/bundle/web-app/cordis.patch.yml",
+      "gitBlobSha1": "e842d8e3e1a5c5d4399d85aefc045531ac39c88b",
+      "rowId": "resources",
+      "packageName": "@deepseek-ai/dsh-client-resources",
+      "profile": "web",
+      "startup": "auto-start",
+      "browserOnDemandPlugins": [],
+      "notes": "Auto-starts @deepseek-ai/dsh-client-resources in web profile; browser-side on-demand list is []."
+    },
+    {
+      "upstreamPath": "packages/bundle/base/cordis.patch.yml",
+      "gitBlobSha1": "18286618f9467bd886db043438a7b71bf7ea53a9",
+      "rowId": "session-query-sqlite",
+      "packageName": "@deepseek-ai/dsh-session-query-sqlite",
+      "config": {
+        "openAt": "never"
+      },
+      "side": "host",
+      "startup": "on-demand",
+      "browserOnDemandPlugins": [],
+      "notes": "Host-side on-demand service (openAt: never); browser-side on-demand list is []."
+    }
+  ],
+  "files": [
+    {
+      "localPath": "examples/official-idle-startup/provenance/dsh-client-resources/src/client/contract.ts",
+      "upstreamPath": "packages/client/resources/src/client/contract.ts",
+      "gitBlobSha1": "dd5b7bef6bf2e83e40f182a9dac65489a71afdd2",
+      "sha256": "a97eb6af7a0bac96bd6d9087adf810ec0ba9f832c2bcbdef1496cf1284c4825d",
+      "byteSize": 5271
+    },
+    {
+      "localPath": "examples/official-idle-startup/provenance/dsh-client-resources/src/client/index.ts",
+      "upstreamPath": "packages/client/resources/src/client/index.ts",
+      "gitBlobSha1": "68d7a27e7d522d2f85602ee92dfbabd24347c7ed",
+      "sha256": "01dbbb45cab13b62ed292473b9eeccacc4b184a1cdac61c9af8d50efa34c6011",
+      "byteSize": 1614
+    },
+    {
+      "localPath": "examples/official-idle-startup/provenance/dsh-client-resources/src/client/resources.ts",
+      "upstreamPath": "packages/client/resources/src/client/resources.ts",
+      "gitBlobSha1": "614387cfd76c35deb481cfa92a8ebb147e3d5f8e",
+      "sha256": "29af779c2234060d731dde6d78dde5d80897377fd6bfef8873e0a33f988ab46a",
+      "byteSize": 7769
+    },
+    {
+      "localPath": "examples/official-idle-startup/provenance/dsh-client-resources/LICENSE",
+      "upstreamPath": "LICENSE",
+      "gitBlobSha1": "c1f7a78e89e4e4dc7b86664c3b3c76eb5eee1785",
+      "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "byteSize": 1065
+    },
+    {
+      "localPath": "examples/official-idle-startup/provenance/dsh-client-store/src/contract.ts",
+      "upstreamPath": "packages/client/store/src/contract.ts",
+      "gitBlobSha1": "bb4136128e712885552e0a62b93391105f4728c6",
+      "sha256": "d4ba75c2559f22713f1f3659d03fce6cf17b6f1c1fe82a9615b71f6a504e9e81",
+      "byteSize": 6021
+    },
+    {
+      "localPath": "examples/official-idle-startup/provenance/dsh-client-store/src/index.ts",
+      "upstreamPath": "packages/client/store/src/index.ts",
+      "gitBlobSha1": "09414e95e68895021df4aded5b3f42ea7f2c9c66",
+      "sha256": "6969ed123830868c44d90b664cd40d81d4f6a8fd18245a695fdc3cca38c9da08",
+      "byteSize": 10268
+    },
+    {
+      "localPath": "examples/official-idle-startup/provenance/dsh-client-store/LICENSE",
+      "upstreamPath": "LICENSE",
+      "gitBlobSha1": "c1f7a78e89e4e4dc7b86664c3b3c76eb5eee1785",
+      "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "byteSize": 1065
+    }
+  ],
+  "localAdapterFiles": [
+    "examples/official-idle-startup/provenance/dsh-client-resources/package.json",
+    "examples/official-idle-startup/provenance/dsh-client-store/package.json",
+    "examples/official-idle-startup/provenance/types.d.ts"
+  ]
+}

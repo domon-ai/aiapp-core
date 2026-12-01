@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "official-idle-resources-contrib",
+  "version": "1.0.0",
+  "exports": {
+    "idleResources": {
+      "kind": "view",
+      "entry": "./idle-resources.ts"
+    }
+  }
+}
