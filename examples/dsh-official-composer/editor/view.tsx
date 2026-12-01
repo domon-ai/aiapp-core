@@ -28,6 +28,7 @@ import {
   createEditor,
   HISTORY_MERGE_TAG,
   KEY_ENTER_COMMAND,
+  SKIP_DOM_SELECTION_TAG,
   type LexicalEditor,
   type ParagraphNode,
 } from 'lexical';
@@ -102,6 +103,31 @@ function resolveOffsetPoint(
   return { key: fallback.getKey(), offset: 0, type: 'element' };
 }
 
+function resolveSelectionOffsets(
+  initialDraft: ShellDraftHandoff,
+  textLength: number,
+): { anchorOffset: number; focusOffset: number } {
+  const startOffset = clampOffset(initialDraft.selectionStart, textLength);
+  const endOffset = clampOffset(initialDraft.selectionEnd, textLength);
+  if (startOffset === endOffset) {
+    return { anchorOffset: startOffset, focusOffset: endOffset };
+  }
+  if (initialDraft.selectionDirection === 'backward') {
+    return {
+      anchorOffset: Math.max(startOffset, endOffset),
+      focusOffset: Math.min(startOffset, endOffset),
+    };
+  }
+  if (initialDraft.selectionDirection === 'forward') {
+    return {
+      anchorOffset: Math.min(startOffset, endOffset),
+      focusOffset: Math.max(startOffset, endOffset),
+    };
+  }
+  // Legacy callers that omit selectionDirection (or pass 'none') preserve prior anchor->focus order.
+  return { anchorOffset: startOffset, focusOffset: endOffset };
+}
+
 function $applyInitialDraft(initialDraft: ShellDraftHandoff): void {
   const root = $getRoot();
   root.clear();
@@ -119,10 +145,9 @@ function $applyInitialDraft(initialDraft: ShellDraftHandoff): void {
     paragraphs.push(paragraph);
   }
 
-  const startOffset = clampOffset(initialDraft.selectionStart, text.length);
-  const endOffset = clampOffset(initialDraft.selectionEnd, text.length);
-  const anchor = resolveOffsetPoint(paragraphs, lines, startOffset);
-  const focus = resolveOffsetPoint(paragraphs, lines, endOffset);
+  const { anchorOffset, focusOffset } = resolveSelectionOffsets(initialDraft, text.length);
+  const anchor = resolveOffsetPoint(paragraphs, lines, anchorOffset);
+  const focus = resolveOffsetPoint(paragraphs, lines, focusOffset);
 
   const selection = $createRangeSelection();
   selection.anchor.set(anchor.key, anchor.offset, anchor.type);
@@ -314,11 +339,14 @@ function OfficialComposerRoot({
         if (initialDraft.wasFocused && rootEl !== null) {
           rootEl.focus({ preventScroll: true });
         }
+        const updateTags = initialDraft.wasFocused
+          ? HISTORY_MERGE_TAG
+          : [HISTORY_MERGE_TAG, SKIP_DOM_SELECTION_TAG];
         editor.update(
           () => {
             $applyInitialDraft(initialDraft);
           },
-          { discrete: true, tag: HISTORY_MERGE_TAG },
+          { discrete: true, tag: updateTags },
         );
         if (initialDraft.wasFocused && rootEl !== null && document.activeElement !== rootEl) {
           rootEl.focus({ preventScroll: true });
