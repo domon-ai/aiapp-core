@@ -1,6 +1,10 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  assertDistinctStorePath,
+  assertNotCatalogDatabaseFile,
+} from './storage-path-selection.js';
 
 /** Matches DSH unit and table identifier rules (allowing lowercase, digits, `_`, `-`). */
 export const APP_KV_IDENTIFIER_RE = /^[a-z][a-z0-9_-]*$/;
@@ -81,6 +85,18 @@ function parseJsonValue(raw: unknown, context: string): unknown {
   }
 }
 
+export interface SqliteAppKvStoreOptions {
+  /**
+   * Catalog database path (`--db`), when the caller knows it. Passing it
+   * enables the store-level `assertDistinctStorePath` double insurance so a
+   * colliding `--store`/`--db` pair is refused before any file is created or
+   * opened. Optional for backward compatibility.
+   */
+  readonly catalogDbPath?: string;
+  /** Optional workDir context surfaced in collision error messages. */
+  readonly workDir?: string;
+}
+
 /**
  * App-owned SQLite KV store backed by Node's built-in `node:sqlite` (`DatabaseSync`).
  * Completely separate from `catalog.sqlite`, scoped by `(app_id, environment)`, and
@@ -91,9 +107,22 @@ export class SqliteAppKvStore {
   private available = true;
   private closed = false;
 
-  constructor(readonly dbPath: string) {
+  constructor(readonly dbPath: string, options?: SqliteAppKvStoreOptions) {
     assertNonEmptyString(dbPath, 'dbPath');
+    // Second layer of the storage-path-selection guard: even when an entrypoint
+    // forgot the standalone preflight, construction refuses (a) a store path
+    // colliding with the catalog when catalogDbPath is known, and (b) any
+    // existing aiapp-core catalog file passed as the store target — both
+    // before mkdir/connection/table creation, leaving the catalog untouched.
+    if (options?.catalogDbPath !== undefined) {
+      assertDistinctStorePath({
+        dbPath: options.catalogDbPath,
+        storePath: dbPath,
+        ...(options.workDir !== undefined ? { workDir: options.workDir } : {}),
+      });
+    }
     if (dbPath !== ':memory:') {
+      assertNotCatalogDatabaseFile(dbPath);
       mkdirSync(dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
