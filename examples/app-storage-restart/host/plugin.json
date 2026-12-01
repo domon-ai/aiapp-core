@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "app-storage-restart-host",
+  "version": "1.0.0",
+  "exports": {
+    "host": {
+      "kind": "host",
+      "entry": "./host.ts"
+    }
+  }
+}

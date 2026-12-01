@@ -227,9 +227,21 @@ export interface LoaderAuditBoundaryEvent {
   runConfig: HostRunConfig;
 }
 
+export interface TestAppStorageBinding {
+  appId: string;
+  environment: string;
+  handler: (req: Request) => Promise<Response>;
+}
+
 export interface CreateLoaderGatewayOptions {
   /** Optional audit hook called right before modules are sent to `env.LOADER.get`. */
   onBeforeLoaderGet?: (event: LoaderAuditBoundaryEvent) => void;
+  /**
+   * Optional opt-in per-scope APP_STORAGE service bindings for tests and examples.
+   * When omitted or empty, Miniflare is constructed without serviceBindings and
+   * dynamic workers receive `env: {}`.
+   */
+  testAppStorageBindings?: ReadonlyArray<TestAppStorageBinding>;
 }
 
 export interface LoaderDispatchResult {
@@ -373,6 +385,7 @@ export default {
       targetTransforms,
       transformedForWorkerd,
       sourceArtifactSha256,
+      appStorageBindingName,
     } = payload;
 
     if (!modules || typeof modules !== 'object' || typeof modules['main.js'] !== 'string' || typeof modules['host.js'] !== 'string') {
@@ -531,7 +544,10 @@ export default {
       compatibilityFlags: runConfig.compatibilityFlags,
       mainModule: 'main.js',
       modules: workerModules,
-      env: {},
+      env:
+        appStorageBindingName && env[appStorageBindingName]
+          ? { APP_STORAGE: env[appStorageBindingName] }
+          : {},
       globalOutbound: runConfig.globalOutbound,
       limits: runConfig.limits,
     };
@@ -661,6 +677,10 @@ interface GatewayWireResponse {
   actualAudit: LastDispatchModuleAudit | null;
 }
 
+function scopeBindingKey(appId: string, environment: string): string {
+  return JSON.stringify([appId, environment]);
+}
+
 /**
  * Create a single-Miniflare-instance Worker Loader gateway.
  * All dynamic host isolates are loaded and cached inside this parent instance.
@@ -668,11 +688,27 @@ interface GatewayWireResponse {
 export async function createLoaderGateway(
   opts?: CreateLoaderGatewayOptions,
 ): Promise<LoaderGateway> {
+  const testBindings = opts?.testAppStorageBindings;
+  const scopeBindingMap = new Map<string, string>();
+  type MiniflareServiceBindings = NonNullable<ConstructorParameters<typeof Miniflare>[0]['serviceBindings']>;
+  const serviceBindings: MiniflareServiceBindings = {};
+  const hasTestBindings = testBindings !== undefined && testBindings.length > 0;
+
+  if (hasTestBindings) {
+    testBindings.forEach((binding, idx) => {
+      const bindingName = `__AIAPP_TEST_STORAGE_${idx}`;
+      scopeBindingMap.set(scopeBindingKey(binding.appId, binding.environment), bindingName);
+      serviceBindings[bindingName] = (async (mfReq: unknown) =>
+        binding.handler(mfReq as Request)) as MiniflareServiceBindings[string];
+    });
+  }
+
   const mf = new Miniflare({
     modules: [{ type: 'ESModule', path: 'gateway.mjs', contents: GATEWAY_SOURCE }],
     compatibilityDate: '2026-07-12',
     compatibilityFlags: ['nodejs_compat', 'experimental'],
     workerLoaders: { LOADER: {} },
+    ...(hasTestBindings ? { serviceBindings } : {}),
     outboundService: () => {
       throw new Error('External network prohibited');
     },
@@ -754,6 +790,12 @@ export async function createLoaderGateway(
             }
           : undefined;
 
+      const provider = req.context?.provider;
+      const appStorageBindingName =
+        provider !== undefined
+          ? (scopeBindingMap.get(scopeBindingKey(provider.appId, provider.environment)) ?? null)
+          : null;
+
       const res = await mf.dispatchFetch('https://gateway.invalid/dispatch', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -783,6 +825,7 @@ export async function createLoaderGateway(
           sourceArtifactSha256: graph.kernelMaterialization?.transformedForWorkerd
             ? graph.kernelMaterialization.inputDigest
             : null,
+          appStorageBindingName,
         }),
       });
 

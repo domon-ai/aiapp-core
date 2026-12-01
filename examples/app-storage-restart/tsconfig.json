@@ -1,0 +1,12 @@
+{
+  "extends": "../dsh-official-composer/session-reopen/tsconfig.json",
+  "include": [
+    "**/*.ts",
+    "../dsh-official-composer/upstream/**/*.d.ts",
+    "../dsh-official-composer/session-reopen/upstream/**/*.d.ts"
+  ],
+  "exclude": [
+    "../dsh-official-composer/node_modules",
+    "../dsh-official-composer/.local"
+  ]
+}
