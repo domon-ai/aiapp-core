@@ -1363,8 +1363,7 @@ export async function runOfficialWebReference(
       });
 
       if (
-        toolchainResult.available &&
-        !toolchainResult.toolchain &&
+        (toolchainResult as { materialStatus?: string }).materialStatus === 'identified-tarball' &&
         toolchainResult.verifiedTarball &&
         options.materializeVerifiedTarball
       ) {
