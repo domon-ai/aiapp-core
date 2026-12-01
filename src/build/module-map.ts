@@ -13,6 +13,9 @@
 //   emitted into browser or device-target static outputs.
 import { digestOf, digestOfJson } from '../contracts/index.js';
 import type { Digest } from '../contracts/index.js';
+// Shared module-graph sources: the build-time map and the runtime loader must
+// materialize byte-identical shims, so the source constants live in one place.
+import { HOST_NODE_FS_PROMISES_GUARD } from '../runtime/loader/module-graph.js';
 
 /** Build target: Cloudflare workerd isolate or native device host (e.g. Tauri). */
 export type BuildTarget = 'workerd' | 'device';
@@ -381,6 +384,13 @@ export function assembleWorkerdModuleMap(params: AssembleWorkerdModuleMapParams)
 
   if (includeDeviceFsStub) {
     add('aiapp-device-fs.js', Buffer.from(DEVICE_FS_UNSUPPORTED_STUB_SOURCE, 'utf8'), 'device-stub');
+  }
+
+  // Capability-limited fs bridge: bundle.ts rewrites `node:fs/promises` imports
+  // on the workerd target to `./host-node-fs-promises.js`, so the shim belongs
+  // to the deterministic module graph (role 'shim') whenever the host uses it.
+  if (hostText.includes('./host-node-fs-promises.js')) {
+    add('host-node-fs-promises.js', Buffer.from(HOST_NODE_FS_PROMISES_GUARD, 'utf8'), 'shim');
   }
 
   if (params.vfsAssets !== undefined) {

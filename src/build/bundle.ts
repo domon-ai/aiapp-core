@@ -255,12 +255,21 @@ function createDshHostExternalsPlugin(buildTarget: BuildTarget): Plugin {
         external: true,
       }));
       // Layered filesystem capability handling:
-      // - `node:fs/promises` is NOT globally replaced; legitimate Worker VFS
-      //   operations (e.g. `/dev/null` or Worker-declared files) use workerd's
-      //   native `nodejs_compat` VFS.
+      // - On `workerd`, `node:fs/promises` is routed to the capability-limited
+      //   bridge (`./host-node-fs-promises.js`, role 'shim'): VFS-legal paths
+      //   (the Worker's own /dev/null) forward to the platform VFS, everything
+      //   else is a device-only capability and yields a structured
+      //   host_unsupported error mapped to HTTP 501 by the wrapper. The shim is
+      //   part of the deterministic module graph (never a dispatch-time text
+      //   rewrite).
+      // - On `device`, `node:fs/promises` stays external for the native bridge.
       // - Device-exclusive `aiapp:device/fs` binds to the structured
       //   unsupported stub on `workerd` and stays external for the native
       //   device bridge on `device`.
+      pluginBuild.onResolve({ filter: /^node:fs\/promises$/ }, () => ({
+        path: buildTarget === 'workerd' ? './host-node-fs-promises.js' : 'node:fs/promises',
+        external: true,
+      }));
       pluginBuild.onResolve({ filter: /^aiapp:device\/fs$/ }, () => ({
         path: buildTarget === 'workerd' ? './aiapp-device-fs.js' : 'aiapp:device/fs',
         external: true,

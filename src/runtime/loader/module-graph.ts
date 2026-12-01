@@ -278,16 +278,34 @@ export default {
  * explicitly imports `./host-node-fs-promises.js`. Never injected globally, so
  * workerd's native `node:fs/promises` VFS remains available to standard bundles.
  */
-export const HOST_NODE_FS_PROMISES_GUARD = `function unsupported(op) {
-  const err = new Error('node:fs/promises.' + op + ' is not supported on cloudflare-workers');
+export const HOST_NODE_FS_PROMISES_GUARD = `function unsupported(op, target) {
+  const err = new Error('node:fs/promises.' + op + ' on "' + String(target) + '" is not supported on cloudflare-workers: device-only file capability');
   err.code = 'host_unsupported';
   err.host = 'cloudflare-workers';
   err.capability = 'device-file-read';
   throw err;
 }
-export async function readFile() { unsupported('readFile'); }
-export async function stat() { unsupported('stat'); }
-export async function readdir() { unsupported('readdir'); }
+// Capability-limited bridge: VFS-legal paths (the Worker's own /dev/null) forward
+// to the platform VFS via an indirect specifier so bundlers keep it external;
+// every other path is a device-only capability and yields a structured
+// host_unsupported error (mapped to HTTP 501 by the wrapper).
+function vfsLegal(target) {
+  const s = typeof target === 'string' ? target : '';
+  return s === '/dev/null' || s.startsWith('/dev/null/');
+}
+async function nativeFs() { return import('node:fs/' + 'promises'); }
+export async function readFile(target, options) {
+  if (!vfsLegal(target)) unsupported('readFile', target);
+  return (await nativeFs()).readFile(target, options);
+}
+export async function stat(target, options) {
+  if (!vfsLegal(target)) unsupported('stat', target);
+  return (await nativeFs()).stat(target, options);
+}
+export async function readdir(target, options) {
+  if (!vfsLegal(target)) unsupported('readdir', target);
+  return (await nativeFs()).readdir(target, options);
+}
 export default { readFile, stat, readdir };
 `;
 
