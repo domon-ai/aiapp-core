@@ -1,7 +1,8 @@
 // Build CLI for the dsh-boot-handoff dual-leg comparison example.
 // Usage:
 //   tsx examples/dsh-boot-handoff/scripts/build.ts --leg reference|adapter|shell-only [--work-dir <dir>] [--db <db.sqlite>] [--origin <url>]
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildApp } from '../../../src/build/index.js';
@@ -83,6 +84,25 @@ function legConfig(leg: Leg): { appJsonPath: string; pluginDirs: Record<string, 
   };
 }
 
+function createTempResolvedAppInput(resolvedApp: unknown): {
+  tempInputDir: string;
+  tempAppJsonPath: string;
+} {
+  const tempInputDir = mkdtempSync(join(tmpdir(), 'aiapp-dsh-boot-handoff-input-'));
+  try {
+    const tempAppJsonPath = join(tempInputDir, 'app.resolved.json');
+    writeFileSync(tempAppJsonPath, `${JSON.stringify(resolvedApp, null, 2)}\n`, {
+      encoding: 'utf8',
+      flag: 'wx',
+      mode: 0o600,
+    });
+    return { tempInputDir, tempAppJsonPath };
+  } catch (err) {
+    rmSync(tempInputDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const workDir = resolve(args.workDir ?? join(EXAMPLE_ROOT, '.local', args.leg));
@@ -90,21 +110,16 @@ async function main(): Promise<void> {
   const baseApp = parseAppDeclaration(JSON.parse(readFileSync(baseAppJsonPath, 'utf8')));
 
   let effectiveAppJsonPath = baseAppJsonPath;
-  let tempAppJsonPath: string | undefined;
-  const effectiveDomains = args.origin ? [args.origin] : baseApp.domains;
-
-  if (args.origin !== undefined) {
-    mkdirSync(workDir, { recursive: true });
-    tempAppJsonPath = join(workDir, `.app-${args.leg}.resolved.json`);
-    writeFileSync(
-      tempAppJsonPath,
-      JSON.stringify({ ...baseApp, domains: effectiveDomains }, null, 2),
-      'utf8',
-    );
-    effectiveAppJsonPath = tempAppJsonPath;
-  }
+  let tempInputDir: string | undefined;
+  const effectiveDomains = args.origin !== undefined ? [args.origin] : baseApp.domains;
 
   try {
+    if (args.origin !== undefined) {
+      const staged = createTempResolvedAppInput({ ...baseApp, domains: effectiveDomains });
+      tempInputDir = staged.tempInputDir;
+      effectiveAppJsonPath = staged.tempAppJsonPath;
+    }
+
     const result = await buildApp({
       appJsonPath: effectiveAppJsonPath,
       workDir,
@@ -136,8 +151,8 @@ async function main(): Promise<void> {
       console.log(`  entries:    ${initResult.entriesRegistered.join(', ') || '(existing)'}`);
     }
   } finally {
-    if (tempAppJsonPath !== undefined) {
-      rmSync(tempAppJsonPath, { force: true });
+    if (tempInputDir !== undefined) {
+      rmSync(tempInputDir, { recursive: true, force: true });
     }
   }
 }

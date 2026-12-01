@@ -1,7 +1,8 @@
 // Build CLI for the dsh-official-composer example.
 // Usage:
 //   tsx examples/dsh-official-composer/scripts/build.ts [--mode full|shell-only] [--work-dir <dir>] [--db <db.sqlite>] [--origin <url>]
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildApp } from '../../../src/build/index.js';
@@ -78,6 +79,25 @@ export function modeConfig(mode: ComposerMode): {
   };
 }
 
+function createTempResolvedAppInput(resolvedApp: unknown): {
+  tempInputDir: string;
+  tempAppJsonPath: string;
+} {
+  const tempInputDir = mkdtempSync(join(tmpdir(), 'aiapp-dsh-official-composer-input-'));
+  try {
+    const tempAppJsonPath = join(tempInputDir, 'app.resolved.json');
+    writeFileSync(tempAppJsonPath, `${JSON.stringify(resolvedApp, null, 2)}\n`, {
+      encoding: 'utf8',
+      flag: 'wx',
+      mode: 0o600,
+    });
+    return { tempInputDir, tempAppJsonPath };
+  } catch (err) {
+    rmSync(tempInputDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
 export async function buildOfficialComposer(opts: {
   mode: ComposerMode;
   workDir: string;
@@ -96,21 +116,16 @@ export async function buildOfficialComposer(opts: {
   const baseApp = parseAppDeclaration(JSON.parse(readFileSync(baseAppJsonPath, 'utf8')));
 
   let effectiveAppJsonPath = baseAppJsonPath;
-  let tempAppJsonPath: string | undefined;
-  const effectiveDomains = opts.origin ? [opts.origin] : baseApp.domains;
-
-  if (opts.origin !== undefined) {
-    mkdirSync(workDir, { recursive: true });
-    tempAppJsonPath = join(workDir, `.app-${opts.mode}.resolved.json`);
-    writeFileSync(
-      tempAppJsonPath,
-      JSON.stringify({ ...baseApp, domains: effectiveDomains }, null, 2),
-      'utf8',
-    );
-    effectiveAppJsonPath = tempAppJsonPath;
-  }
+  let tempInputDir: string | undefined;
+  const effectiveDomains = opts.origin !== undefined ? [opts.origin] : baseApp.domains;
 
   try {
+    if (opts.origin !== undefined) {
+      const staged = createTempResolvedAppInput({ ...baseApp, domains: effectiveDomains });
+      tempInputDir = staged.tempInputDir;
+      effectiveAppJsonPath = staged.tempAppJsonPath;
+    }
+
     const result = await buildApp({
       appJsonPath: effectiveAppJsonPath,
       workDir,
@@ -145,8 +160,8 @@ export async function buildOfficialComposer(opts: {
       entriesRegistered,
     };
   } finally {
-    if (tempAppJsonPath !== undefined) {
-      rmSync(tempAppJsonPath, { force: true });
+    if (tempInputDir !== undefined) {
+      rmSync(tempInputDir, { recursive: true, force: true });
     }
   }
 }
