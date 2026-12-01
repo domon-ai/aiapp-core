@@ -11,6 +11,8 @@
  */
 
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
 
 import {
@@ -20,13 +22,16 @@ import {
   evaluateDisabledField,
   evaluateReleaseFromFrozenFixtures,
   evaluateWebProfileExpectation,
+  FIXTURES_ROOT,
   loadFrozenReleaseTexts,
   partitionStartupGraph,
   runFullStartupCompatAcceptance,
+  SESSION_QUERY_SQLITE_WORKERD_BLOCKERS,
   SMALL_SAMPLE_ENTRIES,
   verifyFrozenFixtures,
   type ObservationRunResult,
   type ObservedEntryRecord,
+  type SupportedDshVersion,
 } from '../index.js';
 
 function cloneEntry(entry: ObservedEntryRecord, patch: Partial<ObservedEntryRecord>): ObservedEntryRecord {
@@ -259,8 +264,21 @@ test('6. Comparator strictly distinguishes and rejects missing, selected-not-rea
       packageName: '@deepseek-ai/dsh-session-query-sqlite',
       transport: { status: 'ok', moduleName: 'sqlite.js', moduleSha256: 'sha256:ccc', detail: 'recorded' },
       evaluation: { status: 'ok', loaderActive: true, detail: 'recorded' },
-      readiness: { status: 'ok', serviceName: 'sessionQuery', serviceReady: true, behavioralProbeOk: true, detail: 'openAt=never kept sqlite unopened' },
-      observedStatus: 'dormant-on-demand',
+      readiness: {
+        status: 'ok',
+        serviceName: 'sessionQuery',
+        serviceReady: true,
+        behavioralProbeOk: true,
+        detail: 'ctx.sessionQuery mounted; listSessions/traceSession passed; search returned SESSION_QUERY_SEARCH_DISABLED without sqlite open',
+        indexDisabledEvidence: {
+          exactReadOperation: 'listSessions+traceSession',
+          exactReadProbeOk: true,
+          sqliteImported: false,
+          sqliteOpened: false,
+          searchDisabledErrorCode: 'SESSION_QUERY_SEARCH_DISABLED',
+        },
+      },
+      observedStatus: 'ready-index-disabled',
       unclickedVerified: true,
     },
   ];
@@ -278,7 +296,7 @@ test('6. Comparator strictly distinguishes and rejects missing, selected-not-rea
     entries,
   });
 
-  // 6a. Complete verified recorded snapshot passes
+  // 6a. Complete verified recorded snapshot passes BOTH separated openAt:never checks
   const allPass = compareExpectedVsObserved({
     expectation,
     sample: SMALL_SAMPLE_ENTRIES,
@@ -286,6 +304,11 @@ test('6. Comparator strictly distinguishes and rejects missing, selected-not-rea
   });
   assert.equal(allPass.ok, true);
   assert.equal(allPass.counts.pass, 5);
+  const sqlitePass = allPass.entries.find((e) => e.id === 'session-query-sqlite');
+  assert.deepEqual(sqlitePass?.splitChecks, {
+    serviceMountedAndExactRead: 'pass',
+    indexUnopenedAndSearchDisabled: 'pass',
+  });
 
   // 6b. Missing expected entry -> missing-expected
   const missing = compareExpectedVsObserved({
@@ -372,4 +395,184 @@ test('6. Comparator strictly distinguishes and rejects missing, selected-not-rea
   });
   assert.equal(failedTransport.ok, false);
   assert.equal(failedTransport.counts.failed, 1);
+});
+
+test('7. F7 regression on both rc.4 and rc.5: openAt:never separates service+exact-read from sqlite-unopened+search-disabled and rejects false passes', () => {
+  const f7Fixture = JSON.parse(
+    readFileSync(join(FIXTURES_ROOT, 'regressions', 'f7-dormant-only-unmounted.json'), 'utf8'),
+  ) as ObservationRunResult;
+
+  for (const version of ['0.2.2-rc.4', '0.2.2-rc.5'] as readonly SupportedDshVersion[]) {
+    const expectation = evaluateReleaseFromFrozenFixtures(version);
+    const sqDecision = expectation.rows.find((r) => r.id === 'session-query-sqlite');
+    assert.ok(sqDecision);
+    assert.equal(sqDecision.disabled, false);
+    assert.equal(sqDecision.configSummary?.['openAt'], 'never');
+
+    // 7a. Exact F7 false-pass input: transport=skipped, loaderActive=false, serviceReady=false,
+    // behavioralProbeOk=false, observedStatus='dormant-on-demand', unclickedVerified=true -> MUST REJECT!
+    const dormantOnlyReport = compareExpectedVsObserved({
+      expectation,
+      sample: SMALL_SAMPLE_ENTRIES,
+      observation: { ...f7Fixture, version, upstreamTag: expectation.upstreamTag, commit: expectation.commit },
+      strictUnknown: true,
+    });
+    assert.equal(dormantOnlyReport.ok, false, `${version}: dormant-only unmounted input MUST NOT pass`);
+    assert.equal(dormantOnlyReport.counts.serviceNotMounted, 1);
+    const sqVerdict = dormantOnlyReport.entries.find((e) => e.id === 'session-query-sqlite');
+    assert.equal(sqVerdict?.verdict, 'service-not-mounted');
+    assert.equal(sqVerdict?.splitChecks?.serviceMountedAndExactRead, 'fail');
+
+    const makeValidSnapshot = (sqPatch: Partial<ObservedEntryRecord>): ObservationRunResult => ({
+      ...f7Fixture,
+      version,
+      upstreamTag: expectation.upstreamTag,
+      commit: expectation.commit,
+      entries: f7Fixture.entries.map((entry) =>
+        entry.id === 'session-query-sqlite'
+          ? {
+              id: 'session-query-sqlite',
+              packageName: '@deepseek-ai/dsh-session-query-sqlite',
+              transport: { status: 'ok', moduleName: 'session-query-sqlite.js', moduleSha256: 'sha256:aaa', detail: 'ok' },
+              evaluation: { status: 'ok', loaderActive: true, detail: 'mounted' },
+              readiness: {
+                status: 'ok',
+                serviceName: 'sessionQuery',
+                serviceReady: true,
+                behavioralProbeOk: true,
+                detail: 'ok',
+                indexDisabledEvidence: {
+                  exactReadOperation: 'listSessions',
+                  exactReadProbeOk: true,
+                  sqliteImported: false,
+                  sqliteOpened: false,
+                  searchDisabledErrorCode: 'SESSION_QUERY_SEARCH_DISABLED',
+                },
+              },
+              observedStatus: 'ready-index-disabled',
+              unclickedVerified: true,
+              ...sqPatch,
+            }
+          : entry,
+      ),
+    });
+
+    // 7b. Service mounted label only, no exact-read behavioral proof -> exact-read-unverified
+    const labelOnly = compareExpectedVsObserved({
+      expectation,
+      sample: SMALL_SAMPLE_ENTRIES,
+      observation: makeValidSnapshot({
+        readiness: {
+          status: 'ok',
+          serviceName: 'sessionQuery',
+          serviceReady: true,
+          behavioralProbeOk: false,
+          detail: 'mounted only, no read executed',
+          indexDisabledEvidence: {
+            exactReadOperation: null,
+            exactReadProbeOk: false,
+            sqliteImported: false,
+            sqliteOpened: false,
+            searchDisabledErrorCode: 'SESSION_QUERY_SEARCH_DISABLED',
+          },
+        },
+      }),
+      strictUnknown: true,
+    });
+    assert.equal(labelOnly.ok, false);
+    assert.equal(labelOnly.counts.exactReadUnverified, 1);
+
+    // 7c. First exact read succeeded, but SQLite unexpectedly opened -> index-policy-violated
+    const sqliteOpenedViolation = compareExpectedVsObserved({
+      expectation,
+      sample: SMALL_SAMPLE_ENTRIES,
+      observation: makeValidSnapshot({
+        readiness: {
+          status: 'ok',
+          serviceName: 'sessionQuery',
+          serviceReady: true,
+          behavioralProbeOk: true,
+          detail: 'exact read passed but sqlite opened',
+          indexDisabledEvidence: {
+            exactReadOperation: 'listSessions',
+            exactReadProbeOk: true,
+            sqliteImported: true,
+            sqliteOpened: true,
+            searchDisabledErrorCode: 'SESSION_QUERY_SEARCH_DISABLED',
+          },
+        },
+      }),
+      strictUnknown: true,
+    });
+    assert.equal(sqliteOpenedViolation.ok, false);
+    assert.equal(sqliteOpenedViolation.counts.indexPolicyViolated, 1);
+    const vioEntry = sqliteOpenedViolation.entries.find((e) => e.id === 'session-query-sqlite');
+    assert.deepEqual(vioEntry?.splitChecks, {
+      serviceMountedAndExactRead: 'pass',
+      indexUnopenedAndSearchDisabled: 'fail',
+    });
+
+    // 7d. Exact read succeeded, SQLite unopened, but search did not return SESSION_QUERY_SEARCH_DISABLED -> index-policy-violated
+    const wrongSearchCode = compareExpectedVsObserved({
+      expectation,
+      sample: SMALL_SAMPLE_ENTRIES,
+      observation: makeValidSnapshot({
+        readiness: {
+          status: 'ok',
+          serviceName: 'sessionQuery',
+          serviceReady: true,
+          behavioralProbeOk: true,
+          detail: 'wrong search error code',
+          indexDisabledEvidence: {
+            exactReadOperation: 'listSessions',
+            exactReadProbeOk: true,
+            sqliteImported: false,
+            sqliteOpened: false,
+            searchDisabledErrorCode: 'UNEXPECTED_ERROR',
+          },
+        },
+      }),
+      strictUnknown: true,
+    });
+    assert.equal(wrongSearchCode.ok, false);
+    assert.equal(wrongSearchCode.counts.indexPolicyViolated, 1);
+
+    // 7e. Exact read succeeded, but SQLite open/import evidence is unknown -> unknown-unverified (rejects under strictUnknown)
+    const missingSqliteProof = compareExpectedVsObserved({
+      expectation,
+      sample: SMALL_SAMPLE_ENTRIES,
+      observation: makeValidSnapshot({
+        readiness: {
+          status: 'ok',
+          serviceName: 'sessionQuery',
+          serviceReady: true,
+          behavioralProbeOk: true,
+          detail: 'sqlite open proof missing',
+          indexDisabledEvidence: {
+            exactReadOperation: 'listSessions',
+            exactReadProbeOk: true,
+            sqliteImported: null,
+            sqliteOpened: null,
+            searchDisabledErrorCode: 'SESSION_QUERY_SEARCH_DISABLED',
+          },
+        },
+      }),
+      strictUnknown: true,
+    });
+    assert.equal(missingSqliteProof.ok, false);
+    assert.equal(missingSqliteProof.counts.unknownUnverified, 1);
+    const unkEntry = missingSqliteProof.entries.find((e) => e.id === 'session-query-sqlite');
+    assert.deepEqual(unkEntry?.splitChecks, {
+      serviceMountedAndExactRead: 'pass',
+      indexUnopenedAndSearchDisabled: 'unknown',
+    });
+  }
+
+  // Verify static-link blocker provenance explicitly distinguishes dynamic node:sqlite from static blockers
+  const sqliteBlocker = SESSION_QUERY_SQLITE_WORKERD_BLOCKERS.find(
+    (b) => b.moduleSpecifier === 'node:sqlite',
+  );
+  assert.equal(sqliteBlocker?.importKind, 'dynamic-import');
+  const zodBlocker = SESSION_QUERY_SQLITE_WORKERD_BLOCKERS.find((b) => b.moduleSpecifier === 'zod');
+  assert.equal(zodBlocker?.importKind, 'static-import');
 });

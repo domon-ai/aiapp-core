@@ -23,6 +23,7 @@ import type {
   InputBlobProvenance,
   ReleaseProvenance,
   SampleEntrySpec,
+  StaticLinkBlocker,
   SupportedDshVersion,
 } from './types.js';
 
@@ -78,12 +79,58 @@ export interface ProvenanceManifestFile {
  *   inserted in `web-app`, conditionally disabled in Web profile by
  *   `!!js "ctx.get('profileContext')?.name !== 'desktop'"`.
  * - `session-query-sqlite` (`@deepseek-ai/dsh-session-query-sqlite`):
- *   explicitly restated in `web-app` with `config: { path: ':memory:', openAt: 'never' }`,
- *   documented in upstream source (`openAt: 'never'` keeps SQLite unopened / search disabled;
- *   `openAt: 'first-search'` defers SQLite open until first search). Has no native workerd
- *   `node:sqlite` implementation in this repo's minimal kernel, so live native observation
- *   honestly reports `unknown` unless observed via an explicit recorded snapshot.
+ *   enabled in `base` and restated in `web-app` with `config: { path: ':memory:', openAt: 'never' }`.
+ *   Upstream `packages/bundle/base/cordis.patch.yml` (L149-161) and
+ *   `packages/session-query/session-query-sqlite/src/index.ts` establish TWO
+ *   separate invariants:
+ *   1. `ctx.sessionQuery` MUST still mount automatically at startup so index-free
+ *      exact reads (`listSessions`, `readSession`, `readTitle`, `traceSession`) stay available.
+ *   2. Full-text search (`searchSessions`, `searchEvents`) rejects with
+ *      `SESSION_QUERY_SEARCH_DISABLED` and `openSearchDatabase` (which performs
+ *      the dynamic `await import('node:sqlite')`) is never entered.
+ *   Note: `import type { DatabaseSync } from 'node:sqlite'` is erased at TS compile
+ *   time and does NOT cause a static link failure; the concrete workerd static-link
+ *   blockers are recorded explicitly in `SESSION_QUERY_SQLITE_WORKERD_BLOCKERS`.
  */
+export const SESSION_QUERY_SQLITE_WORKERD_BLOCKERS: readonly StaticLinkBlocker[] = Object.freeze([
+  {
+    moduleSpecifier: 'zod',
+    symbol: 'z',
+    upstreamPackage: '@deepseek-ai/dsh-session-title',
+    upstreamFile: 'packages/session/session-title/src/index.ts',
+    importKind: 'static-import',
+    reason:
+      'Transitively required by @deepseek-ai/dsh-session-query -> @deepseek-ai/dsh-session-title (`import { z as zod } from "zod"` with top-level schema construction); `zod` is not installed in aiapp-core core dependencies.',
+  },
+  {
+    moduleSpecifier: '@deepseek-ai/cordis',
+    symbol: 'FiberState',
+    upstreamPackage: '@deepseek-ai/dsh-session-title',
+    upstreamFile: 'packages/session/session-title/src/index.ts',
+    importKind: 'static-import',
+    reason:
+      'Vendored workerd kernel `dsh-kernel-base.js` and `CORDIS_SHIM_SOURCE` export `{ Context, Service, symbols }` without runtime `FiberState`, causing workerd SyntaxError on static link.',
+  },
+  {
+    moduleSpecifier: 'node:module',
+    symbol: 'createRequire',
+    upstreamPackage: '@deepseek-ai/dsh-llm',
+    upstreamFile: 'packages/llm/llm/src/attribution.ts',
+    importKind: 'top-level-runtime',
+    reason:
+      'Transitively imported via @deepseek-ai/dsh-session -> @deepseek-ai/dsh-llm; top-level `createRequire(import.meta.url)("../package.json")` throws TypeError in workerd because `import.meta.url` is undefined and `../package.json` is absent.',
+  },
+  {
+    moduleSpecifier: 'node:sqlite',
+    symbol: 'DatabaseSync',
+    upstreamPackage: '@deepseek-ai/dsh-session-query-sqlite',
+    upstreamFile: 'packages/session-query/session-query-sqlite/src/schema.ts',
+    importKind: 'dynamic-import',
+    reason:
+      'Type-only `import type { DatabaseSync } from "node:sqlite"` is erased at TS compile time; the actual runtime `await import("node:sqlite")` occurs lazily inside `openSearchDatabase` and is NOT reached under `openAt: "never"`, so it is NOT the static-link blocker.',
+  },
+]);
+
 export const SMALL_SAMPLE_ENTRIES: readonly SampleEntrySpec[] = Object.freeze([
   {
     id: 'storage',
@@ -128,10 +175,10 @@ export const SMALL_SAMPLE_ENTRIES: readonly SampleEntrySpec[] = Object.freeze([
   {
     id: 'session-query-sqlite',
     packageName: '@deepseek-ai/dsh-session-query-sqlite',
-    category: 'on-demand-dormant',
+    category: 'auto-ready-index-disabled',
     expectedServiceName: 'sessionQuery',
     upstreamBasis:
-      'Explicitly restated in packages/bundle/web-app/cordis.patch.yml with config { path: ":memory:", openAt: "never" }; packages/session-query/session-query-sqlite/src/index.ts keeps SQLite unopened at startup (never/first-search). Not runnable in workerd without node:sqlite + full session stack -> native leg must report unknown.',
+      'packages/bundle/base/cordis.patch.yml L149-161 & packages/bundle/web-app/cordis.patch.yml (`openAt: never`): ctx.sessionQuery MUST auto-mount with index-free exact reads/titles/lineage working, while searchSessions/searchEvents fail with SESSION_QUERY_SEARCH_DISABLED and openSearchDatabase (dynamic `await import("node:sqlite")`) is never called. Blocked in workerd by transitive static links (`zod` in session-title, missing `FiberState` in cordis shim, top-level `createRequire(import.meta.url)` in llm/attribution.ts) -> native workerd leg honestly reports unknown.',
     observableViaNativeLoader: false,
     dependsOnIds: ['session'],
   },

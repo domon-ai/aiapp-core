@@ -6,6 +6,7 @@
  *   tsx tools/dsh-startup-compat/cli.ts eval --version <0.2.2-rc.4|0.2.2-rc.5>
  *   tsx tools/dsh-startup-compat/cli.ts observe --version <0.2.2-rc.4|0.2.2-rc.5> [--order upstream|phased]
  *   tsx tools/dsh-startup-compat/cli.ts compare --version <0.2.2-rc.4|0.2.2-rc.5> --record <path.json>
+ *   tsx tools/dsh-startup-compat/cli.ts probe-session-query --version <0.2.2-rc.4|0.2.2-rc.5> --git-dir <path>
  *   tsx tools/dsh-startup-compat/cli.ts verify-fixtures [--git-dir <path>]
  */
 
@@ -16,6 +17,7 @@ import {
   evaluateReleaseFromFrozenFixtures,
   runFullStartupCompatAcceptance,
   runNativeWorkerdObservation,
+  runSessionQueryOpenAtNeverPositiveLeg,
   SMALL_SAMPLE_ENTRIES,
   verifyAgainstUpstreamGitDir,
   verifyFrozenFixtures,
@@ -30,6 +32,7 @@ function usage(): never {
       '  tsx tools/dsh-startup-compat/cli.ts eval --version <0.2.2-rc.4|0.2.2-rc.5>\n' +
       '  tsx tools/dsh-startup-compat/cli.ts observe --version <0.2.2-rc.4|0.2.2-rc.5> [--order upstream|phased]\n' +
       '  tsx tools/dsh-startup-compat/cli.ts compare --version <0.2.2-rc.4|0.2.2-rc.5> --record <path.json>\n' +
+      '  tsx tools/dsh-startup-compat/cli.ts probe-session-query --version <0.2.2-rc.4|0.2.2-rc.5> --git-dir <path>\n' +
       '  tsx tools/dsh-startup-compat/cli.ts verify-fixtures [--git-dir <path>]',
   );
   process.exit(2);
@@ -112,6 +115,35 @@ async function main(): Promise<void> {
     });
     console.log(JSON.stringify(report, null, 2));
     if (!report.ok) process.exit(1);
+    return;
+  }
+
+  if (command === 'probe-session-query') {
+    const version = parseVersion(flags['version']);
+    const gitDir = flags['git-dir'];
+    if (!gitDir) usage();
+    const expectation = evaluateReleaseFromFrozenFixtures(version);
+    const probe = await runSessionQueryOpenAtNeverPositiveLeg({ version, gitDir });
+    const sessionQuerySpec = SMALL_SAMPLE_ENTRIES.filter((s) => s.id === 'session-query-sqlite');
+    const comparison = compareExpectedVsObserved({
+      expectation,
+      sample: sessionQuerySpec,
+      observation: {
+        version,
+        upstreamTag: probe.upstreamTag,
+        commit: probe.commit,
+        observationMode: 'native-miniflare-workerd',
+        unclickedBoot: true,
+        orderVariant: 'upstream-row-order',
+        executedKernelSha256: null,
+        moduleGraphDigest: null,
+        gatewayVerified: false,
+        entries: [probe.observedEntry],
+      },
+      strictUnknown: true,
+    });
+    console.log(JSON.stringify({ probe, comparison }, null, 2));
+    if (!probe.ok || !comparison.ok) process.exit(1);
     return;
   }
 

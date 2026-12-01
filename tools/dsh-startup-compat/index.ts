@@ -15,6 +15,7 @@ import { evaluateWebProfileExpectation } from './patch-evaluator.js';
 import { partitionStartupGraph } from './phased-graph.js';
 import {
   loadFrozenReleaseTexts,
+  SESSION_QUERY_SQLITE_WORKERD_BLOCKERS,
   SMALL_SAMPLE_ENTRIES,
   verifyFrozenFixtures,
 } from './provenance.js';
@@ -22,12 +23,17 @@ import type {
   ComparisonReport,
   ComposedProfileExpectation,
   ObservationRunResult,
+  StaticLinkBlocker,
   SupportedDshVersion,
   WebProfileEvalContext,
 } from './types.js';
 
 export { compareExpectedVsObserved } from './comparator.js';
 export { runNativeWorkerdObservation } from './native-observer.js';
+export {
+  runSessionQueryOpenAtNeverPositiveLeg,
+  type SessionQueryPositiveLegResult,
+} from './session-query-probe.js';
 export {
   composePatchLayers,
   evaluateDisabledField,
@@ -42,6 +48,7 @@ export {
   PROVENANCE_PATH,
   readProvenanceManifest,
   REPO_ROOT,
+  SESSION_QUERY_SQLITE_WORKERD_BLOCKERS,
   SMALL_SAMPLE_ENTRIES,
   TOOL_ROOT,
   verifyAgainstUpstreamGitDir,
@@ -161,6 +168,7 @@ export interface FullStartupCompatReport {
     readonly packageName: string;
     readonly observedStatus: 'unknown';
     readonly reason: string;
+    readonly verbatimStaticLinkBlockers: readonly StaticLinkBlocker[];
   };
 }
 
@@ -284,7 +292,8 @@ export async function runFullStartupCompatAcceptance(opts?: {
         packageName: '@deepseek-ai/dsh-session-query-sqlite',
         observedStatus: 'unknown',
         reason:
-          'Upstream @deepseek-ai/dsh-session-query-sqlite depends on node:sqlite + @deepseek-ai/dsh-session + @deepseek-ai/dsh-session-query, which are outside aiapp-core minimal workerd kernel; native workerd leg honestly emits unknown rather than mocking readiness, and strictFullSampleComparison rejects ok=false until an actual runtime record observes it.',
+          'Under official Web default openAt: "never", ctx.sessionQuery MUST auto-mount with index-free exact reads while keeping SQLite unopened and rejecting full-text search with SESSION_QUERY_SEARCH_DISABLED. Verbatim static linking in cold-checkout workerd is blocked by 3 non-sqlite transitive dependencies (zod in session-title, missing FiberState in cordis shim, top-level createRequire(import.meta.url) in llm/attribution.ts); note that import type { DatabaseSync } from "node:sqlite" is erased and await import("node:sqlite") in openSearchDatabase is not reached under openAt: "never". Cold-checkout native leg therefore honestly emits unknown and strictFullSampleComparison rejects ok=false; run `probe-session-query --git-dir <path>` for the bounded workerd positive leg with explicit link adapters.',
+        verbatimStaticLinkBlockers: SESSION_QUERY_SQLITE_WORKERD_BLOCKERS,
       },
     };
   } finally {

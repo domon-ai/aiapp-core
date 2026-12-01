@@ -1,0 +1,58 @@
+{
+  "version": "0.2.2-rc.4",
+  "upstreamTag": "dsh-v0.2.2-rc.4",
+  "commit": "3f321d32bfe382212a8ed8785c1d47a5a300aa23",
+  "observationMode": "recorded-snapshot",
+  "unclickedBoot": true,
+  "orderVariant": "upstream-row-order",
+  "executedKernelSha256": null,
+  "moduleGraphDigest": null,
+  "gatewayVerified": false,
+  "entries": [
+    {
+      "id": "storage",
+      "packageName": "@deepseek-ai/dsh-storage",
+      "transport": { "status": "ok", "moduleName": "upstream-dsh-storage.js", "moduleSha256": "sha256:0000000000000000000000000000000000000000000000000000000000000001", "detail": "ok" },
+      "evaluation": { "status": "ok", "loaderActive": true, "detail": "ok" },
+      "readiness": { "status": "ok", "serviceName": "storage", "serviceReady": true, "behavioralProbeOk": true, "detail": "ok" },
+      "observedStatus": "ready",
+      "unclickedVerified": true
+    },
+    {
+      "id": "timer",
+      "packageName": "@deepseek-ai/cordis-plugin-timer",
+      "transport": { "status": "ok", "moduleName": "upstream-cordis-timer.js", "moduleSha256": "sha256:0000000000000000000000000000000000000000000000000000000000000002", "detail": "ok" },
+      "evaluation": { "status": "ok", "loaderActive": true, "detail": "ok" },
+      "readiness": { "status": "ok", "serviceName": "timer", "serviceReady": true, "behavioralProbeOk": true, "detail": "ok" },
+      "observedStatus": "ready",
+      "unclickedVerified": true
+    },
+    {
+      "id": "tool-web",
+      "packageName": "@deepseek-ai/dsh-tool-web",
+      "transport": { "status": "skipped", "moduleName": null, "moduleSha256": null, "detail": "disabled control" },
+      "evaluation": { "status": "skipped", "loaderActive": false, "detail": "not mounted" },
+      "readiness": { "status": "skipped", "serviceName": null, "serviceReady": false, "behavioralProbeOk": null, "detail": "not mounted" },
+      "observedStatus": "disabled-not-mounted",
+      "unclickedVerified": true
+    },
+    {
+      "id": "desktop-product-telemetry",
+      "packageName": "@deepseek-ai/dsh-host-product-telemetry-otel",
+      "transport": { "status": "skipped", "moduleName": null, "moduleSha256": null, "detail": "disabled control" },
+      "evaluation": { "status": "skipped", "loaderActive": false, "detail": "not mounted" },
+      "readiness": { "status": "skipped", "serviceName": null, "serviceReady": false, "behavioralProbeOk": null, "detail": "not mounted" },
+      "observedStatus": "disabled-not-mounted",
+      "unclickedVerified": true
+    },
+    {
+      "id": "session-query-sqlite",
+      "packageName": "@deepseek-ai/dsh-session-query-sqlite",
+      "transport": { "status": "skipped", "moduleName": null, "moduleSha256": null, "detail": "synthetic dormant-only regression: service not mounted" },
+      "evaluation": { "status": "skipped", "loaderActive": false, "detail": "loaderActive=false" },
+      "readiness": { "status": "skipped", "serviceName": "sessionQuery", "serviceReady": false, "behavioralProbeOk": false, "detail": "serviceReady=false, behavioralProbeOk=false" },
+      "observedStatus": "dormant-on-demand",
+      "unclickedVerified": true
+    }
+  ]
+}

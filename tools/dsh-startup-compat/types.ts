@@ -103,10 +103,19 @@ export type DisabledEvalReason =
   | 'expr-platform-non-win32'
   | 'unsupported-expression';
 
+/**
+ * Expected startup contract category for a sample entry:
+ * - `auto-ready`: service mounts automatically at startup and passes its behavioral probe.
+ * - `auto-ready-index-disabled`: service mounts automatically at startup with index-free exact
+ *   reads working, while its optional index/search subsystem (e.g. `openAt: 'never'`) stays
+ *   unopened and rejects search calls with the contractual disabled error code
+ *   (`SESSION_QUERY_SEARCH_DISABLED`).
+ * - `disabled-control`: row is disabled in the composed patch stack and must stay unmounted.
+ */
 export type ExpectedStartupCategory =
   | 'auto-ready'
-  | 'disabled-control'
-  | 'on-demand-dormant';
+  | 'auto-ready-index-disabled'
+  | 'disabled-control';
 
 export interface EvaluatedRowDecision {
   readonly id: string;
@@ -158,12 +167,47 @@ export type LayerStatus = 'ok' | 'skipped' | 'failed' | 'timeout' | 'unknown';
 
 export type ObservedActivationStatus =
   | 'ready'
+  | 'ready-index-disabled'
   | 'selected-not-ready'
   | 'disabled-not-mounted'
   | 'dormant-on-demand'
   | 'failed'
   | 'timeout'
   | 'unknown';
+
+/**
+ * Separated behavioral evidence required for `auto-ready-index-disabled` entries
+ * (such as `session-query-sqlite` configured with `openAt: 'never'`).
+ *
+ * Splits the two independent invariants:
+ * 1. Service mounted & index-free exact read (`exactReadProbeOk === true`, non-empty `exactReadOperation`)
+ * 2. Index unopened & full-text search contractually disabled
+ *    (`sqliteOpened === false`, `sqliteImported === false`, `searchDisabledErrorCode === 'SESSION_QUERY_SEARCH_DISABLED'`).
+ */
+export interface IndexDisabledReadinessEvidence {
+  /** Which index-free exact read operation succeeded (e.g. `listSessions`, `readSession`, `traceSession`). */
+  readonly exactReadOperation: string | null;
+  /** True only when at least one index-free exact read executed and returned valid data. */
+  readonly exactReadProbeOk: boolean | null;
+  /** True if `node:sqlite` was dynamically imported; MUST be `false` under `openAt: 'never'`. */
+  readonly sqliteImported: boolean | null;
+  /** True if any SQLite handle/file open occurred; MUST be `false` under `openAt: 'never'`. */
+  readonly sqliteOpened: boolean | null;
+  /** Observed error code from `searchSessions`/`searchEvents`; MUST be `'SESSION_QUERY_SEARCH_DISABLED'`. */
+  readonly searchDisabledErrorCode: string | null;
+  /** Optional diagnostic detail for this separated check. */
+  readonly detail?: string;
+}
+
+/** Static-link or runtime blocker recorded verbatim when an upstream module cannot run in workerd. */
+export interface StaticLinkBlocker {
+  readonly moduleSpecifier: string;
+  readonly symbol?: string;
+  readonly upstreamPackage: string;
+  readonly upstreamFile: string;
+  readonly importKind: 'static-import' | 'top-level-runtime' | 'dynamic-import';
+  readonly reason: string;
+}
 
 export interface ObservedEntryRecord {
   readonly id: string;
@@ -185,6 +229,8 @@ export interface ObservedEntryRecord {
     readonly serviceReady: boolean | null;
     readonly behavioralProbeOk: boolean | null;
     readonly detail: string;
+    /** Required when comparing an `auto-ready-index-disabled` entry (e.g. `openAt: 'never'`). */
+    readonly indexDisabledEvidence?: IndexDisabledReadinessEvidence;
   };
   readonly observedStatus: ObservedActivationStatus;
   /** True only if an unclicked observation verified the entry (not import/mock). */
@@ -212,8 +258,15 @@ export type ComparisonVerdictCode =
   | 'timeout'
   | 'disabled-falsely-active'
   | 'unknown-unverified'
-  | 'dormant-violated'
+  | 'service-not-mounted'
+  | 'exact-read-unverified'
+  | 'index-policy-violated'
   | 'unexpected-extra';
+
+export interface SplitAcceptanceChecks {
+  readonly serviceMountedAndExactRead: 'pass' | 'fail' | 'unknown';
+  readonly indexUnopenedAndSearchDisabled: 'pass' | 'fail' | 'unknown';
+}
 
 export interface EntryComparisonResult {
   readonly id: string;
@@ -224,6 +277,8 @@ export interface EntryComparisonResult {
   readonly verdict: ComparisonVerdictCode;
   readonly ok: boolean;
   readonly detail: string;
+  /** Present on `auto-ready-index-disabled` entries to expose both separated acceptance legs. */
+  readonly splitChecks?: SplitAcceptanceChecks;
 }
 
 export interface ComparisonReport {
@@ -242,7 +297,9 @@ export interface ComparisonReport {
     readonly timeout: number;
     readonly disabledFalselyActive: number;
     readonly unknownUnverified: number;
-    readonly dormantViolated: number;
+    readonly serviceNotMounted: number;
+    readonly exactReadUnverified: number;
+    readonly indexPolicyViolated: number;
     readonly unexpectedExtra: number;
   };
   readonly entries: readonly EntryComparisonResult[];
