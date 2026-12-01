@@ -56,7 +56,7 @@ import type {
 } from '../contracts/index.js';
 import {
   bundleClient,
-  bundleHost,
+  bundleHostForTarget,
   bundleLibrary,
   bundleView,
   indexPublishedExports,
@@ -64,6 +64,21 @@ import {
   verifyPublishedExport,
 } from './bundle.js';
 import type { BundleContext } from './bundle.js';
+import {
+  assembleWorkerdModuleMap,
+  CORDIS_SHIM_SOURCE,
+  DEVICE_FS_UNSUPPORTED_STUB_SOURCE,
+  normalizeDshKernelForWorkerd,
+} from './module-map.js';
+import type {
+  AssembleWorkerdModuleMapParams,
+  BuildTarget,
+  CapabilityLayer,
+  DeviceTargetManifest,
+  WorkerdModuleEntry,
+  WorkerdModuleMap,
+  WorkerdModuleRole,
+} from './module-map.js';
 import {
   injectClientScript,
   injectServicesManifest,
@@ -74,7 +89,22 @@ import {
 import type { PublicViewManifest, ShellSourceContext } from './shell.js';
 
 /** Version of the esbuild bundler that buildApp records in build-info.json traces. */
-export { ESBUILD_VERSION };
+export {
+  ESBUILD_VERSION,
+  assembleWorkerdModuleMap,
+  CORDIS_SHIM_SOURCE,
+  DEVICE_FS_UNSUPPORTED_STUB_SOURCE,
+  normalizeDshKernelForWorkerd,
+};
+export type {
+  AssembleWorkerdModuleMapParams,
+  BuildTarget,
+  CapabilityLayer,
+  DeviceTargetManifest,
+  WorkerdModuleEntry,
+  WorkerdModuleMap,
+  WorkerdModuleRole,
+};
 
 export interface BuildOptions {
   /** Path to the app declaration JSON (absolute, or relative to the cwd). */
@@ -87,6 +117,8 @@ export interface BuildOptions {
   publishedExports?: PublishedExportInput[];
   /** Distilled DSH kernel base artifact, required when `app.dshKernel` is declared. */
   dshKernelBase?: { pin: DshKernelPin; content: Buffer };
+  /** Target host platform (`'workerd'` default, or `'device'` for native/Tauri builds). */
+  target?: BuildTarget;
 }
 
 export interface BuildPackageExportOptions {
@@ -96,6 +128,37 @@ export interface BuildPackageExportOptions {
   exportName: string;
   /** Pre-built dependencies available for `aiapp:dep/<packageId>/<exportName>` resolution. */
   publishedDeps?: PublishedExportInput[];
+  /** Target host platform (`'workerd'` default, or `'device'`). */
+  target?: BuildTarget;
+}
+
+export interface BuildPluginForTargetOptions {
+  /** Directory containing the plugin's plugin.json (absolute, or relative to the cwd). */
+  pluginDir: string;
+  /** Export name in plugin.json to build (e.g. `"host"`). */
+  exportName: string;
+  /** Target host platform (`'workerd'` or `'device'`). */
+  target: BuildTarget;
+  /** Pre-built dependencies available for `aiapp:dep/<packageId>/<exportName>` resolution. */
+  publishedDeps?: PublishedExportInput[];
+  /** Optional distilled DSH kernel base bytes (only used when `target === 'workerd'`). */
+  dshKernelBytes?: Buffer;
+}
+
+export interface TargetPluginBundle {
+  target: BuildTarget;
+  packageId: string;
+  version: string;
+  exportName: string;
+  exportKind: ExportKind;
+  bytes: Buffer;
+  artifactDigest: Digest;
+  byteSize: number;
+  mediaType: string;
+  /** Final workerd module map (only populated when `target === 'workerd'` and `exportKind === 'host'`). */
+  moduleMap?: WorkerdModuleMap;
+  /** True when `target === 'device'`: cloud-private host/map artifacts are excluded. */
+  cloudHostExcluded: boolean;
 }
 
 export interface BuildResult {
@@ -104,6 +167,12 @@ export interface BuildResult {
   /** The build-info trace written to workDir (trace only, outside the identity). */
   buildInfo: BuildInfo;
   workDir: string;
+  /** Target platform built for (`'workerd'` by default). */
+  target: BuildTarget;
+  /** Build-time finalized workerd module map (for Z4 direct loading and Z1 graph digest). */
+  moduleMap?: WorkerdModuleMap;
+  /** Device-target manifest (only when `target === 'device'`; excludes cloud-private host/map). */
+  deviceManifest?: DeviceTargetManifest;
 }
 
 const DIGEST_PREFIX = 'sha256:';
@@ -231,6 +300,8 @@ export async function buildPackageExport(
     });
     mediaType = 'text/html';
   } else {
+    const target = opts.target ?? 'workerd';
+    assertBuildTarget(target, 'buildPackageExport');
     const ctx: BundleContext = {
       pluginId: manifest.id,
       pluginVersion: manifest.version,
@@ -238,6 +309,7 @@ export async function buildPackageExport(
       entryAbs,
       dependencies,
       publishedDeps: publishedMap,
+      target,
     };
     const bundled =
       decl.kind === 'client'
@@ -245,7 +317,7 @@ export async function buildPackageExport(
         : decl.kind === 'view'
           ? await bundleView(pluginDir, ctx)
           : decl.kind === 'host'
-            ? await bundleHost(pluginDir, ctx)
+            ? await bundleHostForTarget(pluginDir, ctx, target)
             : await bundleLibrary(pluginDir, ctx);
     bytes = Buffer.from(bundled);
     mediaType = 'text/javascript';
@@ -266,9 +338,64 @@ export async function buildPackageExport(
   };
 }
 
+/**
+ * Repeatable, target-parameterized plugin build interface for A5 / cross-host consumers.
+ * Builds the exact same plugin source for `'workerd'` (with build-time `WorkerdModuleMap`)
+ * or `'device'` (excluding cloud-private host/map artifacts and keeping `aiapp:device/fs`
+ * external for the native device bridge).
+ */
+export async function buildPluginForTarget(
+  opts: BuildPluginForTargetOptions,
+): Promise<TargetPluginBundle> {
+  if (typeof opts !== 'object' || opts === null) {
+    throw new ContractError('buildPluginForTarget: options must be an object');
+  }
+  assertBuildTarget(opts.target, 'buildPluginForTarget');
+  const built = await buildPackageExport({
+    pluginDir: opts.pluginDir,
+    exportName: opts.exportName,
+    ...(opts.publishedDeps !== undefined ? { publishedDeps: opts.publishedDeps } : {}),
+    target: opts.target,
+  });
+
+  if (opts.target === 'workerd' && built.exportKind === 'host') {
+    const moduleMap = assembleWorkerdModuleMap({
+      hostBytes: built.bytes,
+      ...(opts.dshKernelBytes !== undefined ? { dshKernelBytes: opts.dshKernelBytes } : {}),
+    });
+    return {
+      target: 'workerd',
+      packageId: built.packageId,
+      version: built.version,
+      exportName: built.exportName,
+      exportKind: built.exportKind,
+      bytes: built.bytes,
+      artifactDigest: built.artifactDigest,
+      byteSize: built.byteSize,
+      mediaType: built.mediaType,
+      moduleMap,
+      cloudHostExcluded: false,
+    };
+  }
+
+  return {
+    target: opts.target,
+    packageId: built.packageId,
+    version: built.version,
+    exportName: built.exportName,
+    exportKind: built.exportKind,
+    bytes: built.bytes,
+    artifactDigest: built.artifactDigest,
+    byteSize: built.byteSize,
+    mediaType: built.mediaType,
+    cloudHostExcluded: opts.target === 'device',
+  };
+}
+
 /** Build an app release from an app declaration and local plugin sources. */
 export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   assertBuildOptions(opts);
+  const target: BuildTarget = opts.target ?? 'workerd';
 
   const appJsonAbs = path.resolve(opts.appJsonPath);
   const app = parseAppDeclaration(await readJsonFile(appJsonAbs, 'app declaration'));
@@ -325,12 +452,13 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
 
   // 3. Client, host, and view bundles.
   const client = selection.clients[0];
-  const clientBytes = client === undefined ? undefined : await bundleFor(client, publishedMap);
+  const clientBytes =
+    client === undefined ? undefined : await bundleFor(client, publishedMap, target);
   const localHost = selection.hosts[0];
   const assembledHost = assembled.find((a) => a.ref.asRole === 'host');
   const hostBytes =
     localHost !== undefined
-      ? await bundleFor(localHost, publishedMap)
+      ? await bundleFor(localHost, publishedMap, target)
       : assembledHost !== undefined
         ? assembledHost.pub.bytes
         : undefined;
@@ -354,7 +482,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
         (v) => v.ref.id === item.plugin && v.name === item.export,
       );
       if (selected !== undefined) {
-        const bytes = await bundleFor(selected, publishedMap);
+        const bytes = await bundleFor(selected, publishedMap, target);
         const digest = digestOf(bytes);
         bundledViews.push({
           id: item.id,
@@ -434,6 +562,8 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   }
 
   // 5. Digest the artifacts, assemble the lock, compute the release id.
+  //    On `device` target, closed-source cloud host artifacts and dsh-kernel-base
+  //    are never emitted into browser/device static artifacts.
   const produced: ProducedArtifact[] = [
     { role: 'shell-source', bytes: shellBytes, mediaType: 'text/html' },
     { role: 'index-html', bytes: indexHtmlBytes, mediaType: 'text/html' },
@@ -441,7 +571,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   if (clientBytes !== undefined) {
     produced.push({ role: 'client-script', bytes: clientBytes, mediaType: 'text/javascript' });
   }
-  if (hostBytes !== undefined) {
+  if (target === 'workerd' && hostBytes !== undefined) {
     produced.push({ role: 'host-module', bytes: hostBytes, mediaType: 'text/javascript' });
   }
   for (const v of bundledViews) {
@@ -452,7 +582,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     });
   }
   let lockedDshKernel: DshKernelPin | undefined;
-  if (app.dshKernel !== undefined) {
+  if (app.dshKernel !== undefined && target === 'workerd') {
     lockedDshKernel = verifyDshKernelBase(app.id, app.dshKernel, opts.dshKernelBase);
     produced.push({
       role: 'dsh-kernel-base',
@@ -472,11 +602,13 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   });
 
   const hostInterfaceVersion =
-    localHost !== undefined
-      ? (localHost.interfaceVersion ?? 1)
-      : assembledHost !== undefined
-        ? (assembledHost.pub.interfaceVersion ?? 1)
-        : null;
+    target === 'device'
+      ? null
+      : localHost !== undefined
+        ? (localHost.interfaceVersion ?? 1)
+        : assembledHost !== undefined
+          ? (assembledHost.pub.interfaceVersion ?? 1)
+          : null;
   if (
     hostInterfaceVersion !== null &&
     (!Number.isSafeInteger(hostInterfaceVersion) || hostInterfaceVersion < 1)
@@ -573,7 +705,48 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   await writeFile(path.join(workDir, 'lock.json'), `${JSON.stringify(lock, null, 2)}\n`, 'utf8');
   await verifyWrittenArtifacts(artifactsDir, lock.artifacts);
 
-  return { releaseId, lock, buildInfo, workDir };
+  const moduleMap =
+    target === 'workerd' && hostBytes !== undefined
+      ? assembleWorkerdModuleMap({
+          hostBytes,
+          ...(opts.dshKernelBase !== undefined
+            ? { dshKernelBytes: opts.dshKernelBase.content }
+            : {}),
+        })
+      : undefined;
+
+  const deviceManifest: DeviceTargetManifest | undefined =
+    target === 'device'
+      ? {
+          schemaVersion: 1,
+          target: 'device',
+          appId: app.id,
+          cloudHostExcluded: true,
+          browserArtifactRoles: lock.artifacts.map((a) => a.role),
+          ...(localHost !== undefined && hostBytes !== undefined
+            ? {
+                deviceHost: {
+                  pluginId: localHost.ref.id,
+                  pluginVersion: localHost.ref.version,
+                  exportName: localHost.name,
+                  digest: digestOf(hostBytes),
+                  byteSize: hostBytes.byteLength,
+                  externalCapabilities: extractDeviceExternalCapabilities(hostBytes),
+                },
+              }
+            : {}),
+        }
+      : undefined;
+
+  return {
+    releaseId,
+    lock,
+    buildInfo,
+    workDir,
+    target,
+    ...(moduleMap !== undefined ? { moduleMap } : {}),
+    ...(deviceManifest !== undefined ? { deviceManifest } : {}),
+  };
 }
 
 /** Re-read every written artifact and re-hash it against the locked record. */
@@ -608,6 +781,7 @@ async function verifyWrittenArtifacts(
 async function bundleFor(
   selected: SelectedExport,
   publishedDeps: ReadonlyMap<string, PublishedExportInput>,
+  target: BuildTarget,
 ): Promise<Buffer> {
   const ctx: BundleContext = {
     pluginId: selected.ref.id,
@@ -616,14 +790,27 @@ async function bundleFor(
     entryAbs: selected.entryAbs,
     ...(selected.dependencies !== undefined ? { dependencies: selected.dependencies } : {}),
     publishedDeps,
+    target,
   };
   const bytes =
     selected.kind === 'client'
       ? await bundleClient(selected.pluginDir, ctx)
       : selected.kind === 'view'
         ? await bundleView(selected.pluginDir, ctx)
-        : await bundleHost(selected.pluginDir, ctx);
+        : await bundleHostForTarget(selected.pluginDir, ctx, target);
   return Buffer.from(bytes);
+}
+
+function extractDeviceExternalCapabilities(hostBytes: Buffer): string[] {
+  const text = hostBytes.toString('utf8');
+  const caps: string[] = [];
+  if (text.includes('aiapp:device/fs')) {
+    caps.push('aiapp:device/fs');
+  }
+  if (text.includes('node:fs/promises')) {
+    caps.push('node:fs/promises');
+  }
+  return caps;
 }
 
 async function resolvePlugins(
@@ -1072,9 +1259,20 @@ function slotConflictMessage(appId: string, kind: ExportKind, selected: Selected
   );
 }
 
+function assertBuildTarget(target: unknown, caller: string): asserts target is BuildTarget {
+  if (target !== 'workerd' && target !== 'device') {
+    throw new ContractError(
+      `${caller}: target must be "workerd" or "device", got ${JSON.stringify(target)}`,
+    );
+  }
+}
+
 function assertBuildOptions(opts: BuildOptions): void {
   if (typeof opts !== 'object' || opts === null) {
     throw new ContractError('buildApp: options must be an object');
+  }
+  if (opts.target !== undefined) {
+    assertBuildTarget(opts.target, 'buildApp');
   }
   if (typeof opts.appJsonPath !== 'string' || opts.appJsonPath.length === 0) {
     throw new ContractError('buildApp: options.appJsonPath must be a non-empty string');

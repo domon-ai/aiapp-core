@@ -13,6 +13,7 @@ import type { Plugin } from 'esbuild';
 
 import { ContractError, digestOf } from '../contracts/index.js';
 import type { ExportDependencyDecl, PublishedExportInput } from '../contracts/index.js';
+import type { BuildTarget } from './module-map.js';
 
 /** Identifies the export being bundled, for error messages. */
 export interface BundleContext {
@@ -25,6 +26,8 @@ export interface BundleContext {
   dependencies?: ExportDependencyDecl[];
   /** Pre-built, content-addressed exports indexed by `${packageId}@${version}#${exportName}`. */
   publishedDeps?: ReadonlyMap<string, PublishedExportInput>;
+  /** Target host platform for bundling (defaults to `'workerd'`). */
+  target?: BuildTarget;
 }
 
 interface BundleFlavor {
@@ -32,6 +35,7 @@ interface BundleFlavor {
   platform: 'browser' | 'node' | 'neutral';
   target?: string;
   rewriteDshHostExternals?: boolean;
+  buildTarget?: BuildTarget;
 }
 
 const MAX_ESBUILD_ERRORS = 5;
@@ -92,13 +96,23 @@ export function bundleView(pluginDir: string, ctx: BundleContext): Promise<Uint8
   return runBundle(pluginDir, ctx, { format: 'esm', platform: 'browser', target: 'es2022' });
 }
 
-/** Bundle a node host export: ESM (default export preserved), unminified. */
-export function bundleHost(pluginDir: string, ctx: BundleContext): Promise<Uint8Array> {
+/** Bundle a host export for the specified target (`'workerd'` or `'device'`). */
+export function bundleHostForTarget(
+  pluginDir: string,
+  ctx: BundleContext,
+  buildTarget: BuildTarget,
+): Promise<Uint8Array> {
   return runBundle(pluginDir, ctx, {
     format: 'esm',
     platform: 'node',
     rewriteDshHostExternals: true,
+    buildTarget,
   });
+}
+
+/** Bundle a node/workerd host export: ESM (default export preserved), unminified. */
+export function bundleHost(pluginDir: string, ctx: BundleContext): Promise<Uint8Array> {
+  return bundleHostForTarget(pluginDir, ctx, ctx.target ?? 'workerd');
 }
 
 /** Bundle a reusable library export: ESM, neutral, es2022, unminified. */
@@ -118,7 +132,7 @@ async function runBundle(
   });
   const plugins: Plugin[] = [depPlugin];
   if (flavor.rewriteDshHostExternals) {
-    plugins.push(createDshHostExternalsPlugin());
+    plugins.push(createDshHostExternalsPlugin(flavor.buildTarget ?? ctx.target ?? 'workerd'));
   }
   let result;
   try {
@@ -232,7 +246,7 @@ function createPublishedDepsPlugin(
   };
 }
 
-function createDshHostExternalsPlugin(): Plugin {
+function createDshHostExternalsPlugin(buildTarget: BuildTarget): Plugin {
   return {
     name: 'aiapp-dsh-host-externals',
     setup(pluginBuild) {
@@ -240,8 +254,15 @@ function createDshHostExternalsPlugin(): Plugin {
         path: './cordis.js',
         external: true,
       }));
-      pluginBuild.onResolve({ filter: /^node:fs\/promises$/ }, () => ({
-        path: './host-node-fs-promises.js',
+      // Layered filesystem capability handling:
+      // - `node:fs/promises` is NOT globally replaced; legitimate Worker VFS
+      //   operations (e.g. `/dev/null` or Worker-declared files) use workerd's
+      //   native `nodejs_compat` VFS.
+      // - Device-exclusive `aiapp:device/fs` binds to the structured
+      //   unsupported stub on `workerd` and stays external for the native
+      //   device bridge on `device`.
+      pluginBuild.onResolve({ filter: /^aiapp:device\/fs$/ }, () => ({
+        path: buildTarget === 'workerd' ? './aiapp-device-fs.js' : 'aiapp:device/fs',
         external: true,
       }));
     },
