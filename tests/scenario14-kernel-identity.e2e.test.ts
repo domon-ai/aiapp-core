@@ -36,6 +36,7 @@ import {
   findLockKernelArtifact,
   findSampledKernelModule,
   hashDiskArtifact,
+  hashDiskFile,
   normalizeHexDigest,
   sha256Buffer,
   type AuditedLoaderGateway,
@@ -252,11 +253,49 @@ test.describe('场景十四：DSH 内核执行身份真实性、通用派发正�
     const lockedHostDigest = artifactDigestForRole(buildRes.lock, 'host-module');
     expect(lockedHostDigest, 'composition lock 必须锁定 host-module 制品').toBeDefined();
 
-    // 独立从磁盘读取并重算制品 SHA-256（不信任 lock 声明文本）
-    const diskKernel = hashDiskArtifact(workDir, lockedKernelArtifact!.digest);
+    // 独立从磁盘读取并重算上游 base 制品、workerd 目标执行制品及 host-module 的 SHA-256
+    const diskBaseKernel = hashDiskArtifact(workDir, lockedKernelArtifact!.digest);
     const diskHost = hashDiskArtifact(workDir, lockedHostDigest!);
-    expect(diskKernel.digest).toBe(lockedKernelArtifact!.digest);
+    expect(diskBaseKernel.digest).toBe(lockedKernelArtifact!.digest);
     expect(diskHost.digest).toBe(lockedHostDigest);
+
+    const kernelAdminMod = (await import(
+      pathToFileURL(join(repoRoot, 'src', 'control', 'kernel-admin.ts')).href
+    )) as {
+      readActiveExecutionTarget: (opts: {
+        dbPath: string;
+        version: string;
+        targetHost: string;
+      }) => {
+        executionSha256: string;
+        modules: Array<{ moduleName: string; artifactPath: string; sha256: string; byteSize: number }>;
+      };
+    };
+
+    const vendorWorkerdTarget = hashDiskFile(
+      join(
+        repoRoot,
+        'vendor',
+        'dsh-kernel',
+        DSH_VERSION,
+        'targets',
+        'cloudflare-workers',
+        'dsh-kernel-base.js',
+      ),
+    );
+    const activeTargetBundle = kernelAdminMod.readActiveExecutionTarget({
+      dbPath,
+      version: DSH_VERSION,
+      targetHost: 'cloudflare-workers',
+    });
+    const registeredTargetMod = activeTargetBundle.modules.find(
+      (m) => m.moduleName === 'dsh-kernel-base.js',
+    );
+    expect(registeredTargetMod, '目录中必须已登记 cloudflare-workers 目标执行模块').toBeDefined();
+    const preparedWorkerdTarget = hashDiskFile(registeredTargetMod!.artifactPath);
+    expect(preparedWorkerdTarget.digest).toBe(vendorWorkerdTarget.digest);
+    expect(preparedWorkerdTarget.byteSize).toBe(vendorWorkerdTarget.byteSize);
+    expect(activeTargetBundle.executionSha256).toBe(preparedWorkerdTarget.digest);
 
     let gateway: AuditedLoaderGateway | undefined;
     let server: DevServerHandle | undefined;
@@ -293,46 +332,60 @@ test.describe('场景十四：DSH 内核执行身份真实性、通用派发正�
       expect(sampledKernel, 'LOADER.get 实传 modules 必须包含 DSH 内核模块').toBeDefined();
       expect(sampledHost, 'LOADER.get 实传 modules 必须包含 host.js 模块').toBeDefined();
 
-      // 核心断言 1：实传给 Loader 的内核字节摘要与字节数必须与磁盘锁定制品完全一致（禁止派发期文本篡改）
+      // 核心断言 1：gateway.mjs 派发期零改写（传给 gateway.mjs 的最终字节与送入 env.LOADER.get 的字节逐字节一致）
+      const wireModules = sampled.wirePayload['modules'] as Record<string, unknown> | undefined;
+      expect(typeof wireModules?.[sampledKernel!.name]).toBe('string');
+      expect(sha256Buffer(wireModules![sampledKernel!.name] as string)).toBe(sampledKernel!.digest);
+
+      // 核心断言 2：实传给 Loader 的内核字节摘要与字节数必须等于磁盘已登记的 cloudflare-workers 目标执行制品
       expect(
         sampledKernel!.digest,
-        `实传 Loader 的内核字节摘要 (${sampledKernel!.digest}, ${sampledKernel!.byteSize}B) 必须与磁盘锁定制品 (${diskKernel.digest}, ${diskKernel.byteSize}B) 一致，禁止派发期替换`,
-      ).toBe(diskKernel.digest);
-      expect(sampledKernel!.byteSize).toBe(diskKernel.byteSize);
+        `实传 Loader 的内核字节摘要 (${sampledKernel!.digest}, ${sampledKernel!.byteSize}B) 必须等于 workerd 目标制品 (${preparedWorkerdTarget.digest}, ${preparedWorkerdTarget.byteSize}B)`,
+      ).toBe(preparedWorkerdTarget.digest);
+      expect(sampledKernel!.byteSize).toBe(preparedWorkerdTarget.byteSize);
 
-      // 核心断言 2：HTTP 响应观测值必须与独立取样的实传内核字节摘要一致（禁止回显造假）
+      // 核心断言 3：HTTP 响应观测值必须与独立取样的实传内核字节摘要一致，且透明标注上游 base 溯源
       const reportedKernelSha = extractReportedExecutionKernelSha(dshKernelReport);
       expect(reportedKernelSha, 'HTTP 响应必须报告执行内核 SHA-256').toBeDefined();
       expect(
         reportedKernelSha,
         `HTTP 观测摘要 (${reportedKernelSha}) 必须等于独立取样的实传模块摘要 (${sampledKernel!.digest})`,
       ).toBe(sampledKernel!.digest);
+      expect(dshKernelReport?.['transformedForWorkerd']).toBe(true);
+      expect(dshKernelReport?.['sourceArtifactSha256']).toBe(diskBaseKernel.digest);
 
-      // 核心断言 3：禁止 SDK 摘要冒充执行制品摘要
+      // 核心断言 4：禁止 SDK 摘要冒充执行制品摘要
       expect(sampledKernel!.digest).not.toBe(DSH_SDK_SHA256);
 
-      // 核心断言 4：实传 host.js 字节摘要必须与磁盘 host-module 一致
+      // 核心断言 5：实传 host.js 字节摘要必须与磁盘 host-module 一致
       expect(sampledHost!.digest).toBe(diskHost.digest);
       expect(sampledHost!.byteSize).toBe(diskHost.byteSize);
 
-      // 核心断言 5：若 Z4 在 gateway.stats() 导出最近 dispatch 的模块样本摘要，也须与独立取样交叉吻合
+      // 核心断言 6：交叉核验 Z4 实际导出的观测面（gateway.stats().lastDispatchAudit 与 gateway.lastDispatchModuleSample()）
       const gwStats = gateway.stats();
-      const reportedLastModules = (gwStats['lastDispatchModules'] ??
-        gwStats['lastModulesSample'] ??
-        gwStats['lastModuleDigests']) as Record<string, unknown> | undefined;
-      if (reportedLastModules && typeof reportedLastModules === 'object') {
-        const reportedKernelEntry = reportedLastModules[sampledKernel!.name];
-        const reportedDigest =
-          typeof reportedKernelEntry === 'string'
-            ? reportedKernelEntry
-            : typeof (reportedKernelEntry as Record<string, unknown> | undefined)?.['digest'] ===
-                'string'
-              ? ((reportedKernelEntry as Record<string, unknown>)['digest'] as string)
-              : undefined;
-        if (reportedDigest !== undefined) {
-          expect(reportedDigest).toBe(sampledKernel!.digest);
-        }
+      const lastDispatchAudit = gwStats['lastDispatchAudit'] as Record<string, unknown> | null;
+      expect(lastDispatchAudit, 'Z4 gateway.stats() 必须导出 lastDispatchAudit').toBeTruthy();
+      expect(lastDispatchAudit!['verifiedInGateway']).toBe(true);
+      expect(lastDispatchAudit!['executedKernelDigest']).toBe(sampledKernel!.digest);
+      expect(lastDispatchAudit!['executedKernelByteSize']).toBe(sampledKernel!.byteSize);
+      expect(lastDispatchAudit!['sourceArtifactSha256']).toBe(diskBaseKernel.digest);
+      expect(lastDispatchAudit!['transformedForWorkerd']).toBe(true);
+      const auditModules = lastDispatchAudit!['modules'] as Array<Record<string, unknown>>;
+      expect(Array.isArray(auditModules)).toBe(true);
+      expect(auditModules.length).toBe(sampled.moduleNames.length);
+      for (const m of auditModules) {
+        const modName = String(m['name']);
+        const independent = sampled.modules[modName];
+        expect(independent, `独立取样必须覆盖 Z4 报告的模块 ${modName}`).toBeDefined();
+        expect(m['sha256']).toBe(independent!.digest);
+        expect(m['byteSize']).toBe(independent!.byteSize);
       }
+
+      const z4Sample = gateway.lastDispatchModuleSample();
+      expect(z4Sample, 'Z4 gateway.lastDispatchModuleSample() 必须返回最近派发的模块字节样本').toBeTruthy();
+      const z4SampleModules = z4Sample!['modules'] as Record<string, string>;
+      expect(sha256Buffer(z4SampleModules[sampledKernel!.name]!)).toBe(sampledKernel!.digest);
+      expect(sha256Buffer(z4SampleModules['host.js']!)).toBe(sampledHost!.digest);
     } finally {
       if (server) await server.close().catch(() => {});
       if (gateway) await gateway.dispose().catch(() => {});
@@ -424,13 +477,18 @@ test.describe('场景十四：DSH 内核执行身份真实性、通用派发正�
       expect(unregisteredText).not.toContain('duplicate-mount');
       expect(unregisteredText).not.toContain('probe-mem');
 
-      // 分列计数：即便 loader 为发现已注册导出需要装载（loaderGets/loaderBinds >= 0），业务派发计数必须为 0
+      // 分列计数：即便 loader 为发现已注册导出需要装载（loaderGets=1, loaderBinds=1），业务派发计数必须为 0
       const statsAfterUnregistered = server.stats();
+      const gwStatsAfterUnregistered = gateway.stats();
       const businessAfterUnregistered = readBusinessDispatches(statsAfterUnregistered);
       expect(
         businessAfterUnregistered,
         '未注册操作 404 后业务派发计数必须为 0（与 loader 装载计数分列）',
       ).toBe(0);
+      expect(gwStatsAfterUnregistered['businessDispatches']).toBe(0);
+      expect(gwStatsAfterUnregistered['unregisteredRejects']).toBe(1);
+      expect(gwStatsAfterUnregistered['loaderGets']).toBe(1);
+      expect(gwStatsAfterUnregistered['loaderBinds']).toBe(1);
 
       // 独立审计通用 wrapper（main.js）：禁止硬编码 ctx.storage / probe-mem / 官版包名特判
       if (gateway.wireDispatchCount() > 0) {
@@ -454,14 +512,22 @@ test.describe('场景十四：DSH 内核执行身份真实性、通用派发正�
       expect(probeJson['duplicateMountErrorCode']).toBe('duplicate-mount');
       expect(Array.isArray(probeJson['backendNames'])).toBe(true);
       expect((probeJson['backendNames'] as unknown[]).length).toBeGreaterThan(0);
+      const roundTrip = probeJson['storageRoundTrip'] as Record<string, unknown> | undefined;
+      expect(roundTrip, '已注册 storage 导出应返回真实 KV 读写回环结果').toBeTruthy();
+      expect(roundTrip?.['readBack']).toEqual(roundTrip?.['written']);
 
       const statsAfterProbe = server.stats();
+      const gwStatsAfterProbe = gateway.stats();
       const businessAfterProbe = readBusinessDispatches(statsAfterProbe);
       expect(businessAfterProbe).toBe(1);
-      const codeFetchesAfterProbe = Number(gateway.stats()['codeFetches'] ?? 0);
-      expect(codeFetchesAfterProbe).toBeGreaterThanOrEqual(1);
+      expect(gwStatsAfterProbe['businessDispatches']).toBe(1);
+      expect(gwStatsAfterProbe['unregisteredRejects']).toBe(1);
+      expect(gwStatsAfterProbe['loaderGets']).toBe(2);
+      expect(gwStatsAfterProbe['loaderBinds']).toBe(1);
+      const codeFetchesAfterProbe = Number(gwStatsAfterProbe['codeFetches'] ?? 0);
+      expect(codeFetchesAfterProbe).toBe(1);
 
-      // 4. 热态再调另一个未注册操作 -> 仍 404，业务派发计数不变（仍为 1），codeFetches 不增加
+      // 4. 热态再调另一个未注册操作 -> 仍 404，业务派发计数不变（仍为 1），unregisteredRejects +1，codeFetches 不增加
       const warmMissingResp = await fetch(`${origin}/host/round7-another-missing-op`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -469,6 +535,8 @@ test.describe('场景十四：DSH 内核执行身份真实性、通用派发正�
       });
       expect(warmMissingResp.status).toBe(404);
       expect(readBusinessDispatches(server.stats())).toBe(1);
+      expect(gateway.stats()['businessDispatches']).toBe(1);
+      expect(gateway.stats()['unregisteredRejects']).toBe(2);
       expect(Number(gateway.stats()['codeFetches'] ?? 0)).toBe(codeFetchesAfterProbe);
     } finally {
       if (server) await server.close().catch(() => {});

@@ -27,6 +27,7 @@ import {
   loadBuildModule,
   loadControlModule,
   loadEntryAdminModule,
+  loadKernelAdminModule,
 } from './helpers/modules.js';
 import { cleanupScenario, makeScenario, type Scenario } from './helpers/makeScenario.js';
 import { expectPortBindable, pickPort } from './helpers/pickPort.js';
@@ -122,6 +123,8 @@ test.describe('场景三：双入口撤销（同声明 [PA, PB]，A=canonical）
     clientAssetPath = `/assets/${normalizeDigest(String(clientRecord!.digest))}.js`;
 
     const control = await loadControlModule();
+    const { prepareDshKernel } = await loadKernelAdminModule();
+    prepareDshKernel({ dbPath: scenario!.dbPath, workDir: scenario!.workDir, version: '0.2.2-rc.4' });
     const first = await control.initHello({
       dbPath: scenario!.dbPath,
       workDir: scenario!.workDir,
@@ -337,7 +340,12 @@ test.describe('场景三：双入口撤销（同声明 [PA, PB]，A=canonical）
 
     const before = statsOf(serverB!);
     await expect(pageB!.locator('#hello-button[data-client-ready="true"]')).toBeVisible();
+    const greetRespPromise = pageB!.waitForResponse(
+      (res) => res.url() === `${originB}/host/greet` && res.request().method() === 'POST',
+    );
     await pageB!.locator('#hello-button').click();
+    const greetResp = await greetRespPromise;
+    expect(greetResp.status(), '撤销后 B 的 POST /host/greet 应返回 200').toBe(200);
     await expect(pageB!.locator('#hello-response')).toContainText('from aiapp-core host');
     const after = statsOf(serverB!);
     expect(after.hostDispatches, '撤销后 B 的宿主仍应真实派发（+1）').toBe(before.hostDispatches + 1);

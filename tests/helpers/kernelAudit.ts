@@ -43,6 +43,8 @@ export interface AuditedLoaderGateway {
   /** Real LoaderGateway surface (pass directly to startDevServer({ gateway })). */
   dispatch(req: Record<string, unknown>): Promise<Record<string, unknown>>;
   stats(): Record<string, unknown>;
+  /** Z4 observation surface: defensive copy of most recent dispatch's raw module bytes + audit. */
+  lastDispatchModuleSample(): Record<string, unknown> | null;
   dispose(): Promise<void>;
   /** Number of wire dispatches observed crossing into Miniflare. */
   wireDispatchCount(): number;
@@ -83,6 +85,21 @@ export function normalizeHexDigest(digest: string): string {
 }
 
 /**
+ * Independently read and SHA-256 hash an arbitrary file on disk.
+ */
+export function hashDiskFile(
+  filePath: string,
+): { path: string; digest: string; byteSize: number; bytes: Buffer } {
+  const bytes = readFileSync(filePath);
+  return {
+    path: filePath,
+    digest: sha256Buffer(bytes),
+    byteSize: bytes.byteLength,
+    bytes,
+  };
+}
+
+/**
  * Independently read and SHA-256 hash a content-addressed artifact file from
  * `<workDir>/artifacts/<hex>` on disk.
  */
@@ -91,13 +108,7 @@ export function hashDiskArtifact(
   expectedDigest: string,
 ): { path: string; digest: string; byteSize: number; bytes: Buffer } {
   const filePath = join(workDir, 'artifacts', normalizeHexDigest(expectedDigest));
-  const bytes = readFileSync(filePath);
-  return {
-    path: filePath,
-    digest: sha256Buffer(bytes),
-    byteSize: bytes.byteLength,
-    bytes,
-  };
+  return hashDiskFile(filePath);
 }
 
 function extractModuleBytes(spec: unknown): { bytes: Buffer; rawText: string } {
@@ -209,6 +220,7 @@ export async function createAuditedLoaderGateway(): Promise<AuditedLoaderGateway
   let realGateway: {
     dispatch(req: Record<string, unknown>): Promise<Record<string, unknown>>;
     stats(): Record<string, unknown>;
+    lastDispatchModuleSample?: () => Record<string, unknown> | null;
     dispose(): Promise<void>;
   };
 
@@ -338,6 +350,11 @@ export async function createAuditedLoaderGateway(): Promise<AuditedLoaderGateway
     },
     stats(): Record<string, unknown> {
       return realGateway.stats();
+    },
+    lastDispatchModuleSample(): Record<string, unknown> | null {
+      return typeof realGateway.lastDispatchModuleSample === 'function'
+        ? realGateway.lastDispatchModuleSample()
+        : null;
     },
     async dispose(): Promise<void> {
       try {

@@ -24,6 +24,7 @@ import {
   loadEntryAdminModule,
   loadExportsAdminModule,
   loadIdentityModule,
+  loadKernelAdminModule,
   loadReleaseAdminModule,
   tryLoadLauncherModule,
 } from './helpers/modules.js';
@@ -80,6 +81,11 @@ async function setupHelloAndPeer(scenario: Scenario, originProvider: string, ori
     appJsonPath: b1AppPath,
     workDir: scenario.workDir,
     pluginDirs: { 'hello-provider-pkg': pkgB1Dir },
+  });
+  (await loadKernelAdminModule()).prepareDshKernel({
+    dbPath: scenario.dbPath,
+    workDir: scenario.workDir,
+    version: '0.2.2-rc.4',
   });
   control.initHello({ dbPath: scenario.dbPath, workDir: scenario.workDir, allowedOrigins: [originProvider] });
 

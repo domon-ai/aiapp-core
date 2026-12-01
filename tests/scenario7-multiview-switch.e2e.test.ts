@@ -17,6 +17,7 @@ import {
   helloPluginDir,
   loadBuildModule,
   loadControlModule,
+  loadKernelAdminModule,
   loadServerModule,
   shellOnlyFixtureJson,
 } from './helpers/modules.js';
@@ -101,6 +102,11 @@ test.describe('场景七：多插件视图切换与事务式失败回滚（真�
       expect(content).not.toContain('unused-view-marker');
     }
 
+    (await loadKernelAdminModule()).prepareDshKernel({
+      dbPath: scenario!.dbPath,
+      workDir: scenario!.workDir,
+      version: '0.2.2-rc.4',
+    });
     control.initHello({
       dbPath: scenario!.dbPath,
       workDir: scenario!.workDir,

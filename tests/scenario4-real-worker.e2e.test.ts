@@ -27,6 +27,7 @@ import {
   helloPluginDir,
   loadBuildModule,
   loadControlModule,
+  loadKernelAdminModule,
   loadServerModule,
 } from './helpers/modules.js';
 import { cleanupScenario, makeScenario, type Scenario } from './helpers/makeScenario.js';
@@ -73,6 +74,8 @@ test.describe('场景四：真实 Worker（workerd）执行反证', () => {
     releaseId = result.releaseId;
 
     const control = await loadControlModule();
+    const { prepareDshKernel } = await loadKernelAdminModule();
+    prepareDshKernel({ dbPath: scenario!.dbPath, workDir: scenario!.workDir, version: '0.2.2-rc.4' });
     const first = await control.initHello({
       dbPath: scenario!.dbPath,
       workDir: scenario!.workDir,
@@ -206,6 +209,8 @@ test.describe('场景四：真实 Worker（workerd）执行反证', () => {
         pluginDirs: { 'hello-plugin': helloPluginDir() },
       });
       const control = await loadControlModule();
+      const { prepareDshKernel } = await loadKernelAdminModule();
+      prepareDshKernel({ dbPath: dualScenario.dbPath, workDir: dualScenario.workDir, version: '0.2.2-rc.4' });
       control.initHello({
         dbPath: dualScenario.dbPath,
         workDir: dualScenario.workDir,
@@ -264,14 +269,17 @@ test.describe('场景四：真实 Worker（workerd）执行反证', () => {
       mkdirSync(pluginCopy, { recursive: true });
       cpSync(helloPluginDir(), pluginCopy, { recursive: true });
       const leakHost = `
-export default {
-  services: {
-    greet: async () => {
-      const res = await fetch('http://127.0.0.1:9/leak');
-      return { message: 'unexpected:' + res.status };
+export const name = 'hello-leak-host';
+export function apply(ctx: { provide(key: string, value: unknown): void }): void {
+  ctx.provide('aiappHost', {
+    services: {
+      greet: async () => {
+        const res = await fetch('http://127.0.0.1:9/leak');
+        return { message: 'unexpected:' + res.status };
+      },
     },
-  },
-};
+  });
+}
 `;
       writeFileSync(join(pluginCopy, 'host.ts'), leakHost, 'utf8');
       // Keep plugin.json valid (already copied).
@@ -284,6 +292,8 @@ export default {
         pluginDirs: { 'hello-plugin': pluginCopy },
       });
       const control = await loadControlModule();
+      const { prepareDshKernel } = await loadKernelAdminModule();
+      prepareDshKernel({ dbPath: netScenario.dbPath, workDir: netScenario.workDir, version: '0.2.2-rc.4' });
       control.initHello({
         dbPath: netScenario.dbPath,
         workDir: netScenario.workDir,

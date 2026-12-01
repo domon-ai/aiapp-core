@@ -83,6 +83,12 @@ export interface LoaderGatewayStats {
   loaderBinds: number;
   codeFetches: number;
   boundKeys: string[];
+  businessDispatches?: number;
+  unregisteredRejects?: number;
+  contractViolations?: number;
+  digestFailures?: number;
+  lastDispatchAudit?: Record<string, unknown> | null;
+  [key: string]: unknown;
 }
 
 export interface SyntheticUser {

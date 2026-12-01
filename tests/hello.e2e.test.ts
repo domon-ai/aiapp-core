@@ -35,6 +35,7 @@ import {
   loadBuildModule,
   loadCatalogModule,
   loadControlModule,
+  loadKernelAdminModule,
   loadServerModule,
   shellOnlyFixtureJson,
 } from './helpers/modules.js';
@@ -156,8 +157,8 @@ test.describe('场景一：完整 hello（shell + client + host）', () => {
     const roles = (records as ArtifactRecord[]).map((record) => String(record.role)).sort();
     expect(
       roles,
-      '完整声明应恰好产生 shell-source/index-html/client-script/host-module 各一份',
-    ).toEqual(['client-script', 'host-module', 'index-html', 'shell-source']);
+      '完整声明（DSH 模式）应恰好产生 shell-source/index-html/client-script/host-module/dsh-kernel-base 各一份',
+    ).toEqual(['client-script', 'dsh-kernel-base', 'host-module', 'index-html', 'shell-source']);
 
     // 契约同步：lock.plugins[].source 必须恰为 { kind: 'local' }（发布身份
     // 不携带机器本地路径；源位置只允许出现在 build-info.json 轨迹里）。
@@ -205,6 +206,8 @@ test.describe('场景一：完整 hello（shell + client + host）', () => {
   test('1.2 initHello：空库初始化成功；二次初始化零变更', async () => {
     expect(lock, '前置：1.1 的构建结果缺失').toBeTruthy();
     const control = await loadControlModule();
+    const { prepareDshKernel } = await loadKernelAdminModule();
+    prepareDshKernel({ dbPath: scenario!.dbPath, workDir: scenario!.workDir, version: '0.2.2-rc.4' });
     const initArgs = {
       dbPath: scenario!.dbPath,
       workDir: scenario!.workDir,
@@ -507,11 +510,15 @@ test.describe('场景二：只选 shell 的同一 hello', () => {
 
     // 其余一切字段（含未来新增的顶层字段）必须逐字段递归全等，防止声明漂移
     // 绕过「同一 App、同一插件」前提。domains 被刻意豁免：每个场景都会用
-    // 自己的 origin 重写它，源文件里怎么写不影响场景行为。
+    // 自己的 origin 重写它；dshKernel 仅允许出现在带 host 导出的完整声明中（纯 shell 不载宿主/DSH）。
+    expect(full['dshKernel'], '完整声明应绑定 DSH 精简内核').toBeTruthy();
+    expect(shellOnly['dshKernel'], '纯 shell 声明不得绑定 DSH 内核').toBeUndefined();
     const fullCopy = structuredClone(full);
     const shellCopy = structuredClone(shellOnly);
     delete fullCopy['domains'];
     delete shellCopy['domains'];
+    delete fullCopy['dshKernel'];
+    delete shellCopy['dshKernel'];
     const fullPlugins = fullCopy['plugins'] as Record<string, unknown>[];
     const shellPlugins = shellCopy['plugins'] as Record<string, unknown>[];
     expect(fullPlugins, '完整声明应恰好引用 1 个插件').toHaveLength(1);
@@ -520,7 +527,7 @@ test.describe('场景二：只选 shell 的同一 hello', () => {
     delete shellPlugins[0]!['exports'];
     expect(
       shellCopy,
-      'shell-only 声明必须与完整声明逐字段全等（除 domains 与 plugins[0].exports）',
+      'shell-only 声明必须与完整声明逐字段全等（除 domains、dshKernel 与 plugins[0].exports）',
     ).toEqual(fullCopy);
   });
 

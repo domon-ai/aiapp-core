@@ -18,6 +18,7 @@ import {
   loadBuildModule,
   loadControlModule,
   loadEntryAdminModule,
+  loadKernelAdminModule,
   loadReleaseAdminModule,
   loadServerModule,
   tryLoadLauncherModule,
@@ -53,6 +54,7 @@ test.describe('场景六：原子性、候选校验、CAS 并发/ABA 与在途�
         workDir: scenario.workDir,
         pluginDirs: { 'hello-plugin': helloPluginDir() },
       });
+      (await loadKernelAdminModule()).prepareDshKernel({ dbPath: scenario.dbPath, workDir: scenario.workDir, version: '0.2.2-rc.4' });
       control.initHello({ dbPath: scenario.dbPath, workDir: scenario.workDir, allowedOrigins: scenario.origins });
 
       const r3App = join(scenario.root, 'app-r3.json');
@@ -120,6 +122,7 @@ test.describe('场景六：原子性、候选校验、CAS 并发/ABA 与在途�
         workDir: scenario.workDir,
         pluginDirs: { 'hello-plugin': helloPluginDir() },
       });
+      (await loadKernelAdminModule()).prepareDshKernel({ dbPath: scenario.dbPath, workDir: scenario.workDir, version: '0.2.2-rc.4' });
       control.initHello({ dbPath: scenario.dbPath, workDir: scenario.workDir, allowedOrigins: scenario.origins });
 
       const r3App = join(scenario.root, 'app-r3.json');
@@ -207,6 +210,7 @@ test.describe('场景六：原子性、候选校验、CAS 并发/ABA 与在途�
         workDir: scenario.workDir,
         pluginDirs: { 'hello-plugin': helloPluginDir() },
       });
+      (await loadKernelAdminModule()).prepareDshKernel({ dbPath: scenario.dbPath, workDir: scenario.workDir, version: '0.2.2-rc.4' });
       control.initHello({ dbPath: scenario.dbPath, workDir: scenario.workDir, allowedOrigins: scenario.origins });
 
       const r2App = join(scenario.root, 'app-r2.json');
@@ -323,6 +327,7 @@ test.describe('场景六：原子性、候选校验、CAS 并发/ABA 与在途�
         workDir: scenario.workDir,
         pluginDirs: { 'hello-plugin': helloPluginDir() },
       });
+      (await loadKernelAdminModule()).prepareDshKernel({ dbPath: scenario.dbPath, workDir: scenario.workDir, version: '0.2.2-rc.4' });
       control.initHello({ dbPath: scenario.dbPath, workDir: scenario.workDir, allowedOrigins: scenario.origins });
 
       const r3App = join(scenario.root, 'app-r3.json');
@@ -432,6 +437,7 @@ test.describe('场景六：原子性、候选校验、CAS 并发/ABA 与在途�
         workDir: scenario.workDir,
         pluginDirs: { 'hello-plugin': helloPluginDir() },
       });
+      (await loadKernelAdminModule()).prepareDshKernel({ dbPath: scenario.dbPath, workDir: scenario.workDir, version: '0.2.2-rc.4' });
       control.initHello({ dbPath: scenario.dbPath, workDir: scenario.workDir, allowedOrigins: scenario.origins });
 
       const r2App = join(scenario.root, 'app-r2.json');

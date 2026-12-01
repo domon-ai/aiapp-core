@@ -18,6 +18,7 @@ import {
   helloPluginDir,
   loadBuildModule,
   loadControlModule,
+  loadKernelAdminModule,
   loadServerModule,
 } from './helpers/modules.js';
 import { expectPortBindable, pickPort } from './helpers/pickPort.js';
@@ -120,6 +121,8 @@ test.describe('场景五：单入口共享 workDir 上线与回退（旧页兼�
     }
 
     const control = await loadControlModule();
+    const { prepareDshKernel } = await loadKernelAdminModule();
+    prepareDshKernel({ dbPath: scenario!.dbPath, workDir: scenario!.workDir, version: '0.2.2-rc.4' });
     const init1 = control.initHello({
       dbPath: scenario!.dbPath,
       workDir: scenario!.workDir,

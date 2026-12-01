@@ -31,6 +31,7 @@ import {
   loadBuildModule,
   loadControlModule,
   loadEntryAdminModule,
+  loadKernelAdminModule,
   loadReleaseAdminModule,
   repoRoot,
   tryLoadLauncherModule,
@@ -109,6 +110,7 @@ test.describe('场景六B：第三轮缺口回归（当前发布撤销 / 真实�
         workDir: scenario.workDir,
         pluginDirs: { 'hello-plugin': helloPluginDir() },
       });
+      (await loadKernelAdminModule()).prepareDshKernel({ dbPath: scenario.dbPath, workDir: scenario.workDir, version: '0.2.2-rc.4' });
       control.initHello({
         dbPath: scenario.dbPath,
         workDir: scenario.workDir,
@@ -262,6 +264,7 @@ test.describe('场景六B：第三轮缺口回归（当前发布撤销 / 真实�
         workDir: scenario.workDir,
         pluginDirs: { 'hello-plugin': helloPluginDir() },
       });
+      (await loadKernelAdminModule()).prepareDshKernel({ dbPath: scenario.dbPath, workDir: scenario.workDir, version: '0.2.2-rc.4' });
       control.initHello({
         dbPath: scenario.dbPath,
         workDir: scenario.workDir,
@@ -496,6 +499,7 @@ if (mode === 'activate') {
         workDir: scenario.workDir,
         pluginDirs: { 'hello-plugin': helloPluginDir() },
       });
+      (await loadKernelAdminModule()).prepareDshKernel({ dbPath: scenario.dbPath, workDir: scenario.workDir, version: '0.2.2-rc.4' });
       control.initHello({
         dbPath: scenario.dbPath,
         workDir: scenario.workDir,

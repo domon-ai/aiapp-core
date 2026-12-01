@@ -271,15 +271,29 @@ function lastDispatchOf(state: RuntimeState): HostLastDispatch | null {
 }
 
 /** Gateway stats passthrough that never throws (a disposed gateway reads as zeros). */
-function gatewayStats(state: RuntimeState): { loaderGets: number; loaderBinds: number; codeFetches: number } {
+function gatewayStats(state: RuntimeState): {
+  loaderGets: number;
+  loaderBinds: number;
+  codeFetches: number;
+  businessDispatches: number;
+  unregisteredRejects: number;
+} {
   try {
-    const stats = state.gateway.stats() as { loaderGets?: unknown; loaderBinds?: unknown; codeFetches?: unknown };
+    const stats = state.gateway.stats() as {
+      loaderGets?: unknown;
+      loaderBinds?: unknown;
+      codeFetches?: unknown;
+      businessDispatches?: unknown;
+      unregisteredRejects?: unknown;
+    };
     const loaderGets = Number(stats.loaderGets) || 0;
     const loaderBinds = Number(stats.loaderBinds) || 0;
     const codeFetches = stats.codeFetches !== undefined ? Number(stats.codeFetches) || 0 : loaderBinds;
-    return { loaderGets, loaderBinds, codeFetches };
+    const businessDispatches = Number(stats.businessDispatches) || 0;
+    const unregisteredRejects = Number(stats.unregisteredRejects) || 0;
+    return { loaderGets, loaderBinds, codeFetches, businessDispatches, unregisteredRejects };
   } catch {
-    return { loaderGets: 0, loaderBinds: 0, codeFetches: 0 };
+    return { loaderGets: 0, loaderBinds: 0, codeFetches: 0, businessDispatches: 0, unregisteredRejects: 0 };
   }
 }
 
@@ -377,6 +391,8 @@ export function aggregateStats(state: RuntimeState): RuntimeStats {
     loaderGets: gateway.loaderGets,
     loaderBinds: gateway.loaderBinds,
     codeFetches: gateway.codeFetches,
+    businessDispatches: gateway.businessDispatches,
+    unregisteredRejects: gateway.unregisteredRejects,
     hostLastDispatch: lastDispatchOf(state),
     serviceDispatches: state.serviceDispatches,
     lastServiceDispatch: state.lastServiceDispatch,

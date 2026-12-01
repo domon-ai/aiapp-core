@@ -18,6 +18,12 @@ import { expectPortBindable, pickPort } from './helpers/pickPort.js';
 
 const EXPECTED_DSH_SHA256 =
   'sha256:3db187610e8a1d2d7b25feb58ed98aeedb6cac1ae8834029b05ef81b2b80e0b8';
+// R7 truth-in-observation fix: the wire's runtimeArtifactSha256 is the digest of the
+// bytes actually handed to env.LOADER.get (the workerd execution target), not the
+// upstream distilled artifact; the upstream digest stays observable as
+// sourceArtifactSha256 whenever the deterministic transform was applied.
+const EXPECTED_DSH_WORKERD_SHA256 =
+  'sha256:fb43d3e430eab36164b1620931dd05000c09055c02f3a64499d6cab0028e8e1a';
 
 function commandOutput(cmd: string, args: string[]): { ok: boolean; stdout: string } {
   try {
@@ -131,7 +137,9 @@ test.describe('场景十三：同版跨宿主能力对照（workerd 501 vs Tauri
       expect(pingJson['version']).toBe('1.0.0');
       const dshMeta = pingJson['dshKernel'] as Record<string, unknown> | undefined;
       expect(dshMeta?.['upstreamTag']).toBe('dsh-v0.2.2-rc.4');
-      expect(dshMeta?.['runtimeArtifactSha256']).toBe(EXPECTED_DSH_SHA256);
+      expect(dshMeta?.['runtimeArtifactSha256']).toBe(EXPECTED_DSH_WORKERD_SHA256);
+      expect(dshMeta?.['transformedForWorkerd']).toBe(true);
+      expect(dshMeta?.['sourceArtifactSha256']).toBe(EXPECTED_DSH_SHA256);
       expect(dshMeta?.['loaderActive']).toBe(true);
 
       // readSelectedFile 在 workerd 必须返回 HTTP 501 host_unsupported（绝不伪造或读本机文件）

@@ -65,6 +65,10 @@ export interface RuntimeStats {
   loaderBinds: number;
   /** Loader gateway code fetches (falls back to loaderBinds when absent). */
   codeFetches: number;
+  /** Loader gateway count of dispatches that actually invoked a registered business handler. */
+  businessDispatches: number;
+  /** Loader gateway count of dispatches rejected as unregistered (404) before any business handler ran. */
+  unregisteredRejects: number;
   /** Most recent host dispatch across all host keys; null before the first one. */
   hostLastDispatch: HostLastDispatch | null;
   /** Number of managed cross-app `/service/<alias>` dispatches served. */

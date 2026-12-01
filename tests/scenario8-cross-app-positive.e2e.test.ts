@@ -36,7 +36,7 @@ import {
   type CrossAppScenario,
   type LoaderGatewayStats,
 } from './helpers/crossApp.js';
-import { loadCatalogModule } from './helpers/modules.js';
+import { loadCatalogModule, loadKernelAdminModule } from './helpers/modules.js';
 import { expectPortBindable, pickPort } from './helpers/pickPort.js';
 
 interface PeerLiveSnapshot {
@@ -197,6 +197,7 @@ test.describe('场景八：跨 App 正向装配与提供方热升级（真实 Ch
       pluginDirs: { 'hello-provider-pkg': crossAppProviderPkgDir('b1') },
     });
     const b1ReleaseId = b1Build.releaseId;
+    (await loadKernelAdminModule()).prepareDshKernel({ dbPath: s.dbPath, workDir: s.workDir, version: '0.2.2-rc.4' });
     const b1Init = initHello({
       dbPath: s.dbPath,
       workDir: s.workDir,

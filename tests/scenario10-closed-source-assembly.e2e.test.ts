@@ -438,8 +438,12 @@ test.describe('场景十：闭源装配（物理删源码）与双按钮对照�
     expect(btn1B1DshKernel?.['upstreamTag']).toBe('dsh-v0.2.2-rc.4');
     expect(btn1B1DshKernel?.['commit']).toBe('3f321d32bfe382212a8ed8785c1d47a5a300aa23');
     expect(btn1B1DshKernel?.['runtimeArtifactSha256']).toBe(
+      'sha256:fb43d3e430eab36164b1620931dd05000c09055c02f3a64499d6cab0028e8e1a',
+    );
+    expect(btn1B1DshKernel?.['sourceArtifactSha256']).toBe(
       'sha256:3db187610e8a1d2d7b25feb58ed98aeedb6cac1ae8834029b05ef81b2b80e0b8',
     );
+    expect(btn1B1DshKernel?.['transformedForWorkerd']).toBe(true);
     expect(btn1B1DshKernel?.['loaderActive']).toBe(true);
     await expect(page.locator('#assembled-exec-app')).toContainText('hello-peer');
     await expect(page.locator('#assembled-release-id')).toContainText(peerReleaseId);
