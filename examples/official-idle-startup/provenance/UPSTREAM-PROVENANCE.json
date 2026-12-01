@@ -23,9 +23,9 @@
         "openAt": "never"
       },
       "side": "host",
-      "startup": "on-demand",
+      "startup": "auto-mounted",
       "browserOnDemandPlugins": [],
-      "notes": "Host-side on-demand service (openAt: never); browser-side on-demand list is []."
+      "notes": "openAt:never means the session-query service still AUTO-MOUNTS at bootstrap with exact reads available; only the search index never opens (dynamic node:sqlite import in openSearchDatabase is never triggered) and full-text search returns SESSION_QUERY_SEARCH_DISABLED. Per tools/dsh-startup-compat z20 receipt (rc.4 & rc.5 workerd-verified). Not an on-demand service."
     }
   ],
   "files": [
