@@ -11,7 +11,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
@@ -25,8 +25,14 @@ const EXAMPLE_DIR = join(repoRoot, 'examples', 'dsh-boot-handoff');
 const UPSTREAM_DIR = join(EXAMPLE_DIR, 'upstream');
 const PROVENANCE_PATH = join(UPSTREAM_DIR, 'UPSTREAM-PROVENANCE.json');
 
+const EXPECTED_UPSTREAM_REPO = 'https://github.com/deepseek-ai/dsh';
 const EXPECTED_UPSTREAM_TAG = 'dsh-v0.2.2-rc.4';
 const EXPECTED_UPSTREAM_COMMIT = '3f321d32bfe382212a8ed8785c1d47a5a300aa23';
+const REQUIRED_NOTICE_PATHS = [
+  'examples/dsh-boot-handoff/upstream/licenses/UPSTREAM-DSH-LICENSE',
+  'examples/dsh-boot-handoff/upstream/licenses/UPSTREAM-CORDIS-LICENSE',
+  'examples/dsh-boot-handoff/upstream/licenses/UPSTREAM-THIRD_PARTY_NOTICES.md',
+] as const;
 
 const HYDRATION_ISSUE_RE =
   /hydration|did not match|server-rendered|minified react error #?(418|422|423|425)/i;
@@ -302,6 +308,20 @@ function sha256Hex(bytes: Uint8Array | Buffer | string): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+function gitBlobSha1Hex(bytes: Uint8Array | Buffer): string {
+  return createHash('sha1').update(`blob ${bytes.byteLength}\0`).update(bytes).digest('hex');
+}
+
+function isPortableRelativePath(p: string): boolean {
+  return (
+    p.length > 0 &&
+    !isAbsolute(p) &&
+    !/^[A-Za-z]:[\\/]/.test(p) &&
+    !p.includes('\\') &&
+    !p.split('/').includes('..')
+  );
+}
+
 function normalizeSha256(val: string): string {
   return val.startsWith('sha256:') ? val.slice('sha256:'.length) : val;
 }
@@ -309,8 +329,16 @@ function normalizeSha256(val: string): string {
 test.describe.serial('A02-A26: DSH Boot Handoff Dual-Leg E2E Acceptance', () => {
   test('1. Upstream provenance matches dsh-v0.2.2-rc.4 byte-for-byte & ui-renderer has real BootHandoff/hydrateRoot', () => {
     expect(existsSync(PROVENANCE_PATH), `Missing provenance file: ${PROVENANCE_PATH}`).toBe(true);
-    const provenance = JSON.parse(readFileSync(PROVENANCE_PATH, 'utf8')) as Record<string, unknown>;
+    const provenanceRaw = readFileSync(PROVENANCE_PATH, 'utf8');
+    expect(provenanceRaw).not.toMatch(/\/home\/|\/tmp\/|\/Users\/|laimon/i);
+    const provenance = JSON.parse(provenanceRaw) as Record<string, unknown>;
 
+    expect(provenance['sourceGitDir']).toBeUndefined();
+    const upstreamSource = provenance['upstreamSource'] as Record<string, unknown> | undefined;
+    expect(upstreamSource, 'provenance.upstreamSource must be present').toBeDefined();
+    expect(upstreamSource?.['repository']).toBe(EXPECTED_UPSTREAM_REPO);
+    expect(upstreamSource?.['tag']).toBe(EXPECTED_UPSTREAM_TAG);
+    expect(upstreamSource?.['commit']).toBe(EXPECTED_UPSTREAM_COMMIT);
     expect(provenance['upstreamTag']).toBe(EXPECTED_UPSTREAM_TAG);
     expect(provenance['commit']).toBe(EXPECTED_UPSTREAM_COMMIT);
 
@@ -319,8 +347,19 @@ test.describe.serial('A02-A26: DSH Boot Handoff Dual-Leg E2E Acceptance', () => 
       true,
     );
 
+    const verifiedLocalPaths = new Set<string>();
+    const verifiedBlobByUpstreamPath = new Map<string, string>();
+
     for (const entry of files) {
+      const upstreamPathRaw = String(entry['upstreamPath']);
       const localPathRaw = String(entry['localPath']);
+      expect(isPortableRelativePath(upstreamPathRaw), `Non-portable upstreamPath: ${upstreamPathRaw}`).toBe(
+        true,
+      );
+      expect(isPortableRelativePath(localPathRaw), `Non-portable localPath: ${localPathRaw}`).toBe(
+        true,
+      );
+
       const candidateFromExample = resolve(EXAMPLE_DIR, localPathRaw);
       const candidateFromRepo = resolve(repoRoot, localPathRaw);
       const candidateFromUpstream = resolve(UPSTREAM_DIR, localPathRaw);
@@ -340,6 +379,28 @@ test.describe.serial('A02-A26: DSH Boot Handoff Dual-Leg E2E Acceptance', () => 
       expect(sha256Hex(bytes), `SHA-256 mismatch for ${localPathRaw}`).toBe(
         normalizeSha256(String(entry['sha256'])),
       );
+      const expectedBlobSha1 = String(entry['gitBlobSha1']);
+      expect(gitBlobSha1Hex(bytes), `Git blob SHA-1 mismatch for ${localPathRaw}`).toBe(
+        expectedBlobSha1,
+      );
+      verifiedLocalPaths.add(localPathRaw);
+      verifiedBlobByUpstreamPath.set(upstreamPathRaw, expectedBlobSha1);
+    }
+
+    for (const noticePath of REQUIRED_NOTICE_PATHS) {
+      expect(
+        verifiedLocalPaths.has(noticePath),
+        `Missing upstream notice in provenance: ${noticePath}`,
+      ).toBe(true);
+    }
+
+    const rc5Cmp = provenance['rc5ByteComparison'] as
+      | { files?: Array<Record<string, unknown>> }
+      | undefined;
+    expect(Array.isArray(rc5Cmp?.files) && rc5Cmp.files.length > 0).toBe(true);
+    for (const cmpEntry of rc5Cmp?.files ?? []) {
+      const upstreamPathRaw = String(cmpEntry['upstreamPath']);
+      expect(verifiedBlobByUpstreamPath.get(upstreamPathRaw)).toBe(String(cmpEntry['rc4BlobSha1']));
     }
 
     const uiRendererClientDir = join(UPSTREAM_DIR, 'ui-renderer', 'src', 'client');
