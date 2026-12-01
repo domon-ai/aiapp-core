@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "guide-rollback-plugin",
+  "version": "1.0.0",
+  "exports": {
+    "shell": { "kind": "shell", "entry": "./shell.html" },
+    "start": { "kind": "public-detail", "entry": "./start.html" },
+    "notes": { "kind": "public-detail", "entry": "./notes.html" },
+    "detail": { "kind": "public-detail", "entry": "./detail.html" }
+  }
+}
