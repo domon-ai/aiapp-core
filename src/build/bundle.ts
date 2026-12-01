@@ -187,7 +187,10 @@ async function resolvePluginTsconfig(pluginDir: string): Promise<string | undefi
 
     const parent = path.dirname(dir);
     if (parent === dir) {
-      return nearestTsconfig;
+      // Reached the filesystem root without ever hitting a declared ownership
+      // boundary (package.json, node_modules, kernel root, or workspace root):
+      // the plugin is unowned, so ancestor tsconfigs must not leak into it.
+      return undefined;
     }
     dir = parent;
   }

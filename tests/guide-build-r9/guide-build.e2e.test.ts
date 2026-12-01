@@ -495,7 +495,7 @@ test.describe('Z28 guide-build-r9: F11 publicPages static assembly', () => {
             workDir: join(scratch, 'out-over-cap'),
             pluginDirs: { 'shared-plugin': pluginDir },
           }),
-        /at most 4 public pages/i,
+        /at most 4 publicPages may be declared per app \(got 5\)/i,
         'exceeding MAX_PUBLIC_PAGES (4)',
       );
     } finally {

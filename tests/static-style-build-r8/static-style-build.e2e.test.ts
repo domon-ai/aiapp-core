@@ -701,8 +701,10 @@ test.describe('Z18 static-style-build-r8: shell-only local static CSS', () => {
       expect(shellOnly.releaseId).toBe(
         'sha256:932db133f3dd0103097bc585dcbe4880b7827f3153ec8e452471e84320cac14a',
       );
+      // Stable since 8faac4e (Z23 lock assembly) and cross-pinned by
+      // guide-build-r9 test 5 against the clean 915ba04 baseline.
       expect(pubDetail.releaseId).toBe(
-        'sha256:cfaf9888460100532d1ace8d19c207ac12e51d5f379da0b1ad98f3ea954f9cd9',
+        'sha256:90f6c574bbf00693b64054083e02490167b66d6454822deff1ba5c57ecf2a46e',
       );
     } finally {
       rmSync(scratch, { recursive: true, force: true });
