@@ -8,12 +8,24 @@
 import { posix } from 'node:path';
 
 import { ContractError } from './errors.js';
+import type { Digest } from './types.js';
 
 export const ID_PATTERN = /^[a-z][a-z0-9-]*$/;
 export const VIEW_ID_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
 export const VERSION_PATTERN = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 export const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+export const COMMIT_SHA1_PATTERN = /^[0-9a-f]{40}$/;
 export const LOCAL_ORIGIN_PATTERN = /^http:\/\/(127\.0\.0\.1|localhost):\d+$/;
+
+export const DIGEST_DESCRIPTION = 'a digest "sha256:" followed by 64 lowercase hex characters';
+export const COMMIT_SHA1_DESCRIPTION = 'a 40-character lowercase hex git commit SHA';
+
+const DEV_LOCK_BASENAMES_LOWER = new Set([
+  'pnpm-lock.yaml',
+  'cargo.lock',
+  'package-lock.json',
+  'yarn.lock',
+]);
 
 /** Compact, deterministic rendering of a value for error messages. */
 export function fmt(value: unknown): string {
@@ -192,3 +204,106 @@ export function expectLocalOrigin(value: unknown, where: string): string {
   }
   return s;
 }
+
+export function expectDigest(value: unknown, where: string): Digest {
+  return expectPattern(value, where, DIGEST_PATTERN, DIGEST_DESCRIPTION) as Digest;
+}
+
+/**
+ * Validate a canonical normalized POSIX relative path (no leading `/` or `./`,
+ * no trailing `/`, no backslashes, no query/fragment, no empty or dot-prefixed
+ * segments such as `.`, `..`, `.git`, `.local`).
+ *
+ * When `forbidDevLocks` is true, development toolchain lockfiles such as
+ * `pnpm-lock.yaml` and `Cargo.lock` are explicitly refused so dev locks cannot
+ * masquerade as runtime execution modules.
+ */
+export function expectCanonicalRelativePath(
+  value: unknown,
+  where: string,
+  opts?: { forbidDevLocks?: boolean },
+): string {
+  const s = expectNonEmptyString(value, where);
+  if (s.length > 200) {
+    throw new ContractError(`${where}: path must be at most 200 characters (got ${s.length})`);
+  }
+  if (s.includes('\\') || s.includes('\0') || s.includes('?') || s.includes('#')) {
+    throw new ContractError(
+      `${where}: path must be a normalized POSIX relative path without "\\", NUL, "?" or "#" (got ${JSON.stringify(s)})`,
+    );
+  }
+  if (s.startsWith('/') || s.startsWith('./') || s.endsWith('/')) {
+    throw new ContractError(
+      `${where}: path must be normalized without leading "/", leading "./", or trailing "/" (got ${JSON.stringify(s)})`,
+    );
+  }
+  const segments = s.split('/');
+  for (const segment of segments) {
+    if (segment.length === 0) {
+      throw new ContractError(`${where}: path must not contain empty segments (got ${JSON.stringify(s)})`);
+    }
+    if (segment.startsWith('.')) {
+      throw new ContractError(
+        `${where}: path must not contain dot-prefixed segments such as ".", "..", ".git", or ".local" (got ${JSON.stringify(s)})`,
+      );
+    }
+  }
+  const normalized = posix.normalize(s);
+  if (normalized !== s) {
+    throw new ContractError(
+      `${where}: path is not in canonical normalized form (got ${JSON.stringify(s)}, expected ${JSON.stringify(normalized)})`,
+    );
+  }
+  if (opts?.forbidDevLocks === true) {
+    const basename = segments[segments.length - 1]!.toLowerCase();
+    if (DEV_LOCK_BASENAMES_LOWER.has(basename)) {
+      throw new ContractError(
+        `${where}: development lockfile ${JSON.stringify(s)} cannot be used as a composition execution module (do not confuse pnpm/Cargo dev locks with composition release locks)`,
+      );
+    }
+  }
+  return s;
+}
+
+export function isCanonicalRelativePath(
+  value: unknown,
+  opts?: { forbidDevLocks?: boolean },
+): value is string {
+  try {
+    expectCanonicalRelativePath(value, 'path', opts);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate a portable upstream source identifier (e.g. `deepseek-ai/dsh`,
+ * `github:deepseek-ai/dsh`, `https://github.com/deepseek-ai/dsh`).
+ * Explicitly rejects machine-local filesystem paths and `.local` probe paths.
+ */
+export function expectPortableUpstreamSource(value: unknown, where: string): string {
+  const s = expectNonEmptyString(value, where);
+  if (s.length > 200) {
+    throw new ContractError(`${where}: upstream source must be at most 200 characters (got ${s.length})`);
+  }
+  if (/[\s\0]/.test(s)) {
+    throw new ContractError(`${where}: upstream source must not contain whitespace or control chars (got ${JSON.stringify(s)})`);
+  }
+  if (
+    s.startsWith('/') ||
+    s.startsWith('./') ||
+    s.startsWith('../') ||
+    s.startsWith('~') ||
+    s.startsWith('file:') ||
+    s.includes('\\') ||
+    /^[A-Za-z]:/.test(s) ||
+    /(^|\/)\.local(\/|$)/.test(s)
+  ) {
+    throw new ContractError(
+      `${where}: upstream source must be a portable repository/origin identifier, never a machine-local path (got ${JSON.stringify(s)})`,
+    );
+  }
+  return s;
+}
+
