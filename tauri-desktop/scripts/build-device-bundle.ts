@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { copyFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { dirname, join, relative, resolve } from 'node:path';
+import { access, copyFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 
@@ -56,6 +56,48 @@ interface FinalModuleEntry {
   byteSize: number;
 }
 
+type SelectionSource = 'trusted-manifest' | 'distill-record';
+
+interface DeclaredSelection {
+  source: SelectionSource;
+  kernelVersion: string;
+  upstreamTag: string;
+  upstreamCommit: string;
+  targetHost: TargetPlatform;
+  transformId: string;
+  manifestSha256: string;
+}
+
+interface TrustedKernelManifestTarget {
+  targetHost: string;
+  transformId: string;
+  outputPath: string;
+  executionSha256: string;
+  byteSize: number;
+  derivedFromBaseSha256?: string;
+  moduleName?: string;
+}
+
+interface TrustedKernelManifest {
+  schemaVersion?: number;
+  version: string;
+  sdkSha256: string;
+  upstream: {
+    tag: string;
+    commit: string;
+  };
+  targets: Record<string, TrustedKernelManifestTarget>;
+}
+
+interface DistillRecord {
+  tag: string;
+  version: string;
+  commit: string;
+  runtimeArtifactSha256: string;
+  bytes: number;
+  sdkSha256: string;
+}
+
 interface BundleManifest {
   schemaVersion: number;
   contractVersion: 'kernel-v1';
@@ -69,6 +111,7 @@ interface BundleManifest {
   kernelVersion: string;
   kernelPath: string;
   kernelSha256: string;
+  declaredSelection: DeclaredSelection;
   executionTarget: {
     platform: TargetPlatform;
     nativePlatform: NativePlatform;
@@ -89,8 +132,13 @@ interface CliOptions {
   target: TargetPlatform;
   targetExplicit: boolean;
   kernelPath: string;
+  kernelPathExplicit: boolean;
   kernelVersion: string;
+  kernelVersionExplicit: boolean;
+  kernelManifest?: string;
   expectedKernelSha256?: string;
+  expectedUpstreamTag?: string;
+  expectedUpstreamCommit?: string;
   outDir: string;
   verifyOnly: boolean;
 }
@@ -117,8 +165,13 @@ function parseArgs(argv: string[]): CliOptions {
   let target: TargetPlatform = 'tauri-desktop';
   let targetExplicit = false;
   let kernelPath = 'vendor/dsh-kernel/0.2.2-rc.4/base.mjs';
+  let kernelPathExplicit = false;
   let kernelVersion = '0.2.2-rc.4';
+  let kernelVersionExplicit = false;
+  let kernelManifest: string | undefined;
   let expectedKernelSha256: string | undefined;
+  let expectedUpstreamTag: string | undefined;
+  let expectedUpstreamCommit: string | undefined;
   let outDir = 'tauri-desktop/dist';
   let verifyOnly = false;
 
@@ -143,10 +196,16 @@ function parseArgs(argv: string[]): CliOptions {
     } else if (arg === '--kernel-path' || arg.startsWith('--kernel-path=')) {
       const [val, next] = takeValue('--kernel-path', i);
       kernelPath = val;
+      kernelPathExplicit = true;
       i = next;
     } else if (arg === '--kernel-version' || arg.startsWith('--kernel-version=')) {
       const [val, next] = takeValue('--kernel-version', i);
       kernelVersion = val;
+      kernelVersionExplicit = true;
+      i = next;
+    } else if (arg === '--kernel-manifest' || arg.startsWith('--kernel-manifest=')) {
+      const [val, next] = takeValue('--kernel-manifest', i);
+      kernelManifest = val;
       i = next;
     } else if (
       arg === '--expected-kernel-sha256' ||
@@ -154,6 +213,20 @@ function parseArgs(argv: string[]): CliOptions {
     ) {
       const [val, next] = takeValue('--expected-kernel-sha256', i);
       expectedKernelSha256 = normalizeSha256(val);
+      i = next;
+    } else if (
+      arg === '--expected-upstream-tag' ||
+      arg.startsWith('--expected-upstream-tag=')
+    ) {
+      const [val, next] = takeValue('--expected-upstream-tag', i);
+      expectedUpstreamTag = val;
+      i = next;
+    } else if (
+      arg === '--expected-upstream-commit' ||
+      arg.startsWith('--expected-upstream-commit=')
+    ) {
+      const [val, next] = takeValue('--expected-upstream-commit', i);
+      expectedUpstreamCommit = val;
       i = next;
     } else if (arg === '--out-dir' || arg.startsWith('--out-dir=')) {
       const [val, next] = takeValue('--out-dir', i);
@@ -170,8 +243,13 @@ function parseArgs(argv: string[]): CliOptions {
     target,
     targetExplicit,
     kernelPath,
+    kernelPathExplicit,
     kernelVersion,
+    kernelVersionExplicit,
+    kernelManifest,
     expectedKernelSha256,
+    expectedUpstreamTag,
+    expectedUpstreamCommit,
     outDir,
     verifyOnly,
   };
@@ -216,6 +294,285 @@ function computeModuleGraphDigest(finalModules: FinalModuleEntry[]): string {
 
 function toPosixPath(p: string): string {
   return p.split('\\').join('/');
+}
+
+async function fileExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeRepoRelativeOrBasename(repoRoot: string, targetPath: string): string {
+  const rel = toPosixPath(relative(repoRoot, targetPath));
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    return basename(targetPath);
+  }
+  return rel;
+}
+
+interface LoadedTrustedManifest {
+  manifestPath: string;
+  manifestSha256: string;
+  manifest: TrustedKernelManifest;
+  targetEntry: TrustedKernelManifestTarget;
+  executionSha256: string;
+  sdkSha256: string;
+}
+
+async function loadTrustedKernelManifest(
+  manifestPath: string,
+  target: TargetPlatform,
+  opts: {
+    kernelVersion?: string;
+    kernelVersionExplicit?: boolean;
+    expectedUpstreamTag?: string;
+    expectedUpstreamCommit?: string;
+  },
+): Promise<LoadedTrustedManifest> {
+  const manifestRaw = await readFile(manifestPath, 'utf8');
+  const manifestSha256 = sha256Prefixed(manifestRaw);
+  const manifest = JSON.parse(manifestRaw) as Partial<TrustedKernelManifest>;
+
+  if (typeof manifest.version !== 'string' || manifest.version.length === 0) {
+    throw new Error(`Invalid kernel manifest: missing version in ${manifestPath}`);
+  }
+  if (typeof manifest.sdkSha256 !== 'string') {
+    throw new Error(`Invalid kernel manifest: missing sdkSha256 in ${manifestPath}`);
+  }
+  const sdkSha256 = normalizeSha256(manifest.sdkSha256);
+
+  if (
+    !manifest.upstream ||
+    typeof manifest.upstream.tag !== 'string' ||
+    manifest.upstream.tag.length === 0 ||
+    typeof manifest.upstream.commit !== 'string' ||
+    manifest.upstream.commit.length === 0
+  ) {
+    throw new Error(`Invalid kernel manifest: missing upstream tag/commit in ${manifestPath}`);
+  }
+
+  if (!manifest.targets || typeof manifest.targets !== 'object') {
+    throw new Error(`Invalid kernel manifest: missing targets map in ${manifestPath}`);
+  }
+
+  const targetEntry = manifest.targets[target];
+  if (!targetEntry || typeof targetEntry !== 'object') {
+    throw new Error(`Kernel manifest ${manifestPath} does not define target "${target}"`);
+  }
+  if (targetEntry.targetHost !== target) {
+    throw new Error(
+      `Kernel manifest targetHost mismatch for "${target}": expected "${target}", got "${String(targetEntry.targetHost)}"`,
+    );
+  }
+  if (typeof targetEntry.transformId !== 'string' || targetEntry.transformId.length === 0) {
+    throw new Error(`Kernel manifest target "${target}" missing transformId`);
+  }
+  if (typeof targetEntry.outputPath !== 'string' || targetEntry.outputPath.length === 0) {
+    throw new Error(`Kernel manifest target "${target}" missing outputPath`);
+  }
+  if (typeof targetEntry.executionSha256 !== 'string') {
+    throw new Error(`Kernel manifest target "${target}" missing executionSha256`);
+  }
+  const executionSha256 = normalizeSha256(targetEntry.executionSha256);
+  if (
+    typeof targetEntry.byteSize !== 'number' ||
+    !Number.isInteger(targetEntry.byteSize) ||
+    targetEntry.byteSize <= 0
+  ) {
+    throw new Error(`Kernel manifest target "${target}" has invalid byteSize`);
+  }
+
+  if (opts.kernelVersionExplicit && opts.kernelVersion !== manifest.version) {
+    throw new Error(
+      `Kernel version mismatch: --kernel-version=${opts.kernelVersion}, manifest has ${manifest.version}`,
+    );
+  }
+  if (opts.expectedUpstreamTag && opts.expectedUpstreamTag !== manifest.upstream.tag) {
+    throw new Error(
+      `Upstream tag mismatch: expected ${opts.expectedUpstreamTag}, manifest has ${manifest.upstream.tag}`,
+    );
+  }
+  if (
+    opts.expectedUpstreamCommit &&
+    opts.expectedUpstreamCommit !== manifest.upstream.commit
+  ) {
+    throw new Error(
+      `Upstream commit mismatch: expected ${opts.expectedUpstreamCommit}, manifest has ${manifest.upstream.commit}`,
+    );
+  }
+
+  return {
+    manifestPath,
+    manifestSha256,
+    manifest: manifest as TrustedKernelManifest,
+    targetEntry,
+    executionSha256,
+    sdkSha256,
+  };
+}
+
+interface ResolvedKernelSelection {
+  resolvedKernelPath: string;
+  kernelPathDisplay: string;
+  kernelBuf: Buffer;
+  kernelSha256: string;
+  declaredSelection: DeclaredSelection;
+}
+
+async function resolveKernelSelection(
+  repoRoot: string,
+  opts: CliOptions,
+): Promise<ResolvedKernelSelection> {
+  const defaultManifestPath = resolve(
+    repoRoot,
+    'vendor/dsh-kernel',
+    opts.kernelVersion,
+    'MANIFEST.json',
+  );
+  const manifestPathToUse = opts.kernelManifest
+    ? resolve(repoRoot, opts.kernelManifest)
+    : (await fileExists(defaultManifestPath))
+      ? defaultManifestPath
+      : undefined;
+
+  if (manifestPathToUse) {
+    const loaded = await loadTrustedKernelManifest(manifestPathToUse, opts.target, {
+      kernelVersion: opts.kernelVersion,
+      kernelVersionExplicit: opts.kernelVersionExplicit,
+      expectedUpstreamTag: opts.expectedUpstreamTag,
+      expectedUpstreamCommit: opts.expectedUpstreamCommit,
+    });
+    const resolvedKernelPath = opts.kernelPathExplicit
+      ? resolve(repoRoot, opts.kernelPath)
+      : resolve(dirname(loaded.manifestPath), loaded.targetEntry.outputPath);
+    const kernelBuf = await readFile(resolvedKernelPath);
+    const kernelSha256 = sha256Prefixed(kernelBuf);
+
+    if (kernelSha256 !== loaded.executionSha256) {
+      throw new Error(
+        `Kernel SHA-256 mismatch against manifest target "${opts.target}": expected ${loaded.executionSha256}, got ${kernelSha256}`,
+      );
+    }
+    if (kernelBuf.byteLength !== loaded.targetEntry.byteSize) {
+      throw new Error(
+        `Kernel byteSize mismatch against manifest target "${opts.target}": expected ${loaded.targetEntry.byteSize}, got ${kernelBuf.byteLength}`,
+      );
+    }
+    if (kernelSha256 === loaded.sdkSha256) {
+      throw new Error(
+        `Kernel artifact SHA-256 matches sdkSha256 (${loaded.sdkSha256}); refusing SDK as runtime kernel`,
+      );
+    }
+    if (opts.expectedKernelSha256 && opts.expectedKernelSha256 !== kernelSha256) {
+      throw new Error(
+        `Kernel SHA-256 mismatch: expected ${opts.expectedKernelSha256}, got ${kernelSha256}`,
+      );
+    }
+
+    const kernelPathDisplay = opts.kernelPathExplicit
+      ? safeRepoRelativeOrBasename(repoRoot, resolvedKernelPath)
+      : toPosixPath(loaded.targetEntry.outputPath);
+
+    return {
+      resolvedKernelPath,
+      kernelPathDisplay,
+      kernelBuf,
+      kernelSha256,
+      declaredSelection: {
+        source: 'trusted-manifest',
+        kernelVersion: loaded.manifest.version,
+        upstreamTag: loaded.manifest.upstream.tag,
+        upstreamCommit: loaded.manifest.upstream.commit,
+        targetHost: opts.target,
+        transformId: loaded.targetEntry.transformId,
+        manifestSha256: loaded.manifestSha256,
+      },
+    };
+  }
+
+  const distillPath = resolve(
+    repoRoot,
+    'vendor/dsh-kernel',
+    opts.kernelVersion,
+    'distill-record.json',
+  );
+  const distillRaw = await readFile(distillPath, 'utf8');
+  const manifestSha256 = sha256Prefixed(distillRaw);
+  const distill = JSON.parse(distillRaw) as Partial<DistillRecord>;
+
+  if (
+    typeof distill.version !== 'string' ||
+    typeof distill.tag !== 'string' ||
+    typeof distill.commit !== 'string' ||
+    typeof distill.runtimeArtifactSha256 !== 'string' ||
+    typeof distill.bytes !== 'number' ||
+    typeof distill.sdkSha256 !== 'string'
+  ) {
+    throw new Error(`Invalid distill-record.json at ${distillPath}`);
+  }
+  if (distill.version !== opts.kernelVersion) {
+    throw new Error(
+      `Kernel version mismatch: --kernel-version=${opts.kernelVersion}, distill-record has ${distill.version}`,
+    );
+  }
+  if (opts.expectedUpstreamTag && opts.expectedUpstreamTag !== distill.tag) {
+    throw new Error(
+      `Upstream tag mismatch: expected ${opts.expectedUpstreamTag}, distill-record has ${distill.tag}`,
+    );
+  }
+  if (opts.expectedUpstreamCommit && opts.expectedUpstreamCommit !== distill.commit) {
+    throw new Error(
+      `Upstream commit mismatch: expected ${opts.expectedUpstreamCommit}, distill-record has ${distill.commit}`,
+    );
+  }
+
+  const resolvedKernelPath = opts.kernelPathExplicit
+    ? resolve(repoRoot, opts.kernelPath)
+    : resolve(repoRoot, 'vendor/dsh-kernel', opts.kernelVersion, 'base.mjs');
+  const kernelBuf = await readFile(resolvedKernelPath);
+  const kernelSha256 = sha256Prefixed(kernelBuf);
+  const expectedRuntimeSha = normalizeSha256(distill.runtimeArtifactSha256);
+  const sdkSha256 = normalizeSha256(distill.sdkSha256);
+
+  if (kernelSha256 !== expectedRuntimeSha) {
+    throw new Error(
+      `Kernel SHA-256 mismatch against distill-record: expected ${expectedRuntimeSha}, got ${kernelSha256}`,
+    );
+  }
+  if (kernelBuf.byteLength !== distill.bytes) {
+    throw new Error(
+      `Kernel byteSize mismatch against distill-record: expected ${distill.bytes}, got ${kernelBuf.byteLength}`,
+    );
+  }
+  if (kernelSha256 === sdkSha256) {
+    throw new Error(
+      `Kernel artifact SHA-256 matches sdkSha256 (${sdkSha256}); refusing SDK as runtime kernel`,
+    );
+  }
+  if (opts.expectedKernelSha256 && opts.expectedKernelSha256 !== kernelSha256) {
+    throw new Error(
+      `Kernel SHA-256 mismatch: expected ${opts.expectedKernelSha256}, got ${kernelSha256}`,
+    );
+  }
+
+  return {
+    resolvedKernelPath,
+    kernelPathDisplay: safeRepoRelativeOrBasename(repoRoot, resolvedKernelPath),
+    kernelBuf,
+    kernelSha256,
+    declaredSelection: {
+      source: 'distill-record',
+      kernelVersion: distill.version,
+      upstreamTag: distill.tag,
+      upstreamCommit: distill.commit,
+      targetHost: opts.target,
+      transformId: 'identity-v1',
+      manifestSha256,
+    },
+  };
 }
 
 async function verifyBundle(
@@ -398,16 +755,129 @@ async function verifyBundle(
     );
   }
 
+  const declared = manifest.declaredSelection;
+  if (
+    !declared ||
+    typeof declared !== 'object' ||
+    (declared.source !== 'trusted-manifest' && declared.source !== 'distill-record') ||
+    typeof declared.kernelVersion !== 'string' ||
+    declared.kernelVersion.length === 0 ||
+    typeof declared.upstreamTag !== 'string' ||
+    declared.upstreamTag.length === 0 ||
+    typeof declared.upstreamCommit !== 'string' ||
+    declared.upstreamCommit.length === 0 ||
+    typeof declared.targetHost !== 'string' ||
+    typeof declared.transformId !== 'string' ||
+    declared.transformId.length === 0 ||
+    typeof declared.manifestSha256 !== 'string'
+  ) {
+    throw new Error('Missing or invalid declaredSelection in bundle-manifest.json');
+  }
+  normalizeSha256(declared.manifestSha256);
+
+  if (declared.kernelVersion !== manifest.kernelVersion) {
+    throw new Error(
+      `declaredSelection.kernelVersion (${declared.kernelVersion}) disagrees with manifest.kernelVersion (${manifest.kernelVersion})`,
+    );
+  }
+  if (declared.targetHost !== execTarget.platform) {
+    throw new Error(
+      `declaredSelection.targetHost (${declared.targetHost}) disagrees with executionTarget.platform (${execTarget.platform})`,
+    );
+  }
+  if (opts.kernelVersionExplicit && declared.kernelVersion !== opts.kernelVersion) {
+    throw new Error(
+      `Kernel version mismatch: --kernel-version=${opts.kernelVersion}, manifest has ${declared.kernelVersion}`,
+    );
+  }
+  if (opts.expectedUpstreamTag && declared.upstreamTag !== opts.expectedUpstreamTag) {
+    throw new Error(
+      `Upstream tag mismatch: expected ${opts.expectedUpstreamTag}, manifest has ${declared.upstreamTag}`,
+    );
+  }
+  if (opts.expectedUpstreamCommit && declared.upstreamCommit !== opts.expectedUpstreamCommit) {
+    throw new Error(
+      `Upstream commit mismatch: expected ${opts.expectedUpstreamCommit}, manifest has ${declared.upstreamCommit}`,
+    );
+  }
+
+  if (opts.kernelManifest) {
+    const loaded = await loadTrustedKernelManifest(
+      resolve(repoRoot, opts.kernelManifest),
+      execTarget.platform,
+      {
+        kernelVersion: opts.kernelVersion,
+        kernelVersionExplicit: opts.kernelVersionExplicit,
+        expectedUpstreamTag: opts.expectedUpstreamTag,
+        expectedUpstreamCommit: opts.expectedUpstreamCommit,
+      },
+    );
+    if (declared.source !== 'trusted-manifest') {
+      throw new Error(
+        `declaredSelection.source mismatch: expected "trusted-manifest", got "${declared.source}"`,
+      );
+    }
+    if (declared.kernelVersion !== loaded.manifest.version) {
+      throw new Error(
+        `declaredSelection.kernelVersion mismatch: bundle has ${declared.kernelVersion}, trusted manifest has ${loaded.manifest.version}`,
+      );
+    }
+    if (declared.upstreamTag !== loaded.manifest.upstream.tag) {
+      throw new Error(
+        `declaredSelection.upstreamTag mismatch: bundle has ${declared.upstreamTag}, trusted manifest has ${loaded.manifest.upstream.tag}`,
+      );
+    }
+    if (declared.upstreamCommit !== loaded.manifest.upstream.commit) {
+      throw new Error(
+        `declaredSelection.upstreamCommit mismatch: bundle has ${declared.upstreamCommit}, trusted manifest has ${loaded.manifest.upstream.commit}`,
+      );
+    }
+    if (declared.targetHost !== loaded.targetEntry.targetHost) {
+      throw new Error(
+        `declaredSelection.targetHost mismatch: bundle has ${declared.targetHost}, trusted manifest has ${loaded.targetEntry.targetHost}`,
+      );
+    }
+    if (declared.transformId !== loaded.targetEntry.transformId) {
+      throw new Error(
+        `declaredSelection.transformId mismatch: bundle has ${declared.transformId}, trusted manifest has ${loaded.targetEntry.transformId}`,
+      );
+    }
+    if (declared.manifestSha256 !== loaded.manifestSha256) {
+      throw new Error(
+        `declaredSelection.manifestSha256 mismatch: bundle has ${declared.manifestSha256}, trusted manifest has ${loaded.manifestSha256}`,
+      );
+    }
+    if (
+      execTarget.kernelArtifactSha256 !== loaded.executionSha256 ||
+      manifest.kernelSha256 !== loaded.executionSha256
+    ) {
+      throw new Error(
+        `Kernel SHA-256 mismatch against trusted manifest: bundle has ${execTarget.kernelArtifactSha256}, trusted manifest has ${loaded.executionSha256}`,
+      );
+    }
+    if (execTarget.kernelByteSize !== loaded.targetEntry.byteSize) {
+      throw new Error(
+        `Kernel byteSize mismatch against trusted manifest: bundle has ${execTarget.kernelByteSize}, trusted manifest has ${loaded.targetEntry.byteSize}`,
+      );
+    }
+    if (execTarget.kernelArtifactSha256 === loaded.sdkSha256) {
+      throw new Error(
+        `Kernel artifact SHA-256 matches sdkSha256 (${loaded.sdkSha256})`,
+      );
+    }
+  }
+
   console.log(
     JSON.stringify(
       {
         ok: true,
         verifyOnly: true,
         contractVersion: manifest.contractVersion,
-        outDir: toPosixPath(relative(repoRoot, outDir)),
+        outDir: safeRepoRelativeOrBasename(repoRoot, outDir),
         target: execTarget.platform,
         nativePlatform: execTarget.nativePlatform,
         kernelVersion: manifest.kernelVersion,
+        declaredSelection: declared,
         kernelArtifactSha256: execTarget.kernelArtifactSha256,
         moduleGraphDigest: execTarget.moduleGraphDigest,
         pluginSourceSha256: manifest.pluginSourceSha256,
@@ -428,7 +898,6 @@ async function main(): Promise<void> {
   const pluginDir = resolve(repoRoot, 'examples/dsh-plugins/device-file-reader-v1_1');
   const pluginHostSrc = resolve(pluginDir, 'host.ts');
   const pluginManifestPath = resolve(pluginDir, 'plugin.json');
-  const appManifestPath = resolve(pluginDir, 'app.json');
 
   const opts = parseArgs(process.argv.slice(2));
   const distDir = resolve(repoRoot, opts.outDir);
@@ -438,42 +907,15 @@ async function main(): Promise<void> {
     return;
   }
 
-  const resolvedKernelPath = resolve(repoRoot, opts.kernelPath);
-
-  const [pluginJsonRaw, appJsonRaw, kernelBuf, pluginSrcBuf] = await Promise.all([
+  const [pluginJsonRaw, pluginSrcBuf, kernelSelection] = await Promise.all([
     readFile(pluginManifestPath, 'utf8'),
-    readFile(appManifestPath, 'utf8'),
-    readFile(resolvedKernelPath),
     readFile(pluginHostSrc),
+    resolveKernelSelection(repoRoot, opts),
   ]);
 
   const pluginJson = JSON.parse(pluginJsonRaw) as { id: string; version: string };
-  const appJson = JSON.parse(appJsonRaw) as {
-    dshKernel?: { version?: string; runtimeArtifactSha256?: string };
-  };
-
-  const kernelSha256 = sha256Prefixed(kernelBuf);
-  if (opts.expectedKernelSha256) {
-    if (opts.expectedKernelSha256 !== kernelSha256) {
-      throw new Error(
-        `Kernel SHA-256 mismatch: expected ${opts.expectedKernelSha256}, got ${kernelSha256}`,
-      );
-    }
-  } else {
-    if (appJson.dshKernel?.version && appJson.dshKernel.version !== opts.kernelVersion) {
-      throw new Error(
-        `Kernel version mismatch: app.json locks ${appJson.dshKernel.version}, got ${opts.kernelVersion}`,
-      );
-    }
-    if (
-      appJson.dshKernel?.runtimeArtifactSha256 &&
-      appJson.dshKernel.runtimeArtifactSha256 !== kernelSha256
-    ) {
-      throw new Error(
-        `Kernel SHA-256 mismatch: expected ${appJson.dshKernel.runtimeArtifactSha256}, got ${kernelSha256}`,
-      );
-    }
-  }
+  const { resolvedKernelPath, kernelPathDisplay, kernelBuf, kernelSha256, declaredSelection } =
+    kernelSelection;
 
   await rm(distDir, { recursive: true, force: true });
   await mkdir(distDir, { recursive: true });
@@ -574,6 +1016,7 @@ async function main(): Promise<void> {
     throw new Error('Missing device-file-reader-host.js in dist/');
   }
 
+  finalModules.sort((a, b) => compareCodePoint(a.name, b.name));
   const moduleGraphDigest = computeModuleGraphDigest(finalModules);
   const nativePlatform = TARGET_NATIVE_PLATFORM[opts.target];
 
@@ -583,15 +1026,17 @@ async function main(): Promise<void> {
     buildMode: 'normal',
     pluginId: pluginJson.id,
     pluginVersion: pluginJson.version,
-    pluginSourcePath: toPosixPath(relative(repoRoot, pluginHostSrc)),
+    pluginSourcePath: safeRepoRelativeOrBasename(repoRoot, pluginHostSrc),
     pluginSourceSha256,
-    bundledHostPath: toPosixPath(
-      relative(repoRoot, join(distDir, 'device-file-reader-host.js')),
+    bundledHostPath: safeRepoRelativeOrBasename(
+      repoRoot,
+      join(distDir, 'device-file-reader-host.js'),
     ),
     bundledHostSha256,
-    kernelVersion: opts.kernelVersion,
-    kernelPath: toPosixPath(relative(repoRoot, resolvedKernelPath)),
+    kernelVersion: declaredSelection.kernelVersion,
+    kernelPath: kernelPathDisplay,
     kernelSha256,
+    declaredSelection,
     executionTarget: {
       platform: opts.target,
       nativePlatform,
@@ -619,11 +1064,12 @@ async function main(): Promise<void> {
       {
         ok: true,
         contractVersion: manifest.contractVersion,
-        distDir: toPosixPath(relative(repoRoot, distDir)),
+        distDir: safeRepoRelativeOrBasename(repoRoot, distDir),
         target: opts.target,
         nativePlatform,
         plugin: `${pluginJson.id}@${pluginJson.version}`,
-        kernelVersion: opts.kernelVersion,
+        kernelVersion: declaredSelection.kernelVersion,
+        declaredSelection,
         kernelSha256,
         moduleGraphDigest,
         pluginSourceSha256,

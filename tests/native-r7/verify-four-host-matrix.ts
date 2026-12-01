@@ -10,9 +10,12 @@ interface ColumnEvidence {
   sourcePath: string;
 }
 
+type EvidenceOrigin = 'fresh_run' | 'imported_history' | 'unverified';
+
 interface HostMatrixEntry {
   host: 'workerd' | 'tauri-desktop' | 'tauri-android' | 'tauri-ios';
   status: string;
+  evidenceOrigin: EvidenceOrigin;
   implemented: ColumnEvidence;
   compiled: ColumnEvidence;
   executed: ColumnEvidence;
@@ -78,32 +81,73 @@ interface DeliveryR7File {
 interface CliOptions {
   verifyBundleOnly: boolean;
   skipLinuxRun: boolean;
+  importReceiptPath: string | null;
+  cargoLock: string | null;
+  lockTimeoutSec: number | null;
 }
 
 const EXPECTED_KERNEL_SHA256 =
   'sha256:3db187610e8a1d2d7b25feb58ed98aeedb6cac1ae8834029b05ef81b2b80e0b8';
 const EXPECTED_PLUGIN_SOURCE_SHA256 =
   'sha256:7a3cd8139ac11c426e5048214d9286ce66453c00dbea4e7930202ca1a13ff44e';
-const DELIVERY_R7_PATH = '/tmp/aiapp-r7-handoff.bsVocsVq/mail/to-z/delivery-a-r7.json';
+
+function readOptionValue(argv: string[], index: number, flag: string): { value: string; nextIndex: number } {
+  const arg = argv[index] ?? '';
+  const eqIdx = arg.indexOf('=');
+  if (eqIdx !== -1) {
+    const value = arg.slice(eqIdx + 1);
+    if (!value) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return { value, nextIndex: index };
+  }
+  const next = argv[index + 1];
+  if (!next || next.startsWith('-')) {
+    throw new Error(`Missing value for ${flag}`);
+  }
+  return { value: next, nextIndex: index + 1 };
+}
 
 function parseArgs(argv: string[]): CliOptions {
   let verifyBundleOnly = false;
   let skipLinuxRun = false;
-  for (const arg of argv) {
+  let importReceiptPath: string | null = null;
+  let cargoLock: string | null = null;
+  let lockTimeoutSec: number | null = null;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === undefined) continue;
     if (arg === '--verify-bundle-only') {
       verifyBundleOnly = true;
     } else if (arg === '--skip-linux-run') {
       skipLinuxRun = true;
+    } else if (arg === '--import-receipt' || arg.startsWith('--import-receipt=')) {
+      const { value, nextIndex } = readOptionValue(argv, i, '--import-receipt');
+      importReceiptPath = value;
+      i = nextIndex;
+    } else if (arg === '--cargo-lock' || arg.startsWith('--cargo-lock=')) {
+      const { value, nextIndex } = readOptionValue(argv, i, '--cargo-lock');
+      cargoLock = value;
+      i = nextIndex;
+    } else if (arg === '--lock-timeout-sec' || arg.startsWith('--lock-timeout-sec=')) {
+      const { value, nextIndex } = readOptionValue(argv, i, '--lock-timeout-sec');
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        throw new Error(`Invalid --lock-timeout-sec value: ${value}`);
+      }
+      lockTimeoutSec = parsed;
+      i = nextIndex;
     } else if (arg === '--help' || arg === '-h') {
       console.error(
-        'Usage: tsx tests/native-r7/verify-four-host-matrix.ts [--verify-bundle-only] [--skip-linux-run]',
+        'Usage: tsx tests/native-r7/verify-four-host-matrix.ts [--verify-bundle-only] [--skip-linux-run] [--import-receipt <path>] [--cargo-lock <path>] [--lock-timeout-sec <N>]',
       );
       process.exit(0);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  return { verifyBundleOnly, skipLinuxRun };
+  return { verifyBundleOnly, skipLinuxRun, importReceiptPath, cargoLock, lockTimeoutSec };
 }
 
 function sha256Prefixed(buf: Buffer): string {
@@ -128,16 +172,26 @@ function verifyDeviceBundle(repoRoot: string): {
   return { verified: true, stdout, manifestPath };
 }
 
-function readDeliveryEvidence(): DeliveryR7File | null {
-  if (!existsSync(DELIVERY_R7_PATH)) return null;
+function readDeliveryEvidence(importReceiptPath: string | null): DeliveryR7File | null {
+  if (!importReceiptPath) return null;
+  const resolved = resolve(importReceiptPath);
+  if (!existsSync(resolved)) {
+    throw new Error(`Imported receipt file not found: ${importReceiptPath}`);
+  }
   try {
-    return JSON.parse(readFileSync(DELIVERY_R7_PATH, 'utf8')) as DeliveryR7File;
-  } catch {
-    return null;
+    return JSON.parse(readFileSync(resolved, 'utf8')) as DeliveryR7File;
+  } catch (err) {
+    throw new Error(
+      `Failed to parse imported receipt JSON (${importReceiptPath}): ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 }
 
-function buildWorkerdEntry(repoRoot: string, delivery: DeliveryR7File | null): HostMatrixEntry {
+function buildWorkerdEntry(
+  repoRoot: string,
+  delivery: DeliveryR7File | null,
+  importReceiptPath: string | null,
+): HostMatrixEntry {
   const pluginHostPath = join(
     repoRoot,
     'examples',
@@ -154,12 +208,17 @@ function buildWorkerdEntry(repoRoot: string, delivery: DeliveryR7File | null): H
   const workerdDelivery = delivery?.fourHostMatrix?.find((h) =>
     String(h.target ?? '').includes('workerd'),
   );
-  const hasDeliveryVerified = workerdDelivery?.status === 'verified';
-  const actionsSummary = workerdDelivery?.actions?.join('; ') ?? 'no delivery-a-r7.json record';
+  const hasDeliveryVerified = Boolean(importReceiptPath && workerdDelivery?.status === 'verified');
+  const actionsSummary = workerdDelivery?.actions?.join('; ') ?? 'no imported receipt record';
+  const evidenceSourcePath =
+    hasDeliveryVerified && importReceiptPath
+      ? importReceiptPath
+      : 'tests/scenario13-host-capabilities-t.e2e.test.ts';
 
   return {
     host: 'workerd',
     status: hasDeliveryVerified ? 'verified' : 'unverified',
+    evidenceOrigin: hasDeliveryVerified ? 'imported_history' : 'unverified',
     implemented: {
       passed: pluginExists && pluginSha === EXPECTED_PLUGIN_SOURCE_SHA256,
       evidence: `device-file-reader@1.1.0 host.ts sha256=${pluginSha}`,
@@ -171,18 +230,18 @@ function buildWorkerdEntry(repoRoot: string, delivery: DeliveryR7File | null): H
       sourcePath: 'vendor/dsh-kernel/0.2.2-rc.4/base.mjs',
     },
     executed: {
-      passed: Boolean(workerdDelivery?.executed),
+      passed: hasDeliveryVerified && Boolean(workerdDelivery?.executed),
       evidence: hasDeliveryVerified
-        ? `Recorded real workerd execution at commit ${delivery?.headSha ?? '6dd9a65'}: ${actionsSummary}`
-        : 'Not executed in standalone matrix mode (run scenario13 for live workerd)',
-      sourcePath: DELIVERY_R7_PATH,
+        ? `Imported historical workerd execution at commit ${delivery?.headSha ?? 'unknown'}: ${actionsSummary}`
+        : 'Not executed in standalone matrix mode (run scenario13 for live workerd or pass --import-receipt <path>)',
+      sourcePath: evidenceSourcePath,
     },
     behaviorPassed: {
       passed: hasDeliveryVerified,
       evidence: hasDeliveryVerified
-        ? `ping -> 200 (version=1.1.0); readSelectedFile -> 501 host_unsupported`
+        ? 'Imported verified workerd receipt: ping -> 200 (version=1.1.0); readSelectedFile -> 501 host_unsupported'
         : 'No verified workerd behavior receipt found',
-      sourcePath: DELIVERY_R7_PATH,
+      sourcePath: evidenceSourcePath,
     },
     unverifiedReason: hasDeliveryVerified
       ? null
@@ -194,7 +253,7 @@ function buildWorkerdEntry(repoRoot: string, delivery: DeliveryR7File | null): H
 
 function buildDesktopEntry(
   repoRoot: string,
-  skipLinuxRun: boolean,
+  opts: CliOptions,
   delivery: DeliveryR7File | null,
 ): HostMatrixEntry {
   const regScriptRel = 'tauri-desktop/scripts/run-linux-regression.ts';
@@ -203,11 +262,15 @@ function buildDesktopEntry(
     String(h.target ?? '').includes('tauri-desktop'),
   );
 
-  if (skipLinuxRun) {
-    const passed = desktopDelivery?.status === 'verified';
+  if (opts.skipLinuxRun) {
+    const passed = Boolean(opts.importReceiptPath && desktopDelivery?.status === 'verified');
+    const evidenceOrigin: EvidenceOrigin = passed ? 'imported_history' : 'unverified';
+    const evidenceSourcePath =
+      passed && opts.importReceiptPath ? opts.importReceiptPath : regScriptRel;
     return {
       host: 'tauri-desktop',
       status: passed ? 'verified' : 'unverified',
+      evidenceOrigin,
       implemented: {
         passed: existsSync(join(repoRoot, 'tauri-desktop', 'src', 'fs_desktop', 'mod.rs')),
         evidence: 'DesktopFsAdapter + ScopedFileRegistry + normal binary purity',
@@ -219,25 +282,37 @@ function buildDesktopEntry(
         sourcePath: 'tauri-desktop/target/debug/tauri-desktop',
       },
       executed: {
-        passed: Boolean(desktopDelivery?.executed),
+        passed: passed && Boolean(desktopDelivery?.executed),
         evidence: passed
-          ? `Reused 6dd9a65 delivery evidence (--skip-linux-run): ${desktopDelivery?.actions?.join('; ') ?? ''}`
+          ? `Imported historical Linux desktop evidence at commit ${delivery?.headSha ?? 'unknown'} (--skip-linux-run): ${desktopDelivery?.actions?.join('; ') ?? ''}`
           : 'Skipped live Linux regression run',
-        sourcePath: DELIVERY_R7_PATH,
+        sourcePath: evidenceSourcePath,
       },
       behaviorPassed: {
         passed,
         evidence: passed
-          ? '6dd9a65 real zenity select/cancel/UTF-8/SHA-256/handle_released verified'
+          ? 'Imported historical real zenity select/cancel/UTF-8/SHA-256/handle_released receipt'
           : 'No verified Linux desktop receipt',
-        sourcePath: DELIVERY_R7_PATH,
+        sourcePath: evidenceSourcePath,
       },
-      unverifiedReason: passed ? null : 'Skipped live Linux regression run without cached receipt',
+      unverifiedReason: passed
+        ? null
+        : opts.importReceiptPath
+          ? 'Skipped live Linux regression run and imported receipt has no verified tauri-desktop record'
+          : 'Skipped live Linux regression run without --import-receipt',
       rerunCommand: `pnpm exec tsx ${regScriptRel}`,
     };
   }
 
-  const stdout = execFileSync('pnpm', ['exec', 'tsx', regScriptPath], {
+  const regArgs = ['exec', 'tsx', regScriptPath];
+  if (opts.cargoLock !== null) {
+    regArgs.push('--cargo-lock', opts.cargoLock);
+  }
+  if (opts.lockTimeoutSec !== null) {
+    regArgs.push('--lock-timeout-sec', String(opts.lockTimeoutSec));
+  }
+
+  const stdout = execFileSync('pnpm', regArgs, {
     cwd: repoRoot,
     encoding: 'utf8',
     timeout: 180_000,
@@ -258,6 +333,7 @@ function buildDesktopEntry(
   return {
     host: 'tauri-desktop',
     status: pickerOk ? 'verified' : 'unverified',
+    evidenceOrigin: 'fresh_run',
     implemented: {
       passed: true,
       evidence: 'DesktopFsAdapter + ScopedFileRegistry + scoped-file startup plugin',
@@ -315,9 +391,13 @@ function runProbeAndBuildEntry(
     throw new Error(`${host} probe returned placeholder '...' in rerunCommand: ${rerunCommand}`);
   }
 
+  const evidenceOrigin: EvidenceOrigin =
+    status === 'verified' && behaviorPassed ? 'fresh_run' : 'unverified';
+
   return {
     host,
     status,
+    evidenceOrigin,
     implemented: {
       passed: implemented,
       evidence: implemented
@@ -373,10 +453,10 @@ function main(): void {
     return;
   }
 
-  const delivery = readDeliveryEvidence();
+  const delivery = readDeliveryEvidence(opts.importReceiptPath);
   const hosts: HostMatrixEntry[] = [
-    buildWorkerdEntry(repoRoot, delivery),
-    buildDesktopEntry(repoRoot, opts.skipLinuxRun, delivery),
+    buildWorkerdEntry(repoRoot, delivery, opts.importReceiptPath),
+    buildDesktopEntry(repoRoot, opts, delivery),
     runProbeAndBuildEntry(
       repoRoot,
       'tauri-android',

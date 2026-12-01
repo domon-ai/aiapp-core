@@ -1,3 +1,5 @@
+import { resolveAndVerifyKernelIdentity } from './kernel-identity.js';
+
 interface HostCapabilities {
   platform: string;
   supportsDeviceFileRead: boolean;
@@ -269,23 +271,44 @@ async function bootstrap(): Promise<void> {
 
   wireControls();
 
-  const { openTrustedAppBaseContext } = await import('./dsh-kernel-base.js');
+  const { openTrustedAppBaseContext, hostLoaderStatus } = await import('./dsh-kernel-base.js');
   const deviceFileReaderPlugin = await import('./device-file-reader-host.js');
 
   const { ctx, mount } = await openTrustedAppBaseContext();
   await mount.batch([{ id: 'device-file-reader', plugin: deviceFileReaderPlugin }]);
+
+  const loaderStatus = hostLoaderStatus(ctx) as {
+    implementation?: string;
+    entries?: Array<{ id: string; active: boolean }>;
+  };
+  const loaderEntry = loaderStatus.entries?.find((entry) => entry.id === 'device-file-reader');
+  const loaderActive = loaderEntry?.active === true;
+  if (!loaderActive) {
+    throw new Error('device-file-reader loader entry is not active');
+  }
+
   const services = ctx.aiappHost?.services as DeviceFileReaderServices | undefined;
   if (!services) {
     throw new Error('aiappHost.services not registered by device-file-reader');
   }
   activeServices = services;
 
+  const { declaredSelection, runtimeProof } = await resolveAndVerifyKernelIdentity(loaderActive);
+
+  const shortCommit = declaredSelection.upstreamCommit.slice(0, 8);
+  const bannerEl = document.getElementById('kernel-banner');
+  if (bannerEl) {
+    bannerEl.textContent = `DSH Kernel ${declaredSelection.upstreamTag} (${shortCommit}) + device-file-reader@1.1.0`;
+  }
+
   const capabilities = await invoke<HostCapabilities>('get_host_capabilities');
-  await updateStatus('ready=1 | mode=normal | ver=1.1.0', {
+  const statusSummary = `ready=1|mode=normal|ver=1.1.0|tag=${declaredSelection.upstreamTag}|c=${shortCommit}|ksha=${runtimeProof.loadedKernelSha256.slice(7, 19)}`.slice(0, 160);
+  await updateStatus(statusSummary, {
     ready: true,
     capabilities,
-    dshVersion: '0.2.2-rc.4',
     plugin: 'device-file-reader@1.1.0',
+    declaredSelection,
+    runtimeProof,
   });
 }
 

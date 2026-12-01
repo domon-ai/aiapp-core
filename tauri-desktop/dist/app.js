@@ -1,3 +1,102 @@
+// tauri-desktop/frontend-src/kernel-identity.ts
+var KernelIdentityError = class extends Error {
+  code;
+  constructor(code, message) {
+    super(message);
+    this.name = "KernelIdentityError";
+    this.code = code;
+  }
+};
+function expectNonEmptyString(value, field) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new KernelIdentityError("kernel_identity_invalid", `Missing or invalid ${field} in bundle-manifest.json`);
+  }
+  return value;
+}
+async function computeSha256Prefixed(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  const view = new Uint8Array(digest);
+  let hex = "";
+  for (let i = 0; i < view.length; i += 1) {
+    const byte = view[i];
+    if (byte === void 0) {
+      throw new KernelIdentityError("kernel_digest_mismatch", "kernel_digest_mismatch: unexpected digest read");
+    }
+    hex += byte.toString(16).padStart(2, "0");
+  }
+  return `sha256:${hex}`;
+}
+async function resolveAndVerifyKernelIdentity(loaderActive) {
+  const [manifestRes, kernelRes] = await Promise.all([
+    fetch("./bundle-manifest.json", { cache: "no-store" }),
+    fetch("./dsh-kernel-base.js", { cache: "no-store" })
+  ]);
+  if (!manifestRes.ok) {
+    throw new KernelIdentityError(
+      "kernel_manifest_fetch_failed",
+      `Failed to fetch bundle-manifest.json: HTTP ${manifestRes.status}`
+    );
+  }
+  if (!kernelRes.ok) {
+    throw new KernelIdentityError(
+      "kernel_artifact_fetch_failed",
+      `Failed to fetch dsh-kernel-base.js: HTTP ${kernelRes.status}`
+    );
+  }
+  const manifest = await manifestRes.json();
+  const kernelBytes = await kernelRes.arrayBuffer();
+  const loadedKernelByteSize = kernelBytes.byteLength;
+  const loadedKernelSha256 = await computeSha256Prefixed(kernelBytes);
+  const expectedSha256 = manifest.executionTarget?.kernelArtifactSha256;
+  const expectedByteSize = manifest.executionTarget?.kernelByteSize;
+  if (typeof expectedSha256 !== "string" || typeof expectedByteSize !== "number") {
+    throw new KernelIdentityError(
+      "kernel_digest_mismatch",
+      "kernel_digest_mismatch: missing executionTarget.kernelArtifactSha256 or kernelByteSize"
+    );
+  }
+  if (loadedKernelSha256 !== expectedSha256 || loadedKernelByteSize !== expectedByteSize) {
+    throw new KernelIdentityError(
+      "kernel_digest_mismatch",
+      `kernel_digest_mismatch: expected (${expectedSha256}, ${expectedByteSize} bytes), got (${loadedKernelSha256}, ${loadedKernelByteSize} bytes)`
+    );
+  }
+  const sel = manifest.declaredSelection;
+  if (!sel || typeof sel !== "object") {
+    throw new KernelIdentityError(
+      "kernel_identity_invalid",
+      "Missing declaredSelection in bundle-manifest.json"
+    );
+  }
+  const declaredSelection = {
+    kernelVersion: expectNonEmptyString(sel.kernelVersion, "declaredSelection.kernelVersion"),
+    upstreamTag: expectNonEmptyString(sel.upstreamTag, "declaredSelection.upstreamTag"),
+    upstreamCommit: expectNonEmptyString(sel.upstreamCommit, "declaredSelection.upstreamCommit"),
+    targetHost: expectNonEmptyString(sel.targetHost, "declaredSelection.targetHost"),
+    transformId: expectNonEmptyString(sel.transformId, "declaredSelection.transformId"),
+    manifestSha256: expectNonEmptyString(sel.manifestSha256, "declaredSelection.manifestSha256")
+  };
+  const moduleGraphDigest = expectNonEmptyString(
+    manifest.executionTarget?.moduleGraphDigest,
+    "executionTarget.moduleGraphDigest"
+  );
+  const pluginHostSha256 = expectNonEmptyString(
+    manifest.bundledHostSha256,
+    "bundledHostSha256"
+  );
+  return {
+    declaredSelection,
+    runtimeProof: {
+      kernelMounted: true,
+      loaderActive,
+      loadedKernelSha256,
+      loadedKernelByteSize,
+      moduleGraphDigest,
+      pluginHostSha256
+    }
+  };
+}
+
 // tauri-desktop/frontend-src/app.ts
 var UNKNOWN_HANDLE = "aiapp-file-ref://00000000-0000-0000-0000-000000000000";
 var UNAUTH_PATH = "/etc/hostname";
@@ -207,21 +306,35 @@ async function bootstrap() {
     };
   }
   wireControls();
-  const { openTrustedAppBaseContext } = await import("./dsh-kernel-base.js");
+  const { openTrustedAppBaseContext, hostLoaderStatus } = await import("./dsh-kernel-base.js");
   const deviceFileReaderPlugin = await import("./device-file-reader-host.js");
   const { ctx, mount } = await openTrustedAppBaseContext();
   await mount.batch([{ id: "device-file-reader", plugin: deviceFileReaderPlugin }]);
+  const loaderStatus = hostLoaderStatus(ctx);
+  const loaderEntry = loaderStatus.entries?.find((entry) => entry.id === "device-file-reader");
+  const loaderActive = loaderEntry?.active === true;
+  if (!loaderActive) {
+    throw new Error("device-file-reader loader entry is not active");
+  }
   const services = ctx.aiappHost?.services;
   if (!services) {
     throw new Error("aiappHost.services not registered by device-file-reader");
   }
   activeServices = services;
+  const { declaredSelection, runtimeProof } = await resolveAndVerifyKernelIdentity(loaderActive);
+  const shortCommit = declaredSelection.upstreamCommit.slice(0, 8);
+  const bannerEl = document.getElementById("kernel-banner");
+  if (bannerEl) {
+    bannerEl.textContent = `DSH Kernel ${declaredSelection.upstreamTag} (${shortCommit}) + device-file-reader@1.1.0`;
+  }
   const capabilities = await invoke("get_host_capabilities");
-  await updateStatus("ready=1 | mode=normal | ver=1.1.0", {
+  const statusSummary = `ready=1|mode=normal|ver=1.1.0|tag=${declaredSelection.upstreamTag}|c=${shortCommit}|ksha=${runtimeProof.loadedKernelSha256.slice(7, 19)}`.slice(0, 160);
+  await updateStatus(statusSummary, {
     ready: true,
     capabilities,
-    dshVersion: "0.2.2-rc.4",
-    plugin: "device-file-reader@1.1.0"
+    plugin: "device-file-reader@1.1.0",
+    declaredSelection,
+    runtimeProof
   });
 }
 void bootstrap().catch(async (err) => {

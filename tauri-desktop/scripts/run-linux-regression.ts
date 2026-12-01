@@ -18,9 +18,10 @@ import {
   type LinuxDesktopRealPickerResult,
 } from '../../tests/native-r7/linux-desktop-real-picker.js';
 
-const CARGO_LOCK_PATH = '/tmp/aiapp-r7-handoff.bsVocsVq/locks/cargo/lock';
 const BUILD_PROFILE = 'dev';
 const BUILD_FEATURES = 'default';
+const DEFAULT_LOCK_TIMEOUT_SEC = 120;
+const FLOCK_TIMEOUT_EXIT_CODE = 75;
 
 const FORBIDDEN_BINARY_TOKENS = [
   'select_test_file',
@@ -46,19 +47,87 @@ interface LinuxRegressionOutput {
   pickerResult: LinuxDesktopRealPickerResult;
 }
 
-function parseCliArgs(argv: string[]): { forceRebuild: boolean } {
+interface CliOptions {
+  forceRebuild: boolean;
+  cargoLockPath?: string;
+  lockTimeoutSec: number;
+}
+
+function parsePositiveInt(raw: string, flagName: string): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid value for ${flagName}: expected a positive integer, got "${raw}"`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`Invalid value for ${flagName}: expected a positive integer, got "${raw}"`);
+  }
+  return value;
+}
+
+function readOptionValue(argv: string[], index: number, flagName: string): { value: string; nextIndex: number } {
+  const arg = argv[index] ?? '';
+  if (arg.startsWith(`${flagName}=`)) {
+    const value = arg.slice(flagName.length + 1);
+    if (!value.trim()) {
+      throw new Error(`Missing value for ${flagName}`);
+    }
+    return { value, nextIndex: index };
+  }
+  const nextArg = argv[index + 1];
+  if (nextArg === undefined || !nextArg.trim()) {
+    throw new Error(`Missing value for ${flagName}`);
+  }
+  return { value: nextArg, nextIndex: index + 1 };
+}
+
+function parseCliArgs(argv: string[]): CliOptions {
   let forceRebuild = false;
-  for (const arg of argv) {
+  let cargoLockPath: string | undefined;
+  let lockTimeoutSec = DEFAULT_LOCK_TIMEOUT_SEC;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === undefined) continue;
     if (arg === '--force-rebuild') {
       forceRebuild = true;
+    } else if (arg === '--cargo-lock' || arg.startsWith('--cargo-lock=')) {
+      const { value, nextIndex } = readOptionValue(argv, i, '--cargo-lock');
+      cargoLockPath = value.trim();
+      i = nextIndex;
+    } else if (arg === '--lock-timeout-sec' || arg.startsWith('--lock-timeout-sec=')) {
+      const { value, nextIndex } = readOptionValue(argv, i, '--lock-timeout-sec');
+      lockTimeoutSec = parsePositiveInt(value, '--lock-timeout-sec');
+      i = nextIndex;
     } else if (arg === '--help' || arg === '-h') {
-      console.error('Usage: tsx tauri-desktop/scripts/run-linux-regression.ts [--force-rebuild]');
+      console.error(
+        [
+          'Usage: tsx tauri-desktop/scripts/run-linux-regression.ts [options]',
+          '',
+          'Options:',
+          '  --force-rebuild           Force cargo rebuild even when build fingerprint matches',
+          '  --cargo-lock <path>       Path to cargo flock file (fallback: AIAPP_CARGO_LOCK_PATH, default: <tauriRoot>/target/.aiapp-cargo.lock)',
+          `  --lock-timeout-sec <N>    Positive integer lock wait timeout in seconds (default: ${DEFAULT_LOCK_TIMEOUT_SEC})`,
+          '  -h, --help                Show this help message',
+        ].join('\n'),
+      );
       process.exit(0);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
-  return { forceRebuild };
+  return { forceRebuild, cargoLockPath, lockTimeoutSec };
+}
+
+function resolveCargoLockPath(tauriRoot: string, cliCargoLockPath?: string): string {
+  if (cliCargoLockPath) {
+    return resolve(cliCargoLockPath);
+  }
+  const envCargoLockPath = process.env.AIAPP_CARGO_LOCK_PATH?.trim();
+  if (envCargoLockPath) {
+    return resolve(envCargoLockPath);
+  }
+  return join(tauriRoot, 'target', '.aiapp-cargo.lock');
 }
 
 function collectFilesRecursively(dir: string, predicate?: (filePath: string) => boolean): string[] {
@@ -158,16 +227,46 @@ function readCachedFingerprint(cachePath: string): BuildFingerprintCache | null 
   }
 }
 
-function runCargoBuildWithLock(repoRoot: string, manifestPath: string): void {
-  mkdirSync(dirname(CARGO_LOCK_PATH), { recursive: true });
-  execFileSync(
-    'flock',
-    [CARGO_LOCK_PATH, 'cargo', 'build', '--offline', '--manifest-path', manifestPath],
-    {
-      cwd: repoRoot,
-      stdio: ['ignore', 'pipe', 'inherit'],
-    },
-  );
+function runCargoBuildWithLock(
+  repoRoot: string,
+  manifestPath: string,
+  lockPath: string,
+  lockTimeoutSec: number,
+): void {
+  mkdirSync(dirname(lockPath), { recursive: true });
+  try {
+    execFileSync(
+      'flock',
+      [
+        '-w',
+        String(lockTimeoutSec),
+        '-E',
+        String(FLOCK_TIMEOUT_EXIT_CODE),
+        lockPath,
+        'cargo',
+        'build',
+        '--offline',
+        '--manifest-path',
+        manifestPath,
+      ],
+      {
+        cwd: repoRoot,
+        stdio: ['ignore', 'pipe', 'inherit'],
+      },
+    );
+  } catch (err) {
+    if (
+      typeof err === 'object' &&
+      err !== null &&
+      'status' in err &&
+      (err as { status?: unknown }).status === FLOCK_TIMEOUT_EXIT_CODE
+    ) {
+      throw new Error(
+        `Cargo lock wait timed out after ${lockTimeoutSec}s (lock path: ${lockPath})`,
+      );
+    }
+    throw err;
+  }
 }
 
 function assertPickerResult(result: LinuxDesktopRealPickerResult): void {
@@ -199,7 +298,9 @@ function assertPickerResult(result: LinuxDesktopRealPickerResult): void {
 
 async function main(): Promise<void> {
   const totalStart = performance.now();
-  const { forceRebuild } = parseCliArgs(process.argv.slice(2));
+  const { forceRebuild, cargoLockPath: cliCargoLockPath, lockTimeoutSec } = parseCliArgs(
+    process.argv.slice(2),
+  );
 
   const scriptDir = dirname(fileURLToPath(import.meta.url));
   const tauriRoot = resolve(scriptDir, '..');
@@ -208,6 +309,7 @@ async function main(): Promise<void> {
   const targetDebugDir = join(tauriRoot, 'target', 'debug');
   const tauriBin = join(targetDebugDir, 'tauri-desktop');
   const fingerprintCachePath = join(targetDebugDir, '.aiapp-build-fingerprint.json');
+  const cargoLockPath = resolveCargoLockPath(tauriRoot, cliCargoLockPath);
 
   const { fingerprint, rustcVersion, fileCount } = computeBuildFingerprint(repoRoot, tauriRoot);
   const cached = readCachedFingerprint(fingerprintCachePath);
@@ -226,7 +328,7 @@ async function main(): Promise<void> {
     cargoReused = true;
   } else {
     const buildStart = performance.now();
-    runCargoBuildWithLock(repoRoot, manifestPath);
+    runCargoBuildWithLock(repoRoot, manifestPath, cargoLockPath, lockTimeoutSec);
     cargoBuildMs = Math.round(performance.now() - buildStart);
 
     if (!existsSync(tauriBin)) {
