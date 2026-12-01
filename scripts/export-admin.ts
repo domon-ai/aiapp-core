@@ -1,7 +1,7 @@
 // Export admin CLI: publish immutable plugin exports, revoke a single published export,
 // or revoke a provider's managed service export.
 // Usage:
-//   tsx scripts/export-admin.ts <db.sqlite> <workDir> publish <pluginDir> --export <name> [--provider-app <appId>]
+//   tsx scripts/export-admin.ts <db.sqlite> <workDir> publish <pluginDir> --export <name> [--export <name> ...] [--provider-app <appId>]
 //   tsx scripts/export-admin.ts <db.sqlite> <workDir> revoke-export <packageId> <version> <exportName>
 //   tsx scripts/export-admin.ts <db.sqlite> <workDir> revoke-service <appId> <exportName> [--env local] [--interface-version 1]
 import { readFileSync } from 'node:fs';
@@ -18,7 +18,7 @@ import {
 
 function usage(): never {
   console.error(
-    'usage: tsx scripts/export-admin.ts <db.sqlite> <workDir> publish <pluginDir> --export <name> [--provider-app <appId>]\n' +
+    'usage: tsx scripts/export-admin.ts <db.sqlite> <workDir> publish <pluginDir> --export <name> [--export <name> ...] [--provider-app <appId>]\n' +
       '       tsx scripts/export-admin.ts <db.sqlite> <workDir> revoke-export <packageId> <version> <exportName>\n' +
       '       tsx scripts/export-admin.ts <db.sqlite> <workDir> revoke-service <appId> <exportName> [--env local] [--interface-version 1]',
   );
@@ -32,38 +32,48 @@ async function main(): Promise<void> {
 
   if (command === 'publish') {
     let pluginDir: string | undefined;
-    let exportName: string | undefined;
+    const exportNames: string[] = [];
     let providerAppId: string | undefined;
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i]!;
-      if (arg === '--export') exportName = rest[++i];
-      else if (arg === '--provider-app') providerAppId = rest[++i];
-      else if (!arg.startsWith('--') && pluginDir === undefined) pluginDir = arg;
-      else usage();
-    }
-    if (!pluginDir || !exportName) usage();
-    const manifest = parsePluginManifest(JSON.parse(readFileSync(join(pluginDir, 'plugin.json'), 'utf8')));
-    const decl = manifest.exports[exportName];
-    const publishedDeps: PublishedExportInput[] = [];
-    if (decl?.dependencies) {
-      for (const dep of decl.dependencies) {
-        publishedDeps.push(
-          readPublishedExport({
-            dbPath,
-            workDir,
-            packageId: dep.packageId,
-            version: dep.version,
-            exportName: dep.exportName,
-          }),
-        );
+      if (arg === '--export') {
+        const name = rest[++i];
+        if (!name) usage();
+        exportNames.push(name);
+      } else if (arg === '--provider-app') {
+        providerAppId = rest[++i];
+        if (!providerAppId) usage();
+      } else if (!arg.startsWith('--') && pluginDir === undefined) {
+        pluginDir = arg;
+      } else {
+        usage();
       }
     }
-    const item = await buildPackageExport({ pluginDir, exportName, publishedDeps });
-    const res = publishExport({ dbPath, workDir, item, providerAppId });
-    console.log(`publish ok`);
-    console.log(`  package:  ${item.packageId}@${item.version}#${item.exportName} (${item.exportKind})`);
-    console.log(`  digest:   ${res.artifactDigest}`);
-    console.log(`  created:  ${res.created}`);
+    if (!pluginDir || exportNames.length === 0) usage();
+    const manifest = parsePluginManifest(JSON.parse(readFileSync(join(pluginDir, 'plugin.json'), 'utf8')));
+    for (const exportName of exportNames) {
+      const decl = manifest.exports[exportName];
+      const publishedDeps: PublishedExportInput[] = [];
+      if (decl?.dependencies) {
+        for (const dep of decl.dependencies) {
+          publishedDeps.push(
+            readPublishedExport({
+              dbPath,
+              workDir,
+              packageId: dep.packageId,
+              version: dep.version,
+              exportName: dep.exportName,
+            }),
+          );
+        }
+      }
+      const item = await buildPackageExport({ pluginDir, exportName, publishedDeps });
+      const res = publishExport({ dbPath, workDir, item, providerAppId });
+      console.log(`publish ok`);
+      console.log(`  package:  ${item.packageId}@${item.version}#${item.exportName} (${item.exportKind})`);
+      console.log(`  digest:   ${res.artifactDigest}`);
+      console.log(`  created:  ${res.created}`);
+    }
     return;
   }
 

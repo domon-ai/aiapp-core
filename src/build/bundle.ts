@@ -31,6 +31,7 @@ interface BundleFlavor {
   format: 'esm';
   platform: 'browser' | 'node' | 'neutral';
   target?: string;
+  rewriteDshHostExternals?: boolean;
 }
 
 const MAX_ESBUILD_ERRORS = 5;
@@ -93,7 +94,11 @@ export function bundleView(pluginDir: string, ctx: BundleContext): Promise<Uint8
 
 /** Bundle a node host export: ESM (default export preserved), unminified. */
 export function bundleHost(pluginDir: string, ctx: BundleContext): Promise<Uint8Array> {
-  return runBundle(pluginDir, ctx, { format: 'esm', platform: 'node' });
+  return runBundle(pluginDir, ctx, {
+    format: 'esm',
+    platform: 'node',
+    rewriteDshHostExternals: true,
+  });
 }
 
 /** Bundle a reusable library export: ESM, neutral, es2022, unminified. */
@@ -111,6 +116,10 @@ async function runBundle(
   const depPlugin = createPublishedDepsPlugin(ctx, (err) => {
     pluginError ??= err;
   });
+  const plugins: Plugin[] = [depPlugin];
+  if (flavor.rewriteDshHostExternals) {
+    plugins.push(createDshHostExternalsPlugin());
+  }
   let result;
   try {
     result = await build({
@@ -125,7 +134,7 @@ async function runBundle(
       legalComments: 'none',
       format: flavor.format,
       platform: flavor.platform,
-      plugins: [depPlugin],
+      plugins,
       ...(flavor.target !== undefined ? { target: flavor.target } : {}),
     });
   } catch (error) {
@@ -219,6 +228,22 @@ function createPublishedDepsPlugin(
         }
         return { contents: pub.bytes, loader: 'js' };
       });
+    },
+  };
+}
+
+function createDshHostExternalsPlugin(): Plugin {
+  return {
+    name: 'aiapp-dsh-host-externals',
+    setup(pluginBuild) {
+      pluginBuild.onResolve({ filter: /^@deepseek-ai\/cordis$/ }, () => ({
+        path: './cordis.js',
+        external: true,
+      }));
+      pluginBuild.onResolve({ filter: /^node:fs\/promises$/ }, () => ({
+        path: './host-node-fs-promises.js',
+        external: true,
+      }));
     },
   };
 }

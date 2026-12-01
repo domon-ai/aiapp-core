@@ -48,7 +48,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { sha256Hex } from '../contracts/index.js';
-import type { Digest } from '../contracts/index.js';
+import type { Digest, DshKernelPin } from '../contracts/index.js';
 import { computeHostKey, createLoaderGateway, HOST_RUN_CONFIG } from './loader/index.js';
 import type { HostCallContext, HostRunConfig, LoaderDispatchResult, LoaderGateway, LoaderGatewayStats } from './loader/index.js';
 
@@ -73,6 +73,7 @@ export interface HostLoaderModule {
     hostArtifactDigest: Digest;
     hostInterfaceVersion: number;
     runConfig: HostRunConfig;
+    dshKernelDigest?: Digest;
   }): string;
   /** Create the gateway (one per dev server process, reused across releases). */
   createLoaderGateway(): Promise<LoaderGateway>;
@@ -104,6 +105,7 @@ export function computeExecutorHostKey(init: {
   kernel: string;
   hostArtifactDigest: Digest;
   hostInterfaceVersion: number;
+  dshKernelDigest?: Digest;
 }): string {
   return computeHostKey({ ...init, runConfig: HOST_RUN_CONFIG });
 }
@@ -146,6 +148,8 @@ export interface HostExecutorInit {
   hostDigest: Digest;
   /** Host interface version of the releases served (host key material). */
   hostInterfaceVersion: number;
+  /** Optional DSH minimal kernel pin when the release uses a DSH kernel base. */
+  dshKernelPin?: DshKernelPin;
 }
 
 /**
@@ -222,12 +226,14 @@ export class HostExecutorDisposed extends Error {
 export class HostDispatchFailed extends Error {
   readonly service: string;
   readonly status: number;
+  readonly bodyText?: string;
 
-  constructor(service: string, status: number, message: string) {
+  constructor(service: string, status: number, message: string, bodyText?: string) {
     super(message);
     this.name = 'HostDispatchFailed';
     this.service = service;
     this.status = status;
+    this.bodyText = bodyText;
   }
 }
 
@@ -293,6 +299,8 @@ export class HostExecutor {
   readonly #artifactPath: string;
   readonly #digest: Digest;
   readonly #interfaceVersion: number;
+  readonly #dshKernelPin: DshKernelPin | undefined;
+  readonly #dshKernelPath: string | undefined;
   readonly #hostKey: string;
 
   /** Digest-verified artifact source; memoized after the first successful read. */
@@ -311,6 +319,18 @@ export class HostExecutor {
     this.#artifactPath = path.join(workDir, 'artifacts', digestHex(init.hostDigest));
     this.#digest = init.hostDigest;
     this.#interfaceVersion = init.hostInterfaceVersion;
+    if (init.dshKernelPin !== undefined) {
+      if (
+        init.dshKernelPin.sdkSha256 !== undefined &&
+        init.dshKernelPin.sdkSha256 === init.dshKernelPin.runtimeArtifactSha256
+      ) {
+        throw new Error(
+          'aiapp-core: dshKernel.sdkSha256 must not equal runtimeArtifactSha256 (SDK digest cannot substitute runtime artifact)',
+        );
+      }
+      this.#dshKernelPin = init.dshKernelPin;
+      this.#dshKernelPath = path.join(workDir, 'artifacts', digestHex(init.dshKernelPin.runtimeArtifactSha256));
+    }
     // Synchronous: requires the loader module to be primed (the dev server
     // awaits hostLoader() before any executor can be constructed).
     this.#hostKey = computeExecutorHostKey({
@@ -319,6 +339,9 @@ export class HostExecutor {
       kernel: this.#kernel,
       hostArtifactDigest: this.#digest,
       hostInterfaceVersion: this.#interfaceVersion,
+      ...(this.#dshKernelPin !== undefined
+        ? { dshKernelDigest: this.#dshKernelPin.runtimeArtifactSha256 }
+        : {}),
     });
   }
 
@@ -354,6 +377,8 @@ export class HostExecutor {
     const serialized = JSON.stringify(input ?? null) ?? 'null';
     const jsonInput: unknown = JSON.parse(serialized);
     const hostSource = await this.#verifiedSource();
+    const dshKernelSource =
+      this.#dshKernelPin !== undefined ? await this.#readVerifiedDshKernel() : undefined;
     if (this.#disposed) throw new HostExecutorDisposed();
 
     const result = await this.#gateway.dispatch({
@@ -362,6 +387,9 @@ export class HostExecutor {
       service,
       input: jsonInput,
       ...(context !== undefined ? { context } : {}),
+      ...(dshKernelSource !== undefined
+        ? { dshKernelSource, dshKernelPin: this.#dshKernelPin }
+        : {}),
     });
 
     const status = normalizeStatus(result.status);
@@ -392,7 +420,12 @@ export class HostExecutor {
 
     if (status === 404) throw new HostServiceNotFound(service);
     if (status !== 200) {
-      throw new HostDispatchFailed(service, status, `aiapp-core: loader answered ${status} for service ${service}: ${bodyErrorMessage(text)}`);
+      throw new HostDispatchFailed(
+        service,
+        status,
+        `aiapp-core: loader answered ${status} for service ${service}: ${bodyErrorMessage(text)}`,
+        text,
+      );
     }
     // The loader may hand back raw text or an already-parsed value; both are
     // normalized onto the parsed JSON value (an empty text means the service
@@ -460,6 +493,35 @@ export class HostExecutor {
     const computed = `sha256:${sha256Hex(bytes)}`;
     if (computed !== this.#digest) {
       throw new HostArtifactDigestMismatch(this.#artifactPath, this.#digest, computed);
+    }
+    return bytes.toString('utf8');
+  }
+
+  /**
+   * Read and SHA-256 verify the pinned DSH kernel base artifact from disk before
+   * EVERY dispatch (never memoized, zero fallback).
+   */
+  async #readVerifiedDshKernel(): Promise<string> {
+    const pin = this.#dshKernelPin;
+    const kernelPath = this.#dshKernelPath;
+    if (pin === undefined || kernelPath === undefined) {
+      throw new Error('aiapp-core: internal error: dshKernelPin missing during kernel verification');
+    }
+    if (pin.sdkSha256 !== undefined && pin.sdkSha256 === pin.runtimeArtifactSha256) {
+      throw new Error('aiapp-core: dshKernel.sdkSha256 must not equal runtimeArtifactSha256');
+    }
+    let bytes: Buffer;
+    try {
+      bytes = await readFile(kernelPath);
+    } catch (err) {
+      throw new Error(
+        `aiapp-core: dsh-kernel-base artifact missing or unreadable at ${kernelPath}: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const computed = `sha256:${sha256Hex(bytes)}`;
+    if (computed !== pin.runtimeArtifactSha256) {
+      throw new HostArtifactDigestMismatch(kernelPath, pin.runtimeArtifactSha256, computed);
     }
     return bytes.toString('utf8');
   }

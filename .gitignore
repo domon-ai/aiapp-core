@@ -4,4 +4,6 @@ test-results/
 playwright-report/
 blob-report/
 playwright/.cache/
+tauri-desktop/target/
+tauri-desktop/src-tauri/target/
 *.log

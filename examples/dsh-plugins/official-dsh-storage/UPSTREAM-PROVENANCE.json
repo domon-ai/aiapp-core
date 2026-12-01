@@ -1,0 +1,25 @@
+{
+  "package": "@deepseek-ai/dsh-storage",
+  "upstreamTag": "dsh-v0.2.2-rc.4",
+  "commit": "3f321d32bfe382212a8ed8785c1d47a5a300aa23",
+  "sourcePath": "packages/storage/storage/src",
+  "extractedVerbatim": true,
+  "files": {
+    "src/index.ts": {
+      "sha256": "sha256:007fd253361aba1f65b0e846a58ebf5f4ae29e5c834ccc3732b1977cc2c78c6b",
+      "bytes": 3512
+    },
+    "src/error.ts": {
+      "sha256": "sha256:f1c2df2f3b214cb015bfe123785786782f185f39f27450e332ef7f6886e4fb2e",
+      "bytes": 954
+    },
+    "src/registry.ts": {
+      "sha256": "sha256:c8f5005c8a8b3376743b0bac3f5ec8861df9a68da916b6064ce73246852e7fae",
+      "bytes": 2005
+    },
+    "src/backend.ts": {
+      "sha256": "sha256:481bb98faf36815bd5cf19923909c4754ea9fffc28085c69a5c22c5ddd7acd92",
+      "bytes": 8027
+    }
+  }
+}

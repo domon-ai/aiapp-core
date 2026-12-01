@@ -100,11 +100,27 @@ export interface BuildPackageExportParams {
   publishedDeps?: PublishedExportInput[];
 }
 
+export interface DshKernelPin {
+  upstreamTag: string;
+  version: string;
+  commit: string;
+  pluginInterfaceVersion: number;
+  runtimeArtifactSha256: string;
+  sdkSha256?: string;
+}
+
+export interface DshKernelBaseRecord {
+  pin: DshKernelPin;
+  content: Buffer;
+  artifactPath: string;
+}
+
 export interface BuildAppParams {
   appJsonPath: string;
   workDir: string;
   pluginDirs: Record<string, string>;
   publishedExports?: PublishedExportInput[];
+  dshKernelBase?: { pin: DshKernelPin; content: Buffer };
 }
 
 export interface BuildAppResult {
@@ -148,6 +164,10 @@ export interface HostLastDispatch {
   hostKey?: string;
   /** Round 3: releaseId that actually handled this dispatch. */
   releaseId?: string;
+  /** Round 6: appId where the host executed. */
+  executingAppId?: string;
+  /** Round 6: page release id sent by browser. */
+  pageReleaseId?: string | null;
   [key: string]: unknown;
 }
 
@@ -201,6 +221,8 @@ export interface LaunchDevParams {
   dbPath: string;
   workDir: string;
   ports?: number[];
+  syntheticAuthSecret?: string;
+  demoSessionUser?: SyntheticUser;
   [key: string]: unknown;
 }
 
@@ -248,6 +270,8 @@ export interface EntryAdminModule {
 /** Minimal structural view of a node:sqlite DatabaseSync as used here. */
 export interface RuntimeStatement {
   run(...params: unknown[]): unknown;
+  get(...params: unknown[]): unknown;
+  all(...params: unknown[]): unknown[];
 }
 
 export interface RuntimeCatalog {
@@ -343,6 +367,7 @@ export interface ExportsAdminModule {
     packageId: string;
     version: string;
     exportName: string;
+    artifactDir?: string;
   }): Promise<PublishedExportInput> | PublishedExportInput;
   revokePublishedExport(params: {
     dbPath: string;
@@ -379,6 +404,31 @@ export interface ControlModule {
 
 export interface CatalogModule {
   openRuntimeReadOnly(dbPath: string): RuntimeCatalog;
+}
+
+export interface KernelAdminModule {
+  SUPPORTED_DSH_KERNELS: readonly DshKernelPin[];
+  prepareDshKernel(params: {
+    dbPath: string;
+    workDir: string;
+    version?: string;
+    sourcePath?: string;
+    busyTimeoutMs?: number;
+  }): {
+    created: boolean;
+    version: string;
+    upstreamTag: string;
+    commit: string;
+    pluginInterfaceVersion: number;
+    runtimeArtifactSha256: string;
+    sdkSha256: string;
+    byteSize: number;
+    artifactPath: string;
+  };
+  readDshKernelBase(params: {
+    dbPath: string;
+    pin: DshKernelPin;
+  }): DshKernelBaseRecord;
 }
 
 export interface ServerModule {

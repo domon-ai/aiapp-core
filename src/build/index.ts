@@ -48,6 +48,7 @@ import type {
   CompositionLockViewItem,
   CompositionLockViews,
   Digest,
+  DshKernelPin,
   ExportDependencyDecl,
   ExportKind,
   PluginManifest,
@@ -84,6 +85,8 @@ export interface BuildOptions {
   pluginDirs: Record<string, string>;
   /** Pre-built, content-addressed exports available for assembly and dependencies. */
   publishedExports?: PublishedExportInput[];
+  /** Distilled DSH kernel base artifact, required when `app.dshKernel` is declared. */
+  dshKernelBase?: { pin: DshKernelPin; content: Buffer };
 }
 
 export interface BuildPackageExportOptions {
@@ -323,8 +326,14 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   // 3. Client, host, and view bundles.
   const client = selection.clients[0];
   const clientBytes = client === undefined ? undefined : await bundleFor(client, publishedMap);
-  const host = selection.hosts[0];
-  const hostBytes = host === undefined ? undefined : await bundleFor(host, publishedMap);
+  const localHost = selection.hosts[0];
+  const assembledHost = assembled.find((a) => a.ref.asRole === 'host');
+  const hostBytes =
+    localHost !== undefined
+      ? await bundleFor(localHost, publishedMap)
+      : assembledHost !== undefined
+        ? assembledHost.pub.bytes
+        : undefined;
 
   interface BundledView {
     id: string;
@@ -442,6 +451,15 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
       mediaType: 'text/javascript',
     });
   }
+  let lockedDshKernel: DshKernelPin | undefined;
+  if (app.dshKernel !== undefined) {
+    lockedDshKernel = verifyDshKernelBase(app.id, app.dshKernel, opts.dshKernelBase);
+    produced.push({
+      role: 'dsh-kernel-base',
+      bytes: opts.dshKernelBase!.content,
+      mediaType: 'text/javascript; charset=utf-8',
+    });
+  }
   const withDigest = produced.map((p) => {
     const digest = digestOf(p.bytes);
     const record: ArtifactRecord = {
@@ -453,7 +471,20 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     return { record, bytes: p.bytes, hex: hexOf(digest) };
   });
 
-  const hostInterfaceVersion = host === undefined ? null : (host.interfaceVersion ?? 1);
+  const hostInterfaceVersion =
+    localHost !== undefined
+      ? (localHost.interfaceVersion ?? 1)
+      : assembledHost !== undefined
+        ? (assembledHost.pub.interfaceVersion ?? 1)
+        : null;
+  if (
+    hostInterfaceVersion !== null &&
+    (!Number.isSafeInteger(hostInterfaceVersion) || hostInterfaceVersion < 1)
+  ) {
+    throw new ContractError(
+      `app "${app.id}": hostInterfaceVersion must be a positive safe integer (>= 1), got ${String(hostInterfaceVersion)}`,
+    );
+  }
   const lockViews: CompositionLockViews | undefined =
     app.views === undefined
       ? undefined
@@ -477,7 +508,8 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     shellDigest,
     client,
     clientDigest: clientBytes === undefined ? undefined : digestOf(clientBytes),
-    host,
+    localHost,
+    assembledHost,
     hostDigest: hostBytes === undefined ? undefined : digestOf(hostBytes),
     bundledViews,
     publishedMap,
@@ -499,6 +531,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
       ? { serviceRefs: app.serviceRefs.map((s) => ({ ...s })) }
       : {}),
     exportDeps,
+    ...(lockedDshKernel !== undefined ? { dshKernel: lockedDshKernel } : {}),
   };
   // Invariant: never emit a lock the contract layer itself would reject.
   parseCompositionLock(lock);
@@ -717,7 +750,8 @@ function collectExportDeps(params: {
   shellDigest: Digest;
   client: SelectedExport | undefined;
   clientDigest: Digest | undefined;
-  host: SelectedExport | undefined;
+  localHost: SelectedExport | undefined;
+  assembledHost: ResolvedAssembledExport | undefined;
   hostDigest: Digest | undefined;
   bundledViews: {
     pluginId: string;
@@ -829,18 +863,31 @@ function collectExportDeps(params: {
     walkTransitive(v.dependencies, 'static');
   }
 
-  if (params.host !== undefined && params.hostDigest !== undefined) {
+  if (params.localHost !== undefined && params.hostDigest !== undefined) {
     record({
       sourceKind: 'local',
-      packageId: params.host.ref.id,
-      version: params.host.ref.version,
-      exportName: params.host.name,
+      packageId: params.localHost.ref.id,
+      version: params.localHost.ref.version,
+      exportName: params.localHost.name,
       exportKind: 'host',
       scope: 'host',
       artifactDigest: params.hostDigest,
       direct: true,
     });
-    walkTransitive(params.host.dependencies, 'host');
+    walkTransitive(params.localHost.dependencies, 'host');
+  } else if (params.assembledHost !== undefined) {
+    const { pub } = params.assembledHost;
+    record({
+      sourceKind: 'local',
+      packageId: pub.packageId,
+      version: pub.version,
+      exportName: pub.exportName,
+      exportKind: pub.exportKind,
+      scope: 'host',
+      artifactDigest: pub.artifactDigest,
+      direct: true,
+    });
+    walkTransitive(pub.dependencies, 'host');
   }
 
   return deps;
@@ -864,6 +911,7 @@ function enforceSlotConstraints(
   assembled: ResolvedAssembledExport[],
 ): void {
   const assembledShells = assembled.filter((a) => a.ref.asRole === 'shell');
+  const assembledHosts = assembled.filter((a) => a.ref.asRole === 'host');
   const assembledViews = assembled.filter((a) => a.ref.asRole === 'view');
 
   const totalShells = selection.shells.length + assembledShells.length;
@@ -891,8 +939,21 @@ function enforceSlotConstraints(
   if (selection.clients.length > 1) {
     throw new ContractError(slotConflictMessage(app.id, 'client', selection.clients));
   }
-  if (selection.hosts.length > 1) {
-    throw new ContractError(slotConflictMessage(app.id, 'host', selection.hosts));
+  const totalHosts = selection.hosts.length + assembledHosts.length;
+  if (totalHosts > 1) {
+    const desc = [
+      ...selection.hosts.map(
+        (h) => `plugin "${h.ref.id}" (version ${h.ref.version}) export "${h.name}" -> ${h.entryAbs}`,
+      ),
+      ...assembledHosts.map(
+        (a) =>
+          `assembled "${a.pub.packageId}" (version ${a.pub.version}) export "${a.pub.exportName}"`,
+      ),
+    ].join('; ');
+    throw new ContractError(
+      `host slot conflict in app "${app.id}": ${totalHosts} exports have kind "host" ` +
+        `but each slot takes at most one — make an explicit choice in app.json. Selected: ${desc}`,
+    );
   }
 
   const totalViews = selection.views.length + assembledViews.length;
@@ -1029,6 +1090,62 @@ function assertBuildOptions(opts: BuildOptions): void {
   if (opts.publishedExports !== undefined && !Array.isArray(opts.publishedExports)) {
     throw new ContractError('buildApp: options.publishedExports must be an array');
   }
+  if (opts.dshKernelBase !== undefined) {
+    if (typeof opts.dshKernelBase !== 'object' || opts.dshKernelBase === null) {
+      throw new ContractError('buildApp: options.dshKernelBase must be an object');
+    }
+    if (typeof opts.dshKernelBase.pin !== 'object' || opts.dshKernelBase.pin === null) {
+      throw new ContractError('buildApp: options.dshKernelBase.pin must be an object');
+    }
+    if (!Buffer.isBuffer(opts.dshKernelBase.content)) {
+      throw new ContractError('buildApp: options.dshKernelBase.content must be a Buffer');
+    }
+  }
+}
+
+function verifyDshKernelBase(
+  appId: string,
+  expected: DshKernelPin,
+  provided: { pin: DshKernelPin; content: Buffer } | undefined,
+): DshKernelPin {
+  if (provided === undefined) {
+    throw new ContractError(
+      `app "${appId}": app.json declares dshKernel (${expected.upstreamTag}) but options.dshKernelBase was not provided`,
+    );
+  }
+  const { pin, content } = provided;
+  if (
+    pin.upstreamTag !== expected.upstreamTag ||
+    pin.version !== expected.version ||
+    pin.commit !== expected.commit ||
+    pin.pluginInterfaceVersion !== expected.pluginInterfaceVersion ||
+    pin.runtimeArtifactSha256 !== expected.runtimeArtifactSha256
+  ) {
+    throw new ContractError(
+      `app "${appId}": options.dshKernelBase.pin does not match app.json dshKernel pin`,
+    );
+  }
+  if (
+    expected.sdkSha256 !== undefined &&
+    pin.sdkSha256 !== undefined &&
+    pin.sdkSha256 !== expected.sdkSha256
+  ) {
+    throw new ContractError(
+      `app "${appId}": options.dshKernelBase.pin.sdkSha256 (${pin.sdkSha256}) does not match app.json (${expected.sdkSha256})`,
+    );
+  }
+  if (pin.sdkSha256 !== undefined && pin.sdkSha256 === expected.runtimeArtifactSha256) {
+    throw new ContractError(
+      `app "${appId}": dshKernelBase.pin.sdkSha256 cannot equal runtimeArtifactSha256`,
+    );
+  }
+  const actualDigest = digestOf(content);
+  if (actualDigest !== expected.runtimeArtifactSha256) {
+    throw new ContractError(
+      `app "${appId}": dshKernelBase content digest (${actualDigest}) does not match app.dshKernel.runtimeArtifactSha256 (${expected.runtimeArtifactSha256})`,
+    );
+  }
+  return { ...expected };
 }
 
 async function readJsonFile(file: string, what: string): Promise<unknown> {

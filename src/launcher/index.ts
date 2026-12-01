@@ -20,7 +20,7 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 
 import { openRuntimeReadOnly, listActiveReleases } from '../runtime/catalog.js';
-import type { RuntimeStats } from '../runtime/entry.js';
+import type { RuntimeStats, SyntheticUser } from '../runtime/entry.js';
 import { createLoaderGateway } from '../runtime/loader/index.js';
 import type { LoaderGatewayStats } from '../runtime/loader/index.js';
 import { startDevServer } from '../runtime/server.js';
@@ -77,6 +77,11 @@ export interface LaunchOptions {
    * tokens. Defaults to `DEFAULT_LOCAL_SYNTHETIC_SECRET`.
    */
   syntheticAuthSecret?: string;
+  /**
+   * Optional demo user for loopback-only `POST /_aiapp/demo-session`.
+   * Must remain `undefined` in normal startup.
+   */
+  demoSessionUser?: SyntheticUser;
 }
 
 /** Thrown when the launch is refused before (or while) starting any server. */
@@ -322,6 +327,7 @@ export async function launchDev(opts: LaunchOptions): Promise<LaunchResult> {
         port,
         gateway,
         syntheticAuthSecret: opts.syntheticAuthSecret,
+        demoSessionUser: opts.demoSessionUser,
       });
       entries.push({
         origin: server.origin,

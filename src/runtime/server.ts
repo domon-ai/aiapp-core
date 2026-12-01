@@ -46,13 +46,25 @@ import {
   listActiveReleases,
   resolveActiveEntry,
   resolveManagedService,
+  resolvePageReleaseLock,
   verifyPageRelease,
 } from './catalog.js';
 import type { EntryResolution, ManagedServiceResolution } from './catalog.js';
-import { computeExecutorHostKey, hostLoader, HostExecutor, HostServiceNotFound } from './execute.js';
+import {
+  computeExecutorHostKey,
+  hostLoader,
+  HostDispatchFailed,
+  HostExecutor,
+  HostServiceNotFound,
+} from './execute.js';
 import type { HostCallContext, LoaderGateway } from './execute.js';
 import type { DevServer, DevServerOptions, HostLastDispatch, RuntimeStats, ServiceLastDispatch } from './entry.js';
-import { DEFAULT_LOCAL_SYNTHETIC_SECRET, verifySyntheticSessionToken } from './identity.js';
+import {
+  DEFAULT_LOCAL_SYNTHETIC_SECRET,
+  mintSyntheticSessionToken,
+  verifySyntheticSessionToken,
+} from './identity.js';
+import type { SyntheticUser } from './identity.js';
 
 const SHA256_PREFIX = 'sha256:';
 const CATALOG_UNAVAILABLE_BODY = 'aiapp-core: catalog unavailable\n';
@@ -211,9 +223,15 @@ function readKernelId(): string {
  * stats().hostLastDispatch must keep mirroring the most recent answered
  * dispatch rather than be clobbered by one.
  */
-function noteLastDispatch(state: RuntimeState, hostKey: string, executor: HostExecutorLike): void {
+function noteLastDispatch(
+  state: RuntimeState,
+  hostKey: string,
+  executor: HostExecutorLike,
+  meta?: { executingAppId?: string; pageReleaseId?: string | null },
+): void {
   if (executor.info().lastDispatch != null) {
     state.lastDispatchHostKey = hostKey;
+    state.lastDispatchMeta = meta ?? null;
   }
 }
 
@@ -235,6 +253,11 @@ function lastDispatchOf(state: RuntimeState): HostLastDispatch | null {
   ) {
     return null;
   }
+  const executingAppId = state.lastDispatchMeta?.executingAppId ?? record.executingAppId;
+  const pageReleaseId =
+    state.lastDispatchMeta?.pageReleaseId !== undefined
+      ? state.lastDispatchMeta.pageReleaseId
+      : record.pageReleaseId;
   return {
     service: record.service,
     status: record.status,
@@ -242,6 +265,8 @@ function lastDispatchOf(state: RuntimeState): HostLastDispatch | null {
     runtime: 'workerd',
     hostKey: record.hostKey,
     releaseId: record.releaseId ?? null,
+    ...(executingAppId !== undefined ? { executingAppId } : {}),
+    ...(pageReleaseId !== undefined ? { pageReleaseId } : {}),
   };
 }
 
@@ -284,12 +309,18 @@ export interface RuntimeState {
   readonly artifactCache: Map<string, Buffer>;
   /** Host key whose executor dispatched last; drives stats().hostLastDispatch. */
   lastDispatchHostKey: string | null;
+  /** Server-side metadata for the last dispatch (executingAppId, pageReleaseId). */
+  lastDispatchMeta: { executingAppId?: string; pageReleaseId?: string | null } | null;
   /** Number of managed cross-app `/service/<alias>` dispatches served. */
   serviceDispatches: number;
   /** Most recent managed cross-app `/service/<alias>` dispatch. */
   lastServiceDispatch: ServiceLastDispatch | null;
   /** Secret used to verify synthetic session tokens. */
   readonly syntheticAuthSecret: string;
+  /** Optional demo user for loopback-only `POST /_aiapp/demo-session`. */
+  readonly demoSessionUser?: SyntheticUser;
+  /** True only when the server is bound to a loopback address (`127.0.0.1` / `::1`). */
+  isLoopback: boolean;
   /** Optional test hook invoked right before `executor.dispatch(...)`. */
   readonly onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
 }
@@ -301,6 +332,8 @@ export function createRuntimeState(init: {
   gateway: LoaderGateway;
   ownsGateway?: boolean;
   syntheticAuthSecret?: string;
+  demoSessionUser?: SyntheticUser;
+  isLoopback?: boolean;
   onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
 }): RuntimeState {
   return {
@@ -313,9 +346,12 @@ export function createRuntimeState(init: {
     executors: new Map(),
     artifactCache: new Map(),
     lastDispatchHostKey: null,
+    lastDispatchMeta: null,
     serviceDispatches: 0,
     lastServiceDispatch: null,
     syntheticAuthSecret: init.syntheticAuthSecret ?? DEFAULT_LOCAL_SYNTHETIC_SECRET,
+    demoSessionUser: init.demoSessionUser,
+    isLoopback: init.isLoopback ?? false,
     onBeforeHostDispatch: init.onBeforeHostDispatch,
   };
 }
@@ -345,6 +381,25 @@ export function aggregateStats(state: RuntimeState): RuntimeStats {
     serviceDispatches: state.serviceDispatches,
     lastServiceDispatch: state.lastServiceDispatch,
   };
+}
+
+/**
+ * Validate `lock.dshKernel` against its `dsh-kernel-base` artifact entry.
+ * Returns an error message when invalid, or null when absent/valid.
+ */
+function validateLockDshKernel(lock: CompositionLock): string | null {
+  if (lock.dshKernel === undefined) return null;
+  if (
+    lock.dshKernel.sdkSha256 !== undefined &&
+    lock.dshKernel.sdkSha256 === lock.dshKernel.runtimeArtifactSha256
+  ) {
+    return 'aiapp-core: dshKernel.sdkSha256 must not equal runtimeArtifactSha256';
+  }
+  const kernelArtifact = lock.artifacts.find((artifact) => artifact.role === 'dsh-kernel-base');
+  if (kernelArtifact === undefined || kernelArtifact.digest !== lock.dshKernel.runtimeArtifactSha256) {
+    return 'aiapp-core: release lock missing matching dsh-kernel-base artifact';
+  }
+  return null;
 }
 
 /** Strip the `sha256:` prefix, yielding the content-addressed file name. */
@@ -383,6 +438,11 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
     throw err;
   }
   for (const release of releases) {
+    const dshErr = validateLockDshKernel(release.lock);
+    if (dshErr !== null) {
+      if (ownsGateway) await disposeGatewayQuietly(gateway);
+      throw new Error(`${dshErr} (release ${release.releaseId})`);
+    }
     for (const artifact of release.lock.artifacts) {
       const artifactPath = path.join(workDir, 'artifacts', stripDigestPrefix(artifact.digest));
       const bytes = await readFile(artifactPath).catch(() => undefined);
@@ -419,6 +479,7 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
     gateway,
     ownsGateway,
     syntheticAuthSecret: opts.syntheticAuthSecret,
+    demoSessionUser: opts.demoSessionUser,
     onBeforeHostDispatch: opts.onBeforeHostDispatch,
   });
   const server = http.createServer((req, res) => {
@@ -457,6 +518,7 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
       throw new Error('aiapp-core: dev server failed to report its listening address');
     }
 
+    state.isLoopback = address.address === '127.0.0.1' || address.address === '::1';
     const port = address.port;
     return {
       origin: `http://127.0.0.1:${port}`,
@@ -632,6 +694,25 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
     }
 
     if (method === 'POST') {
+      // POST /_aiapp/demo-session -> explicit loopback-only demo session minting
+      if (pathname === '/_aiapp/demo-session') {
+        if (state.demoSessionUser === undefined || !state.isLoopback) {
+          sendEmpty(res, 404);
+          return;
+        }
+        const token = mintSyntheticSessionToken(state.demoSessionUser, state.syntheticAuthSecret);
+        sendJson(
+          res,
+          200,
+          { ok: true, userId: state.demoSessionUser.id },
+          releaseId,
+          {
+            'set-cookie': `aiapp_session=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax`,
+          },
+        );
+        return;
+      }
+
       // POST /service/<alias> -> managed cross-app service dispatch
       const serviceMatch = /^\/service\/([^/]+)$/.exec(pathname);
       if (serviceMatch !== null) {
@@ -723,6 +804,12 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         return;
       }
 
+      const dshKernelErr = validateLockDshKernel(lock);
+      if (dshKernelErr !== null) {
+        sendJsonError(res, 500, dshKernelErr);
+        return;
+      }
+
       // Executors are keyed by the dynamic worker id (host key), not by
       // release: the same host artifact + interface version is ONE executor
       // across releases (R1->R2 reuse); a new artifact/interface is a new
@@ -733,6 +820,9 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         kernel: state.kernel,
         hostArtifactDigest: hostArtifact.digest,
         hostInterfaceVersion: hostInterfaceVersion ?? 1,
+        ...(lock.dshKernel !== undefined
+          ? { dshKernelDigest: lock.dshKernel.runtimeArtifactSha256 }
+          : {}),
       });
       let executor = state.executors.get(hostKey);
       if (executor === undefined) {
@@ -744,20 +834,40 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           workDir: state.workDir,
           hostDigest: hostArtifact.digest,
           hostInterfaceVersion: hostInterfaceVersion ?? 1,
+          ...(lock.dshKernel !== undefined ? { dshKernelPin: lock.dshKernel } : {}),
         });
         state.executors.set(hostKey, executor);
       }
 
       await state.onBeforeHostDispatch?.({ releaseId, hostKey, service });
 
+      const verifiedUser = extractVerifiedSessionUser(req, state.syntheticAuthSecret);
+      const callContext: HostCallContext = {
+        user: verifiedUser,
+        caller: null,
+        provider: {
+          appId: resolution.appId,
+          environment: resolution.environment,
+          releaseId,
+        },
+      };
+
       try {
-        const result = await executor.dispatch(service, input, releaseId);
-        noteLastDispatch(state, hostKey, executor);
+        const result = await executor.dispatch(service, input, releaseId, callContext);
+        noteLastDispatch(state, hostKey, executor, {
+          executingAppId: resolution.appId,
+          pageReleaseId: pageRelease,
+        });
         sendJson(res, 200, result, releaseId);
       } catch (err) {
-        noteLastDispatch(state, hostKey, executor);
+        noteLastDispatch(state, hostKey, executor, {
+          executingAppId: resolution.appId,
+          pageReleaseId: pageRelease,
+        });
         if (err instanceof HostServiceNotFound) {
           sendJsonError(res, 404, err.message);
+        } else if (err instanceof HostDispatchFailed && err.status === 501 && err.bodyText !== undefined) {
+          sendJson(res, 501, parseJsonSafe(err.bodyText, { error: err.message }), releaseId);
         } else {
           process.stderr.write(`aiapp-core: host dispatch failed: ${describeError(err)}\n`);
           sendJsonError(res, 500, describeError(err));
@@ -806,6 +916,12 @@ function parseCookieValue(cookieHeader: string | null, name: string): string | n
   return null;
 }
 
+function extractVerifiedSessionUser(req: IncomingMessage, secret: string): SyntheticUser | null {
+  const sessionToken =
+    headerValue(req, 'x-aiapp-session') ?? parseCookieValue(headerValue(req, 'cookie'), 'aiapp_session');
+  return sessionToken === null ? null : verifySyntheticSessionToken(sessionToken, secret);
+}
+
 /**
  * Handle `POST /service/<alias>`: controlled cross-app host dispatch.
  * Caller entry/release/static-deps have already been verified by `handleRequest`.
@@ -822,31 +938,38 @@ async function handleServiceDispatch(
   const { releaseId, lock } = resolution;
 
   const pageRelease = headerValue(req, PAGE_RELEASE_HEADER);
-  if (pageRelease !== null && !verifyPageRelease(state.dbPath, pageRelease, resolution.appId, resolution.environment)) {
-    sendJson(res, 409, RELOAD_REQUIRED_BODY, releaseId);
-    return;
+  let pageLock: CompositionLock | null = null;
+  if (pageRelease !== null) {
+    const resolvedPage = resolvePageReleaseLock(state.dbPath, pageRelease, resolution.appId, resolution.environment);
+    if (!resolvedPage.ok) {
+      sendJson(res, 409, RELOAD_REQUIRED_BODY, releaseId);
+      return;
+    }
+    pageLock = resolvedPage.lock;
   }
 
-  const serviceRefs = (
-    lock as {
-      serviceRefs?: ReadonlyArray<{
-        alias: string;
-        providerAppId: string;
-        exportName: string;
-        interfaceVersion: number;
-      }>;
+  const serviceRef = lock.serviceRefs?.find((item) => item.alias === alias);
+  if (pageLock !== null) {
+    const pageRef = pageLock.serviceRefs?.find((item) => item.alias === alias);
+    if (
+      (pageRef !== undefined || serviceRef !== undefined) &&
+      (pageRef === undefined ||
+        serviceRef === undefined ||
+        pageRef.providerAppId !== serviceRef.providerAppId ||
+        pageRef.exportName !== serviceRef.exportName ||
+        pageRef.interfaceVersion !== serviceRef.interfaceVersion)
+    ) {
+      sendJson(res, 409, RELOAD_REQUIRED_BODY, releaseId);
+      return;
     }
-  ).serviceRefs;
-  const serviceRef = serviceRefs?.find((item) => item.alias === alias);
+  }
+
   if (serviceRef === undefined) {
     sendJsonError(res, 404, `service ref not found: ${alias}`);
     return;
   }
 
-  const sessionToken =
-    headerValue(req, 'x-aiapp-session') ?? parseCookieValue(headerValue(req, 'cookie'), 'aiapp_session');
-  const user =
-    sessionToken === null ? null : verifySyntheticSessionToken(sessionToken, state.syntheticAuthSecret);
+  const user = extractVerifiedSessionUser(req, state.syntheticAuthSecret);
   if (user === null) {
     sendJsonError(res, 401, 'unauthorized: missing or invalid synthetic session');
     return;
@@ -899,12 +1022,21 @@ async function handleServiceDispatch(
     return;
   }
 
+  const dshKernelErr = validateLockDshKernel(managed.lock);
+  if (dshKernelErr !== null) {
+    sendJsonError(res, 500, dshKernelErr);
+    return;
+  }
+
   const providerHostKey = computeExecutorHostKey({
     appId: managed.providerAppId,
     environment: managed.environment,
     kernel: state.kernel,
     hostArtifactDigest: managed.hostDigest,
     hostInterfaceVersion: managed.hostInterfaceVersion,
+    ...(managed.lock.dshKernel !== undefined
+      ? { dshKernelDigest: managed.lock.dshKernel.runtimeArtifactSha256 }
+      : {}),
   });
   let executor = state.executors.get(providerHostKey);
   if (executor === undefined) {
@@ -916,6 +1048,7 @@ async function handleServiceDispatch(
       workDir: state.workDir,
       hostDigest: managed.hostDigest,
       hostInterfaceVersion: managed.hostInterfaceVersion,
+      ...(managed.lock.dshKernel !== undefined ? { dshKernelPin: managed.lock.dshKernel } : {}),
     });
     state.executors.set(providerHostKey, executor);
   }
@@ -936,13 +1069,17 @@ async function handleServiceDispatch(
 
   try {
     const result = await executor.dispatch(serviceRef.exportName, input, managed.releaseId, callContext);
-    noteLastDispatch(state, providerHostKey, executor);
+    noteLastDispatch(state, providerHostKey, executor, {
+      executingAppId: managed.providerAppId,
+      pageReleaseId: pageRelease,
+    });
     state.serviceDispatches += 1;
     state.lastServiceDispatch = {
       alias,
       providerAppId: managed.providerAppId,
       providerReleaseId: managed.releaseId,
       callerReleaseId: releaseId,
+      pageReleaseId: pageRelease,
       status: 200,
       runtime: 'workerd',
       hostKey: providerHostKey,
@@ -951,7 +1088,10 @@ async function handleServiceDispatch(
       'x-aiapp-provider-release': managed.releaseId,
     });
   } catch (err) {
-    noteLastDispatch(state, providerHostKey, executor);
+    noteLastDispatch(state, providerHostKey, executor, {
+      executingAppId: managed.providerAppId,
+      pageReleaseId: pageRelease,
+    });
     if (err instanceof HostServiceNotFound) {
       state.serviceDispatches += 1;
       state.lastServiceDispatch = {
@@ -959,11 +1099,14 @@ async function handleServiceDispatch(
         providerAppId: managed.providerAppId,
         providerReleaseId: managed.releaseId,
         callerReleaseId: releaseId,
+        pageReleaseId: pageRelease,
         status: 404,
         runtime: 'workerd',
         hostKey: providerHostKey,
       };
       sendJsonError(res, 404, err.message);
+    } else if (err instanceof HostDispatchFailed && err.status === 501 && err.bodyText !== undefined) {
+      sendJson(res, 501, parseJsonSafe(err.bodyText, { error: err.message }), releaseId);
     } else {
       process.stderr.write(`aiapp-core: managed service dispatch failed: ${describeError(err)}\n`);
       sendJsonError(res, 500, describeError(err));
@@ -999,6 +1142,14 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
 
 function describeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function parseJsonSafe(text: string, fallback: unknown): unknown {
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return fallback;
+  }
 }
 
 // ---------------------------------------------------------------------------

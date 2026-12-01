@@ -46,7 +46,8 @@
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, digestOfJson, parseCompositionLock } from '../contracts/index.js';
-import type { Digest } from '../contracts/index.js';
+import type { CompositionLock, Digest } from '../contracts/index.js';
+import { requireVerifiedDshKernelBaseForLock } from './kernel-admin.js';
 // Function-level cycle with ./index.js (which re-exports this module): safe
 // because its exports are only referenced inside function bodies, i.e. after
 // both modules have finished evaluating (same pattern as entry-admin.ts).
@@ -251,9 +252,11 @@ export function prepareActivation(opts: {
   const { dbPath, workDir, appId, environment } = opts;
   const busyTimeoutMs = validateBusyTimeoutMs(opts.busyTimeoutMs, 'prepareActivation');
   let targetReleaseId: string;
+  let workDirLock: CompositionLock | undefined;
   if (opts.targetReleaseId === undefined) {
     // No explicit target: derive from workDir/lock.json and verify its artifacts.
-    targetReleaseId = digestOfJson(verifyWorkDirArtifacts(workDir));
+    workDirLock = verifyWorkDirArtifacts(workDir);
+    targetReleaseId = digestOfJson(workDirLock);
   } else {
     targetReleaseId = opts.targetReleaseId;
   }
@@ -264,12 +267,11 @@ export function prepareActivation(opts: {
   try {
     const lockJson = requireEligibleRegisteredRelease(db, targetReleaseId, appId, environment, 'prepareActivation');
     requireNoRevokedExportDeps(db, targetReleaseId, 'prepareActivation');
-    if (opts.targetReleaseId !== undefined) {
-      // Explicit target (e.g. rollback in a shared workDir): verify the target's
-      // stored lock_json and all artifacts it references in workDir, without
-      // requiring workDir/lock.json to match the target release.
-      verifyRegisteredLockArtifacts(workDir, targetReleaseId, lockJson, 'prepareActivation');
-    }
+    const verifiedLock =
+      opts.targetReleaseId !== undefined
+        ? verifyRegisteredLockArtifacts(workDir, targetReleaseId, lockJson, 'prepareActivation')
+        : workDirLock!;
+    requireVerifiedDshKernelBaseForLock(db, verifiedLock, workDir, 'prepareActivation');
     requireLiveEntry(db, appId, environment, 'prepareActivation');
     const envRow = requireAppEnvironment(db, appId, environment, 'prepareActivation');
     // Snapshot only: the generation is read without holding the write lock for
@@ -320,7 +322,8 @@ export function activateRelease(opts: {
       // workDir are intact, and the tuple still has a live entry to serve.
       const lockJson = requireEligibleRegisteredRelease(db, targetReleaseId, appId, environment, 'activateRelease');
       requireNoRevokedExportDeps(db, targetReleaseId, 'activateRelease');
-      verifyRegisteredLockArtifacts(workDir, targetReleaseId, lockJson, 'activateRelease');
+      const verifiedLock = verifyRegisteredLockArtifacts(workDir, targetReleaseId, lockJson, 'activateRelease');
+      requireVerifiedDshKernelBaseForLock(db, verifiedLock, workDir, 'activateRelease');
       requireLiveEntry(db, appId, environment, 'activateRelease');
       requireAppEnvironment(db, appId, environment, 'activateRelease');
       // The one and only write of this whole module: a guarded CAS that flips
@@ -445,7 +448,12 @@ function requireEligibleRegisteredRelease(
 }
 
 /** Parse stored `lock_json`, confirm `digestOfJson(lock) === targetReleaseId`, and verify all artifacts in `workDir`. */
-function verifyRegisteredLockArtifacts(workDir: string, targetReleaseId: string, lockJson: string, operation: string): void {
+function verifyRegisteredLockArtifacts(
+  workDir: string,
+  targetReleaseId: string,
+  lockJson: string,
+  operation: string,
+): CompositionLock {
   let parsed: unknown;
   try {
     parsed = JSON.parse(lockJson);
@@ -461,6 +469,7 @@ function verifyRegisteredLockArtifacts(workDir: string, targetReleaseId: string,
     );
   }
   verifyLockArtifacts(workDir, lock);
+  return lock;
 }
 
 /** Refuse unless every direct or transitive export dependency of `releaseId` is unrevoked. */

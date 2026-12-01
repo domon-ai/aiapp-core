@@ -37,6 +37,8 @@ import type {
   CompositionLockExportDep,
   CompositionLockViewItem,
   CompositionLockViews,
+  Digest,
+  DshKernelPin,
   ExportDependencyDecl,
   ExportKind,
   PluginExportDecl,
@@ -49,6 +51,7 @@ const VIEW_ID_DESCRIPTION =
 const VERSION_DESCRIPTION = 'a semver version like "1.2.3" with optional "-prerelease"';
 const DIGEST_DESCRIPTION = 'a digest "sha256:" followed by 64 lowercase hex characters';
 const VIEW_ROLE_PREFIX = 'view-module:';
+const COMMIT_SHA1_PATTERN = /^[0-9a-f]{40}$/;
 
 function isExportKind(value: unknown): value is ExportKind {
   return (
@@ -65,7 +68,8 @@ function isArtifactRole(value: unknown): value is ArtifactRecord['role'] {
     value === 'shell-source' ||
     value === 'index-html' ||
     value === 'client-script' ||
-    value === 'host-module'
+    value === 'host-module' ||
+    value === 'dsh-kernel-base'
   ) {
     return true;
   }
@@ -173,6 +177,10 @@ export function parseAppDeclaration(input: unknown): AppDeclaration {
   });
 
   const views = root.views === undefined ? undefined : parseAppViews(root.views, 'app.json.views');
+  const dshKernel =
+    root.dshKernel === undefined
+      ? undefined
+      : parseDshKernelPin(root.dshKernel, 'app.json.dshKernel');
 
   return {
     schemaVersion: 1,
@@ -184,6 +192,7 @@ export function parseAppDeclaration(input: unknown): AppDeclaration {
     ...(views !== undefined ? { views } : {}),
     ...(assembledExports !== undefined ? { assembledExports } : {}),
     ...(serviceRefs !== undefined ? { serviceRefs } : {}),
+    ...(dshKernel !== undefined ? { dshKernel } : {}),
   };
 }
 
@@ -282,7 +291,7 @@ export function parseCompositionLock(input: unknown): CompositionLock {
     const artifactRaw = expectObject(raw, where);
     if (!isArtifactRole(artifactRaw.role)) {
       throw new ContractError(
-        `${where}.role: expected one of "shell-source" | "index-html" | "client-script" | "host-module" | "view-module:<id>", got ${fmt(artifactRaw.role)}`,
+        `${where}.role: expected one of "shell-source" | "index-html" | "client-script" | "host-module" | "dsh-kernel-base" | "view-module:<id>", got ${fmt(artifactRaw.role)}`,
       );
     }
     const role = artifactRaw.role;
@@ -315,6 +324,28 @@ export function parseCompositionLock(input: unknown): CompositionLock {
     root.exportDeps === undefined
       ? undefined
       : parseLockExportDeps(root.exportDeps, 'composition-lock.exportDeps');
+  const dshKernel =
+    root.dshKernel === undefined
+      ? undefined
+      : parseDshKernelPin(root.dshKernel, 'composition-lock.dshKernel');
+
+  const dshKernelArtifact = artifacts.find((a) => a.role === 'dsh-kernel-base');
+  if (dshKernel !== undefined) {
+    if (dshKernelArtifact === undefined) {
+      throw new ContractError(
+        'composition-lock: dshKernel is declared but artifacts is missing role "dsh-kernel-base"',
+      );
+    }
+    if (dshKernelArtifact.digest !== dshKernel.runtimeArtifactSha256) {
+      throw new ContractError(
+        `composition-lock: "dsh-kernel-base" artifact digest (${dshKernelArtifact.digest}) does not match dshKernel.runtimeArtifactSha256 (${dshKernel.runtimeArtifactSha256})`,
+      );
+    }
+  } else if (dshKernelArtifact !== undefined) {
+    throw new ContractError(
+      'composition-lock: artifacts contains role "dsh-kernel-base" but lock.dshKernel is missing',
+    );
+  }
 
   return {
     schemaVersion: 1,
@@ -326,6 +357,53 @@ export function parseCompositionLock(input: unknown): CompositionLock {
     ...(views !== undefined ? { views } : {}),
     ...(serviceRefs !== undefined ? { serviceRefs } : {}),
     ...(exportDeps !== undefined ? { exportDeps } : {}),
+    ...(dshKernel !== undefined ? { dshKernel } : {}),
+  };
+}
+
+function parseDshKernelPin(input: unknown, where: string): DshKernelPin {
+  const obj = expectObject(input, where);
+  const upstreamTag = expectNonEmptyString(obj.upstreamTag, `${where}.upstreamTag`);
+  const version = expectPattern(obj.version, `${where}.version`, VERSION_PATTERN, VERSION_DESCRIPTION);
+  const commit = expectPattern(
+    obj.commit,
+    `${where}.commit`,
+    COMMIT_SHA1_PATTERN,
+    'a 40-character lowercase hex git commit SHA',
+  );
+  const pluginInterfaceVersion = expectPositiveSafeInt(
+    obj.pluginInterfaceVersion,
+    `${where}.pluginInterfaceVersion`,
+  );
+  const runtimeArtifactSha256 = expectPattern(
+    obj.runtimeArtifactSha256,
+    `${where}.runtimeArtifactSha256`,
+    DIGEST_PATTERN,
+    'a digest "sha256:" followed by 64 lowercase hex characters',
+  ) as Digest;
+
+  let sdkSha256: Digest | undefined;
+  if (obj.sdkSha256 !== undefined) {
+    sdkSha256 = expectPattern(
+      obj.sdkSha256,
+      `${where}.sdkSha256`,
+      DIGEST_PATTERN,
+      'a digest "sha256:" followed by 64 lowercase hex characters',
+    ) as Digest;
+    if (sdkSha256 === runtimeArtifactSha256) {
+      throw new ContractError(
+        `${where}.sdkSha256: SDK digest must not equal runtimeArtifactSha256 (SDK digest cannot substitute for the runtime artifact)`,
+      );
+    }
+  }
+
+  return {
+    upstreamTag,
+    version,
+    commit,
+    pluginInterfaceVersion,
+    runtimeArtifactSha256,
+    ...(sdkSha256 !== undefined ? { sdkSha256 } : {}),
   };
 }
 
@@ -357,8 +435,8 @@ function parseAssembledExports(input: unknown, where: string): AppAssembledExpor
     const packageId = expectPattern(obj.packageId, `${itemWhere}.packageId`, ID_PATTERN, ID_DESCRIPTION);
     const version = expectPattern(obj.version, `${itemWhere}.version`, VERSION_PATTERN, VERSION_DESCRIPTION);
     const exportName = expectNonEmptyString(obj.exportName, `${itemWhere}.exportName`);
-    if (obj.asRole !== 'shell' && obj.asRole !== 'view') {
-      throw new ContractError(`${itemWhere}.asRole: expected "shell" | "view", got ${fmt(obj.asRole)}`);
+    if (obj.asRole !== 'shell' && obj.asRole !== 'view' && obj.asRole !== 'host') {
+      throw new ContractError(`${itemWhere}.asRole: expected "shell" | "view" | "host", got ${fmt(obj.asRole)}`);
     }
     const asRole = obj.asRole;
     let viewId: string | undefined;

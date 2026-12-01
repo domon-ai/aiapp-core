@@ -341,6 +341,44 @@ export function verifyPageRelease(dbPath: string, releaseId: string, appId: stri
 }
 
 /**
+ * Resolve and parse the composition lock of a legacy page's `releaseId` for
+ * `(appId, environment)` when the release exists and is not revoked (`revoked === 0`).
+ * Never throws: any DB error, missing/revoked release, or invalid `lock_json`
+ * returns `{ ok: false }` (fail closed).
+ */
+export function resolvePageReleaseLock(
+  dbPath: string,
+  releaseId: string,
+  appId: string,
+  environment: string,
+): { ok: true; lock: CompositionLock } | { ok: false } {
+  let db: DatabaseSync;
+  try {
+    db = openRuntimeReadOnly(dbPath);
+  } catch {
+    return { ok: false };
+  }
+  try {
+    const hasRevokedCol = hasReleaseRevokedColumn(db);
+    const row = db
+      .prepare(
+        hasRevokedCol
+          ? 'SELECT revoked AS revoked, lock_json AS lockJson FROM releases WHERE id = ? AND app_id = ? AND environment = ?'
+          : 'SELECT lock_json AS lockJson FROM releases WHERE id = ? AND app_id = ? AND environment = ?',
+      )
+      .get(releaseId, appId, environment);
+    if (row === undefined) return { ok: false };
+    if (hasRevokedCol && Number(row['revoked']) !== 0) return { ok: false };
+    const lock = parseLockJson(readString(row, 'lockJson'), releaseId);
+    return { ok: true, lock };
+  } catch {
+    return { ok: false };
+  } finally {
+    closeQuietly(db);
+  }
+}
+
+/**
  * List the current active release for every (app, environment) that has one.
  * Rows with an empty active_release_id or a revoked active release are skipped.
  * Compatible with pre-0003 databases that lack `releases.revoked` (treated as 0).

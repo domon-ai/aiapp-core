@@ -21,6 +21,7 @@ export interface HostCallContext {
 export interface ProviderGreetResult {
   message: string;
   providerVersion: string;
+  executingAppId: string | null;
   servedByReleaseId: string | null;
   callerAppId: string | null;
   callerReleaseId: string | null;
@@ -36,6 +37,7 @@ const host = {
       return {
         message: "Hello from provider B1 (v1.0.0): " + name,
         providerVersion: "B1",
+        executingAppId: ctx?.provider?.appId ?? null,
         servedByReleaseId: ctx?.provider?.releaseId ?? null,
         callerAppId: ctx?.caller?.appId ?? null,
         callerReleaseId: ctx?.caller?.releaseId ?? null,

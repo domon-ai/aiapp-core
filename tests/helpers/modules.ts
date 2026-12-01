@@ -9,6 +9,7 @@ import type {
   EntryAdminModule,
   ExportsAdminModule,
   IdentityModule,
+  KernelAdminModule,
   LauncherModule,
   ReleaseAdminModule,
   ServerModule,
@@ -273,6 +274,28 @@ export async function loadExportsAdminModule(): Promise<ExportsAdminModule> {
 }
 
 const IDENTITY_CANDIDATE_FILES = ['src/runtime/identity.ts', 'src/runtime/entry.ts'];
+
+export async function loadKernelAdminModule(): Promise<KernelAdminModule> {
+  const file = 'src/control/kernel-admin.ts';
+  const mod = await importKernelModule(file);
+  const supported = mod['SUPPORTED_DSH_KERNELS'];
+  if (!Array.isArray(supported)) {
+    throw new TypeError(`${file} 未导出 SUPPORTED_DSH_KERNELS`);
+  }
+  return {
+    SUPPORTED_DSH_KERNELS: supported as KernelAdminModule['SUPPORTED_DSH_KERNELS'],
+    prepareDshKernel: exportFunction(
+      mod,
+      'prepareDshKernel',
+      file,
+    ) as KernelAdminModule['prepareDshKernel'],
+    readDshKernelBase: exportFunction(
+      mod,
+      'readDshKernelBase',
+      file,
+    ) as KernelAdminModule['readDshKernelBase'],
+  };
+}
 
 export async function loadIdentityModule(): Promise<IdentityModule> {
   const problems: string[] = [];

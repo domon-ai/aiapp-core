@@ -16,6 +16,8 @@
  *    (`codeFetches` +1) while `hello-peer`'s `releaseId`, `lock`, and static
  *    digests remain byte-for-byte identical.
  */
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 
 import {
@@ -23,16 +25,100 @@ import {
   cleanupCrossAppScenario,
   crossAppPeerPluginDir,
   crossAppProviderPkgDir,
-  digestOfJson,
+  digestOfBytes,
   loadCrossAppBuild,
   loadCrossAppControl,
   loadCrossAppIdentity,
   loadCrossAppLauncher,
   makeCrossAppScenario,
+  normalizeDigest,
+  type CrossAppCompositionLock,
   type CrossAppScenario,
   type LoaderGatewayStats,
 } from './helpers/crossApp.js';
+import { loadCatalogModule } from './helpers/modules.js';
 import { expectPortBindable, pickPort } from './helpers/pickPort.js';
+
+interface PeerLiveSnapshot {
+  activeReleaseId: string;
+  lockJsonDigest: string;
+  diskShellDigest: string;
+  diskIndexHtmlDigest: string;
+  diskClientDigest: string;
+  httpIndexDigest: string;
+  httpClientAssetDigest: string;
+}
+
+async function capturePeerLiveSnapshot(
+  dbPath: string,
+  workDir: string,
+  peerOrigin: string,
+): Promise<PeerLiveSnapshot> {
+  const { openRuntimeReadOnly } = await loadCatalogModule();
+  const db = openRuntimeReadOnly(dbPath);
+  let activeReleaseId: string;
+  let lockJsonRaw: string;
+  try {
+    const envRow = db
+      .prepare('SELECT active_release_id FROM app_environments WHERE app_id = ? AND environment = ?')
+      .get('hello-peer', 'local') as { active_release_id?: unknown } | undefined;
+    if (!envRow || typeof envRow.active_release_id !== 'string') {
+      throw new Error('hello-peer active_release_id missing in app_environments');
+    }
+    activeReleaseId = envRow.active_release_id;
+
+    const relRow = db
+      .prepare('SELECT lock_json FROM releases WHERE id = ?')
+      .get(activeReleaseId) as { lock_json?: unknown } | undefined;
+    if (!relRow || typeof relRow.lock_json !== 'string') {
+      throw new Error(`release ${activeReleaseId} lock_json missing in releases`);
+    }
+    lockJsonRaw = relRow.lock_json;
+  } finally {
+    db.close();
+  }
+
+  const lockJsonDigest = digestOfBytes(lockJsonRaw);
+  const lock = JSON.parse(lockJsonRaw) as CrossAppCompositionLock;
+
+  const shellDeclared = artifactDigestForRole(lock, 'shell-source');
+  const indexHtmlDeclared = artifactDigestForRole(lock, 'index-html');
+  const clientDeclared = artifactDigestForRole(lock, 'client-script');
+  if (!shellDeclared || !indexHtmlDeclared || !clientDeclared) {
+    throw new Error('hello-peer lock missing expected artifact roles');
+  }
+
+  const readArtifactDigest = (declaredDigest: string): string => {
+    const bytes = readFileSync(join(workDir, 'artifacts', normalizeDigest(declaredDigest)));
+    const actual = digestOfBytes(bytes);
+    expect(actual).toBe(declaredDigest);
+    return actual;
+  };
+
+  const diskShellDigest = readArtifactDigest(shellDeclared);
+  const diskIndexHtmlDigest = readArtifactDigest(indexHtmlDeclared);
+  const diskClientDigest = readArtifactDigest(clientDeclared);
+
+  const indexResp = await fetch(`${peerOrigin}/`);
+  expect(indexResp.status).toBe(200);
+  const httpIndexDigest = digestOfBytes(Buffer.from(await indexResp.arrayBuffer()));
+
+  const clientAssetResp = await fetch(
+    `${peerOrigin}/assets/${normalizeDigest(clientDeclared)}.js`,
+  );
+  expect(clientAssetResp.status).toBe(200);
+  const httpClientAssetDigest = digestOfBytes(Buffer.from(await clientAssetResp.arrayBuffer()));
+
+  return {
+    activeReleaseId,
+    lockJsonDigest,
+    diskShellDigest,
+    diskIndexHtmlDigest,
+    diskClientDigest,
+    httpIndexDigest,
+    httpClientAssetDigest,
+  };
+}
 
 test.describe('场景八：跨 App 正向装配与提供方热升级（真实 Chromium 黑盒）', () => {
   test.describe.configure({ mode: 'serial' });
@@ -220,12 +306,10 @@ test.describe('场景八：跨 App 正向装配与提供方热升级（真实 Ch
     await expect(page.locator('#caller-info')).toContainText('callerAppId=hello-peer');
     await expect(page.locator('#caller-info')).toContainText('userId=alice');
 
-    // 5. 记录 peerReleaseId、peerLock 摘要、peer 静态 shell-source 与 index-html 摘要、gatewayStats()
-    const peerLockDigestBefore = digestOfJson(peerBuild.lock);
-    const peerShellDigestBefore = artifactDigestForRole(peerBuild.lock, 'shell-source');
-    const peerIndexHtmlDigestBefore = artifactDigestForRole(peerBuild.lock, 'index-html');
-    expect(peerShellDigestBefore).toBeTruthy();
-    expect(peerIndexHtmlDigestBefore).toBeTruthy();
+    // 5. 在 B1->B2 切换前，新开只读 SQLite 连接查询 active_release_id 与 lock_json，
+    //    从磁盘读取并 SHA-256 哈希制品，并实际 HTTP GET / 与 /assets/<clientHex>.js 哈希响应体
+    const peerSnapBefore = await capturePeerLiveSnapshot(s.dbPath, s.workDir, s.peerOrigin);
+    expect(peerSnapBefore.activeReleaseId).toBe(peerReleaseId);
     const statsBeforeUpgrade = launcher.gatewayStats();
 
     // 6. 构建并登记 hello B2（pkg-b2, 1.0.1, interfaceVersion: 1），通过 prepareActivation + activateRelease 切到 B2
@@ -281,13 +365,14 @@ test.describe('场景八：跨 App 正向装配与提供方热升级（真实 Ch
     );
     expect(navEntriesAfter).toBe(1);
 
-    const peerLockDigestAfter = digestOfJson(peerBuild.lock);
-    const peerShellDigestAfter = artifactDigestForRole(peerBuild.lock, 'shell-source');
-    const peerIndexHtmlDigestAfter = artifactDigestForRole(peerBuild.lock, 'index-html');
-    expect(peerBuild.releaseId).toBe(peerReleaseId);
-    expect(peerLockDigestAfter).toBe(peerLockDigestBefore);
-    expect(peerShellDigestAfter).toBe(peerShellDigestBefore);
-    expect(peerIndexHtmlDigestAfter).toBe(peerIndexHtmlDigestBefore);
+    const peerSnapAfter = await capturePeerLiveSnapshot(s.dbPath, s.workDir, s.peerOrigin);
+    expect(peerSnapAfter.activeReleaseId).toBe(peerReleaseId);
+    expect(peerSnapAfter.lockJsonDigest).toBe(peerSnapBefore.lockJsonDigest);
+    expect(peerSnapAfter.diskShellDigest).toBe(peerSnapBefore.diskShellDigest);
+    expect(peerSnapAfter.diskIndexHtmlDigest).toBe(peerSnapBefore.diskIndexHtmlDigest);
+    expect(peerSnapAfter.diskClientDigest).toBe(peerSnapBefore.diskClientDigest);
+    expect(peerSnapAfter.httpIndexDigest).toBe(peerSnapBefore.httpIndexDigest);
+    expect(peerSnapAfter.httpClientAssetDigest).toBe(peerSnapBefore.httpClientAssetDigest);
 
     expect(b2Resp.status()).toBe(200);
     expect(b2Resp.headers()['x-aiapp-provider-release']).toBe(b2ReleaseId);
@@ -313,10 +398,12 @@ test.describe('场景八：跨 App 正向装配与提供方热升级（真实 Ch
       {
         step: 'B1',
         providerActiveRelease: b1ReleaseId,
-        peerReleaseId,
-        peerLockDigest: peerLockDigestBefore,
-        peerShellDigest: peerShellDigestBefore,
-        peerIndexHtmlDigest: peerIndexHtmlDigestBefore,
+        peerReleaseId: peerSnapBefore.activeReleaseId,
+        peerLockDigest: peerSnapBefore.lockJsonDigest,
+        peerShellDigest: peerSnapBefore.diskShellDigest,
+        peerIndexHtmlDigest: peerSnapBefore.diskIndexHtmlDigest,
+        peerHttpIndexDigest: peerSnapBefore.httpIndexDigest,
+        peerHttpClientAssetDigest: peerSnapBefore.httpClientAssetDigest,
         navigationCount: 1,
         httpStatus: b1Resp.status(),
         servedByReleaseId: b1Payload['servedByReleaseId'],
@@ -328,10 +415,12 @@ test.describe('场景八：跨 App 正向装配与提供方热升级（真实 Ch
       {
         step: 'B2-no-reload',
         providerActiveRelease: b2ReleaseId,
-        peerReleaseId,
-        peerLockDigest: peerLockDigestAfter,
-        peerShellDigest: peerShellDigestAfter,
-        peerIndexHtmlDigest: peerIndexHtmlDigestAfter,
+        peerReleaseId: peerSnapAfter.activeReleaseId,
+        peerLockDigest: peerSnapAfter.lockJsonDigest,
+        peerShellDigest: peerSnapAfter.diskShellDigest,
+        peerIndexHtmlDigest: peerSnapAfter.diskIndexHtmlDigest,
+        peerHttpIndexDigest: peerSnapAfter.httpIndexDigest,
+        peerHttpClientAssetDigest: peerSnapAfter.httpClientAssetDigest,
         navigationCount,
         httpStatus: b2Resp.status(),
         servedByReleaseId: b2Payload['servedByReleaseId'],

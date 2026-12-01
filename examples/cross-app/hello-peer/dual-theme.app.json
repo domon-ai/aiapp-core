@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "hello-peer",
+  "name": "hello-peer",
+  "environment": "local",
+  "domains": ["http://127.0.0.1:8789"],
+  "dshKernel": {
+    "upstreamTag": "dsh-v0.2.2-rc.4",
+    "version": "0.2.2-rc.4",
+    "commit": "3f321d32bfe382212a8ed8785c1d47a5a300aa23",
+    "pluginInterfaceVersion": 1,
+    "runtimeArtifactSha256": "sha256:3db187610e8a1d2d7b25feb58ed98aeedb6cac1ae8834029b05ef81b2b80e0b8",
+    "sdkSha256": "sha256:007ab5b09cfd0b4b361d89025af8d934b4887dd6e4d21ee2183cb6f3f51154b1"
+  },
+  "assembledExports": [
+    {
+      "packageId": "hello-provider-pkg",
+      "version": "1.0.0",
+      "exportName": "ui-dual-alt",
+      "asRole": "shell"
+    },
+    {
+      "packageId": "hello-provider-pkg",
+      "version": "1.0.0",
+      "exportName": "dsh-host",
+      "asRole": "host"
+    }
+  ],
+  "plugins": [
+    { "id": "hello-peer-dual-client", "version": "1.0.0", "exports": ["client"] }
+  ],
+  "serviceRefs": [
+    {
+      "alias": "greet",
+      "providerAppId": "hello",
+      "exportName": "greet",
+      "interfaceVersion": 1
+    }
+  ]
+}

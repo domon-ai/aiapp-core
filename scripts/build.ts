@@ -1,17 +1,24 @@
 // Build CLI: assemble selected exports into content-addressed artifacts + composition lock.
-// Usage: tsx scripts/build.ts <app.json> <workDir> [--plugin <pluginId>=<pluginDir> ...] [--catalog <db.sqlite>]
+// Usage: tsx scripts/build.ts <app.json> <workDir> [--plugin <pluginId>=<pluginDir> ...] [--catalog <db.sqlite>] [--export-work-dir <dir>]
 // Only reads from --catalog when explicitly passed to resolve immutable published exports.
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { buildApp } from '../src/build/index.js';
 import { parseAppDeclaration, parsePluginManifest } from '../src/contracts/index.js';
 import type { PublishedExportInput } from '../src/contracts/index.js';
-import { readPublishedExport } from '../src/control/index.js';
+import { readDshKernelBase, readPublishedExport } from '../src/control/index.js';
+import type { BuildOptions } from '../src/build/index.js';
 
-function parseArgs(argv: string[]): { positionals: string[]; plugins: Record<string, string>; catalog?: string } {
+function parseArgs(argv: string[]): {
+  positionals: string[];
+  plugins: Record<string, string>;
+  catalog?: string;
+  exportWorkDir?: string;
+} {
   const positionals: string[] = [];
   const plugins: Record<string, string> = {};
   let catalog: string | undefined;
+  let exportWorkDir: string | undefined;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === '--plugin') {
@@ -27,13 +34,16 @@ function parseArgs(argv: string[]): { positionals: string[]; plugins: Record<str
     } else if (arg === '--catalog') {
       catalog = argv[++i];
       if (!catalog) throw new Error(`--catalog expects <db.sqlite>`);
+    } else if (arg === '--export-work-dir') {
+      exportWorkDir = argv[++i];
+      if (!exportWorkDir) throw new Error(`--export-work-dir expects <dir>`);
     } else if (arg.startsWith('--')) {
       throw new Error(`unknown option: ${arg}`);
     } else {
       positionals.push(arg);
     }
   }
-  return { positionals, plugins, catalog };
+  return { positionals, plugins, catalog, exportWorkDir };
 }
 
 function collectPublishedExports(
@@ -41,13 +51,15 @@ function collectPublishedExports(
   workDir: string,
   plugins: Record<string, string>,
   dbPath: string,
+  exportWorkDir: string,
 ): PublishedExportInput[] {
   const app = parseAppDeclaration(JSON.parse(readFileSync(appJsonPath, 'utf8')));
   const seen = new Map<string, PublishedExportInput>();
+  const artifactDir = join(exportWorkDir, 'artifacts');
   const add = (packageId: string, version: string, exportName: string): void => {
     const key = `${packageId}@${version}#${exportName}`;
     if (seen.has(key)) return;
-    const item = readPublishedExport({ dbPath, workDir, packageId, version, exportName });
+    const item = readPublishedExport({ dbPath, workDir, artifactDir, packageId, version, exportName });
     seen.set(key, item);
     for (const dep of item.dependencies) {
       add(dep.packageId, dep.version, dep.exportName);
@@ -71,17 +83,25 @@ function collectPublishedExports(
 }
 
 async function main(): Promise<void> {
-  const { positionals, plugins, catalog } = parseArgs(process.argv.slice(2));
+  const { positionals, plugins, catalog, exportWorkDir } = parseArgs(process.argv.slice(2));
   const [appJsonPath, workDir] = positionals;
   if (!appJsonPath || !workDir) {
     console.error(
-      'usage: tsx scripts/build.ts <app.json> <workDir> [--plugin <pluginId>=<pluginDir> ...] [--catalog <db.sqlite>]',
+      'usage: tsx scripts/build.ts <app.json> <workDir> [--plugin <pluginId>=<pluginDir> ...] [--catalog <db.sqlite>] [--export-work-dir <dir>]',
     );
     process.exit(2);
   }
-  const publishedExports =
-    catalog !== undefined ? collectPublishedExports(appJsonPath, workDir, plugins, catalog) : undefined;
-  const result = await buildApp({ appJsonPath, workDir, pluginDirs: plugins, publishedExports });
+  let publishedExports: PublishedExportInput[] | undefined;
+  let dshKernelBase: BuildOptions['dshKernelBase'];
+  if (catalog !== undefined) {
+    const app = parseAppDeclaration(JSON.parse(readFileSync(appJsonPath, 'utf8')));
+    publishedExports = collectPublishedExports(appJsonPath, workDir, plugins, catalog, exportWorkDir ?? dirname(catalog));
+    if (app.dshKernel !== undefined) {
+      const kernelRecord = readDshKernelBase({ dbPath: catalog, pin: app.dshKernel });
+      dshKernelBase = { pin: kernelRecord.pin, content: kernelRecord.content };
+    }
+  }
+  const result = await buildApp({ appJsonPath, workDir, pluginDirs: plugins, publishedExports, dshKernelBase });
   console.log(`build ok`);
   console.log(`  app:        ${result.lock.app.id} (${result.lock.app.environment})`);
   console.log(`  releaseId:  ${result.releaseId}`);

@@ -23,6 +23,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, canonicalJson, digestOf, digestOfJson, parseCompositionLock } from '../contracts/index.js';
+import { requireVerifiedDshKernelBaseForLock } from './kernel-admin.js';
 import type { CompositionLock, Digest } from '../contracts/index.js';
 
 function errText(err: unknown): string {
@@ -153,6 +154,7 @@ export function initHello(opts: InitHelloOptions): InitHelloResult {
   try {
     db.exec('BEGIN IMMEDIATE');
     try {
+      requireVerifiedDshKernelBaseForLock(db, lock, workDir, 'initHello');
       const exportDeps = lock.exportDeps ?? [];
       for (const dep of exportDeps) {
         const pubRow = db
@@ -455,3 +457,19 @@ export type {
   RevokeAppServiceOptions,
   RevokePublishedExportOptions,
 } from './exports-admin.js';
+
+export {
+  listDshKernelBases,
+  prepareDshKernel,
+  readDshKernelBase,
+  requireVerifiedDshKernelBaseForLock,
+  SUPPORTED_DSH_KERNELS,
+} from './kernel-admin.js';
+export type {
+  DshKernelBaseRecord,
+  ListedDshKernelBase,
+  PrepareDshKernelOptions,
+  PrepareDshKernelResult,
+  ReadDshKernelBaseOptions,
+  SupportedDshKernelEntry,
+} from './kernel-admin.js';

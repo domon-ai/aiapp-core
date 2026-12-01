@@ -144,3 +144,29 @@ pnpm exec tsx scripts/db-init.ts .local/cross-app/db.sqlite .local/cross-app --o
 pnpm exec tsx scripts/release-admin.ts .local/cross-app/db.sqlite .local/cross-app prepare --app hello --env local
 pnpm exec tsx scripts/release-admin.ts .local/cross-app/db.sqlite .local/cross-app activate <B2_RELEASE_ID> --app hello --env local --expect-gen 0
 ```
+
+## Dual-mode demo (assembled DSH kernel vs managed service, loopback-only)
+
+`scripts/dev-demo.ts` launches a loopback-only demo with an ephemeral per-process signing key (`POST /_aiapp/demo-session` is disabled in normal `scripts/dev.ts` / `launchDev` runs). `--bootstrap-dual` prepares the `dsh-v0.2.2-rc.4` minimal kernel, publishes `ui-dual` and `dsh-host`, deletes the temporary provider source copy, and builds `hello-peer` (`dual.app.json`) purely from the catalog:
+
+```bash
+pnpm exec tsx scripts/dev-demo.ts .local/demo/db.sqlite .local/demo --bootstrap-dual --ports 8787,8789
+# Open http://127.0.0.1:8789/ in a browser:
+# 1. Click "Establish Demo Session"
+# 2. Click "Run Assembled Version" (runs in hello-peer workerd on DSH minimal kernel dsh-v0.2.2-rc.4)
+# 3. Click "Call Author Managed Version" (calls hello workerd greet@v1, B1)
+#
+# In another terminal, upgrade ONLY hello to B2 (keep the browser page open without reloading):
+pnpm exec tsx scripts/build.ts examples/cross-app/hello-provider/app-b2.json .local/demo --plugin hello-provider-pkg=examples/cross-app/hello-provider/pkg-b2
+pnpm exec tsx scripts/db-init.ts .local/demo/db.sqlite .local/demo --origins <(printf '{"allowedOrigins":["http://127.0.0.1:8787","http://127.0.0.1:8789"]}\n')
+pnpm exec tsx scripts/release-admin.ts .local/demo/db.sqlite .local/demo prepare --app hello --env local
+pnpm exec tsx scripts/release-admin.ts .local/demo/db.sqlite .local/demo activate <B2_RELEASE_ID> --app hello --env local --expect-gen 0
+```
+
+## DSH minimal kernel & Tauri desktop host
+
+```bash
+pnpm kernel:admin prepare --db .local/demo/db.sqlite --work-dir .local/demo --version 0.2.2-rc.4
+pnpm kernel:admin list --db .local/demo/db.sqlite
+cargo build --offline --manifest-path tauri-desktop/Cargo.toml
+```

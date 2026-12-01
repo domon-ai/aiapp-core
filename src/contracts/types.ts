@@ -75,7 +75,7 @@ export interface AppAssembledExportRef {
   packageId: string;
   version: string;
   exportName: string;
-  asRole: 'shell' | 'view';
+  asRole: 'shell' | 'view' | 'host';
   viewId?: string;
   viewLabel?: string;
 }
@@ -86,6 +86,16 @@ export interface AppServiceRef {
   providerAppId: string;
   exportName: string;
   interfaceVersion: number;
+}
+
+/** Pin to a distilled DSH minimal kernel base artifact. */
+export interface DshKernelPin {
+  upstreamTag: string;
+  version: string;
+  commit: string;
+  pluginInterfaceVersion: number;
+  runtimeArtifactSha256: Digest;
+  sdkSha256?: Digest;
 }
 
 /** Parsed and validated shape of an `app.json` file. */
@@ -100,6 +110,7 @@ export interface AppDeclaration {
   views?: AppViewsDecl;
   assembledExports?: AppAssembledExportRef[];
   serviceRefs?: AppServiceRef[];
+  dshKernel?: DshKernelPin;
 }
 
 /** Role of a produced build artifact. Each role appears at most once per lock. */
@@ -108,6 +119,7 @@ export type ArtifactRole =
   | 'index-html'
   | 'client-script'
   | 'host-module'
+  | 'dsh-kernel-base'
   | `view-module:${string}`;
 
 /** A content-addressed record of one produced artifact. */
@@ -191,6 +203,7 @@ export interface CompositionLock {
   views?: CompositionLockViews;
   serviceRefs?: AppServiceRef[];
   exportDeps?: CompositionLockExportDep[];
+  dshKernel?: DshKernelPin;
 }
 
 /**

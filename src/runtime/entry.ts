@@ -3,6 +3,7 @@
 // public runtime API surface and re-exports it. Type-only imports from
 // `server.js` back into this module are erased, so there is no runtime cycle.
 import type { HostCallContext, LoaderGateway } from './execute.js';
+import type { SyntheticUser } from './identity.js';
 
 export type { HostCallContext };
 export {
@@ -34,6 +35,10 @@ export interface HostLastDispatch {
    * or null when the executor was driven without a release context.
    */
   releaseId: string | null;
+  /** App id whose host worker executed this dispatch, when known. */
+  executingAppId?: string;
+  /** Page release id from `x-aiapp-page-release`, or null when absent. */
+  pageReleaseId?: string | null;
 }
 
 /** Kernel counters for a running dev server. */
@@ -74,10 +79,13 @@ export interface ServiceLastDispatch {
   providerAppId: string;
   providerReleaseId: string;
   callerReleaseId: string;
+  pageReleaseId: string | null;
   status: number;
   runtime: 'workerd';
   hostKey: string;
 }
+
+export type ServiceDispatchRecord = ServiceLastDispatch;
 
 /** A started dev server bound to 127.0.0.1. */
 export interface DevServer {
@@ -105,6 +113,11 @@ export interface DevServerOptions {
    * or `aiapp_session` cookie). Defaults to `DEFAULT_LOCAL_SYNTHETIC_SECRET`.
    */
   syntheticAuthSecret?: string;
+  /**
+   * Optional demo user for loopback-only `POST /_aiapp/demo-session`.
+   * Must remain `undefined` in normal dev/production startup.
+   */
+  demoSessionUser?: SyntheticUser;
   /**
    * Optional test hook invoked on `POST /host/<service>` right before
    * `executor.dispatch(...)`, after entry verification, per-request release

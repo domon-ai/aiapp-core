@@ -12,7 +12,7 @@
 //   in revoked_app_services (idempotent; never touches static exports or entries).
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, canonicalJson, digestOf } from '../contracts/index.js';
 import type { Digest, ExportDependencyDecl, ExportKind, PublishedExportInput } from '../contracts/index.js';
@@ -38,7 +38,8 @@ export interface PublishExportResult {
 
 export interface ReadPublishedExportOptions {
   dbPath: string;
-  workDir: string;
+  workDir?: string;
+  artifactDir?: string;
   packageId: string;
   version: string;
   exportName: string;
@@ -437,7 +438,21 @@ export function readPublishedExport(opts: ReadPublishedExportOptions): Published
     }
 
     const hex = artifactDigest.slice('sha256:'.length);
-    const artifactPath = join(workDir, 'artifacts', hex);
+    let artifactPath: string;
+    if (opts.artifactDir !== undefined) {
+      const explicitDir = requireNonEmptyString(opts.artifactDir, 'artifactDir', 'readPublishedExport');
+      const directPath = join(explicitDir, hex);
+      const nestedPath = join(explicitDir, 'artifacts', hex);
+      artifactPath = !existsSync(directPath) && existsSync(nestedPath) ? nestedPath : directPath;
+    } else {
+      const fallbackPath = join(dirname(dbPath), 'artifacts', hex);
+      if (workDir !== undefined && workDir.length > 0) {
+        const primaryPath = join(workDir, 'artifacts', hex);
+        artifactPath = existsSync(primaryPath) ? primaryPath : fallbackPath;
+      } else {
+        artifactPath = fallbackPath;
+      }
+    }
     let stat: Stats;
     try {
       stat = statSync(artifactPath);
