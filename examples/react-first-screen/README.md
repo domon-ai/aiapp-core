@@ -12,11 +12,29 @@
 
 ## 可复制命令
 
-### 1. 离线冻结安装 React 依赖（独立于根仓）
+### 1. 安装依赖（先根仓，再样例子包）
+
+前置步骤——安装根仓工具链（不含 React，根仓 `package.json` / `pnpm-lock.yaml` 零 React 依赖）：
+
+```bash
+pnpm install --frozen-lockfile
+```
+
+全新机器 / 空 pnpm store 首次冻结安装样例子包（需访问公开 npm registry）：
+
+```bash
+pnpm --dir examples/react-first-screen install --frozen-lockfile --ignore-workspace
+```
+
+同一 pnpm store 已填充锁定包后的离线复跑：
 
 ```bash
 pnpm --dir examples/react-first-screen install --frozen-lockfile --ignore-workspace --offline
 ```
+
+退出码说明：
+- `0`：冻结安装成功（首次冷装从公开 registry 下载锁定依赖写入 store；后续 `--offline` 从已有 store 离线复用）。
+- `1`（`ERR_PNPM_NO_OFFLINE_TARBALL`）：空 store 下直接执行 `--offline` 预期失败；须先执行一次不带 `--offline` 的冻结安装。
 
 ### 2. 构建并注册（完整 React 首屏接管 + DSH `0.2.2-rc.4` 宿主）
 
@@ -51,3 +69,11 @@ pnpm exec tsx examples/react-first-screen/scripts/dev.ts --shell-only --port 878
 ```bash
 pnpm exec playwright test tests/react-r8/react-first-screen.e2e.test.ts --retries=0
 ```
+
+### 6. 可选：独立空 store 安装边界复验（依赖公开 registry）
+
+```bash
+node tests/react-install-r8/verify-clean-install.mjs
+```
+
+在隔离临时目录与空 store 下依次验证：空 store `--offline` 边界（退出码 `1`）→ 公开 registry 冻结冷装（退出码 `0`）→ 同一 store 离线复跑（退出码 `0`）。公开 registry 不可达时自动跳过冷装两步并输出未验证说明（脚本退出码 `0`）。
