@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "draft-inspector-view",
+  "version": "1.0.0",
+  "exports": {
+    "shell": { "kind": "shell", "entry": "./shell.html" },
+    "previewView": { "kind": "view", "entry": "./preview-view.ts" }
+  }
+}

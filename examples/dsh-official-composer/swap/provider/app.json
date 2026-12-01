@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "draft-inspector-provider",
+  "name": "draft-inspector-provider",
+  "environment": "local",
+  "domains": ["http://127.0.0.1:8791"],
+  "plugins": [
+    {
+      "id": "draft-inspector-view",
+      "version": "1.0.0",
+      "exports": ["shell"]
+    }
+  ]
+}
