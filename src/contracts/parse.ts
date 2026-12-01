@@ -25,6 +25,7 @@ import type {
   AppDeclaration,
   AppPluginRef,
   ArtifactRecord,
+  BuildInfo,
   CompositionLock,
   ExportKind,
   PluginExportDecl,
@@ -156,12 +157,14 @@ export function parseCompositionLock(input: unknown): CompositionLock {
     if (sourceRaw.kind !== 'local') {
       throw new ContractError(`${where}.source.kind: expected "local", got ${fmt(sourceRaw.kind)}`);
     }
-    const sourcePath = expectNonEmptyString(sourceRaw.path, `${where}.source.path`);
+    // Source records only the kind: the release identity must stay portable,
+    // so no machine-local path is read or echoed here (a legacy "path" field,
+    // if present, is loosely ignored, never carried into the parsed lock).
     const selectedExports = expectUniqueStringList(pluginRaw.selectedExports, `${where}.selectedExports`);
     return {
       id: pluginId,
       version: pluginVersion,
-      source: { kind: 'local' as const, path: sourcePath },
+      source: { kind: 'local' as const },
       selectedExports,
     };
   });
@@ -201,4 +204,32 @@ export function parseCompositionLock(input: unknown): CompositionLock {
     plugins,
     artifacts,
   };
+}
+
+/**
+ * Parse and validate a `build-info.json` trace document. This is provenance
+ * metadata only: it is never part of the composition lock and never
+ * participates in any digest. Unknown extra fields are ignored; the fields
+ * below must all be present and well-formed.
+ */
+export function parseBuildInfo(input: unknown): BuildInfo {
+  const root = expectObject(input, 'build-info');
+  expectSchemaVersion(root.schemaVersion, 'build-info');
+  const builtAt = expectNonEmptyString(root.builtAt, 'build-info.builtAt');
+  const pluginDirsRaw = expectObject(root.pluginDirs, 'build-info.pluginDirs');
+  const pluginDirs: Record<string, string> = {};
+  for (const id of Object.keys(pluginDirsRaw)) {
+    if (id.length === 0) {
+      throw new ContractError('build-info.pluginDirs: plugin ids must be non-empty strings');
+    }
+    pluginDirs[id] = expectNonEmptyString(pluginDirsRaw[id], `build-info.pluginDirs["${id}"]`);
+  }
+  const kernelVersion = expectPattern(
+    root.kernelVersion,
+    'build-info.kernelVersion',
+    VERSION_PATTERN,
+    VERSION_DESCRIPTION,
+  );
+  const esbuildVersion = expectNonEmptyString(root.esbuildVersion, 'build-info.esbuildVersion');
+  return { schemaVersion: 1, builtAt, pluginDirs, kernelVersion, esbuildVersion };
 }

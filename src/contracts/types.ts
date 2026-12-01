@@ -3,10 +3,11 @@
  *
  * These types describe the on-disk documents exchanged between the kernel and
  * plugins:
- * - `plugin.json`   -> PluginManifest
- * - `app.json`      -> AppDeclaration
- * - lock file       -> CompositionLock
- * - host artifact   -> HostModule (default export shape, documentation only)
+ * - `plugin.json`      -> PluginManifest
+ * - `app.json`         -> AppDeclaration
+ * - lock file          -> CompositionLock
+ * - `build-info.json`  -> BuildInfo (trace only, never part of the release identity)
+ * - host artifact      -> HostModule (default export shape, documentation only)
  */
 
 /** Content digest: `"sha256:"` followed by 64 lowercase hex characters. */
@@ -63,7 +64,16 @@ export interface ArtifactRecord {
   byteSize: number;
 }
 
-/** Parsed and validated shape of the composition lock file. */
+/**
+ * Parsed and validated shape of the composition lock file.
+ *
+ * The release identity (releaseId = digest over the canonical JSON of this
+ * document) must be portable across machines: plugin sources are therefore
+ * recorded only by kind, never by a development-machine path. Where the
+ * sources actually lived during a build is traced separately in
+ * `build-info.json` (see {@link BuildInfo}), which is not part of this
+ * document and does not participate in any digest.
+ */
 export interface CompositionLock {
   schemaVersion: 1;
   kernel: { name: 'aiapp-core'; version: string };
@@ -71,10 +81,39 @@ export interface CompositionLock {
   plugins: {
     id: string;
     version: string;
-    source: { kind: 'local'; path: string };
+    source: { kind: 'local' };
     selectedExports: string[];
   }[];
   artifacts: ArtifactRecord[];
+}
+
+/**
+ * Parsed shape of the `build-info.json` trace file a build writes next to
+ * `lock.json`. It records where the inputs physically lived when the release
+ * was produced so a release can be traced back to its sources on the machine
+ * that built it.
+ *
+ * It is deliberately NOT part of the composition lock and does not
+ * participate in the releaseId digest: two builds from identical *content*
+ * must yield identical release ids even when built in different directories
+ * (or on different machines), while their build-info traces legitimately
+ * differ. Extra fields are ignored on parse; the build layer writes exactly
+ * the fields below.
+ */
+export interface BuildInfo {
+  schemaVersion: 1;
+  /** ISO 8601 timestamp of the build (when it was produced, not what). */
+  builtAt: string;
+  /** plugin id -> absolute directory containing that plugin's plugin.json. */
+  pluginDirs: Record<string, string>;
+  /** Version of the kernel that produced the release. */
+  kernelVersion: string;
+  /**
+   * Version of the esbuild bundler that produced the artifacts (the analog
+   * of the source repo's pinned compiler constant — the compiler identity is
+   * traceable here while the release identity stays content-derived).
+   */
+  esbuildVersion: string;
 }
 
 /**

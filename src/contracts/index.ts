@@ -6,7 +6,8 @@
  *   AppDeclaration, ArtifactRole, ArtifactRecord, CompositionLock, HostModule
  * - Errors: ContractError
  * - Hashing: sha256Hex, canonicalJson, digestOf, digestOfJson
- * - Parsers: parsePluginManifest, parseAppDeclaration, parseCompositionLock
+ * - Parsers: parsePluginManifest, parseAppDeclaration, parseCompositionLock,
+ *   parseBuildInfo (trace-only `build-info.json`, outside the release identity)
  * - Cross-document pinning: assertExactVersionMatch (exact version or refuse,
  *   no fallback)
  * - Build-time disk verification: verifyPluginManifestEntriesOnDisk

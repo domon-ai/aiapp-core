@@ -14,17 +14,25 @@
 //   bundling is additionally anchored at the absolute plugin directory via
 //   esbuild's absWorkingDir, so output bytes never depend on where the build
 //   was started.
-// - Deterministic: building the same inputs twice yields identical digests.
+// - Deterministic and portable: building the same *inputs* twice yields
+//   identical digests and an identical releaseId — including from two
+//   different checkouts at different absolute paths. The lock therefore never
+//   records machine-local paths; where the plugin sources physically lived is
+//   traced separately in build-info.json, which is written next to lock.json,
+//   is not part of the lock and does not participate in any digest.
 // - Never touches any database and never reads or writes .sqlite files.
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { version as ESBUILD_VERSION } from 'esbuild';
 
 import {
   ContractError,
   digestOf,
   digestOfJson,
   parseAppDeclaration,
+  parseBuildInfo,
   parseCompositionLock,
   parsePluginManifest,
 } from '../contracts/index.js';
@@ -33,6 +41,7 @@ import type {
   AppPluginRef,
   ArtifactRecord,
   ArtifactRole,
+  BuildInfo,
   CompositionLock,
   Digest,
   ExportKind,
@@ -40,6 +49,9 @@ import type {
 import { bundleClient, bundleHost } from './bundle.js';
 import type { BundleContext } from './bundle.js';
 import { injectClientScript, insertAssembledMarker, validateShellHtml } from './shell.js';
+
+/** Version of the esbuild bundler that buildApp records in build-info.json traces. */
+export { ESBUILD_VERSION };
 
 export interface BuildOptions {
   /** Path to the app declaration JSON (absolute, or relative to the cwd). */
@@ -53,6 +65,8 @@ export interface BuildOptions {
 export interface BuildResult {
   releaseId: Digest;
   lock: CompositionLock;
+  /** The build-info trace written to workDir (trace only, outside the identity). */
+  buildInfo: BuildInfo;
   workDir: string;
 }
 
@@ -178,7 +192,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     plugins: plugins.map((p) => ({
       id: p.ref.id,
       version: p.ref.version,
-      source: { kind: 'local' as const, path: p.pluginDir },
+      source: { kind: 'local' as const },
       selectedExports: [...p.ref.exports],
     })),
     artifacts: withDigest.map((p) => p.record),
@@ -187,8 +201,23 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   parseCompositionLock(lock);
   const releaseId = digestOfJson(lock);
 
-  // 6. Write artifacts (content-addressed), then lock.json as the commit
-  //    point; finally re-read and re-hash every file against the lock.
+  // Build-info trace: where the inputs physically lived during THIS build,
+  // plus the bundler version that produced the artifacts (traceable source
+  // identity, outside the content-derived release identity).
+  // Trace only — never part of the lock, never part of any digest.
+  const buildInfo: BuildInfo = {
+    schemaVersion: 1,
+    builtAt: new Date().toISOString(),
+    pluginDirs: Object.fromEntries(plugins.map((p) => [p.ref.id, p.pluginDir])),
+    kernelVersion,
+    esbuildVersion: ESBUILD_VERSION,
+  };
+  // Invariant: never emit a trace the contract layer itself would reject.
+  parseBuildInfo(buildInfo);
+
+  // 6. Write artifacts (content-addressed), then the build-info trace, then
+  //    lock.json as the commit point; finally re-read and re-hash every file
+  //    against the lock.
   const artifactsDir = path.join(workDir, 'artifacts');
   try {
     await mkdir(artifactsDir, { recursive: true });
@@ -200,10 +229,15 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   for (const p of withDigest) {
     await writeFile(path.join(artifactsDir, p.hex), p.bytes);
   }
+  await writeFile(
+    path.join(workDir, 'build-info.json'),
+    `${JSON.stringify(buildInfo, null, 2)}\n`,
+    'utf8',
+  );
   await writeFile(path.join(workDir, 'lock.json'), `${JSON.stringify(lock, null, 2)}\n`, 'utf8');
   await verifyWrittenArtifacts(artifactsDir, lock.artifacts);
 
-  return { releaseId, lock, workDir };
+  return { releaseId, lock, buildInfo, workDir };
 }
 
 /** Re-read every written artifact and re-hash it against the locked record. */
