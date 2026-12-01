@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "dsh-official-composer-host",
+  "version": "1.0.0",
+  "exports": {
+    "host": {
+      "kind": "host",
+      "entry": "./host.ts",
+      "interfaceVersion": 1,
+      "services": ["analyzeComposerDraft"]
+    }
+  }
+}

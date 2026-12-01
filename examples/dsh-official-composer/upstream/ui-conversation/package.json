@@ -1,0 +1,17 @@
+{
+  "name": "@deepseek-ai/dsh-client-ui-conversation",
+  "version": "0.2.2-rc.4",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-client-ui-primitives": "*",
+    "clsx": "*",
+    "lexical": "*",
+    "react": "*"
+  }
+}

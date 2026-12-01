@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "id": "dsh-official-composer-editor",
+  "version": "1.0.0",
+  "exports": {
+    "view": {
+      "kind": "view",
+      "entry": "./view.tsx"
+    }
+  }
+}

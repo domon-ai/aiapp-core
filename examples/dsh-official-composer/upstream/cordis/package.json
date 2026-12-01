@@ -1,0 +1,11 @@
+{
+  "name": "@deepseek-ai/cordis",
+  "version": "4.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

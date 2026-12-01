@@ -1,0 +1,26 @@
+{
+  "name": "aiapp-example-dsh-official-composer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@deepseek-ai/cordis": "file:./upstream/cordis",
+    "@deepseek-ai/cosmokit": "file:./upstream/cosmokit",
+    "@deepseek-ai/dsh-client-ui-conversation": "file:./upstream/ui-conversation",
+    "@deepseek-ai/dsh-client-ui-primitives": "file:./upstream/ui-primitives",
+    "@deepseek-ai/dsh-client-ui-renderer": "file:./upstream/ui-renderer",
+    "@deepseek-ai/dsh-client-ui-slots": "file:./upstream/ui-slots",
+    "@lexical/history": "0.49.0",
+    "@lexical/plain-text": "0.49.0",
+    "@lexical/utils": "0.49.0",
+    "clsx": "2.1.1",
+    "lexical": "0.49.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "use-sync-external-store": "1.7.0"
+  },
+  "devDependencies": {
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.7"
+  }
+}

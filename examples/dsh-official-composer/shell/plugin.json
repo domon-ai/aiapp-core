@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "dsh-official-composer-shell",
+  "version": "1.0.0",
+  "exports": {
+    "shell": { "kind": "shell", "entry": "./shell.html" },
+    "client": { "kind": "client", "entry": "./boot.ts" }
+  }
+}

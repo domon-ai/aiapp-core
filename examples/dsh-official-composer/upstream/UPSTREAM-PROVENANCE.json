@@ -1,0 +1,332 @@
+{
+  "upstreamRepo": "https://github.com/deepseek-ai/deepseek-harness.git",
+  "upstreamTag": "dsh-v0.2.2-rc.4",
+  "upstreamCommit": "3f321d32bfe382212a8ed8785c1d47a5a300aa23",
+  "license": "MIT",
+  "files": [
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cosmokit/src/array.ts",
+      "upstreamPath": "vendor/cosmokit/src/array.ts",
+      "gitBlobSha1": "18ed5e407fe6932b2ca9eb2267d63deffca3a8cf",
+      "sha256": "cf4de899ecffd66a90d8cef6f4c7d127d31f77f776d8e173d41c30d2d7632cf7",
+      "byteSize": 1453
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cosmokit/src/index.ts",
+      "upstreamPath": "vendor/cosmokit/src/index.ts",
+      "gitBlobSha1": "b6b7144168ae62cf1242fe051baa4ba35babcaa7",
+      "sha256": "1087da74b9c461984e547d524ee766eebcf329a78e4720bff5b60a004ccf6e8c",
+      "byteSize": 506
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cosmokit/src/misc.ts",
+      "upstreamPath": "vendor/cosmokit/src/misc.ts",
+      "gitBlobSha1": "11ed0a8597b12314f99cf39db10fec71cede8067",
+      "sha256": "117617943074ea57c15f216905dacd2f6d1c4c2ff16586f97a7a7a87dbf2141f",
+      "byteSize": 3865
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cosmokit/src/string.ts",
+      "upstreamPath": "vendor/cosmokit/src/string.ts",
+      "gitBlobSha1": "6f7084488196e9d73075dfcdb72cd5998ba6dfe6",
+      "sha256": "5564272b3e15e49235cbe3a8b453f27306baf282d23a893982841670f65d3c04",
+      "byteSize": 3928
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cosmokit/src/time.ts",
+      "upstreamPath": "vendor/cosmokit/src/time.ts",
+      "gitBlobSha1": "6f9065493e56e8a5592704858a51a5d25f605a88",
+      "sha256": "49957c4608465a1fbd738186a92c47fffcd1fc4ba59dbf89524f8a773fe16fe2",
+      "byteSize": 3054
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cosmokit/src/types.ts",
+      "upstreamPath": "vendor/cosmokit/src/types.ts",
+      "gitBlobSha1": "0aab4420c16776750ae4c5891ec3d6c3a1a8231b",
+      "sha256": "cc49c12e4a637f7b0754ff78a8299e9c42fa40ee8c678550af0c538a80146a92",
+      "byteSize": 7038
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cosmokit/src/volatile.ts",
+      "upstreamPath": "vendor/cosmokit/src/volatile.ts",
+      "gitBlobSha1": "a64c35f253e1619c20b8f95ee32fab0e1eb2684b",
+      "sha256": "937433215595f89da249ec7cabb89e331ff4135a40c6686a95666d2095315e55",
+      "byteSize": 3637
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cosmokit/LICENSE",
+      "upstreamPath": "vendor/cosmokit/LICENSE",
+      "gitBlobSha1": "9fdec8c979b135b9433ad31949828f42a8eaa8a6",
+      "sha256": "034fb52b1d57360ecbae6cb1632a88f86fd7c3d3f5631a5f082710203dda0be7",
+      "byteSize": 1071
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cordis/src/context.ts",
+      "upstreamPath": "vendor/cordis/src/context.ts",
+      "gitBlobSha1": "b7dcf44ff6003f5443fa6e117ebdc623ae13f8ec",
+      "sha256": "fd5a4f1d2bc6b8b34729c87fda7639a07759ce07fb070ab05374acbcb9ccdc0e",
+      "byteSize": 6165
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cordis/src/events.ts",
+      "upstreamPath": "vendor/cordis/src/events.ts",
+      "gitBlobSha1": "9e7b6a6633bd661309968cc7743754d16965f62c",
+      "sha256": "a464c843822da4eb31a8d998c5e2216a817b8a7dfeacb6e1aab7f830e7320d6b",
+      "byteSize": 16163
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cordis/src/fiber.ts",
+      "upstreamPath": "vendor/cordis/src/fiber.ts",
+      "gitBlobSha1": "6da19b4767c79a9f8a019e701fa852a0b07d4072",
+      "sha256": "b64c3a97f15f0381479dcf3d25965e56dc4cecfa4a0881fc055a49f65b9945df",
+      "byteSize": 28013
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cordis/src/index.ts",
+      "upstreamPath": "vendor/cordis/src/index.ts",
+      "gitBlobSha1": "5c27008b44d50b8319ab3828ba02bd94adc5aa16",
+      "sha256": "071fb226e9a21556625e4391b28e6641b9b34b1cd402155246e0437993d8b740",
+      "byteSize": 815
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cordis/src/logger.ts",
+      "upstreamPath": "vendor/cordis/src/logger.ts",
+      "gitBlobSha1": "0dc97c16b35351fa74e811515e7e28ab45144962",
+      "sha256": "a6836ace311d0bd1abc9c1211cffcba73eff61c89ca47641efd82d91747401cb",
+      "byteSize": 8810
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cordis/src/reflect.ts",
+      "upstreamPath": "vendor/cordis/src/reflect.ts",
+      "gitBlobSha1": "89123616a0cb99c8f97b312d76340f797cbe2d1f",
+      "sha256": "047f01fcdef2aa34b4afc39deaf18c16733fabd2a5ef0d55e5c2595b22caadfd",
+      "byteSize": 16565
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cordis/src/registry.ts",
+      "upstreamPath": "vendor/cordis/src/registry.ts",
+      "gitBlobSha1": "478cf036cb2339fcd6c092ee0cb6f2babc500014",
+      "sha256": "34bbd60ae502b4f85201c204afb52a9acabde6878d9278493478c1b2183debd3",
+      "byteSize": 11753
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cordis/src/service.ts",
+      "upstreamPath": "vendor/cordis/src/service.ts",
+      "gitBlobSha1": "dc5742f8c22d338e6aee874b5bca51b3e3031165",
+      "sha256": "614205c6ce7cf1a057b8b352e96aa4fcd734c967a3d2283a126c9c61f268e3be",
+      "byteSize": 4263
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cordis/src/utils.ts",
+      "upstreamPath": "vendor/cordis/src/utils.ts",
+      "gitBlobSha1": "07f52e6477b2ecd7cc402c3025468c959cad7271",
+      "sha256": "c68bab85514ebd8cb08227367ea306b0109a214cd10965c497474eeadaaca756",
+      "byteSize": 10716
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/cordis/LICENSE",
+      "upstreamPath": "vendor/cordis/LICENSE",
+      "gitBlobSha1": "9fdec8c979b135b9433ad31949828f42a8eaa8a6",
+      "sha256": "034fb52b1d57360ecbae6cb1632a88f86fd7c3d3f5631a5f082710203dda0be7",
+      "byteSize": 1071
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-slots/src/index.ts",
+      "upstreamPath": "packages/client/ui-slots/src/index.ts",
+      "gitBlobSha1": "a6f829e88409e2c21b355e3d35432f425f5a3726",
+      "sha256": "88b9a30149c01827ee85dffc0050a723bf3dd7e8485856704804a681eb9c66d7",
+      "byteSize": 74522
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-slots/src/renderer.ts",
+      "upstreamPath": "packages/client/ui-slots/src/renderer.ts",
+      "gitBlobSha1": "caae9de6a964a81d1b485b42987d9891d15d586b",
+      "sha256": "e2f5710f2d7e2459c7ace8fb735bcce0c2c0853935ea8a2e2acd949ea8a1d6ab",
+      "byteSize": 12569
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-slots/src/store.ts",
+      "upstreamPath": "packages/client/ui-slots/src/store.ts",
+      "gitBlobSha1": "907762b7b48673b4b95588d28a8983b8e882817b",
+      "sha256": "4233ae32911848aa771910286e5f41b4c683e8c5b16da190935082ac4249cca0",
+      "byteSize": 334
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-slots/LICENSE",
+      "upstreamPath": "LICENSE",
+      "gitBlobSha1": "c1f7a78e89e4e4dc7b86664c3b3c76eb5eee1785",
+      "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "byteSize": 1065
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-renderer/src/client/app.tsx",
+      "upstreamPath": "packages/client/ui-renderer/src/client/app.tsx",
+      "gitBlobSha1": "df4399ccd5ce527ce6d3ae37cf4187ce22fd2ec8",
+      "sha256": "cd3328d22018734edfa72ade57f7806edfb5254c0b9a08b323373624a2e48d64",
+      "byteSize": 740
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-renderer/src/client/bind.ts",
+      "upstreamPath": "packages/client/ui-renderer/src/client/bind.ts",
+      "gitBlobSha1": "47d6e5bc35c833bd8c84a51e3a95bd23af831c3f",
+      "sha256": "91e70ae7ae0eca972de8c809b3e6ea77cc8d228bae6886ee782ae496cc1d4f45",
+      "byteSize": 1341
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-renderer/src/client/bindings.tsx",
+      "upstreamPath": "packages/client/ui-renderer/src/client/bindings.tsx",
+      "gitBlobSha1": "5ecc314320b3cf7213092e3ea61ece9461e83556",
+      "sha256": "ceaf302fcb4eb4ec419fc92c5b39f3667d753e67584dffbaf4540a67fc4f6672",
+      "byteSize": 7252
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-renderer/src/client/errors.ts",
+      "upstreamPath": "packages/client/ui-renderer/src/client/errors.ts",
+      "gitBlobSha1": "a0662e23d9c9c2fe10133ee02455397e6451a1e5",
+      "sha256": "594e7de016772aa6ffa3b00a83387b891d660cfb6cbbe719e82ec28871b8edac",
+      "byteSize": 179
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-renderer/src/client/index.ts",
+      "upstreamPath": "packages/client/ui-renderer/src/client/index.ts",
+      "gitBlobSha1": "f12efd09c26c8ac25f960f116f93f79a04c54c10",
+      "sha256": "bc0e0e4beaefa5d1b20cd94b64d65a38e9500b6d0a830de300b1c24e5394bb3c",
+      "byteSize": 3352
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-renderer/src/client/registry.ts",
+      "upstreamPath": "packages/client/ui-renderer/src/client/registry.ts",
+      "gitBlobSha1": "4c3f520c8a7f70be4544c0d159107d2ca2ba980a",
+      "sha256": "6b8b6b969d8bcf0314ea20438a223f3a90e1bd516571faecae5c3c01008ecf21",
+      "byteSize": 32684
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-renderer/src/client/scoped-slots.tsx",
+      "upstreamPath": "packages/client/ui-renderer/src/client/scoped-slots.tsx",
+      "gitBlobSha1": "99d59ad9c7a4e9131f90f76abe5387f785c68ce7",
+      "sha256": "7f348afba3e4aa2882ee50c7a18800fe03c606bb87b61e02ee64b99d919450a1",
+      "byteSize": 64157
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-renderer/src/client/use-sync-external-store.d.ts",
+      "upstreamPath": "packages/client/ui-renderer/src/client/use-sync-external-store.d.ts",
+      "gitBlobSha1": "d26c59be931af9b23c5b66ffe869fa4a407212d6",
+      "sha256": "88a8490fa853c36930c81fa53a5e3219c33a904b541fbbecc73956299c8a7105",
+      "byteSize": 585
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-renderer/LICENSE",
+      "upstreamPath": "LICENSE",
+      "gitBlobSha1": "c1f7a78e89e4e4dc7b86664c3b3c76eb5eee1785",
+      "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "byteSize": 1065
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-primitives/src/HoverCardGroup.tsx",
+      "upstreamPath": "packages/client/ui-primitives/src/HoverCardGroup.tsx",
+      "gitBlobSha1": "a218110e1ccdb28a54ec2d244b3be608639ea878",
+      "sha256": "1cd6af11660afddb51c216bdbf6eeb001d4619ec0f98058bcf0f8904e26684aa",
+      "byteSize": 3165
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-primitives/LICENSE",
+      "upstreamPath": "LICENSE",
+      "gitBlobSha1": "c1f7a78e89e4e4dc7b86664c3b3c76eb5eee1785",
+      "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "byteSize": 1065
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-conversation/src/client/input/editor/DraftEditor.tsx",
+      "upstreamPath": "packages/client/ui-conversation/src/client/input/editor/DraftEditor.tsx",
+      "gitBlobSha1": "a51ef34160b120568cdc41deb234424a806d18f3",
+      "sha256": "6496905b4bfd8a3809f69b44fa99305df22eccdeb553f5691a7483a1b5eac1f8",
+      "byteSize": 2916
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-conversation/src/client/input/editor/ComposerContentEditable.tsx",
+      "upstreamPath": "packages/client/ui-conversation/src/client/input/editor/ComposerContentEditable.tsx",
+      "gitBlobSha1": "b975ee1f2c3ffbf59f0c8cfbdec7b198a161ed70",
+      "sha256": "1a2a70d24d48b04e13057c40b3cec916c5f3a81c71b8c5a6006b83861b972cd8",
+      "byteSize": 1965
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-conversation/src/client/input/editor/DecoratorPortals.tsx",
+      "upstreamPath": "packages/client/ui-conversation/src/client/input/editor/DecoratorPortals.tsx",
+      "gitBlobSha1": "08a054698c74398ed63f3aa9efdcd6e51f8c0c77",
+      "sha256": "eff2df39693b18afeb7df6af47c440841b05304178255ea28f1e8359f4230b7f",
+      "byteSize": 1502
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-conversation/src/client/input/machine.ts",
+      "upstreamPath": "packages/client/ui-conversation/src/client/input/machine.ts",
+      "gitBlobSha1": "8545f964e5f005807f4058424d8bd415048fbffc",
+      "sha256": "3ffcbbd565a2e9dee058c7f7689eb99aa032a95c0be7593b1d411afdc841f472",
+      "byteSize": 8867
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-conversation/src/client/contract/composer-submission.ts",
+      "upstreamPath": "packages/client/ui-conversation/src/client/contract/composer-submission.ts",
+      "gitBlobSha1": "0a49153da68e527f62e3e54848f5234ba4dd1d3c",
+      "sha256": "cc3ae5eee623e727e889f1baefc8924bde385e602be1d762f95a768f51091510",
+      "byteSize": 1331
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-conversation/src/client/contract/input.ts",
+      "upstreamPath": "packages/client/ui-conversation/src/client/contract/input.ts",
+      "gitBlobSha1": "3d8ebd6d6ad9ec987bc660949bf067c223123942",
+      "sha256": "bba2872bb53a356886abbedf4e8e9fb95ac4a9851f398e6ad0c2a7d82d9bd58b",
+      "byteSize": 18753
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-conversation/src/client/contract/draft-editor.ts",
+      "upstreamPath": "packages/client/ui-conversation/src/client/contract/draft-editor.ts",
+      "gitBlobSha1": "86592a82db2fe80deb7cc2e1862397a591ced50f",
+      "sha256": "287c0296b1ee24731db7cd21724c80cf89fc24d8dfa8ff378a9a60cd720a1384",
+      "byteSize": 6174
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-conversation/src/submission-settings.ts",
+      "upstreamPath": "packages/client/ui-conversation/src/submission-settings.ts",
+      "gitBlobSha1": "2b95435480ec4e297158346037bd75b5e0b1f6fa",
+      "sha256": "d3975f454930090642bf9a64c641587138ae6e09d3db1121ce63ab4c8e8b8a29",
+      "byteSize": 1384
+    },
+    {
+      "localPath": "examples/dsh-official-composer/upstream/ui-conversation/LICENSE",
+      "upstreamPath": "LICENSE",
+      "gitBlobSha1": "c1f7a78e89e4e4dc7b86664c3b3c76eb5eee1785",
+      "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
+      "byteSize": 1065
+    }
+  ],
+  "localAdapterFiles": [
+    "examples/dsh-official-composer/upstream/cosmokit/package.json",
+    "examples/dsh-official-composer/upstream/cordis/package.json",
+    "examples/dsh-official-composer/upstream/ui-slots/package.json",
+    "examples/dsh-official-composer/upstream/ui-renderer/package.json",
+    "examples/dsh-official-composer/upstream/ui-primitives/package.json",
+    "examples/dsh-official-composer/upstream/ui-primitives/src/index.ts",
+    "examples/dsh-official-composer/upstream/ui-conversation/package.json",
+    "examples/dsh-official-composer/upstream/ui-conversation/src/index.ts",
+    "examples/dsh-official-composer/upstream/types/cordis.d.ts",
+    "examples/dsh-official-composer/upstream/types/cosmokit.d.ts",
+    "examples/dsh-official-composer/upstream/types/ui-slots.d.ts",
+    "examples/dsh-official-composer/upstream/types/ui-renderer.d.ts",
+    "examples/dsh-official-composer/upstream/types/ui-primitives.d.ts",
+    "examples/dsh-official-composer/upstream/types/ui-conversation.d.ts"
+  ],
+  "excludedUpstreamModules": [
+    {
+      "upstreamPath": "packages/client/ui-conversation/src/client/input/InputBar.tsx",
+      "reason": "Coupled to full host ConversationController, attachments, session-controller, and CSS modules; replaced by standalone local composer shell mounting upstream DraftEditor and SubmitMachine."
+    },
+    {
+      "upstreamPath": "packages/client/ui-conversation/src/client/input/editor/runtime.ts",
+      "reason": "DraftEditorRuntime depends on upstream host trigger hub, chip/quote nodes, and internal workspace/session services; replaced by standalone local Lexical runtime adapter."
+    },
+    {
+      "upstreamPath": "lexical (upstream visualViewport patch vs public lexical@0.49.0)",
+      "reason": "Upstream uses a patched lexical build for visualViewport scroll/caret handling; this standalone example uses unpatched public lexical@0.49.0."
+    }
+  ]
+}
