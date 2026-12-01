@@ -219,10 +219,10 @@ function createPublishedDepsPlugin(
           onError(err);
           return { errors: [{ text: err.message }] };
         }
-        if (pub.exportKind === 'shell') {
+        if (pub.exportKind === 'shell' || (pub.exportKind as string) === 'public-detail') {
           const err = new ContractError(
             `plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) export "${ctx.exportName}": ` +
-              `cannot import shell export "${key}" as a module dependency`,
+              `cannot import ${pub.exportKind} export "${key}" as a module dependency`,
           );
           onError(err);
           return { errors: [{ text: err.message }] };

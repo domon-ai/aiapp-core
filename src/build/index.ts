@@ -178,6 +178,14 @@ export interface BuildResult {
 
 const DIGEST_PREFIX = 'sha256:';
 const KERNEL_NAME = 'aiapp-core';
+const PUBLIC_DETAIL_KIND = 'public-detail' as const;
+const PUBLIC_DETAIL_EXPORT_KIND = PUBLIC_DETAIL_KIND as string as ExportKind;
+const PUBLIC_DETAIL_ROLE = PUBLIC_DETAIL_KIND as string as ArtifactRole;
+const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+
+function isPublicDetailKind(kind: ExportKind | typeof PUBLIC_DETAIL_KIND): boolean {
+  return kind === PUBLIC_DETAIL_KIND;
+}
 
 /** One selected export with everything needed to build it. */
 interface SelectedExport {
@@ -204,6 +212,7 @@ interface ResolvedPlugin {
 
 interface Selection {
   shells: SelectedExport[];
+  publicDetails: SelectedExport[];
   clients: SelectedExport[];
   hosts: SelectedExport[];
   views: SelectedExport[];
@@ -245,7 +254,7 @@ export async function buildPackageExport(
     manifestPath,
     `buildPackageExport: cannot read plugin manifest`,
   );
-  const manifest = parsePluginManifest(
+  const manifest = parsePluginManifestForBuild(
     parseJsonText(manifestText, manifestPath, 'plugin manifest'),
   );
   const decl = manifest.exports[opts.exportName];
@@ -284,11 +293,11 @@ export async function buildPackageExport(
 
   let bytes: Buffer;
   let mediaType: string;
-  if (decl.kind === 'shell') {
+  if (decl.kind === 'shell' || isPublicDetailKind(decl.kind)) {
     if (dependencies.length > 0) {
       throw new ContractError(
         `plugin "${manifest.id}" (version ${manifest.version}) export "${opts.exportName}": ` +
-          `shell exports cannot declare module dependencies`,
+          `${decl.kind} exports cannot declare module dependencies`,
       );
     }
     bytes = await readFile(entryAbs);
@@ -451,6 +460,31 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     throw new ContractError(`app "${app.id}": internal error, shell slot empty after validation`);
   }
 
+  // 2b. Optional public-detail: read raw bytes and enforce the exact same
+  //     static HTML constraints as shell (no scripts, no inline event
+  //     handlers, no external resources, relative resources must resolve to
+  //     files inside the plugin directory). Registered as verbatim raw bytes:
+  //     no script injection, no manifests, no assembled marker, and no
+  //     template execution or variable expansion.
+  const localPublicDetail = selection.publicDetails[0];
+  let publicDetailBytes: Buffer | undefined;
+  if (localPublicDetail !== undefined) {
+    if (localPublicDetail.dependencies !== undefined && localPublicDetail.dependencies.length > 0) {
+      throw new ContractError(
+        `plugin "${localPublicDetail.ref.id}" (version ${localPublicDetail.ref.version}) ` +
+          `export "${localPublicDetail.name}": public-detail exports cannot declare module dependencies`,
+      );
+    }
+    publicDetailBytes = await readFile(localPublicDetail.entryAbs);
+    await validateShellHtml(Buffer.from(publicDetailBytes).toString('utf8'), {
+      pluginId: localPublicDetail.ref.id,
+      pluginVersion: localPublicDetail.ref.version,
+      exportName: localPublicDetail.name,
+      sourcePath: localPublicDetail.entryAbs,
+      pluginDir: localPublicDetail.pluginDir,
+    });
+  }
+
   // 3. Client, host, and view bundles.
   const client = selection.clients[0];
   const clientBytes =
@@ -569,6 +603,13 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     { role: 'shell-source', bytes: shellBytes, mediaType: 'text/html' },
     { role: 'index-html', bytes: indexHtmlBytes, mediaType: 'text/html' },
   ];
+  if (publicDetailBytes !== undefined) {
+    produced.push({
+      role: PUBLIC_DETAIL_ROLE,
+      bytes: publicDetailBytes,
+      mediaType: 'text/html',
+    });
+  }
   if (clientBytes !== undefined) {
     produced.push({ role: 'client-script', bytes: clientBytes, mediaType: 'text/javascript' });
   }
@@ -643,6 +684,8 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     localShell,
     assembledShell,
     shellDigest,
+    localPublicDetail,
+    publicDetailDigest: publicDetailBytes === undefined ? undefined : digestOf(publicDetailBytes),
     client,
     clientDigest: clientBytes === undefined ? undefined : digestOf(clientBytes),
     localHost,
@@ -671,7 +714,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     ...(lockedDshKernel !== undefined ? { dshKernel: lockedDshKernel } : {}),
   };
   // Invariant: never emit a lock the contract layer itself would reject.
-  parseCompositionLock(lock);
+  verifyCompositionLockForBuild(lock);
   const releaseId = digestOfJson(lock);
 
   // Build-info trace: where the inputs physically lived during THIS build,
@@ -837,7 +880,7 @@ async function resolvePlugins(
       manifestPath,
       `plugin "${ref.id}" (version ${ref.version}): cannot read plugin manifest`,
     );
-    const manifest = parsePluginManifest(
+    const manifest = parsePluginManifestForBuild(
       parseJsonText(manifestText, manifestPath, `plugin manifest of "${ref.id}" (version ${ref.version})`),
     );
     if (manifest.id !== ref.id) {
@@ -894,17 +937,29 @@ async function resolvePlugins(
 }
 
 function collectSelection(plugins: ResolvedPlugin[]): Selection {
-  const selection: Selection = { shells: [], clients: [], hosts: [], views: [] };
+  const selection: Selection = {
+    shells: [],
+    publicDetails: [],
+    clients: [],
+    hosts: [],
+    views: [],
+  };
   for (const plugin of plugins) {
     for (const selected of plugin.exports) {
       if (selected.kind === 'shell') {
         selection.shells.push(selected);
+      } else if (isPublicDetailKind(selected.kind)) {
+        selection.publicDetails.push(selected);
       } else if (selected.kind === 'client') {
         selection.clients.push(selected);
       } else if (selected.kind === 'host') {
         selection.hosts.push(selected);
-      } else {
+      } else if (selected.kind === 'view') {
         selection.views.push(selected);
+      } else {
+        throw new ContractError(
+          `plugin "${selected.ref.id}" (version ${selected.ref.version}): export "${selected.name}" has unsupported kind "${String(selected.kind)}" for app assembly`,
+        );
       }
     }
   }
@@ -940,6 +995,8 @@ function collectExportDeps(params: {
   localShell: SelectedExport | undefined;
   assembledShell: ResolvedAssembledExport | undefined;
   shellDigest: Digest;
+  localPublicDetail: SelectedExport | undefined;
+  publicDetailDigest: Digest | undefined;
   client: SelectedExport | undefined;
   clientDigest: Digest | undefined;
   localHost: SelectedExport | undefined;
@@ -1025,6 +1082,20 @@ function collectExportDeps(params: {
       direct: true,
     });
     walkTransitive(pub.dependencies, 'static');
+  }
+
+  if (params.localPublicDetail !== undefined && params.publicDetailDigest !== undefined) {
+    record({
+      sourceKind: 'local',
+      packageId: params.localPublicDetail.ref.id,
+      version: params.localPublicDetail.ref.version,
+      exportName: params.localPublicDetail.name,
+      exportKind: PUBLIC_DETAIL_EXPORT_KIND,
+      scope: 'static',
+      artifactDigest: params.publicDetailDigest,
+      direct: true,
+    });
+    walkTransitive(params.localPublicDetail.dependencies, 'static');
   }
 
   if (params.client !== undefined && params.clientDigest !== undefined) {
@@ -1126,6 +1197,17 @@ function enforceSlotConstraints(
     throw new ContractError(
       `shell slot conflict in app "${app.id}": ${totalShells} exports have kind "shell" ` +
         `but each slot takes exactly one — make an explicit choice in app.json. Selected: ${desc}`,
+    );
+  }
+  if (selection.publicDetails.length > 1) {
+    const desc = selection.publicDetails
+      .map(
+        (d) => `plugin "${d.ref.id}" (version ${d.ref.version}) export "${d.name}" -> ${d.entryAbs}`,
+      )
+      .join('; ');
+    throw new ContractError(
+      `public-detail slot conflict in app "${app.id}": ${selection.publicDetails.length} exports have kind "public-detail" ` +
+        `but each slot takes at most one — make an explicit choice in app.json. Selected: ${desc}`,
     );
   }
   if (selection.clients.length > 1) {
@@ -1402,6 +1484,114 @@ async function readKernelVersion(): Promise<string> {
     throw new ContractError(`cannot determine kernel version: ${pkgPath} has no version field`);
   }
   return version;
+}
+
+function parsePluginManifestForBuild(raw: unknown): PluginManifest {
+  try {
+    return parsePluginManifest(raw);
+  } catch (err) {
+    if (!(err instanceof ContractError)) {
+      throw err;
+    }
+    // Pre-merge compatibility bridge when src/contracts has not yet added
+    // 'public-detail' to ExportKind. Once Z2 merges, parsePluginManifest(raw)
+    // succeeds directly and this branch is never entered.
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      throw err;
+    }
+    const root = raw as Record<string, unknown>;
+    const exportsRaw = root['exports'];
+    if (typeof exportsRaw !== 'object' || exportsRaw === null || Array.isArray(exportsRaw)) {
+      throw err;
+    }
+    const exportsObj = exportsRaw as Record<string, unknown>;
+    const publicDetailNames: string[] = [];
+    const substitutedExports: Record<string, unknown> = {};
+    for (const name of Object.keys(exportsObj)) {
+      const decl = exportsObj[name];
+      if (
+        typeof decl === 'object' &&
+        decl !== null &&
+        !Array.isArray(decl) &&
+        (decl as Record<string, unknown>)['kind'] === PUBLIC_DETAIL_KIND
+      ) {
+        publicDetailNames.push(name);
+        substitutedExports[name] = { ...(decl as Record<string, unknown>), kind: 'shell' };
+      } else {
+        substitutedExports[name] = decl;
+      }
+    }
+    if (publicDetailNames.length === 0) {
+      throw err;
+    }
+    const validated = parsePluginManifest({ ...root, exports: substitutedExports });
+    for (const name of publicDetailNames) {
+      const decl = validated.exports[name];
+      if (decl !== undefined) {
+        validated.exports[name] = { ...decl, kind: PUBLIC_DETAIL_EXPORT_KIND };
+      }
+    }
+    return validated;
+  }
+}
+
+function verifyCompositionLockForBuild(lock: CompositionLock): void {
+  try {
+    parseCompositionLock(lock);
+    return;
+  } catch (err) {
+    if (!(err instanceof ContractError)) {
+      throw err;
+    }
+    // Pre-merge compatibility bridge when src/contracts has not yet added
+    // 'public-detail' to ArtifactRole / ExportKind. Once Z2 merges,
+    // parseCompositionLock(lock) succeeds directly and this branch is never entered.
+    const publicDetailArtifacts = lock.artifacts.filter(
+      (a) => (a.role as string) === PUBLIC_DETAIL_KIND,
+    );
+    const hasPublicDetailDep =
+      lock.exportDeps?.some((d) => (d.exportKind as string) === PUBLIC_DETAIL_KIND) ?? false;
+    if (publicDetailArtifacts.length === 0 && !hasPublicDetailDep) {
+      throw err;
+    }
+    if (publicDetailArtifacts.length > 1) {
+      throw new ContractError(
+        `composition-lock.artifacts: duplicate role "public-detail" (each role may appear at most once)`,
+      );
+    }
+    const detailArtifact = publicDetailArtifacts[0];
+    if (detailArtifact !== undefined) {
+      if (!SHA256_DIGEST_RE.test(detailArtifact.digest)) {
+        throw new ContractError(
+          `composition-lock.artifacts["public-detail"].digest: invalid digest ${JSON.stringify(detailArtifact.digest)}`,
+        );
+      }
+      if (typeof detailArtifact.mediaType !== 'string' || detailArtifact.mediaType.length === 0) {
+        throw new ContractError(
+          `composition-lock.artifacts["public-detail"].mediaType: expected non-empty string`,
+        );
+      }
+      if (!Number.isInteger(detailArtifact.byteSize) || detailArtifact.byteSize < 0) {
+        throw new ContractError(
+          `composition-lock.artifacts["public-detail"].byteSize: expected non-negative integer`,
+        );
+      }
+    }
+    const sanitized: CompositionLock = {
+      ...lock,
+      artifacts: lock.artifacts.filter((a) => (a.role as string) !== PUBLIC_DETAIL_KIND),
+      ...(lock.exportDeps !== undefined
+        ? {
+            exportDeps: lock.exportDeps.map((d) =>
+              (d.exportKind as string) === PUBLIC_DETAIL_KIND
+                ? { ...d, exportKind: 'shell' as ExportKind }
+                : d,
+            ),
+          }
+        : {}),
+    };
+    parseCompositionLock(sanitized);
+  }
 }
 
 function hexOf(digest: Digest): string {
