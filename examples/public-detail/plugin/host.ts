@@ -1,5 +1,9 @@
-// Minimal on-demand host module for Public Detail Showcase (no DSH kernel lock required).
-// Exists solely to contrast root-page host dispatch against zero-host `/detail` delivery.
+// Host contribution of the Public Detail Showcase plugin (DSH minimal kernel path).
+// Registers `aiappHost` via Cordis `ctx.provide`; does NOT export legacy `default.services`.
+
+import type { Context } from '@deepseek-ai/cordis';
+
+export const name = 'public-detail-dsh-host';
 
 export interface GreetInput {
   name?: unknown;
@@ -10,13 +14,16 @@ export interface GreetResult {
   app: 'public-detail-app';
   message: string;
   servedAt: string;
+  /** OS pid under Node; the string "workerd" when hosted in a Cloudflare workerd runtime. */
   pid: number | string;
+  hostMode: 'dsh-plugin';
 }
 
 export interface StatusResult {
   ok: true;
   app: 'public-detail-app';
-  mode: 'on-demand-host';
+  mode: 'dsh-plugin';
+  hostMode: 'dsh-plugin';
   servedAt: string;
   pid: number | string;
 }
@@ -27,28 +34,30 @@ function runtimePid(): number | string {
     : 'workerd';
 }
 
-const publicDetailHost = {
-  services: {
-    greet: async (input: unknown): Promise<GreetResult> => {
-      const rawName = (input as GreetInput | null | undefined)?.name;
-      const targetName =
-        typeof rawName === 'string' && rawName.trim().length > 0 ? rawName.trim() : 'visitor';
-      return {
+export function apply(ctx: Context): void {
+  ctx.provide('aiappHost', {
+    services: {
+      greet: async (input: unknown): Promise<GreetResult> => {
+        const rawName = (input as GreetInput | null | undefined)?.name;
+        const targetName =
+          typeof rawName === 'string' && rawName.trim().length > 0 ? rawName.trim() : 'visitor';
+        return {
+          ok: true,
+          app: 'public-detail-app',
+          message: `Hello, ${targetName}! — from public-detail DSH host`,
+          servedAt: new Date().toISOString(),
+          pid: runtimePid(),
+          hostMode: 'dsh-plugin',
+        };
+      },
+      status: async (): Promise<StatusResult> => ({
         ok: true,
         app: 'public-detail-app',
-        message: `Hello, ${targetName}! — on-demand host ready`,
+        mode: 'dsh-plugin',
+        hostMode: 'dsh-plugin',
         servedAt: new Date().toISOString(),
         pid: runtimePid(),
-      };
+      }),
     },
-    status: async (): Promise<StatusResult> => ({
-      ok: true,
-      app: 'public-detail-app',
-      mode: 'on-demand-host',
-      servedAt: new Date().toISOString(),
-      pid: runtimePid(),
-    }),
-  },
-};
-
-export default publicDetailHost;
+  });
+}

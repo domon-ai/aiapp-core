@@ -1,10 +1,12 @@
 // Standalone, zero-account, zero-deployment dual-entry demo for `examples/public-detail`.
 //
-// Runs end-to-end from an empty temp directory:
-//   empty workDir -> buildApp (no dshKernel lock needed) -> initHello (dual origins) ->
-//   launchDev -> verify GET /detail (byte-identical across both entries, same canonical,
-//   zero host loads/dispatches) -> verify GET / (200, canonical) -> verify GET /sitemap.xml
-//   (primary entry only) -> verify unknown path 404 -> optional POST /host/greet contrast.
+// Runs end-to-end from an empty temp directory with a pinned DSH minimal kernel base:
+//   empty workDir -> prepareDshKernel & verifyExecutionTarget (cloudflare-workers) ->
+//   buildApp (with locked dshKernelBase) -> initHello (dual origins) ->
+//   launchDev -> verify GET /detail & GET / (byte-identical across both entries, same canonical,
+//   zero host loads/dispatches) -> verify GET /sitemap.xml (primary entry only) ->
+//   verify unknown path 404 -> optional single POST /host/greet dispatch verified against
+//   response `dshKernel`, `KernelIdentity`, and independent LOADER.get module SHA-256 digests.
 //
 // Usage:
 //   tsx examples/public-detail/demo.ts [options]
@@ -14,7 +16,7 @@
 //   --allow-existing     Allow reusing a non-empty --work-dir
 //   --ports <p1,p2>      Two explicit loopback ports (default: two ephemeral free ports)
 //   --serve              Keep both entry servers running after verification (Ctrl-C to stop)
-//   --no-host-check      Skip optional POST /host/greet contrast dispatch
+//   --no-host-check      Skip optional POST /host/greet DSH contrast dispatch
 //   --print-commands     Print equivalent step-by-step shell commands
 //   --json               Print structured JSON summary
 //   --keep               Keep auto-created temp workDir on exit
@@ -35,8 +37,30 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { buildApp } from '../../src/build/index.js';
-import { initHello } from '../../src/control/index.js';
+import {
+  computeModuleGraphDigest,
+  parseAppDeclaration,
+  verifyExecutionModulesAgainstIdentity,
+} from '../../src/contracts/index.js';
+import type {
+  Digest,
+  DshKernelPin,
+  KernelExecutionModule,
+  KernelIdentity,
+  KernelModuleRole,
+} from '../../src/contracts/index.js';
+import {
+  initHello,
+  prepareDshKernel,
+  readDshKernelBase,
+  readVendorKernelManifest,
+  verifyExecutionTarget,
+} from '../../src/control/index.js';
 import { launchDev } from '../../src/launcher/index.js';
+import {
+  getLastLoaderDispatchSample,
+  resetLastLoaderDispatchSample,
+} from '../../src/runtime/execute.js';
 
 const LINK_CANONICAL_RE = /<([^>]+)>\s*;\s*rel="canonical"/i;
 const LOC_TAG_RE = /<loc>([^<]+)<\/loc>/g;
@@ -77,10 +101,28 @@ interface EntryReport {
   sitemapLocs: string[];
 }
 
+interface DshKernelResponseField {
+  upstreamTag?: unknown;
+  version?: unknown;
+  commit?: unknown;
+  pluginInterfaceVersion?: unknown;
+  runtimeArtifactSha256?: unknown;
+  executedKernelSha256?: unknown;
+  executedKernelByteSize?: unknown;
+  sourceArtifactSha256?: unknown;
+  moduleGraphDigest?: unknown;
+  adapterGraphDigest?: unknown;
+  transformedForWorkerd?: unknown;
+  targetTransforms?: unknown;
+  loaderActive?: unknown;
+  finalModules?: unknown;
+}
+
 interface DemoReport {
   appId: string;
   releaseId: string;
   artifactRoles: string[];
+  dshKernelPin: DshKernelPin;
   canonicalOrigin: string | null;
   workDir: string;
   entries: EntryReport[];
@@ -89,15 +131,43 @@ interface DemoReport {
     detailSameCanonical: boolean;
     detailZeroHostDispatch: boolean;
     rootOkBothEntries: boolean;
+    rootZeroHostDispatch: boolean;
     sitemapPrimaryOnly: boolean;
     unknownPath404: boolean;
     hostContrastDispatched: boolean | null;
+    hostContrastDshVerified: boolean | null;
   };
   hostContrast: {
     endpoint: string;
     status: number;
     message: string;
+    loaderGetsAfter: number;
+    loaderBindsAfter: number;
     businessDispatchesAfter: number;
+    unregisteredRejectsAfter: number;
+    dshKernel: {
+      upstreamTag: string;
+      version: string;
+      commit: string;
+      pluginInterfaceVersion: number;
+      loaderActive: boolean;
+      transformedForWorkerd: boolean;
+      sourceArtifactSha256: Digest;
+      executedKernelSha256: Digest;
+      executedKernelByteSize: number;
+      moduleGraphDigest: Digest;
+      adapterGraphDigest: Digest;
+    };
+    independentAudit: {
+      registeredTargetExecSha256: Digest;
+      independentDiskTargetSha256: Digest;
+      independentLoaderKernelSha256: Digest;
+      independentLoaderHostSha256: Digest;
+      lockHostModuleSha256: Digest;
+      verifiedKernelIdentityGraphDigest: Digest;
+      verifiedInGateway: boolean;
+      sdkDigestDistinct: boolean;
+    };
   } | null;
 }
 
@@ -108,7 +178,7 @@ function usage(): never {
       '  --allow-existing     Allow reusing a non-empty --work-dir\n' +
       '  --ports <p1,p2>      Two explicit loopback ports (default: two free ports)\n' +
       '  --serve              Keep both servers running after verification\n' +
-      '  --no-host-check      Skip optional POST /host/greet contrast dispatch\n' +
+      '  --no-host-check      Skip optional POST /host/greet DSH contrast dispatch\n' +
       '  --print-commands     Print equivalent step-by-step shell commands\n' +
       '  --json               Print structured JSON summary\n' +
       '  --keep               Keep auto-created temp workDir on exit\n' +
@@ -278,7 +348,7 @@ async function probeHtmlPage(url: string): Promise<{ probe: PageProbe; bytes: Bu
   };
 }
 
-function assertCondition(condition: boolean, message: string): void {
+function assertCondition(condition: boolean, message: string): asserts condition {
   if (!condition) {
     throw new Error(`verification failed: ${message}`);
   }
@@ -287,7 +357,10 @@ function assertCondition(condition: boolean, message: string): void {
 function printStepCommands(): void {
   console.log('# Equivalent copy-pasteable commands (default ports 8787,8788):');
   console.log(
-    'pnpm exec tsx scripts/build.ts examples/public-detail/app.json .local/public-detail --plugin pd-plugin=examples/public-detail/plugin',
+    'pnpm exec tsx scripts/kernel-admin.ts .local/public-detail/db.sqlite .local/public-detail prepare --version 0.2.2-rc.4',
+  );
+  console.log(
+    'pnpm exec tsx scripts/build.ts examples/public-detail/app.json .local/public-detail --plugin pd-plugin=examples/public-detail/plugin --catalog .local/public-detail/db.sqlite',
   );
   console.log(
     'pnpm exec tsx scripts/db-init.ts .local/public-detail/db.sqlite .local/public-detail --origins config/local-origins.json',
@@ -306,6 +379,9 @@ function renderHumanReport(report: DemoReport): void {
   console.log(`  app:             ${report.appId}`);
   console.log(`  releaseId:       ${report.releaseId}`);
   console.log(`  artifacts:       ${report.artifactRoles.join(', ')}`);
+  console.log(
+    `  dshKernelPin:    ${report.dshKernelPin.upstreamTag} (${report.dshKernelPin.commit.slice(0, 12)}, base=${report.dshKernelPin.runtimeArtifactSha256.slice(0, 19)}...)`,
+  );
   console.log(`  canonicalOrigin: ${report.canonicalOrigin ?? '(none)'}`);
   console.log(`  workDir:         ${report.workDir}`);
   console.log('');
@@ -329,11 +405,19 @@ function renderHumanReport(report: DemoReport): void {
   console.log(`  /detail canonical points to primary entry:  ${report.checks.detailSameCanonical}`);
   console.log(`  /detail zero host loads/dispatches:         ${report.checks.detailZeroHostDispatch}`);
   console.log(`  / returns 200 on both entries:              ${report.checks.rootOkBothEntries}`);
+  console.log(`  / cold-open zero host loads/dispatches:     ${report.checks.rootZeroHostDispatch}`);
   console.log(`  /sitemap.xml lists primary entry only:      ${report.checks.sitemapPrimaryOnly}`);
   console.log(`  unknown path returns 404:                   ${report.checks.unknownPath404}`);
   if (report.hostContrast !== null) {
+    console.log(`  DSH host dispatch + digest audit verified:  ${report.checks.hostContrastDshVerified}`);
     console.log(
-      `  host contrast (${report.hostContrast.endpoint}): ${report.hostContrast.status} "${report.hostContrast.message}" (businessDispatches=${report.hostContrast.businessDispatchesAfter})`,
+      `  host contrast (${report.hostContrast.endpoint}): ${report.hostContrast.status} "${report.hostContrast.message}" ` +
+        `(loaderGets=${report.hostContrast.loaderGetsAfter}, loaderBinds=${report.hostContrast.loaderBindsAfter}, businessDispatches=${report.hostContrast.businessDispatchesAfter})`,
+    );
+    console.log(
+      `    dshKernel:     ${report.hostContrast.dshKernel.upstreamTag} loaderActive=${report.hostContrast.dshKernel.loaderActive} ` +
+        `exec=${report.hostContrast.dshKernel.executedKernelSha256.slice(0, 19)}... ` +
+        `graph=${report.hostContrast.dshKernel.moduleGraphDigest.slice(0, 19)}...`,
     );
   }
 }
@@ -358,23 +442,86 @@ async function main(): Promise<void> {
   // Stage a copy of examples/public-detail/app.json bound to the selected loopback ports
   // so the checked-in template remains untouched while buildApp/initHello run against real origins.
   const baseApp = JSON.parse(readFileSync(sourceAppJsonPath, 'utf8')) as Record<string, unknown>;
-  const stagedAppPath = join(workDir, 'app.json');
-  writeFileSync(
-    stagedAppPath,
-    `${JSON.stringify({ ...baseApp, domains: origins }, null, 2)}\n`,
-    'utf8',
+  const stagedAppRaw = { ...baseApp, domains: origins };
+  const stagedApp = parseAppDeclaration(stagedAppRaw);
+  assertCondition(
+    stagedApp.dshKernel !== undefined,
+    'examples/public-detail/app.json must pin dshKernel (legacy host fallback is forbidden)',
   );
+  const pinnedDshKernel = stagedApp.dshKernel!;
+
+  const stagedAppPath = join(workDir, 'app.json');
+  writeFileSync(stagedAppPath, `${JSON.stringify(stagedAppRaw, null, 2)}\n`, 'utf8');
 
   const dbPath = join(workDir, 'db.sqlite');
   let launched: Awaited<ReturnType<typeof launchDev>> | undefined;
   let shouldKeepServing = false;
 
   try {
+    // 0. Prepare and verify the pinned DSH minimal kernel base & workerd execution target
+    //    (same control-plane chain as `scripts/kernel-admin.ts prepare` & `verify`).
+    const preparedKernel = prepareDshKernel({
+      dbPath,
+      workDir,
+      version: pinnedDshKernel.version,
+    });
+    assertCondition(
+      preparedKernel.runtimeArtifactSha256 === pinnedDshKernel.runtimeArtifactSha256,
+      `prepared kernel base digest ${preparedKernel.runtimeArtifactSha256} != pinned ${pinnedDshKernel.runtimeArtifactSha256}`,
+    );
+    const verifiedTarget = verifyExecutionTarget({
+      dbPath,
+      version: pinnedDshKernel.version,
+      targetHost: 'cloudflare-workers',
+    });
+    assertCondition(
+      verifiedTarget.ok && verifiedTarget.executionSha256 !== undefined,
+      'cloudflare-workers DSH execution target verification failed',
+    );
+    const registeredTargetExecSha256 = verifiedTarget.executionSha256!;
+    const targetModuleRecord = verifiedTarget.modulesVerified.find(
+      (m) => m.moduleName === 'dsh-kernel-base.js',
+    );
+    assertCondition(
+      targetModuleRecord !== undefined,
+      'verified cloudflare-workers target missing dsh-kernel-base.js module record',
+    );
+    const independentDiskTargetBytes = readFileSync(targetModuleRecord!.artifactPath);
+    const independentDiskTargetSha256 = sha256Bytes(independentDiskTargetBytes) as Digest;
+    assertCondition(
+      independentDiskTargetSha256 === registeredTargetExecSha256,
+      `on-disk target kernel SHA-256 ${independentDiskTargetSha256} != registered ${registeredTargetExecSha256}`,
+    );
+    const vendorManifest = readVendorKernelManifest(pinnedDshKernel.version).manifest;
+    const kernelRecord = readDshKernelBase({ dbPath, pin: pinnedDshKernel });
+
     const built = await buildApp({
       appJsonPath: stagedAppPath,
       workDir,
       pluginDirs: { 'pd-plugin': pluginDir },
+      dshKernelBase: { pin: kernelRecord.pin, content: kernelRecord.content },
     });
+
+    assertCondition(
+      built.lock.dshKernel !== undefined &&
+        built.lock.dshKernel.runtimeArtifactSha256 === pinnedDshKernel.runtimeArtifactSha256,
+      'built lock.json must carry the pinned dshKernel metadata',
+    );
+    const kernelBaseArtifact = built.lock.artifacts.find((a) => a.role === 'dsh-kernel-base');
+    const hostModuleArtifact = built.lock.artifacts.find((a) => a.role === 'host-module');
+    assertCondition(
+      kernelBaseArtifact !== undefined &&
+        kernelBaseArtifact.digest === pinnedDshKernel.runtimeArtifactSha256,
+      'built lock.artifacts missing dsh-kernel-base matching pinned runtimeArtifactSha256',
+    );
+    assertCondition(hostModuleArtifact !== undefined, 'built lock.artifacts missing host-module');
+    const lockKernelDiskBytes = readFileSync(
+      join(workDir, 'artifacts', kernelBaseArtifact!.digest.slice('sha256:'.length)),
+    );
+    assertCondition(
+      sha256Bytes(lockKernelDiskBytes) === pinnedDshKernel.runtimeArtifactSha256,
+      'workDir dsh-kernel-base artifact bytes do not hash to pinned runtimeArtifactSha256',
+    );
 
     initHello({
       dbPath,
@@ -431,7 +578,7 @@ async function main(): Promise<void> {
       `GET /detail must not load or dispatch host (gateway=${JSON.stringify(statsAfterDetail)}, entryDispatches=${entryDispatchesAfterDetail})`,
     );
 
-    // 2. Cold-open GET / on both entries.
+    // 2. Cold-open GET / on both entries — verify zero host wake-up on root entry as well.
     const rootA = await probeHtmlPage(`${primaryOrigin}/`);
     const rootB = await probeHtmlPage(`${secondaryOrigin}/`);
     const rootOkBothEntries =
@@ -442,9 +589,19 @@ async function main(): Promise<void> {
       rootA.probe.canonicalUrl === rootB.probe.canonicalUrl &&
       new URL(rootA.probe.canonicalUrl).origin === primaryOrigin;
     assertCondition(rootOkBothEntries, 'GET / must return 200 with matching canonical on both entries');
+    const statsAfterRoot = launched.gatewayStats();
+    const entryDispatchesAfterRoot = launched.entries.reduce(
+      (sum, e) => sum + e.stats().hostDispatches,
+      0,
+    );
+    const rootZeroHostDispatch =
+      statsAfterRoot.loaderGets === 0 &&
+      statsAfterRoot.loaderBinds === 0 &&
+      statsAfterRoot.businessDispatches === 0 &&
+      entryDispatchesAfterRoot === 0;
     assertCondition(
-      launched.gatewayStats().businessDispatches === 0,
-      'cold GET / must not dispatch host',
+      rootZeroHostDispatch,
+      `cold GET / must not load or dispatch host (gateway=${JSON.stringify(statsAfterRoot)}, entryDispatches=${entryDispatchesAfterRoot})`,
     );
 
     // 3. GET /sitemap.xml on both entries — must list ONLY the primary entry root.
@@ -465,14 +622,23 @@ async function main(): Promise<void> {
       `sitemap.xml must list only [${expectedLoc}], got A=${JSON.stringify(sitemapLocsA)} B=${JSON.stringify(sitemapLocsB)}`,
     );
 
-    // 4. Unknown path must return honest 404.
+    // 4. Unknown path must return honest 404 (and still zero loader activity).
     const missingRes = await fetch(`${primaryOrigin}/nonexistent-public-route`);
     const unknownPath404 = missingRes.status === 404;
     assertCondition(unknownPath404, `unknown path expected 404, got ${missingRes.status}`);
+    const statsBeforeHost = launched.gatewayStats();
+    assertCondition(
+      statsBeforeHost.loaderGets === 0 &&
+        statsBeforeHost.loaderBinds === 0 &&
+        statsBeforeHost.businessDispatches === 0,
+      'light entries + sitemap + 404 must leave loaderGets/loaderBinds/businessDispatches at 0',
+    );
 
-    // 5. Optional host contrast check: POST /host/greet dispatches cleanly on demand.
+    // 5. Optional DSH host contrast check: single POST /host/greet verified via response
+    //    `dshKernel`, `KernelIdentity` module-graph validation, and independent SHA-256 digests.
     let hostContrast: DemoReport['hostContrast'] = null;
     if (opts.hostCheck) {
+      resetLastLoaderDispatchSample();
       const endpoint = `${primaryOrigin}/host/greet`;
       const hostRes = await fetch(endpoint, {
         method: 'POST',
@@ -480,18 +646,217 @@ async function main(): Promise<void> {
         body: JSON.stringify({ name: 'public-detail-demo' }),
       });
       assertCondition(hostRes.status === 200, `POST /host/greet expected 200, got ${hostRes.status}`);
-      const payload = (await hostRes.json()) as { message?: unknown };
+      const payload = (await hostRes.json()) as {
+        message?: unknown;
+        dshKernel?: DshKernelResponseField;
+      };
       const message = typeof payload.message === 'string' ? payload.message : JSON.stringify(payload);
       const afterHost = launched.gatewayStats();
       assertCondition(
-        afterHost.businessDispatches >= 1,
-        `expected businessDispatches >= 1 after POST /host/greet, got ${afterHost.businessDispatches}`,
+        afterHost.loaderGets === 1 &&
+          afterHost.loaderBinds === 1 &&
+          afterHost.businessDispatches === 1 &&
+          afterHost.unregisteredRejects === 0,
+        `expected exactly 1 loader get/bind/business dispatch after first POST /host/greet, got ${JSON.stringify({
+          loaderGets: afterHost.loaderGets,
+          loaderBinds: afterHost.loaderBinds,
+          businessDispatches: afterHost.businessDispatches,
+          unregisteredRejects: afterHost.unregisteredRejects,
+        })}`,
       );
+      assertCondition(
+        launched.entries[0]!.stats().hostDispatches === 1 &&
+          launched.entries[1]!.stats().hostDispatches === 0,
+        'only primary entry should record 1 host dispatch',
+      );
+
+      // Verify response `dshKernel` observation field against pinned target + independent digests
+      const dk = payload.dshKernel;
+      assertCondition(
+        dk !== undefined && dk !== null && typeof dk === 'object',
+        'POST /host/greet response missing dshKernel observation object',
+      );
+      assertCondition(dk!.loaderActive === true, 'dshKernel.loaderActive must be true');
+      assertCondition(
+        dk!.upstreamTag === pinnedDshKernel.upstreamTag,
+        `dshKernel.upstreamTag mismatch: ${String(dk!.upstreamTag)} != ${pinnedDshKernel.upstreamTag}`,
+      );
+      assertCondition(
+        dk!.version === pinnedDshKernel.version,
+        `dshKernel.version mismatch: ${String(dk!.version)} != ${pinnedDshKernel.version}`,
+      );
+      assertCondition(
+        dk!.commit === pinnedDshKernel.commit,
+        `dshKernel.commit mismatch: ${String(dk!.commit)} != ${pinnedDshKernel.commit}`,
+      );
+      assertCondition(
+        dk!.pluginInterfaceVersion === pinnedDshKernel.pluginInterfaceVersion,
+        `dshKernel.pluginInterfaceVersion mismatch: ${String(dk!.pluginInterfaceVersion)}`,
+      );
+      assertCondition(
+        dk!.transformedForWorkerd === true,
+        'dshKernel.transformedForWorkerd must be true',
+      );
+      assertCondition(
+        dk!.sourceArtifactSha256 === pinnedDshKernel.runtimeArtifactSha256,
+        `dshKernel.sourceArtifactSha256 mismatch: ${String(dk!.sourceArtifactSha256)} != ${pinnedDshKernel.runtimeArtifactSha256}`,
+      );
+      assertCondition(
+        typeof dk!.executedKernelSha256 === 'string' &&
+          dk!.executedKernelSha256 === dk!.runtimeArtifactSha256 &&
+          dk!.executedKernelSha256 === registeredTargetExecSha256,
+        `dshKernel executed SHA-256 (${String(dk!.executedKernelSha256)}) must match registered cloudflare-workers target (${registeredTargetExecSha256})`,
+      );
+      const sdkDigestDistinct =
+        pinnedDshKernel.sdkSha256 === undefined ||
+        (dk!.executedKernelSha256 !== pinnedDshKernel.sdkSha256 &&
+          dk!.sourceArtifactSha256 !== pinnedDshKernel.sdkSha256);
+      assertCondition(sdkDigestDistinct, 'SDK digest must never substitute for execution kernel digest');
+
+      // Independent LOADER.get raw module sample hash verification + KernelIdentity contract check
+      const sample = getLastLoaderDispatchSample();
+      assertCondition(
+        sample !== null && sample.isDsh === true && sample.businessHandlerInvoked === true,
+        'gateway must capture a DSH LOADER.get module sample with businessHandlerInvoked=true',
+      );
+      const deliveredKernelSrc = sample!.modules['dsh-kernel-base.js'];
+      const deliveredHostSrc = sample!.modules['host.js'];
+      assertCondition(
+        typeof deliveredKernelSrc === 'string' && deliveredKernelSrc.length > 0,
+        'LOADER.get module sample missing dsh-kernel-base.js',
+      );
+      assertCondition(
+        typeof deliveredHostSrc === 'string' && deliveredHostSrc.length > 0,
+        'LOADER.get module sample missing host.js',
+      );
+
+      const independentLoaderKernelSha256 = sha256Bytes(
+        Buffer.from(deliveredKernelSrc, 'utf8'),
+      ) as Digest;
+      const independentLoaderHostSha256 = sha256Bytes(
+        Buffer.from(deliveredHostSrc, 'utf8'),
+      ) as Digest;
+
+      assertCondition(
+        independentLoaderKernelSha256 === registeredTargetExecSha256 &&
+          independentLoaderKernelSha256 === independentDiskTargetSha256 &&
+          independentLoaderKernelSha256 === dk!.executedKernelSha256 &&
+          independentLoaderKernelSha256 === sample!.audit.executedKernelDigest,
+        `independent LOADER.get dsh-kernel-base.js SHA-256 (${independentLoaderKernelSha256}) mismatch against target (${registeredTargetExecSha256}) / http (${String(dk!.executedKernelSha256)}) / audit (${String(sample!.audit.executedKernelDigest)})`,
+      );
+      assertCondition(
+        independentLoaderHostSha256 === hostModuleArtifact!.digest,
+        `independent LOADER.get host.js SHA-256 (${independentLoaderHostSha256}) != lock host-module (${hostModuleArtifact!.digest})`,
+      );
+
+      const measuredFinalModules: KernelExecutionModule[] = sample!.audit.modules.map((m) => {
+        const rawSrc = sample!.modules[m.name];
+        assertCondition(
+          typeof rawSrc === 'string',
+          `LOADER.get sample missing declared module ${m.name}`,
+        );
+        const modBytes = Buffer.from(rawSrc, 'utf8');
+        return {
+          name: m.name,
+          role: m.role as KernelModuleRole,
+          sha256: sha256Bytes(modBytes) as Digest,
+          byteSize: modBytes.byteLength,
+        };
+      });
+      const independentGraphDigest = computeModuleGraphDigest(measuredFinalModules);
+      assertCondition(
+        independentGraphDigest === dk!.moduleGraphDigest &&
+          independentGraphDigest === sample!.audit.graphDigest,
+        `independent moduleGraphDigest (${independentGraphDigest}) mismatch against http (${String(dk!.moduleGraphDigest)}) / audit (${sample!.audit.graphDigest})`,
+      );
+
+      const expectedKernelIdentity: KernelIdentity = {
+        contractVersion: 'kernel-v1',
+        lockScope: 'composition-release',
+        upstream: {
+          source: 'deepseek-ai/dsh',
+          tag: pinnedDshKernel.upstreamTag,
+          version: pinnedDshKernel.version,
+          commit: pinnedDshKernel.commit,
+          distilledArtifactSha256: pinnedDshKernel.runtimeArtifactSha256,
+          distilledByteSize: vendorManifest.kernelBase.byteSize,
+          sourceFiles: [
+            {
+              path: vendorManifest.kernelBase.outputPath,
+              sha256: vendorManifest.kernelBase.sha256,
+              byteSize: vendorManifest.kernelBase.byteSize,
+            },
+          ],
+        },
+        executionTarget: {
+          platform: 'workerd',
+          kernelArtifactSha256: registeredTargetExecSha256,
+          kernelByteSize: independentDiskTargetBytes.byteLength,
+          moduleGraphDigest: independentGraphDigest,
+          targetTransforms: Array.isArray(dk!.targetTransforms)
+            ? (dk!.targetTransforms as string[])
+            : [],
+        },
+        finalModules: measuredFinalModules,
+        abi: {
+          pluginInterfaceVersion: pinnedDshKernel.pluginInterfaceVersion,
+          hostInterfaceVersion: built.lock.hostInterfaceVersion,
+        },
+        ...(pinnedDshKernel.sdkSha256 !== undefined
+          ? { sdk: { digest: pinnedDshKernel.sdkSha256, role: 'metadata-only' as const } }
+          : {}),
+      };
+      const verifiedIdentity = verifyExecutionModulesAgainstIdentity(
+        sample!.modules,
+        expectedKernelIdentity,
+        pinnedDshKernel.sdkSha256 !== undefined
+          ? { knownSdkDigests: [pinnedDshKernel.sdkSha256] }
+          : undefined,
+      );
+      assertCondition(
+        verifiedIdentity.verifiedKernelArtifactSha256 === registeredTargetExecSha256 &&
+          verifiedIdentity.verifiedModuleGraphDigest === independentGraphDigest,
+        'verifyExecutionModulesAgainstIdentity result mismatch',
+      );
+      assertCondition(
+        afterHost.lastDispatchAudit !== null &&
+          afterHost.lastDispatchAudit.verifiedInGateway === true &&
+          afterHost.lastDispatchAudit.executedKernelDigest === registeredTargetExecSha256 &&
+          afterHost.lastDispatchAudit.graphDigest === independentGraphDigest,
+        'gateway lastDispatchAudit verification failed',
+      );
+
       hostContrast = {
         endpoint,
         status: hostRes.status,
         message,
+        loaderGetsAfter: afterHost.loaderGets,
+        loaderBindsAfter: afterHost.loaderBinds,
         businessDispatchesAfter: afterHost.businessDispatches,
+        unregisteredRejectsAfter: afterHost.unregisteredRejects,
+        dshKernel: {
+          upstreamTag: dk!.upstreamTag as string,
+          version: dk!.version as string,
+          commit: dk!.commit as string,
+          pluginInterfaceVersion: dk!.pluginInterfaceVersion as number,
+          loaderActive: true,
+          transformedForWorkerd: true,
+          sourceArtifactSha256: dk!.sourceArtifactSha256 as Digest,
+          executedKernelSha256: dk!.executedKernelSha256 as Digest,
+          executedKernelByteSize: Number(dk!.executedKernelByteSize),
+          moduleGraphDigest: dk!.moduleGraphDigest as Digest,
+          adapterGraphDigest: dk!.adapterGraphDigest as Digest,
+        },
+        independentAudit: {
+          registeredTargetExecSha256,
+          independentDiskTargetSha256,
+          independentLoaderKernelSha256,
+          independentLoaderHostSha256,
+          lockHostModuleSha256: hostModuleArtifact!.digest,
+          verifiedKernelIdentityGraphDigest: verifiedIdentity.verifiedModuleGraphDigest,
+          verifiedInGateway: afterHost.lastDispatchAudit.verifiedInGateway,
+          sdkDigestDistinct,
+        },
       };
     }
 
@@ -499,6 +864,7 @@ async function main(): Promise<void> {
       appId: built.lock.app.id,
       releaseId: built.releaseId,
       artifactRoles: built.lock.artifacts.map((a) => a.role),
+      dshKernelPin: pinnedDshKernel,
       canonicalOrigin,
       workDir,
       entries: [
@@ -524,9 +890,19 @@ async function main(): Promise<void> {
         detailSameCanonical,
         detailZeroHostDispatch,
         rootOkBothEntries,
+        rootZeroHostDispatch,
         sitemapPrimaryOnly,
         unknownPath404,
-        hostContrastDispatched: hostContrast === null ? null : hostContrast.businessDispatchesAfter >= 1,
+        hostContrastDispatched:
+          hostContrast === null
+            ? null
+            : hostContrast.businessDispatchesAfter === 1 && hostContrast.loaderBindsAfter === 1,
+        hostContrastDshVerified:
+          hostContrast === null
+            ? null
+            : hostContrast.dshKernel.loaderActive &&
+              hostContrast.independentAudit.verifiedInGateway &&
+              hostContrast.independentAudit.sdkDigestDistinct,
       },
       hostContrast,
     };
