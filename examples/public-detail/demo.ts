@@ -3,25 +3,28 @@
 // Runs end-to-end from an empty temp directory with a pinned DSH minimal kernel base:
 //   empty workDir -> prepareDshKernel & verifyExecutionTarget (cloudflare-workers) ->
 //   buildApp (with locked dshKernelBase) -> initHello (dual origins) ->
-//   launchDev -> verify GET /detail & GET / (byte-identical across both entries, same canonical,
-//   zero host loads/dispatches) -> verify GET /sitemap.xml (primary entry only) ->
-//   verify unknown path 404 -> optional single POST /host/greet dispatch verified against
-//   response `dshKernel`, `KernelIdentity`, and independent LOADER.get module SHA-256 digests.
+//   launchDev -> verify GET /detail & GET / (byte-identical across both entries, exact full
+//   canonical URLs `<primaryOrigin>/detail` and `<primaryOrigin>/`, zero host loads/dispatches) ->
+//   verify GET /sitemap.xml (primary entry only) -> verify unknown path 404 -> optional single
+//   POST /host/greet dispatch verified against response `dshKernel`, `KernelIdentity`, and
+//   independent LOADER.get module SHA-256 digests.
 //
 // Usage:
 //   tsx examples/public-detail/demo.ts [options]
 //
 // Options:
-//   --work-dir <dir>     Working directory (empty unless --allow-existing; default: auto-created temp subdir)
-//   --allow-existing     Allow reusing a non-empty --work-dir (never recursively deleted)
+//   --work-dir <dir>     Working directory (empty unless --allow-existing; default: auto-created
+//                        temp subdir). All run outputs are staged inside a private per-run
+//                        subdirectory so pre-existing files (including app.json) are never overwritten.
+//   --allow-existing     Allow reusing a non-empty --work-dir (existing files are never modified or deleted)
 //   --ports <p1,p2>      Two explicit loopback ports (default: two ephemeral free ports)
 //   --serve              Keep both entry servers running after verification (Ctrl-C to stop)
 //   --no-host-check      Skip optional POST /host/greet DSH contrast dispatch
 //   --print-commands     Print equivalent step-by-step shell commands
 //   --json               Print structured JSON summary
-//   --keep               Keep auto-created temp workDir on exit (overridden by --cleanup)
-//   --cleanup            Remove auto-created temp workDir on exit; for an explicit --work-dir,
-//                        never recursively removes the directory and only deletes this run's marker file
+//   --keep               Keep auto-created temp workDir (or failed private run subdir) on exit (overridden by --cleanup)
+//   --cleanup            Remove only this run's owned temp directory / private run subdirectory on exit;
+//                        never modifies or recursively removes an explicit --work-dir or its existing files
 //                        (ignored with --serve)
 import { createHash, randomBytes } from 'node:crypto';
 import {
@@ -31,6 +34,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import net from 'node:net';
@@ -69,14 +73,22 @@ const LOC_TAG_RE = /<loc>([^<]+)<\/loc>/g;
 const TITLE_TAG_RE = /<title>([^<]+)<\/title>/i;
 const H1_TAG_RE = /<h1[^>]*>([^<]+)<\/h1>/i;
 const TEMP_DIR_PREFIX = 'aiapp-public-detail-';
+const PRIVATE_RUN_SUBDIR_PREFIX = '.aiapp-public-detail-run-';
 const RUN_MARKER_OWNER = 'examples/public-detail/demo.ts';
-const RUN_MARKER_PREFIX = '.aiapp-public-detail-run-';
+const RUN_MARKER_FILENAME = '.aiapp-public-detail-run-marker.json';
 
 interface PreparedWorkDir {
+  /** Isolated directory where this run stages app.json, db.sqlite, artifacts, and kernels. */
   workDir: string;
+  /** Caller-supplied --work-dir parent, or null when auto-created under os.tmpdir(). */
+  requestedWorkDir: string | null;
   runId: string;
   markerPath: string;
+  /** True only when `workDir` was auto-created under os.tmpdir() (no --work-dir given). */
   ownedTempDir: boolean;
+  /** True whenever `workDir` is a fresh private directory created exclusively by this run. */
+  ownedRunSubdir: boolean;
+  /** True when an explicit --work-dir already existed before this run started. */
   existedBefore: boolean;
 }
 
@@ -84,7 +96,9 @@ interface RunMarkerPayload {
   owner: string;
   runId: string;
   ownedTempDir: boolean;
+  ownedRunSubdir: boolean;
   existedBefore: boolean;
+  requestedWorkDir: string | null;
   workDir: string;
   createdAt: string;
 }
@@ -148,10 +162,12 @@ interface DemoReport {
   canonicalOrigin: string | null;
   workDir: string;
   workDirOwnership: {
+    requestedWorkDir: string | null;
     ownedTempDir: boolean;
+    ownedRunSubdir: boolean;
     existedBefore: boolean;
     runMarkerFile: string;
-    cleanupActionOnExit: 'remove-owned-temp-dir' | 'remove-run-marker-only' | 'preserve';
+    cleanupActionOnExit: 'remove-owned-temp-dir' | 'remove-private-run-subdir' | 'preserve';
   };
   entries: EntryReport[];
   checks: {
@@ -202,16 +218,17 @@ interface DemoReport {
 function usage(): never {
   console.error(
     'usage: tsx examples/public-detail/demo.ts [options]\n' +
-      '  --work-dir <dir>     Working directory (empty unless --allow-existing; default: auto-created temp subdir)\n' +
-      '  --allow-existing     Allow reusing a non-empty --work-dir (never recursively deleted)\n' +
+      '  --work-dir <dir>     Working directory (empty unless --allow-existing; default: auto-created temp subdir).\n' +
+      '                       All run outputs are isolated in a private per-run subdir so existing files (e.g. app.json) are never overwritten\n' +
+      '  --allow-existing     Allow reusing a non-empty --work-dir (existing files are never modified or deleted)\n' +
       '  --ports <p1,p2>      Two explicit loopback ports (default: two free ports)\n' +
       '  --serve              Keep both servers running after verification\n' +
       '  --no-host-check      Skip optional POST /host/greet DSH contrast dispatch\n' +
       '  --print-commands     Print equivalent step-by-step shell commands\n' +
       '  --json               Print structured JSON summary\n' +
-      '  --keep               Keep auto-created temp workDir on exit (overridden by --cleanup)\n' +
-      '  --cleanup            Remove auto-created temp workDir on exit; for an explicit --work-dir,\n' +
-      '                       never recursively deletes the directory and only removes this run\'s marker file\n' +
+      '  --keep               Keep auto-created temp workDir (or failed private run subdir) on exit (overridden by --cleanup)\n' +
+      '  --cleanup            Remove only this run\'s owned temp dir / private run subdir on exit;\n' +
+      '                       never modifies or recursively deletes an explicit --work-dir or its existing files\n' +
       '                       (ignored with --serve)',
   );
   process.exit(2);
@@ -307,52 +324,68 @@ function prepareWorkDir(workDirOpt: string | undefined, allowExisting: boolean):
   const runId = randomBytes(8).toString('hex');
   if (workDirOpt === undefined) {
     const workDir = resolve(mkdtempSync(join(tmpdir(), TEMP_DIR_PREFIX)));
-    const markerPath = join(workDir, `${RUN_MARKER_PREFIX}${runId}.json`);
+    const markerPath = join(workDir, RUN_MARKER_FILENAME);
     const marker: RunMarkerPayload = {
       owner: RUN_MARKER_OWNER,
       runId,
       ownedTempDir: true,
+      ownedRunSubdir: true,
       existedBefore: false,
+      requestedWorkDir: null,
       workDir,
       createdAt: new Date().toISOString(),
     };
     writeFileSync(markerPath, `${JSON.stringify(marker, null, 2)}\n`, 'utf8');
     return {
       workDir,
+      requestedWorkDir: null,
       runId,
       markerPath,
       ownedTempDir: true,
+      ownedRunSubdir: true,
       existedBefore: false,
     };
   }
 
-  const resolvedWorkDir = resolve(workDirOpt);
-  const existedBefore = existsSync(resolvedWorkDir);
+  const resolvedParent = resolve(workDirOpt);
+  const existedBefore = existsSync(resolvedParent);
   if (existedBefore) {
-    const entries = readdirSync(resolvedWorkDir);
+    if (!statSync(resolvedParent).isDirectory()) {
+      throw new Error(`workDir ${resolvedParent} exists and is not a directory`);
+    }
+    const entries = readdirSync(resolvedParent);
     if (entries.length > 0 && !allowExisting) {
       throw new Error(
-        `workDir ${resolvedWorkDir} is not empty (${entries.length} entries); pass an empty directory or --allow-existing`,
+        `workDir ${resolvedParent} is not empty (${entries.length} entries); pass an empty directory or --allow-existing`,
       );
     }
   } else {
-    mkdirSync(resolvedWorkDir, { recursive: true });
+    mkdirSync(resolvedParent, { recursive: true });
   }
-  const markerPath = join(resolvedWorkDir, `${RUN_MARKER_PREFIX}${runId}.json`);
+
+  // Always isolate this run's staged files (app.json, db.sqlite, artifacts, kernels, lock.json)
+  // inside a fresh OS-exclusive private subdirectory so existing caller files (including app.json)
+  // in --work-dir are NEVER overwritten and --cleanup only removes this run's own private subdir.
+  const runDir = resolve(mkdtempSync(join(resolvedParent, PRIVATE_RUN_SUBDIR_PREFIX)));
+  const markerPath = join(runDir, RUN_MARKER_FILENAME);
   const marker: RunMarkerPayload = {
     owner: RUN_MARKER_OWNER,
     runId,
     ownedTempDir: false,
+    ownedRunSubdir: true,
     existedBefore,
-    workDir: resolvedWorkDir,
+    requestedWorkDir: resolvedParent,
+    workDir: runDir,
     createdAt: new Date().toISOString(),
   };
   writeFileSync(markerPath, `${JSON.stringify(marker, null, 2)}\n`, 'utf8');
   return {
-    workDir: resolvedWorkDir,
+    workDir: runDir,
+    requestedWorkDir: resolvedParent,
     runId,
     markerPath,
     ownedTempDir: false,
+    ownedRunSubdir: true,
     existedBefore,
   };
 }
@@ -365,6 +398,8 @@ function readVerifiedRunMarker(prepared: PreparedWorkDir): RunMarkerPayload | nu
       parsed.owner === RUN_MARKER_OWNER &&
       parsed.runId === prepared.runId &&
       parsed.ownedTempDir === prepared.ownedTempDir &&
+      parsed.ownedRunSubdir === prepared.ownedRunSubdir &&
+      parsed.requestedWorkDir === prepared.requestedWorkDir &&
       parsed.workDir === prepared.workDir
     ) {
       return parsed as RunMarkerPayload;
@@ -378,21 +413,26 @@ function readVerifiedRunMarker(prepared: PreparedWorkDir): RunMarkerPayload | nu
 function determineCleanupAction(
   prepared: PreparedWorkDir,
   opts: Pick<CliOptions, 'serve' | 'keep' | 'cleanup'>,
-): 'remove-owned-temp-dir' | 'remove-run-marker-only' | 'preserve' {
+  runSucceeded: boolean,
+): 'remove-owned-temp-dir' | 'remove-private-run-subdir' | 'preserve' {
   if (opts.serve) return 'preserve';
   if (prepared.ownedTempDir) {
     return opts.cleanup || !opts.keep ? 'remove-owned-temp-dir' : 'preserve';
   }
-  return opts.cleanup ? 'remove-run-marker-only' : 'preserve';
+  if (opts.cleanup || (!runSucceeded && !opts.keep)) {
+    return 'remove-private-run-subdir';
+  }
+  return 'preserve';
 }
 
 function cleanupWorkDir(
   prepared: PreparedWorkDir,
   opts: Pick<CliOptions, 'serve' | 'keep' | 'cleanup'>,
   shouldKeepServing: boolean,
+  runSucceeded: boolean,
 ): void {
   if (shouldKeepServing) return;
-  const action = determineCleanupAction(prepared, opts);
+  const action = determineCleanupAction(prepared, opts, runSucceeded);
   if (action === 'preserve') return;
 
   const verifiedMarker = readVerifiedRunMarker(prepared);
@@ -404,6 +444,8 @@ function cleanupWorkDir(
     const tmpRootWithSep = tmpRoot.endsWith(sep) ? tmpRoot : `${tmpRoot}${sep}`;
     const isOwnedTempSubdir =
       prepared.ownedTempDir &&
+      prepared.ownedRunSubdir &&
+      prepared.requestedWorkDir === null &&
       !prepared.existedBefore &&
       verifiedMarker.ownedTempDir === true &&
       prepared.workDir.startsWith(tmpRootWithSep) &&
@@ -414,8 +456,20 @@ function cleanupWorkDir(
     return;
   }
 
-  // Explicit --work-dir: NEVER recursively remove the directory; only remove this run's marker file.
-  rmSync(prepared.markerPath, { force: true });
+  // Explicit --work-dir: NEVER recursively remove requestedWorkDir or touch any sibling file;
+  // only remove THIS run's exclusive private subdirectory inside requestedWorkDir.
+  const isOwnedPrivateRunSubdir =
+    !prepared.ownedTempDir &&
+    prepared.ownedRunSubdir &&
+    prepared.requestedWorkDir !== null &&
+    prepared.workDir !== prepared.requestedWorkDir &&
+    dirname(prepared.workDir) === prepared.requestedWorkDir &&
+    basename(prepared.workDir).startsWith(PRIVATE_RUN_SUBDIR_PREFIX) &&
+    verifiedMarker.ownedRunSubdir === true &&
+    verifiedMarker.requestedWorkDir === prepared.requestedWorkDir;
+  if (isOwnedPrivateRunSubdir) {
+    rmSync(prepared.workDir, { recursive: true, force: true });
+  }
 }
 
 function sha256Bytes(bytes: Buffer): string {
@@ -505,6 +559,9 @@ function renderHumanReport(report: DemoReport): void {
     `  dshKernelPin:    ${report.dshKernelPin.upstreamTag} (${report.dshKernelPin.commit.slice(0, 12)}, base=${report.dshKernelPin.runtimeArtifactSha256.slice(0, 19)}...)`,
   );
   console.log(`  canonicalOrigin: ${report.canonicalOrigin ?? '(none)'}`);
+  if (report.workDirOwnership.requestedWorkDir !== null) {
+    console.log(`  requestedDir:    ${report.workDirOwnership.requestedWorkDir} (untouched)`);
+  }
   console.log(`  workDir:         ${report.workDir}`);
   console.log('');
   for (const entry of report.entries) {
@@ -558,6 +615,7 @@ async function main(): Promise<void> {
   const { workDir } = preparedWorkDir;
   let launched: Awaited<ReturnType<typeof launchDev>> | undefined;
   let shouldKeepServing = false;
+  let runSucceeded = false;
 
   try {
     const ports = opts.ports ?? (await pickTwoDistinctFreePorts());
@@ -680,15 +738,16 @@ async function main(): Promise<void> {
     const detailSameBytes = Buffer.compare(detailA.bytes, detailB.bytes) === 0;
     assertCondition(detailSameBytes, 'primary and secondary /detail responses must be byte-identical');
 
+    const expectedDetailCanonical = `${primaryOrigin}/detail`;
     const detailCanonA = detailA.probe.canonicalUrl;
     const detailCanonB = detailB.probe.canonicalUrl;
     const detailSameCanonical =
-      detailCanonA !== null &&
-      detailCanonA === detailCanonB &&
-      new URL(detailCanonA).origin === primaryOrigin;
+      detailCanonA === expectedDetailCanonical &&
+      detailCanonB === expectedDetailCanonical &&
+      new URL(detailCanonA).href === expectedDetailCanonical;
     assertCondition(
       detailSameCanonical,
-      `both /detail responses must share canonical origin ${primaryOrigin} (got A=${String(detailCanonA)}, B=${String(detailCanonB)})`,
+      `both /detail responses must emit exact canonical URL ${expectedDetailCanonical} (got A=${String(detailCanonA)}, B=${String(detailCanonB)})`,
     );
 
     const detailZeroHostDispatch =
@@ -704,14 +763,18 @@ async function main(): Promise<void> {
     // 2. Cold-open GET / on both entries — verify zero host wake-up on root entry as well.
     const rootA = await probeHtmlPage(`${primaryOrigin}/`);
     const rootB = await probeHtmlPage(`${secondaryOrigin}/`);
+    const expectedRootCanonical = `${primaryOrigin}/`;
     const rootOkBothEntries =
       rootA.probe.status === 200 &&
       rootB.probe.status === 200 &&
       Buffer.compare(rootA.bytes, rootB.bytes) === 0 &&
-      rootA.probe.canonicalUrl !== null &&
-      rootA.probe.canonicalUrl === rootB.probe.canonicalUrl &&
-      new URL(rootA.probe.canonicalUrl).origin === primaryOrigin;
-    assertCondition(rootOkBothEntries, 'GET / must return 200 with matching canonical on both entries');
+      rootA.probe.canonicalUrl === expectedRootCanonical &&
+      rootB.probe.canonicalUrl === expectedRootCanonical &&
+      new URL(rootA.probe.canonicalUrl).href === expectedRootCanonical;
+    assertCondition(
+      rootOkBothEntries,
+      `GET / must return 200 with exact canonical URL ${expectedRootCanonical} on both entries (got A=${String(rootA.probe.canonicalUrl)}, B=${String(rootB.probe.canonicalUrl)})`,
+    );
     const statsAfterRoot = launched.gatewayStats();
     const entryDispatchesAfterRoot = launched.entries.reduce(
       (sum, e) => sum + e.stats().hostDispatches,
@@ -991,10 +1054,12 @@ async function main(): Promise<void> {
       canonicalOrigin,
       workDir,
       workDirOwnership: {
+        requestedWorkDir: preparedWorkDir.requestedWorkDir,
         ownedTempDir: preparedWorkDir.ownedTempDir,
+        ownedRunSubdir: preparedWorkDir.ownedRunSubdir,
         existedBefore: preparedWorkDir.existedBefore,
         runMarkerFile: preparedWorkDir.markerPath,
-        cleanupActionOnExit: determineCleanupAction(preparedWorkDir, opts),
+        cleanupActionOnExit: determineCleanupAction(preparedWorkDir, opts, true),
       },
       entries: [
         {
@@ -1036,6 +1101,8 @@ async function main(): Promise<void> {
       hostContrast,
     };
 
+    runSucceeded = true;
+
     if (opts.json) {
       console.log(JSON.stringify(report, null, 2));
     } else {
@@ -1068,7 +1135,7 @@ async function main(): Promise<void> {
     if (!shouldKeepServing && launched !== undefined) {
       await launched.close();
     }
-    cleanupWorkDir(preparedWorkDir, opts, shouldKeepServing);
+    cleanupWorkDir(preparedWorkDir, opts, shouldKeepServing, runSucceeded);
   }
 }
 
