@@ -227,7 +227,11 @@ test.describe('场景十三：同源 device-file-reader@1.1.0 跨宿主能力对
         plugin: 'device-file-reader@1.1.0',
         dshKernel: {
           upstreamTag: 'dsh-v0.2.2-rc.4',
-          runtimeArtifactSha256: EXPECTED_DSH_SHA256,
+          // Diagnostic print distinguishes the two digest domains explicitly:
+          // upstream distilled base vs workerd execution target. The wire's
+          // runtimeArtifactSha256 equals workerdExecutionSha256 (see :167).
+          baseArtifactSha256: EXPECTED_DSH_SHA256,
+          workerdExecutionSha256: EXPECTED_DSH_WORKERD_SHA256,
         },
         hosts: [
           {
