@@ -1,5 +1,5 @@
 /**
- * A09-a96-live-tests: One-shot positive acceptance gate for the Official Web
+ * A09-a96-live-tests / F14: One-shot positive acceptance gate for the Official Web
  * Profile (`dsh --profile web --no-open`).
  *
  * Strict constraints:
@@ -7,11 +7,17 @@
  *   official Web page is not reached, this test MUST fail (exit non-zero)
  *   with a crisp diagnostic message.
  * - Never hardcode machine-local paths; read inputs from environment variables.
+ * - Pure-local first interaction is strictly draft-editor-only (contenteditable or
+ *   editable textarea): verifies visible draft text change + local undo/clear
+ *   reversibility, and NEVER clicks any submit/send button or presses Enter so no
+ *   model/LLM invocation can be triggered.
+ * - Scope honesty: passing HTTP 200 + pure-local draft-editor input/revert does NOT
+ *   by itself claim full official release completeness or all 202 plugins runtime-ready.
  */
 import { homedir } from 'node:os';
 import { delimiter, resolve } from 'node:path';
 
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 
 import {
   runOfficialWebReference,
@@ -20,9 +26,19 @@ import {
 
 interface PageDiagnostics {
   externalRequests: string[];
+  mutationRequests: string[];
   consoleErrors: string[];
   pageErrors: string[];
 }
+
+const DRAFT_EDITOR_SELECTORS = [
+  '[data-lexical-editor="true"][contenteditable="true"]',
+  '[contenteditable="true"][role="textbox"]',
+  '[contenteditable="true"]:not([aria-disabled="true"])',
+  'textarea:not([disabled]):not([readonly])',
+] as const;
+
+const DRAFT_PROBE_TEXT = 'offline-local-draft-check';
 
 function parseEnvDirList(raw: string | undefined): string[] | undefined {
   if (!raw || raw.trim().length === 0) {
@@ -57,13 +73,18 @@ function isAllowedLoopbackOrLocalUrl(rawUrl: string, allowedOrigin: string): boo
 
 function attachPageDiagnostics(page: Page, allowedOrigin: string): PageDiagnostics {
   const externalRequests: string[] = [];
+  const mutationRequests: string[] = [];
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
 
   page.on('request', (req) => {
+    const method = req.method().toUpperCase();
     const url = req.url();
     if (!isAllowedLoopbackOrLocalUrl(url, allowedOrigin)) {
-      externalRequests.push(`${req.method()} ${url}`);
+      externalRequests.push(`${method} ${url}`);
+    }
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+      mutationRequests.push(`${method} ${url}`);
     }
   });
   page.on('console', (msg) => {
@@ -75,7 +96,56 @@ function attachPageDiagnostics(page: Page, allowedOrigin: string): PageDiagnosti
     pageErrors.push(err instanceof Error ? err.message : String(err));
   });
 
-  return { externalRequests, consoleErrors, pageErrors };
+  return { externalRequests, mutationRequests, consoleErrors, pageErrors };
+}
+
+function normalizeDraftText(raw: string): string {
+  return raw.replace(/\u200b/g, '').replace(/\r\n/g, '\n').trim();
+}
+
+async function readEditorVisibleText(editor: Locator): Promise<string> {
+  return editor.evaluate((el) => {
+    const node = el as unknown as {
+      tagName?: string;
+      value?: string;
+      innerText?: string;
+      textContent?: string | null;
+    };
+    if (node.tagName === 'TEXTAREA') {
+      return typeof node.value === 'string' ? node.value : '';
+    }
+    if (typeof node.innerText === 'string') {
+      return node.innerText;
+    }
+    return node.textContent ?? '';
+  });
+}
+
+async function locateDraftEditor(page: Page): Promise<Locator> {
+  let matched: Locator | undefined;
+  await expect
+    .poll(
+      async () => {
+        for (const selector of DRAFT_EDITOR_SELECTORS) {
+          const candidates = page.locator(selector);
+          const count = await candidates.count();
+          for (let i = 0; i < count; i += 1) {
+            const candidate = candidates.nth(i);
+            if (await candidate.isVisible()) {
+              matched = candidate;
+              return true;
+            }
+          }
+        }
+        return false;
+      },
+      {
+        message:
+          'no visible draft editor (contenteditable="true" or editable textarea) found on official Web page',
+      },
+    )
+    .toBe(true);
+  return matched!;
 }
 
 function formatBlockerDiagnostic(ref: OfficialWebReferenceResult): string {
@@ -105,7 +175,7 @@ function formatBlockerDiagnostic(ref: OfficialWebReferenceResult): string {
 }
 
 test.describe('Official Web Live Acceptance Gate (A09)', () => {
-  test('requires a real reachable official Web page, zero-click isolation, and one pure-local interaction', async ({
+  test('requires a real reachable official Web page, zero-click isolation, and pure-local draft-editor input/revert (no submit)', async ({
     browser,
   }) => {
     const upstreamGitDir = process.env.DSH_UPSTREAM_GIT_DIR;
@@ -159,32 +229,97 @@ test.describe('Official Web Live Acceptance Gate (A09)', () => {
         );
         expect(diagnostics.pageErrors, 'zero-click render must have 0 page errors').toEqual([]);
 
-        // 2. One pure-local first interaction without external network, real LLM, or credentials
-        const localInput = page
-          .locator('[contenteditable="true"], textarea, input[type="text"], input:not([type])')
-          .first();
-        await expect(localInput).toBeVisible();
-        await localInput.click();
-        await page.keyboard.type('offline-local-check');
+        // 2. Pure-local draft-editor-only interaction (never click submit/send, never press Enter).
+        // Note: HTTP 200 + reversible local draft typing verifies isolated boot and local editor
+        // responsiveness only; it does NOT claim full official release or 202-plugin readiness.
+        const draftEditor = await locateDraftEditor(page);
+        await expect(draftEditor).toBeVisible();
 
-        const submitButton = page
-          .locator('[data-composer-submit], button[type="submit"]')
-          .first();
-        if ((await submitButton.count()) > 0 && (await submitButton.isVisible())) {
-          await submitButton.click();
+        const editorKind = await draftEditor.evaluate((el) => {
+          const node = el as unknown as { tagName?: string; isContentEditable?: boolean };
+          return {
+            tagName: node.tagName ?? '',
+            isContentEditable: Boolean(node.isContentEditable),
+          };
+        });
+        expect(
+          editorKind.isContentEditable || editorKind.tagName === 'TEXTAREA',
+          `draft target must be a real contenteditable editor or textarea (got <${editorKind.tagName}>)`,
+        ).toBe(true);
+
+        const beforeDraftText = normalizeDraftText(await readEditorVisibleText(draftEditor));
+        expect(
+          beforeDraftText.includes(DRAFT_PROBE_TEXT),
+          'draft editor must not already contain the probe text before typing',
+        ).toBe(false);
+
+        const mutationCountBeforeEdit = diagnostics.mutationRequests.length;
+        await draftEditor.click();
+        await page.keyboard.type(DRAFT_PROBE_TEXT);
+
+        await expect
+          .poll(async () => normalizeDraftText(await readEditorVisibleText(draftEditor)), {
+            message: 'typing into the draft editor must visibly update its text content',
+          })
+          .toContain(DRAFT_PROBE_TEXT);
+
+        const afterTypeText = normalizeDraftText(await readEditorVisibleText(draftEditor));
+        expect(
+          afterTypeText,
+          'visible draft editor text after typing must differ from pre-edit text',
+        ).not.toBe(beforeDraftText);
+        expect(
+          afterTypeText.includes(DRAFT_PROBE_TEXT),
+          'visible draft editor text must contain the typed probe string',
+        ).toBe(true);
+
+        // Reversibility check: undo or clear locally without submitting or pressing Enter.
+        await page.keyboard.press('ControlOrMeta+z');
+        let revertedText = normalizeDraftText(await readEditorVisibleText(draftEditor));
+        if (revertedText !== beforeDraftText) {
+          if (beforeDraftText.length === 0) {
+            await page.keyboard.press('ControlOrMeta+a');
+            await page.keyboard.press('Backspace');
+          } else {
+            const extraChars = revertedText.startsWith(beforeDraftText)
+              ? revertedText.length - beforeDraftText.length
+              : DRAFT_PROBE_TEXT.length;
+            for (let i = 0; i < extraChars; i += 1) {
+              await page.keyboard.press('Backspace');
+            }
+          }
+          await expect
+            .poll(async () => normalizeDraftText(await readEditorVisibleText(draftEditor)), {
+              message: 'draft editor visible text must revert after pure-local undo/clear',
+            })
+            .toBe(beforeDraftText);
+          revertedText = normalizeDraftText(await readEditorVisibleText(draftEditor));
         }
 
         expect(
+          revertedText,
+          'pure-local undo/clear must restore pre-edit visible draft text',
+        ).toBe(beforeDraftText);
+        expect(
+          revertedText.includes(DRAFT_PROBE_TEXT),
+          'reverted draft editor must no longer display the typed probe text',
+        ).toBe(false);
+
+        expect(
+          diagnostics.mutationRequests.slice(mutationCountBeforeEdit),
+          'pure-local draft-editor input/revert must trigger 0 POST/PUT/PATCH/DELETE requests (no submit or model call)',
+        ).toEqual([]);
+        expect(
           diagnostics.externalRequests,
-          'first pure-local interaction must make 0 external network requests',
+          'pure-local draft-editor input/revert must make 0 external network requests',
         ).toEqual([]);
         expect(
           diagnostics.consoleErrors,
-          'first pure-local interaction must have 0 console errors',
+          'pure-local draft-editor input/revert must have 0 console errors',
         ).toEqual([]);
         expect(
           diagnostics.pageErrors,
-          'first pure-local interaction must have 0 page errors',
+          'pure-local draft-editor input/revert must have 0 page errors',
         ).toEqual([]);
       } finally {
         await context.close();
