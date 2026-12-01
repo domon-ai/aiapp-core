@@ -234,3 +234,58 @@ pnpm exec tsx scripts/dev.ts "$WORK/db.sqlite" "$WORK" --ports 8794,8795
 # curl -sS -X POST http://127.0.0.1:8795/host/storage-probe -H 'content-type: application/json' -d '{}'
 ```
 
+## Public detail pages & multi-App self-hosting
+
+A plugin can export a `public-detail` contribution (static HTML, same shell-grade
+constraints): it is assembled verbatim into the release and served at `GET /detail` as a
+purely static page — dual entries deliver byte-identical content, the canonical `Link`
+header points at the effective primary entry's full `/detail` URL, sitemap stays
+primary-only, and no business host is ever loaded for `/` or `/detail`. The showcase
+(`examples/public-detail`, DSH-pinned host for the root page's on-demand button) has a
+standalone demo:
+
+```bash
+pnpm exec tsx examples/public-detail/demo.ts --json --cleanup   # empty temp dir, dual entries, DSH rc.4
+```
+
+When one self-hosted instance serves several Apps, the launcher prints per-App groups
+(`[appId / environment] canonical: <origin | (none)>`); single-App output is unchanged and
+the flat top-level canonical is null for multi-App catalogs so no App masquerades as the
+global one. Revoking one App's primary never disturbs another App's entries, content, or
+canonical.
+
+## Static brand assets in the shell (CSS & small PNG icons)
+
+Shells may reference local stylesheets and small PNG brand icons; both are inlined at build
+time into the assembled `index-html` (jobs stay `['shell-source', 'index-html']`, style or
+icon byte changes flip the release id, no extra network requests are made, and JS-disabled
+visitors see the styles and images immediately):
+
+```html
+<link rel="stylesheet" href="./brand.css">
+<img src="./mark.png" alt="Brand mark" width="32" height="32">
+<link rel="icon" type="image/png" href="./mark.png">
+```
+
+Constraints: CSS must be static (no `@import`/`url(...)`); PNGs must be genuine, at most
+64 KiB each, ≤ 512×512 px, at most 8 per shell (128 KiB total); other formats, web fonts,
+external URLs, and arbitrary plugin files are rejected at build time.
+
+## First-screen examples (React handoff, DSH BootHandoff, official composer)
+
+The isolated first-screen examples carry their own locks (the root stays React-free).
+Prepare them through the explicit whitelisted entrypoint — first-time installs need the
+network, pre-warmed stores can reuse `--offline`:
+
+```bash
+node scripts/prepare-first-screen-examples.mjs            # frozen install for all approved examples
+node scripts/prepare-first-screen-examples.mjs --verify   # leaf-dep presence check (no network)
+node scripts/prepare-first-screen-examples.mjs --offline  # pre-warmed reuse
+pnpm test:e2e                                             # then the full black-box suite works from a fresh checkout
+```
+
+Approved example dirs: `examples/react-first-screen`, `examples/dsh-boot-handoff`,
+`examples/dsh-official-composer`. Each has its own README with per-example build/dev
+commands (`tsx examples/<name>/scripts/build.ts`, `.../scripts/dev.ts`).
+
+
