@@ -25,7 +25,7 @@ const EXAMPLE_DIR = join(repoRoot, 'examples', 'dsh-boot-handoff');
 const UPSTREAM_DIR = join(EXAMPLE_DIR, 'upstream');
 const PROVENANCE_PATH = join(UPSTREAM_DIR, 'UPSTREAM-PROVENANCE.json');
 
-const EXPECTED_UPSTREAM_REPO = 'https://github.com/deepseek-ai/dsh';
+const EXPECTED_UPSTREAM_REPO = 'https://github.com/deepseek-ai/deepseek-harness.git';
 const EXPECTED_UPSTREAM_TAG = 'dsh-v0.2.2-rc.4';
 const EXPECTED_UPSTREAM_COMMIT = '3f321d32bfe382212a8ed8785c1d47a5a300aa23';
 const REQUIRED_NOTICE_PATHS = [

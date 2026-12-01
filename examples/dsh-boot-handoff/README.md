@@ -1,6 +1,6 @@
 # DSH Boot Handoff Dual-Leg Comparison (`dsh-v0.2.2-rc.4`)
 
-This example compares two first-screen handoff paths against the **real upstream DSH UI renderer** (`@deepseek-ai/cordis`, `@deepseek-ai/dsh-client-ui-slots`, and `@deepseek-ai/dsh-client-ui-renderer/client` extracted byte-for-byte from `https://github.com/deepseek-ai/dsh` tag `dsh-v0.2.2-rc.4`, commit `3f321d32bfe382212a8ed8785c1d47a5a300aa23`; see `upstream/UPSTREAM-PROVENANCE.json` and notices under `upstream/licenses/`):
+This example compares two first-screen handoff paths against the **real upstream DSH UI renderer** (`@deepseek-ai/cordis`, `@deepseek-ai/dsh-client-ui-slots`, and `@deepseek-ai/dsh-client-ui-renderer/client` extracted byte-for-byte from `https://github.com/deepseek-ai/deepseek-harness.git` tag `dsh-v0.2.2-rc.4`, commit `3f321d32bfe382212a8ed8785c1d47a5a300aa23`; see `upstream/UPSTREAM-PROVENANCE.json` and notices under `upstream/licenses/`):
 
 1. **Reference leg (`app-reference.json`)**: Official `[data-dsh-boot]` splash + `BootHandoff` (`hydrateRoot` single-frame handoff into `#dsh-root`).
 2. **Adapter leg (`app-adapter.json`)**: Static usable HTML shell (`#static-shell`) without a full-screen splash, preserving user draft/focus/selection while loading, then mounting the official `ctx.uiRenderer.mount` cleanly onto sibling `#dsh-adapter-mount` (`createRoot` branch) and transferring draft/focus before removing `#static-shell`.

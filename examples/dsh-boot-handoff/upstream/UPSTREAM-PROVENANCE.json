@@ -1,7 +1,7 @@
 {
   "upstreamSource": {
     "name": "DeepSeek Harness (dsh)",
-    "repository": "https://github.com/deepseek-ai/dsh",
+    "repository": "https://github.com/deepseek-ai/deepseek-harness.git",
     "tag": "dsh-v0.2.2-rc.4",
     "commit": "3f321d32bfe382212a8ed8785c1d47a5a300aa23"
   },
