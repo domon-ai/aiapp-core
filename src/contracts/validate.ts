@@ -16,6 +16,24 @@ export const VERSION_PATTERN = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 export const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 export const COMMIT_SHA1_PATTERN = /^[0-9a-f]{40}$/;
 export const LOCAL_ORIGIN_PATTERN = /^http:\/\/(127\.0\.0\.1|localhost):\d+$/;
+export const PUBLIC_PAGE_SEGMENT_PATTERN = /^[a-z0-9-]+$/;
+
+/** Maximum number of author-declared `publicPages` entries per app. */
+export const MAX_PUBLIC_PAGES = 4;
+
+/** Prefix of per-page static HTML artifact roles in `CompositionLock.artifacts`. */
+export const PUBLIC_PAGE_ROLE_PREFIX = 'public-page:' as const;
+
+/** Exact built-in routes forbidden from `publicPages`. */
+export const PUBLIC_PAGE_RESERVED_PATHS = ['/', '/detail', '/sitemap.xml'] as const;
+
+/** Built-in route namespace prefixes forbidden from `publicPages` (both `/<p>` and `/<p>/*`). */
+export const PUBLIC_PAGE_RESERVED_PREFIXES = ['/_aiapp', '/assets', '/host', '/service'] as const;
+
+const PUBLIC_PAGE_RESERVED_EXACT_SET: ReadonlySet<string> = new Set(PUBLIC_PAGE_RESERVED_PATHS);
+const PUBLIC_PAGE_RESERVED_FIRST_SEGMENTS: ReadonlySet<string> = new Set(
+  PUBLIC_PAGE_RESERVED_PREFIXES.map((prefix) => prefix.slice(1)),
+);
 
 export const DIGEST_DESCRIPTION = 'a digest "sha256:" followed by 64 lowercase hex characters';
 export const COMMIT_SHA1_DESCRIPTION = 'a 40-character lowercase hex git commit SHA';
@@ -305,5 +323,95 @@ export function expectPortableUpstreamSource(value: unknown, where: string): str
     );
   }
   return s;
+}
+
+/**
+ * Validate a canonical, disambiguated author-chosen public page path
+ * (e.g. `"/guide/start"`):
+ * - non-empty string, at most 200 chars, starts with `"/"`
+ * - no trailing slash, no empty segments (`"//"`), no dot segments (`"."`, `".."`),
+ *   no query (`"?"`), fragment (`"#"`), backslash (`"\\"`), percent-encoding (`"%"`),
+ *   whitespace, or control characters
+ * - rejects built-in reserved paths (`"/"`, `"/detail"`, `"/sitemap.xml"`) and
+ *   reserved namespaces (`"/_aiapp/*"`, `"/assets/*"`, `"/host/*"`, `"/service/*"`,
+ *   including their bare namespace roots)
+ * - every path segment matches `/^[a-z0-9-]+$/` (lowercase ASCII letters, digits,
+ *   and hyphens only)
+ *
+ * Strictly validates without mutating or silently repairing non-canonical input.
+ */
+export function expectPublicPagePath(value: unknown, where: string): string {
+  const s = expectNonEmptyString(value, where);
+  if (s.length > 200) {
+    throw new ContractError(`${where}: public page path must be at most 200 characters (got ${s.length})`);
+  }
+  if (!s.startsWith('/')) {
+    throw new ContractError(
+      `${where}: public page path must start with "/" (got ${JSON.stringify(s)})`,
+    );
+  }
+  if (
+    s.includes('\\') ||
+    s.includes('?') ||
+    s.includes('#') ||
+    s.includes('%') ||
+    /[\s\x00-\x1f\x7f]/.test(s)
+  ) {
+    throw new ContractError(
+      `${where}: public page path must not contain "\\", "?", "#", "%", whitespace, or control chars (got ${JSON.stringify(s)})`,
+    );
+  }
+  if (PUBLIC_PAGE_RESERVED_EXACT_SET.has(s)) {
+    throw new ContractError(
+      `${where}: ${JSON.stringify(s)} is a reserved built-in path and cannot be declared in publicPages`,
+    );
+  }
+  if (s.endsWith('/')) {
+    throw new ContractError(
+      `${where}: public page path must not end with "/" (non-canonical trailing slash; got ${JSON.stringify(s)})`,
+    );
+  }
+  const segments = s.slice(1).split('/');
+  for (const segment of segments) {
+    if (segment.length === 0) {
+      throw new ContractError(
+        `${where}: public page path must not contain empty segments (non-canonical "//"; got ${JSON.stringify(s)})`,
+      );
+    }
+  }
+  const firstSegment = segments[0]!;
+  if (PUBLIC_PAGE_RESERVED_FIRST_SEGMENTS.has(firstSegment)) {
+    throw new ContractError(
+      `${where}: ${JSON.stringify(s)} collides with reserved built-in namespace "/${firstSegment}/*" and cannot be declared in publicPages`,
+    );
+  }
+  for (const segment of segments) {
+    if (segment === '.' || segment === '..') {
+      throw new ContractError(
+        `${where}: public page path must not contain dot segments "." or ".." (non-canonical path; got ${JSON.stringify(s)})`,
+      );
+    }
+    if (!PUBLIC_PAGE_SEGMENT_PATTERN.test(segment)) {
+      throw new ContractError(
+        `${where}: invalid path segment ${JSON.stringify(segment)} in ${JSON.stringify(s)} — each segment must match /^[a-z0-9-]+$/ (lowercase ASCII letters, digits, hyphens only)`,
+      );
+    }
+  }
+  const normalized = posix.normalize(s);
+  if (normalized !== s) {
+    throw new ContractError(
+      `${where}: public page path is not in canonical normalized form (got ${JSON.stringify(s)}, expected ${JSON.stringify(normalized)})`,
+    );
+  }
+  return s;
+}
+
+export function isValidPublicPagePath(value: unknown): value is string {
+  try {
+    expectPublicPagePath(value, 'publicPage.path');
+    return true;
+  } catch {
+    return false;
+  }
 }
 

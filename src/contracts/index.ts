@@ -3,15 +3,20 @@
  *
  * Public surface:
  * - Types: Digest, ExportKind (incl. `'public-detail'`), PluginExportDecl,
- *   PluginManifest, AppPluginRef, SelectedPublicDetailExport, AppDeclaration,
- *   ArtifactRole (incl. `'public-detail'`), ArtifactRecord, CompositionLock,
+ *   PluginManifest, AppPluginRef, SelectedPublicDetailExport,
+ *   AppPublicPageDecl, SelectedPublicPageExport, AppDeclaration,
+ *   ArtifactRole (incl. `'public-detail'` and `` `public-page:${string}` ``),
+ *   ArtifactRecord, CompositionLockPublicPage, CompositionLock,
  *   HostModule, KernelIdentity (`kernel-v1`), KernelUpstreamIdentity,
  *   KernelExecutionTarget, KernelExecutionModule, KernelAbiIdentity,
  *   KernelSdkMetadata, AppKernelTargetDecl, CompositionLockClassification
  * - Errors: ContractError
  * - Hashing: sha256Hex, canonicalJson, digestOf, digestOfJson
+ * - Constants & public page helpers: MAX_PUBLIC_PAGES, PUBLIC_PAGE_ROLE_PREFIX,
+ *   PUBLIC_PAGE_RESERVED_PATHS, PUBLIC_PAGE_RESERVED_PREFIXES,
+ *   parsePublicPagePath, isValidPublicPagePath, publicPageArtifactRole
  * - Parsers & slot checks: parsePluginManifest, parseAppDeclaration,
- *   resolvePublicDetailSelection, parseCompositionLock,
+ *   resolvePublicDetailSelection, resolvePublicPages, parseCompositionLock,
  *   parseCompositionLockWithMigration, parseBuildInfo (trace-only
  *   `build-info.json`, outside the release identity), parseKernelIdentity,
  *   parseAppKernelTargetDecl

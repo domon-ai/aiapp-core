@@ -19,6 +19,10 @@ import {
   DIGEST_DESCRIPTION,
   DIGEST_PATTERN,
   ID_PATTERN,
+  MAX_PUBLIC_PAGES,
+  PUBLIC_PAGE_RESERVED_PATHS,
+  PUBLIC_PAGE_RESERVED_PREFIXES,
+  PUBLIC_PAGE_ROLE_PREFIX,
   VERSION_PATTERN,
   VIEW_ID_PATTERN,
   expectArray,
@@ -29,15 +33,18 @@ import {
   expectObject,
   expectPattern,
   expectPositiveSafeInt,
+  expectPublicPagePath,
   expectSafePluginEntry,
   expectUniqueStringList,
   fmt,
   isCanonicalRelativePath,
+  isValidPublicPagePath,
 } from './validate.js';
 import type {
   AppAssembledExportRef,
   AppDeclaration,
   AppPluginRef,
+  AppPublicPageDecl,
   AppServiceRef,
   AppViewDecl,
   AppViewsDecl,
@@ -45,6 +52,7 @@ import type {
   BuildInfo,
   CompositionLock,
   CompositionLockExportDep,
+  CompositionLockPublicPage,
   CompositionLockViewItem,
   CompositionLockViews,
   Digest,
@@ -56,7 +64,16 @@ import type {
   PluginExportDecl,
   PluginManifest,
   SelectedPublicDetailExport,
+  SelectedPublicPageExport,
 } from './types.js';
+
+export {
+  MAX_PUBLIC_PAGES,
+  PUBLIC_PAGE_RESERVED_PATHS,
+  PUBLIC_PAGE_RESERVED_PREFIXES,
+  PUBLIC_PAGE_ROLE_PREFIX,
+  isValidPublicPagePath,
+};
 
 const ID_DESCRIPTION = 'an id matching /^[a-z][a-z0-9-]*$/ (lowercase letters, digits, hyphens; starts with a letter)';
 const VIEW_ID_DESCRIPTION =
@@ -64,6 +81,24 @@ const VIEW_ID_DESCRIPTION =
 const VERSION_DESCRIPTION = 'a semver version like "1.2.3" with optional "-prerelease"';
 const VIEW_ROLE_PREFIX = 'view-module:';
 const KERNEL_MODULE_ROLE_PREFIX = 'kernel-module:';
+
+/**
+ * Parse and validate a canonical author-chosen public page path (e.g.
+ * `"/guide/start"`). Throws `ContractError` on reserved built-in paths,
+ * illegal segments, or non-canonical forms; never silently rewrites input.
+ */
+export function parsePublicPagePath(value: unknown, where = 'publicPage.path'): string {
+  return expectPublicPagePath(value, where);
+}
+
+/**
+ * Build the deterministic `CompositionLock.artifacts` role string
+ * (`public-page:<normalized-path>`) for a validated public page path.
+ */
+export function publicPageArtifactRole(pagePath: string): `public-page:${string}` {
+  const validated = expectPublicPagePath(pagePath, 'publicPage.path');
+  return `${PUBLIC_PAGE_ROLE_PREFIX}${validated}`;
+}
 
 function isExportKind(value: unknown): value is ExportKind {
   return (
@@ -87,6 +122,9 @@ function isArtifactRole(value: unknown): value is ArtifactRecord['role'] {
     value === 'dsh-kernel-upstream'
   ) {
     return true;
+  }
+  if (typeof value === 'string' && value.startsWith(PUBLIC_PAGE_ROLE_PREFIX)) {
+    return isValidPublicPagePath(value.slice(PUBLIC_PAGE_ROLE_PREFIX.length));
   }
   if (typeof value === 'string' && value.startsWith(VIEW_ROLE_PREFIX)) {
     return VIEW_ID_PATTERN.test(value.slice(VIEW_ROLE_PREFIX.length));
@@ -200,6 +238,10 @@ export function parseAppDeclaration(
   });
 
   const views = root.views === undefined ? undefined : parseAppViews(root.views, 'app.json.views');
+  const publicPages =
+    root.publicPages === undefined
+      ? undefined
+      : parseAppPublicPages(root.publicPages, 'app.json.publicPages');
   const dshKernel =
     root.dshKernel === undefined
       ? undefined
@@ -257,11 +299,41 @@ export function parseAppDeclaration(
     domains,
     plugins,
     ...(views !== undefined ? { views } : {}),
+    ...(publicPages !== undefined ? { publicPages } : {}),
     ...(assembledExports !== undefined ? { assembledExports } : {}),
     ...(serviceRefs !== undefined ? { serviceRefs } : {}),
     ...(dshKernel !== undefined ? { dshKernel } : {}),
     ...(kernelTarget !== undefined ? { kernelTarget } : {}),
   };
+}
+
+function indexPluginManifests(
+  appId: string,
+  manifests:
+    | ReadonlyMap<string, PluginManifest>
+    | Readonly<Record<string, PluginManifest>>
+    | readonly PluginManifest[],
+): Map<string, PluginManifest> {
+  const byId = new Map<string, PluginManifest>();
+  if (manifests instanceof Map) {
+    for (const [id, manifest] of manifests.entries()) {
+      byId.set(id, manifest);
+    }
+  } else if (Array.isArray(manifests)) {
+    for (const manifest of manifests) {
+      if (byId.has(manifest.id)) {
+        throw new ContractError(
+          `app "${appId}": duplicate plugin manifest id ${JSON.stringify(manifest.id)}`,
+        );
+      }
+      byId.set(manifest.id, manifest);
+    }
+  } else {
+    for (const [id, manifest] of Object.entries(manifests)) {
+      byId.set(id, manifest);
+    }
+  }
+  return byId;
 }
 
 /**
@@ -287,25 +359,7 @@ export function resolvePublicDetailSelection(
     | Readonly<Record<string, PluginManifest>>
     | readonly PluginManifest[],
 ): SelectedPublicDetailExport | null {
-  const byId = new Map<string, PluginManifest>();
-  if (manifests instanceof Map) {
-    for (const [id, manifest] of manifests.entries()) {
-      byId.set(id, manifest);
-    }
-  } else if (Array.isArray(manifests)) {
-    for (const manifest of manifests) {
-      if (byId.has(manifest.id)) {
-        throw new ContractError(
-          `app "${app.id}": duplicate plugin manifest id ${JSON.stringify(manifest.id)}`,
-        );
-      }
-      byId.set(manifest.id, manifest);
-    }
-  } else {
-    for (const [id, manifest] of Object.entries(manifests)) {
-      byId.set(id, manifest);
-    }
-  }
+  const byId = indexPluginManifests(app.id, manifests);
 
   const selected: SelectedPublicDetailExport[] = [];
   for (const ref of app.plugins) {
@@ -348,6 +402,121 @@ export function resolvePublicDetailSelection(
   }
 
   return selected[0] ?? null;
+}
+
+/**
+ * Resolve and validate `AppDeclaration.publicPages` against the app's
+ * referenced `PluginManifest`s.
+ *
+ * Rules:
+ * - Returns `[]` when `app.publicPages` is absent or empty.
+ * - Enforces all declaration invariants (`MAX_PUBLIC_PAGES`, canonical
+ *   non-reserved paths, 1-to-1 unique `path` and `exportName`).
+ * - Every plugin listed in `app.plugins` must have a matching manifest with an
+ *   exact version match.
+ * - Each `exportName` must resolve unambiguously to a declared export with
+ *   `kind === 'public-detail'` (reusing the existing static public page export
+ *   kind) on one of the plugins listed in `app.plugins`. Unselected plugins not
+ *   listed in `app.plugins` are never searched.
+ * - Coexists independently with `resolvePublicDetailSelection`: an export may
+ *   be selected both as `/detail` (via `app.plugins[].exports`) and as an
+ *   author-chosen path in `app.publicPages`, in which case each is assembled
+ *   under its own artifact role (`'public-detail'` vs `'public-page:<path>'`).
+ */
+export function resolvePublicPages(
+  app: AppDeclaration,
+  manifests:
+    | ReadonlyMap<string, PluginManifest>
+    | Readonly<Record<string, PluginManifest>>
+    | readonly PluginManifest[],
+): SelectedPublicPageExport[] {
+  const byId = indexPluginManifests(app.id, manifests);
+  if (app.publicPages === undefined || app.publicPages.length === 0) {
+    return [];
+  }
+  const declared = parseAppPublicPages(app.publicPages, `app "${app.id}".publicPages`);
+
+  const resolvedPlugins: Array<{ ref: AppPluginRef; manifest: PluginManifest }> = [];
+  for (const ref of app.plugins) {
+    const manifest = byId.get(ref.id);
+    if (manifest === undefined) {
+      throw new ContractError(
+        `app "${app.id}": missing plugin manifest for "${ref.id}" (version ${ref.version})`,
+      );
+    }
+    if (manifest.id !== ref.id) {
+      throw new ContractError(
+        `app "${app.id}": plugin manifest id mismatch for "${ref.id}" (got manifest id ${JSON.stringify(manifest.id)})`,
+      );
+    }
+    assertExactVersionMatch(ref.version, manifest.version, `app "${app.id}" plugin "${ref.id}"`);
+    resolvedPlugins.push({ ref, manifest });
+  }
+
+  return declared.map((page, index) => {
+    const where = `app "${app.id}".publicPages[${index}] (${JSON.stringify(page.path)})`;
+    const matches = resolvedPlugins.filter(({ manifest }) =>
+      Object.prototype.hasOwnProperty.call(manifest.exports, page.exportName),
+    );
+    if (matches.length === 0) {
+      throw new ContractError(
+        `${where}: export ${JSON.stringify(page.exportName)} is not declared by any plugin in app.plugins`,
+      );
+    }
+    if (matches.length > 1) {
+      const desc = matches
+        .map(({ ref }) => `plugin "${ref.id}" (version ${ref.version})`)
+        .join(', ');
+      throw new ContractError(
+        `${where}: export ${JSON.stringify(page.exportName)} is ambiguously declared by multiple plugins in app.plugins (${desc})`,
+      );
+    }
+    const { ref, manifest } = matches[0]!;
+    const decl = manifest.exports[page.exportName]!;
+    if (decl.kind !== 'public-detail') {
+      throw new ContractError(
+        `${where}: plugin "${ref.id}" (version ${ref.version}) export ${JSON.stringify(page.exportName)} has kind ${JSON.stringify(decl.kind)}, expected "public-detail" (static public page export)`,
+      );
+    }
+    return {
+      path: page.path,
+      role: `${PUBLIC_PAGE_ROLE_PREFIX}${page.path}` as `public-page:${string}`,
+      pluginId: ref.id,
+      pluginVersion: ref.version,
+      exportName: page.exportName,
+      entry: decl.entry,
+    };
+  });
+}
+
+function parseAppPublicPages(input: unknown, where: string): AppPublicPageDecl[] {
+  const arr = expectArray(input, where);
+  if (arr.length > MAX_PUBLIC_PAGES) {
+    throw new ContractError(
+      `${where}: at most ${MAX_PUBLIC_PAGES} publicPages may be declared per app (got ${arr.length})`,
+    );
+  }
+  const seenPaths = new Set<string>();
+  const seenExportNames = new Set<string>();
+  return arr.map((raw, index) => {
+    const itemWhere = `${where}[${index}]`;
+    const obj = expectObject(raw, itemWhere);
+    const pagePath = expectPublicPagePath(obj.path, `${itemWhere}.path`);
+    if (seenPaths.has(pagePath)) {
+      throw new ContractError(
+        `${itemWhere}.path: duplicate publicPages path ${JSON.stringify(pagePath)} (paths must be unique)`,
+      );
+    }
+    seenPaths.add(pagePath);
+    const exportName = expectNonEmptyString(obj.exportName, `${itemWhere}.exportName`);
+    if (seenExportNames.has(exportName)) {
+      throw new ContractError(
+        `${itemWhere}.exportName: duplicate publicPages exportName ${JSON.stringify(exportName)} (path and exportName must be 1-to-1)`,
+      );
+    }
+    seenExportNames.add(exportName);
+    return { path: pagePath, exportName };
+  });
 }
 
 function parseAppViews(input: unknown, where: string): AppViewsDecl {
@@ -459,7 +628,7 @@ export function parseCompositionLock(
     const artifactRaw = expectObject(raw, where);
     if (!isArtifactRole(artifactRaw.role)) {
       throw new ContractError(
-        `${where}.role: expected one of "shell-source" | "index-html" | "public-detail" | "client-script" | "host-module" | "dsh-kernel-base" | "dsh-kernel-upstream" | "kernel-module:<name>" | "view-module:<id>", got ${fmt(artifactRaw.role)}`,
+        `${where}.role: expected one of "shell-source" | "index-html" | "public-detail" | "public-page:<path>" | "client-script" | "host-module" | "dsh-kernel-base" | "dsh-kernel-upstream" | "kernel-module:<name>" | "view-module:<id>", got ${fmt(artifactRaw.role)}`,
       );
     }
     const role = artifactRaw.role;
@@ -476,6 +645,11 @@ export function parseCompositionLock(
       DIGEST_DESCRIPTION,
     );
     const mediaType = expectNonEmptyString(artifactRaw.mediaType, `${where}.mediaType`);
+    if (role.startsWith(PUBLIC_PAGE_ROLE_PREFIX) && mediaType !== 'text/html') {
+      throw new ContractError(
+        `${where}.mediaType: public-page artifact role ${JSON.stringify(role)} requires mediaType "text/html", got ${fmt(mediaType)}`,
+      );
+    }
     const byteSize = expectNonNegativeInt(artifactRaw.byteSize, `${where}.byteSize`);
     return { role, digest, mediaType, byteSize };
   });
@@ -484,6 +658,16 @@ export function parseCompositionLock(
     root.views === undefined
       ? undefined
       : parseLockViews(root.views, 'composition-lock.views', artifacts);
+  const publicPages =
+    root.publicPages === undefined
+      ? undefined
+      : parseLockPublicPages(root.publicPages, 'composition-lock.publicPages', artifacts);
+  const publicPageArtifacts = artifacts.filter((a) => a.role.startsWith(PUBLIC_PAGE_ROLE_PREFIX));
+  if (publicPages === undefined && publicPageArtifacts.length > 0) {
+    throw new ContractError(
+      `composition-lock: artifacts contains "${publicPageArtifacts[0]!.role}" but lock.publicPages is missing`,
+    );
+  }
   const serviceRefs =
     root.serviceRefs === undefined
       ? undefined
@@ -690,6 +874,7 @@ export function parseCompositionLock(
     hostInterfaceVersion,
     artifacts,
     ...(views !== undefined ? { views } : {}),
+    ...(publicPages !== undefined ? { publicPages } : {}),
     ...(serviceRefs !== undefined ? { serviceRefs } : {}),
     ...(exportDeps !== undefined ? { exportDeps } : {}),
     ...(dshKernel !== undefined ? { dshKernel } : {}),
@@ -963,6 +1148,87 @@ function parseLockViews(
     );
   }
   return { default: defaultId, items };
+}
+
+function parseLockPublicPages(
+  input: unknown,
+  where: string,
+  artifacts: ArtifactRecord[],
+): CompositionLockPublicPage[] {
+  const arr = expectArray(input, where);
+  if (arr.length === 0) {
+    throw new ContractError(
+      `${where}: must be a non-empty array when declared (omit publicPages when no public pages are published)`,
+    );
+  }
+  if (arr.length > MAX_PUBLIC_PAGES) {
+    throw new ContractError(
+      `${where}: at most ${MAX_PUBLIC_PAGES} publicPages may be locked per app (got ${arr.length})`,
+    );
+  }
+  const artifactsByRole = new Map(artifacts.map((a) => [a.role as string, a]));
+  const seenPaths = new Set<string>();
+  const matchedRoles = new Set<string>();
+  const items: CompositionLockPublicPage[] = arr.map((itemRaw, index) => {
+    const itemWhere = `${where}[${index}]`;
+    const obj = expectObject(itemRaw, itemWhere);
+    const pagePath = expectPublicPagePath(obj.path, `${itemWhere}.path`);
+    if (seenPaths.has(pagePath)) {
+      throw new ContractError(
+        `${itemWhere}.path: duplicate publicPages path ${JSON.stringify(pagePath)} (paths must be unique)`,
+      );
+    }
+    seenPaths.add(pagePath);
+    const artifactDigest = expectPattern(
+      obj.artifactDigest,
+      `${itemWhere}.artifactDigest`,
+      DIGEST_PATTERN,
+      DIGEST_DESCRIPTION,
+    ) as Digest;
+    const expectedRole = `${PUBLIC_PAGE_ROLE_PREFIX}${pagePath}` as `public-page:${string}`;
+    let explicitRole: `public-page:${string}` | undefined;
+    if (obj.role !== undefined) {
+      const roleStr = expectNonEmptyString(obj.role, `${itemWhere}.role`);
+      if (roleStr !== expectedRole) {
+        throw new ContractError(
+          `${itemWhere}.role: expected ${JSON.stringify(expectedRole)}, got ${fmt(obj.role)}`,
+        );
+      }
+      explicitRole = expectedRole;
+    }
+    const artifact = artifactsByRole.get(expectedRole);
+    if (artifact === undefined) {
+      throw new ContractError(
+        `${itemWhere}: missing artifact with role ${JSON.stringify(expectedRole)} in composition-lock.artifacts`,
+      );
+    }
+    if (artifact.digest !== artifactDigest) {
+      throw new ContractError(
+        `${itemWhere}.artifactDigest: digest (${artifactDigest}) does not match artifact ${JSON.stringify(expectedRole)} digest (${artifact.digest})`,
+      );
+    }
+    if (artifact.mediaType !== 'text/html') {
+      throw new ContractError(
+        `${itemWhere}: artifact ${JSON.stringify(expectedRole)} requires mediaType "text/html", got ${fmt(artifact.mediaType)}`,
+      );
+    }
+    matchedRoles.add(expectedRole);
+    return {
+      path: pagePath,
+      artifactDigest,
+      ...(explicitRole !== undefined ? { role: explicitRole } : {}),
+    };
+  });
+
+  for (const artifact of artifacts) {
+    if (artifact.role.startsWith(PUBLIC_PAGE_ROLE_PREFIX) && !matchedRoles.has(artifact.role)) {
+      throw new ContractError(
+        `composition-lock: artifact role ${JSON.stringify(artifact.role)} has no matching entry in ${where}`,
+      );
+    }
+  }
+
+  return items;
 }
 
 /**

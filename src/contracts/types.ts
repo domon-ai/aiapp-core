@@ -112,6 +112,50 @@ export interface SelectedPublicDetailExport {
   entry: string;
 }
 
+/**
+ * One author-declared public page mapping in `app.json`.
+ *
+ * Maps an explicit canonical public path (e.g. `"/guide/start"`) 1-to-1 to a
+ * `kind: 'public-detail'` static HTML export declared by one of the app's
+ * plugins. Reuses `ExportKind = 'public-detail'` without adding a new
+ * `ExportKind`.
+ *
+ * Publicity & sitemap contract: strictly static public-facing HTML (no JS, no
+ * Host execution, no private/session state); never added to `sitemap.xml`
+ * (sitemap continues listing only the canonical public primary entry).
+ */
+export interface AppPublicPageDecl {
+  /**
+   * Canonical author-chosen public path starting with `"/"` (e.g.
+   * `"/guide/start"`). Each segment matches `/^[a-z0-9-]+$/`; no trailing
+   * slash, no empty/dot segments, no query/fragment, and must not collide with
+   * built-in reserved paths (`/`, `/detail`, `/sitemap.xml`, `/_aiapp/*`,
+   * `/assets/*`, `/host/*`, `/service/*`).
+   */
+  path: string;
+  /**
+   * Name of a `kind: 'public-detail'` static export declared by one of the
+   * plugins listed in `AppDeclaration.plugins` (unique 1-to-1 with `path`
+   * within `publicPages`).
+   */
+  exportName: string;
+}
+
+/**
+ * One resolved author-declared public page from `AppDeclaration.publicPages`
+ * matched against its declaring `PluginManifest`.
+ */
+export interface SelectedPublicPageExport {
+  /** Canonical normalized public route path (e.g. `"/guide/start"`). */
+  path: string;
+  /** Corresponding artifact role in `CompositionLock.artifacts` (`public-page:${path}`). */
+  role: `public-page:${string}`;
+  pluginId: string;
+  pluginVersion: string;
+  exportName: string;
+  entry: string;
+}
+
 /** One switchable view entry declared in `app.json`. */
 export interface AppViewDecl {
   id: string;
@@ -436,6 +480,12 @@ export interface AppDeclaration {
   domains: string[];
   plugins: AppPluginRef[];
   views?: AppViewsDecl;
+  /**
+   * Optional author-chosen public static pages (at most `MAX_PUBLIC_PAGES` = 4
+   * per app). Coexists independently with the existing single `/detail`
+   * (`public-detail`) selection mechanism.
+   */
+  publicPages?: AppPublicPageDecl[];
   assembledExports?: AppAssembledExportRef[];
   serviceRefs?: AppServiceRef[];
   dshKernel?: DshKernelPin;
@@ -452,11 +502,18 @@ export interface AppDeclaration {
  *   description, contact); MUST NOT contain login/session state, private
  *   workspace data, or private/sensitive fields, and is NOT listed in
  *   `sitemap.xml` (sitemap lists only the canonical public primary entry).
+ * - `` `public-page:${string}` ``: locked static HTML artifact (`mediaType:
+ *   'text/html'`) of one author-declared public page at `<normalized-path>`
+ *   (e.g. `'public-page:/guide/start'`), paired 1-to-1 with
+ *   `CompositionLock.publicPages`. Coexists with `'public-detail'` (each is
+ *   assembled independently even if both reference the same export) and is NOT
+ *   listed in `sitemap.xml`.
  */
 export type ArtifactRole =
   | 'shell-source'
   | 'index-html'
   | 'public-detail'
+  | `public-page:${string}`
   | 'client-script'
   | 'host-module'
   | 'dsh-kernel-base'
@@ -487,6 +544,26 @@ export interface CompositionLockViewItem {
 export interface CompositionLockViews {
   default: string;
   items: CompositionLockViewItem[];
+}
+
+/**
+ * One locked author-declared public page mapping in `CompositionLock.publicPages`.
+ *
+ * Maps canonical `path` to its locked HTML artifact digest (`artifactDigest`),
+ * paired 1-to-1 with the `CompositionLock.artifacts` record whose `role` is
+ * `` `public-page:${path}` `` (`mediaType: 'text/html'`).
+ */
+export interface CompositionLockPublicPage {
+  /** Canonical normalized public route path (e.g. `"/guide/start"`). */
+  path: string;
+  /** SHA-256 content digest of the locked static HTML artifact. */
+  artifactDigest: Digest;
+  /**
+   * Optional explicit artifact role (`public-page:${path}`). When omitted, the
+   * role is deterministically `public-page:${path}`; when present, it MUST
+   * equal `public-page:${path}`.
+   */
+  role?: `public-page:${string}`;
 }
 
 /** Locked export dependency (direct or transitive) in `CompositionLock.exportDeps`. */
@@ -543,6 +620,13 @@ export interface CompositionLock {
   hostInterfaceVersion: number | null;
   artifacts: ArtifactRecord[];
   views?: CompositionLockViews;
+  /**
+   * Optional locked author-declared public pages (`path -> public-page:<path>`
+   * artifact mapping). Omitted whenever the app declares no `publicPages`, so
+   * historical locks and apps without `publicPages` retain identical canonical
+   * JSON and `releaseId`.
+   */
+  publicPages?: CompositionLockPublicPage[];
   serviceRefs?: AppServiceRef[];
   exportDeps?: CompositionLockExportDep[];
   /** Legacy R6 DSH pin (historical compatibility only; superseded by `kernelIdentity`). */
