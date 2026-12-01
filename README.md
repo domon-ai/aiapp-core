@@ -274,6 +274,20 @@ Constraints: CSS must be static (no `@import`/`url(...)`); PNGs must be genuine,
 64 KiB each, ≤ 512×512 px, at most 8 per shell (128 KiB total); other formats, web fonts,
 external URLs, and arbitrary plugin files are rejected at build time.
 
+
+## Official Web profile standard consumer (F13)
+
+A normal author App assembling the web-profile adapter's static shell, deferred
+client view, and a locked public inventory summary, on the real DSH rc.4 kernel:
+
+```bash
+pnpm --dir examples/official-web-profile/adapter install --frozen-lockfile --offline  # after first-time online install
+pnpm exec tsx scripts/build.ts examples/official-web-profile/standard-consumer/app.json .local/web-profile-standard --plugin official-web-profile-adapter=examples/official-web-profile/adapter --plugin web-profile-standard-consumer-inventory=examples/official-web-profile/standard-consumer/plugin --plugin dsh-official-composer-host=examples/dsh-official-composer/action
+pnpm exec tsx scripts/kernel-admin.ts .local/web-profile-standard/db.sqlite .local/web-profile-standard prepare --version 0.2.2-rc.4
+pnpm exec tsx scripts/db-init.ts .local/web-profile-standard/db.sqlite .local/web-profile-standard --origins examples/official-web-profile/standard-consumer/origins.json
+pnpm exec tsx scripts/dev.ts .local/web-profile-standard/db.sqlite .local/web-profile-standard --port 8796
+```
+
 ## First-screen examples (React handoff, DSH BootHandoff, official composer)
 
 The isolated first-screen examples carry their own locks (the root stays React-free).
