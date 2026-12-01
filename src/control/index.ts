@@ -139,13 +139,23 @@ export function initHello(opts: InitHelloOptions): InitHelloResult {
       }
 
       let releaseCreated = false;
-      const releaseRow = db.prepare('SELECT 1 FROM releases WHERE id = ?').get(releaseId);
+      const releaseRow = db
+        .prepare('SELECT lock_digest, lock_json FROM releases WHERE id = ?')
+        .get(releaseId) as { lock_digest: unknown; lock_json: unknown } | undefined;
       if (releaseRow === undefined) {
         // lock_json is stored in canonical form so byte comparisons stay stable.
         db.prepare(
           'INSERT INTO releases(id, app_id, environment, kernel_version, lock_digest, lock_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
         ).run(releaseId, lock.app.id, lock.app.environment, lock.kernel.version, releaseId, canonicalJson(lock), now);
         releaseCreated = true;
+      } else if (releaseRow['lock_digest'] !== releaseId || releaseRow['lock_json'] !== canonicalJson(lock)) {
+        // Same content digest but drifted stored bytes means tampering, not a retry
+        // (the release id is content-addressed, so a genuine retry always matches).
+        // Fail closed without touching anything, mirroring the old kernel's
+        // "operation identity changed" conflict.
+        throw new ContractError(
+          `initHello: release ${releaseId} already registered with different content; refusing to reuse the id`,
+        );
       }
 
       for (const artifact of lock.artifacts) {
