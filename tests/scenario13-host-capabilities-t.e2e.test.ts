@@ -1,20 +1,22 @@
 /**
- * Black-box acceptance, round 6 — scenario 13 (T-F):
- * Same plugin version (`device-file-reader@1.0.0`) across 4 hosts:
- * 1. `workerd` (Cloudflare Workers via real DSH kernel 0.2.2-rc.4): `ping` succeeds, `readSelectedFile` returns HTTP 501 `host_unsupported`.
- * 2. `Tauri desktop` (real Rust + WebKitGTK binary `tauri-desktop`): loads same `device-file-reader@1.0.0` + `0.2.2-rc.4` kernel, `ping` succeeds, scoped `aiapp-file-ref://<token>` reads real temp file via `node:fs/promises.readFile` -> `read_scoped_file`, arbitrary path & unauthorized handle rejected, cancel returns null.
- * 3. `Tauri Android` & `Tauri iOS`: honest environment probe (`uname -s`, `ANDROID_HOME`/`~/Android/Sdk`, `adb devices`), structured 4-host matrix with `unverified` status, missing SDK/device details, and exact rerun commands.
+ * Black-box acceptance, round 7 — scenario 13:
+ * Same plugin source (`device-file-reader@1.1.0`) across 4 hosts:
+ * 1. Normal binary & bundle purity check (zero test-harness commands/env backdoors, zero cloud-private exports).
+ * 2. `workerd` (Cloudflare Workers via real DSH kernel 0.2.2-rc.4): `ping` succeeds (`1.1.0`), `readSelectedFile` returns HTTP 501 `host_unsupported`.
+ * 3. `Tauri desktop` (Linux WebKitGTK normal binary in isolated `xvfb-run -a`): silent ready -> `Alt+P` ping -> `Alt+U` unauth denial -> `Alt+S` real `zenity` cancel (`Escape`) -> `Alt+S` real `zenity` select (`Ctrl+L`) with Chinese+emoji UTF-8 byte count & SHA-256 prefix -> `Alt+R` handle release & `handle_released` reread check.
+ * 4. `Tauri Android` & `Tauri iOS`: dynamically invoke `probe-and-run.sh` and `probe-and-run-sim.sh` and emit structured 4-host matrix.
  */
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 
 import { digestOfBytes, loadCrossAppControl, loadCrossAppLauncher, repoRoot } from './helpers/crossApp.js';
 import { loadBuildModule, loadKernelAdminModule } from './helpers/modules.js';
 import { expectPortBindable, pickPort } from './helpers/pickPort.js';
+import { runLinuxDesktopRealPickerTest } from './native-r7/linux-desktop-real-picker.js';
 
 const EXPECTED_DSH_SHA256 =
   'sha256:3db187610e8a1d2d7b25feb58ed98aeedb6cac1ae8834029b05ef81b2b80e0b8';
@@ -25,70 +27,59 @@ const EXPECTED_DSH_SHA256 =
 const EXPECTED_DSH_WORKERD_SHA256 =
   'sha256:fb43d3e430eab36164b1620931dd05000c09055c02f3a64499d6cab0028e8e1a';
 
-function commandOutput(cmd: string, args: string[]): { ok: boolean; stdout: string } {
-  try {
-    const stdout = execFileSync(cmd, args, { encoding: 'utf8', timeout: 5000 }).trim();
-    return { ok: true, stdout };
-  } catch {
-    return { ok: false, stdout: '' };
+const FORBIDDEN_BINARY_AND_BUNDLE_TOKENS = [
+  'select_test_file',
+  'report_verification_result',
+  'AIAPP_TAURI_TEST_FILE',
+  'AIAPP_TAURI_SELECT_CANCEL',
+  'AIAPP_TAURI_REPORT_PATH',
+  'AIAPP_TAURI_AUTO_EXIT',
+  'hello-provider',
+  'dsh-host',
+] as const;
+
+interface ProbeScriptOutput {
+  status?: string;
+  implemented?: boolean;
+  compiled?: boolean;
+  executed?: boolean;
+  firstMissing?: string | null;
+  unverifiedReason?: string | null;
+  missingRequirements?: string[];
+  rerunCommand?: string;
+  [key: string]: unknown;
+}
+
+function runProbeScript(scriptPath: string): ProbeScriptOutput {
+  expect(existsSync(scriptPath)).toBe(true);
+  const stdout = execFileSync('bash', [scriptPath], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    timeout: 30_000,
+  }).trim();
+  const parsed = JSON.parse(stdout) as ProbeScriptOutput;
+  expect(typeof parsed).toBe('object');
+  expect(parsed).not.toBeNull();
+  if (typeof parsed.rerunCommand === 'string') {
+    expect(parsed.rerunCommand.includes('...')).toBe(false);
   }
+  return parsed;
 }
 
-async function runProcessWithTimeout(
-  bin: string,
-  args: string[],
-  env: Record<string, string | undefined>,
-  timeoutMs = 30_000,
-): Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }> {
-  return await new Promise((resolve, reject) => {
-    const child: ChildProcess = spawn(bin, args, {
-      cwd: repoRoot,
-      env: { ...process.env, ...env },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let stdout = '';
-    let stderr = '';
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
-    });
-
-    const timer = setTimeout(() => {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // Ignore
-      }
-      reject(new Error(`Process ${bin} timed out after ${timeoutMs}ms.\nstdout:\n${stdout}\nstderr:\n${stderr}`));
-    }, timeoutMs);
-
-    child.once('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.once('exit', (code, signal) => {
-      clearTimeout(timer);
-      resolve({ code, signal, stdout, stderr });
-    });
-  });
-}
-
-test.describe('场景十三：同版跨宿主能力对照（workerd 501 vs Tauri 桌面真实读写 vs Android/iOS 诚实矩阵）', () => {
+test.describe('场景十三：同源 device-file-reader@1.1.0 跨宿主能力对照（正常包纯净 + workerd 501 + Tauri 真实选择器 + Android/iOS 动态探测）', () => {
   test.describe.configure({ mode: 'serial' });
 
-  test('13.1 同版 device-file-reader@1.0.0 在 workerd 返回 501、Tauri desktop 真实授权读写、Android/iOS 诚实未验证矩阵', async () => {
+  test('13.1 默认正常包纯净校验、workerd 501、Tauri Linux 隔离 Xvfb 真实 zenity 选择器、Android/iOS 动态探测矩阵', async () => {
     const port = await pickPort();
-    const root = mkdtempSync(join(tmpdir(), 'aiapp-s13-'));
+    const root = mkdtempSync(join(tmpdir(), 'aiapp-s13-r7-'));
     const workDir = join(root, 'work');
     mkdirSync(workDir, { recursive: true });
     const dbPath = join(root, 'catalog.sqlite');
     const origin = `http://127.0.0.1:${port}`;
-    const appJsonPath = join(root, 'device-file-reader.app.json');
+    const appJsonPath = join(root, 'device-file-reader-v1_1.app.json');
 
     const srcAppJson = JSON.parse(
-      readFileSync(join(repoRoot, 'examples', 'dsh-plugins', 'device-file-reader', 'app.json'), 'utf8'),
+      readFileSync(join(repoRoot, 'examples', 'dsh-plugins', 'device-file-reader-v1_1', 'app.json'), 'utf8'),
     ) as Record<string, unknown>;
     writeFileSync(appJsonPath, `${JSON.stringify({ ...srcAppJson, domains: [origin] }, null, 2)}\n`, 'utf8');
 
@@ -100,6 +91,43 @@ test.describe('场景十三：同版跨宿主能力对照（workerd 501 vs Tauri
       | undefined;
 
     try {
+      // ---------------------------------------------------------------------
+      // 0. 默认正常包纯净校验（二进制 + bundle-manifest.json）
+      // ---------------------------------------------------------------------
+      const tauriBin = join(repoRoot, 'tauri-desktop', 'target', 'debug', 'tauri-desktop');
+      expect(existsSync(tauriBin)).toBe(true);
+
+      const binaryAscii = readFileSync(tauriBin).toString('latin1');
+      for (const forbidden of FORBIDDEN_BINARY_AND_BUNDLE_TOKENS) {
+        expect(binaryAscii.includes(forbidden)).toBe(false);
+      }
+
+      const manifestPath = join(repoRoot, 'tauri-desktop', 'dist', 'bundle-manifest.json');
+      expect(existsSync(manifestPath)).toBe(true);
+      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+        buildMode?: string;
+        pluginId?: string;
+        pluginVersion?: string;
+        purityCheck?: { clean?: boolean; forbiddenSymbolsFound?: unknown[] };
+        files?: Record<string, { sha256?: string; bytes?: number }>;
+      };
+      expect(manifest.buildMode).toBe('normal');
+      expect(manifest.pluginId).toBe('device-file-reader');
+      expect(manifest.pluginVersion).toBe('1.1.0');
+      expect(manifest.purityCheck?.clean).toBe(true);
+      expect(manifest.purityCheck?.forbiddenSymbolsFound).toEqual([]);
+
+      for (const relFile of Object.keys(manifest.files ?? {})) {
+        if (relFile === 'dsh-kernel-base.js') continue; // verified by exact SHA-256 below
+        const fileContent = readFileSync(join(repoRoot, 'tauri-desktop', 'dist', relFile), 'utf8');
+        for (const forbidden of FORBIDDEN_BINARY_AND_BUNDLE_TOKENS) {
+          expect(fileContent.includes(forbidden)).toBe(false);
+        }
+      }
+
+      const tauriKernelBytes = readFileSync(join(repoRoot, 'tauri-desktop', 'dist', 'dsh-kernel-base.js'));
+      expect(digestOfBytes(tauriKernelBytes)).toBe(EXPECTED_DSH_SHA256);
+
       // ---------------------------------------------------------------------
       // 宿主 1: workerd (Cloudflare Workers + 真实 DSH 精简内核 0.2.2-rc.4)
       // ---------------------------------------------------------------------
@@ -113,7 +141,7 @@ test.describe('场景十三：同版跨宿主能力对照（workerd 501 vs Tauri
       const kernelPin = SUPPORTED_DSH_KERNELS[0]!;
       const dshKernelBase = readDshKernelBase({ dbPath, pin: kernelPin });
 
-      const pluginDir = join(repoRoot, 'examples', 'dsh-plugins', 'device-file-reader');
+      const pluginDir = join(repoRoot, 'examples', 'dsh-plugins', 'device-file-reader-v1_1');
       await buildApp({
         appJsonPath,
         workDir,
@@ -124,7 +152,6 @@ test.describe('场景十三：同版跨宿主能力对照（workerd 501 vs Tauri
 
       launcher = await launchDev({ dbPath, workDir, ports: [port] });
 
-      // ping 成功
       const pingResp = await fetch(`${origin}/host/ping`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -134,7 +161,7 @@ test.describe('场景十三：同版跨宿主能力对照（workerd 501 vs Tauri
       const pingJson = (await pingResp.json()) as Record<string, unknown>;
       expect(pingJson['ok']).toBe(true);
       expect(pingJson['plugin']).toBe('device-file-reader');
-      expect(pingJson['version']).toBe('1.0.0');
+      expect(pingJson['version']).toBe('1.1.0');
       const dshMeta = pingJson['dshKernel'] as Record<string, unknown> | undefined;
       expect(dshMeta?.['upstreamTag']).toBe('dsh-v0.2.2-rc.4');
       expect(dshMeta?.['runtimeArtifactSha256']).toBe(EXPECTED_DSH_WORKERD_SHA256);
@@ -142,7 +169,6 @@ test.describe('场景十三：同版跨宿主能力对照（workerd 501 vs Tauri
       expect(dshMeta?.['sourceArtifactSha256']).toBe(EXPECTED_DSH_SHA256);
       expect(dshMeta?.['loaderActive']).toBe(true);
 
-      // readSelectedFile 在 workerd 必须返回 HTTP 501 host_unsupported（绝不伪造或读本机文件）
       const readResp = await fetch(`${origin}/host/readSelectedFile`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -159,73 +185,46 @@ test.describe('场景十三：同版跨宿主能力对照（workerd 501 vs Tauri
       await expectPortBindable(port);
 
       // ---------------------------------------------------------------------
-      // 宿主 2: Tauri desktop (真实 Rust + WebKitGTK 二进制进程)
+      // 宿主 2: Tauri Linux Desktop (隔离 xvfb-run + 真实 zenity 选择器)
       // ---------------------------------------------------------------------
-      const tauriBin = join(repoRoot, 'tauri-desktop', 'target', 'debug', 'tauri-desktop');
-      if (!existsSync(tauriBin)) {
-        execFileSync('cargo', ['build', '--offline', '--manifest-path', join(repoRoot, 'tauri-desktop', 'Cargo.toml')], {
-          cwd: repoRoot,
-          stdio: 'inherit',
-        });
-      }
-      expect(existsSync(tauriBin)).toBe(true);
+      const tempFilePath = join(root, 'r7-utf8-sample.txt');
+      const expectedContent = `你好世界🌍-aiapp-r7-${randomBytes(8).toString('hex')}\n`;
+      expect(Buffer.byteLength(expectedContent, 'utf8')).toBeGreaterThan(expectedContent.length);
+      writeFileSync(tempFilePath, expectedContent, 'utf8');
 
-      // 校验 tauri-desktop 内置的 DSH 内核字节与 0.2.2-rc.4 一致
-      const tauriKernelBytes = readFileSync(join(repoRoot, 'tauri-desktop', 'dist', 'dsh-kernel-base.js'));
-      expect(digestOfBytes(tauriKernelBytes)).toBe(EXPECTED_DSH_SHA256);
-
-      const testFilePath = join(root, 'tauri-authorized-sample.txt');
-      const reportPath = join(root, 'tauri-report.json');
-      const expectedContent = `aiapp-tauri-secret-${randomBytes(12).toString('hex')}\nline-2\n`;
-      writeFileSync(testFilePath, expectedContent, 'utf8');
-
-      const display = process.env['DISPLAY'] && process.env['DISPLAY'].length > 0 ? process.env['DISPLAY'] : ':1.0';
-      const procResult = await runProcessWithTimeout(
+      const desktopResult = await runLinuxDesktopRealPickerTest({
         tauriBin,
-        [],
-        {
-          DISPLAY: display,
-          AIAPP_TAURI_TEST_FILE: testFilePath,
-          AIAPP_TAURI_TEST_PICKER_PATH: testFilePath,
-          AIAPP_TAURI_REPORT_PATH: reportPath,
-          AIAPP_TAURI_AUTO_EXIT: '1',
-        },
-        30_000,
+        tempFilePath,
+        expectedContent,
+      });
+
+      expect(desktopResult.readyTitle).toContain('ready=1');
+      expect(desktopResult.readyTitle).toContain('mode=normal');
+      expect(desktopResult.readyTitle).toContain('ver=1.1.0');
+      expect(desktopResult.pingTitle).toContain('ping=ok|ver=1.1.0');
+      expect(desktopResult.unauthTitle).toContain('unauth_path=denied|unauth_handle=denied');
+      expect(desktopResult.cancelTitle).toContain('select=cancelled|bytes=0');
+      expect(desktopResult.selectTitle).toContain(
+        `select=ok|utf8Bytes=${desktopResult.expectedUtf8Bytes}|sha256=${desktopResult.expectedSha256Prefix}`,
       );
-      expect(procResult.code).toBe(0);
-      expect(existsSync(reportPath)).toBe(true);
-
-      const tauriReport = JSON.parse(readFileSync(reportPath, 'utf8')) as Record<string, unknown>;
-      expect(tauriReport['ok']).toBe(true);
-      expect(tauriReport['host']).toBe('tauri-desktop');
-      expect(tauriReport['dshVersion']).toBe('0.2.2-rc.4');
-      expect(tauriReport['plugin']).toBe('device-file-reader@1.0.0');
-
-      const tauriPing = tauriReport['ping'] as Record<string, unknown>;
-      expect(tauriPing?.['ok']).toBe(true);
-      expect(tauriPing?.['version']).toBe('1.0.0');
-
-      expect(tauriReport['arbitraryPathRejected']).toBe(true);
-      expect(tauriReport['unauthorizedHandleRejected']).toBe(true);
-      expect(tauriReport['cancelReturnedNull']).toBe(true);
-      expect(String(tauriReport['selectedHandle'] ?? '')).toMatch(/^aiapp-file-ref:\/\//);
-
-      const tauriRead = tauriReport['readResult'] as Record<string, unknown>;
-      expect(tauriRead?.['ok']).toBe(true);
-      expect(tauriRead?.['content']).toBe(expectedContent);
-      expect(tauriRead?.['bytes']).toBe(expectedContent.length);
+      expect(desktopResult.expectedUtf8Bytes).not.toBe(desktopResult.expectedCharLength);
+      expect(desktopResult.releaseTitle).toContain('release=ok|reread=handle_released');
 
       // ---------------------------------------------------------------------
-      // 宿主 3 & 4: Tauri Android & Tauri iOS（诚实探测本机环境，绝不代签）
+      // 宿主 3 & 4: Android & iOS（动态调用探测脚本，绝不硬编码）
       // ---------------------------------------------------------------------
-      const unameS = commandOutput('uname', ['-s']).stdout || process.platform;
-      const androidHome = process.env['ANDROID_HOME'] || join(homedir(), 'Android', 'Sdk');
-      const androidSdkPresent = existsSync(androidHome);
-      const adbProbe = commandOutput('adb', ['devices']);
-      const iosXcodePresent = unameS === 'Darwin' && commandOutput('xcrun', ['--version']).ok;
+      const androidProbe = runProbeScript(
+        join(repoRoot, 'tauri-desktop', 'plugins', 'scoped-file', 'android', 'probe-and-run.sh'),
+      );
+      const iosProbe = runProbeScript(
+        join(repoRoot, 'tauri-desktop', 'plugins', 'scoped-file', 'ios', 'probe-and-run-sim.sh'),
+      );
+
+      const androidStatus = String(androidProbe.status ?? 'unverified');
+      const iosStatus = String(iosProbe.status ?? 'unverified');
 
       const matrix = {
-        plugin: 'device-file-reader@1.0.0',
+        plugin: 'device-file-reader@1.1.0',
         dshKernel: {
           upstreamTag: 'dsh-v0.2.2-rc.4',
           runtimeArtifactSha256: EXPECTED_DSH_SHA256,
@@ -234,48 +233,73 @@ test.describe('场景十三：同版跨宿主能力对照（workerd 501 vs Tauri
           {
             host: 'cloudflare-workers (workerd)',
             status: 'verified',
-            pingOk: true,
-            capability: 'device-file-read',
-            capabilityResult: 'http_501_host_unsupported',
+            implemented: true,
+            compiled: true,
+            executed: true,
+            unverifiedReason: null,
+            rerunCommand:
+              'pnpm exec playwright test tests/scenario13-host-capabilities-t.e2e.test.ts --retries=0',
           },
           {
-            host: 'tauri-desktop (Linux WebKitGTK)',
+            host: 'tauri-desktop (Linux WebKitGTK + real zenity picker)',
             status: 'verified',
-            pingOk: true,
-            capability: 'device-file-read',
-            capabilityResult: 'ok_scoped_handle_read',
-            arbitraryPathRejected: true,
-            unauthorizedHandleRejected: true,
-            cancelReturnedNull: true,
+            implemented: true,
+            compiled: true,
+            executed: true,
+            unverifiedReason: null,
+            rerunCommand:
+              'pnpm exec playwright test tests/scenario13-host-capabilities-t.e2e.test.ts --retries=0',
           },
           {
             host: 'tauri-android',
-            status: 'unverified',
-            hostOs: unameS,
-            androidSdkPresent,
-            androidSdkPath: androidHome,
-            adbAvailable: adbProbe.ok,
-            missingRequirements: [
-              ...(androidSdkPresent ? [] : [`ANDROID_HOME / ${androidHome} missing`]),
-              ...(adbProbe.ok ? [] : ['adb / connected Android device or emulator missing']),
-            ],
+            status: androidStatus,
+            implemented: androidProbe.implemented ?? true,
+            compiled: androidProbe.compiled ?? (androidStatus === 'verified'),
+            executed: androidProbe.executed ?? (androidStatus === 'verified'),
+            unverifiedReason:
+              androidStatus === 'verified'
+                ? null
+                : (androidProbe.unverifiedReason ??
+                  androidProbe.firstMissing ??
+                  (Array.isArray(androidProbe.missingRequirements)
+                    ? androidProbe.missingRequirements.join('; ')
+                    : 'android environment requirement missing')),
             rerunCommand:
-              'pnpm tauri android build && adb install ... && AIAPP_TAURI_TEST_FILE=/sdcard/test.txt ...',
+              typeof androidProbe.rerunCommand === 'string' && androidProbe.rerunCommand.length > 0
+                ? androidProbe.rerunCommand
+                : 'bash tauri-desktop/plugins/scoped-file/android/probe-and-run.sh',
+            probe: androidProbe,
           },
           {
             host: 'tauri-ios',
-            status: 'unverified',
-            hostOs: unameS,
-            xcodeAvailable: iosXcodePresent,
-            missingRequirements:
-              unameS === 'Darwin' ? ['iOS simulator / device provisioning'] : ['macOS + Xcode required for iOS build/run'],
-            rerunCommand: 'pnpm tauri ios build (on macOS with Xcode & iOS simulator/device)',
+            status: iosStatus,
+            implemented: iosProbe.implemented ?? true,
+            compiled: iosProbe.compiled ?? (iosStatus === 'verified'),
+            executed: iosProbe.executed ?? (iosStatus === 'verified'),
+            unverifiedReason:
+              iosStatus === 'verified'
+                ? null
+                : (iosProbe.unverifiedReason ??
+                  iosProbe.firstMissing ??
+                  (Array.isArray(iosProbe.missingRequirements)
+                    ? iosProbe.missingRequirements.join('; ')
+                    : 'iOS / macOS Simulator requirement missing')),
+            rerunCommand:
+              typeof iosProbe.rerunCommand === 'string' && iosProbe.rerunCommand.length > 0
+                ? iosProbe.rerunCommand
+                : 'bash tauri-desktop/plugins/scoped-file/ios/probe-and-run-sim.sh',
+            probe: iosProbe,
           },
         ],
       };
 
-      expect(matrix.hosts.find((h) => h.host === 'tauri-android')?.status).toBe('unverified');
-      expect(matrix.hosts.find((h) => h.host === 'tauri-ios')?.status).toBe('unverified');
+      for (const h of matrix.hosts) {
+        expect(typeof h.implemented).toBe('boolean');
+        expect(typeof h.compiled).toBe('boolean');
+        expect(typeof h.executed).toBe('boolean');
+        expect(h.rerunCommand.includes('...')).toBe(false);
+      }
+
       console.log(`[Scenario 13 4-Host Matrix] ${JSON.stringify(matrix)}`);
     } finally {
       if (launcher) await launcher.close().catch(() => {});

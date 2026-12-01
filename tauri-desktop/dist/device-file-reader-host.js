@@ -1,5 +1,5 @@
-// examples/dsh-plugins/device-file-reader/host.ts
-import { readFile } from "./tauri-node-fs-promises.js";
+// examples/dsh-plugins/device-file-reader-v1_1/host.ts
+import { readFile } from "node:fs/promises";
 var name = "device-file-reader";
 function apply(ctx) {
   ctx.provide("aiappHost", {
@@ -8,7 +8,7 @@ function apply(ctx) {
         return {
           ok: true,
           plugin: "device-file-reader",
-          version: "1.0.0",
+          version: "1.1.0",
           capabilities: ["device-file-read"]
         };
       },
@@ -19,11 +19,15 @@ function apply(ctx) {
           throw new Error("readSelectedFile: fileRef is required");
         }
         const content = await readFile(target, "utf8");
+        const utf8Bytes = new TextEncoder().encode(content).byteLength;
         return {
           ok: true,
+          version: "1.1.0",
           fileRef: target,
           content,
-          bytes: content.length
+          utf8Bytes,
+          bytes: utf8Bytes,
+          charLength: content.length
         };
       }
     }

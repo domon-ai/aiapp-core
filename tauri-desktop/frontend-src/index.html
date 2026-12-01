@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>aiapp-core Tauri Desktop | initializing</title>
+    <script type="importmap">
+      {
+        "imports": {
+          "node:module": "./tauri-node-stub.js",
+          "node:fs": "./tauri-node-stub.js",
+          "node:fs/promises": "./tauri-node-fs-promises.js",
+          "node:path": "./tauri-node-stub.js",
+          "node:url": "./tauri-node-stub.js"
+        }
+      }
+    </script>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      body {
+        margin: 2rem;
+        background: #f8fafc;
+        color: #0f172a;
+      }
+      .toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.75rem;
+        margin: 1rem 0 1.25rem;
+      }
+      button {
+        padding: 0.55rem 0.9rem;
+        border: 1px solid #cbd5e1;
+        border-radius: 6px;
+        background: #ffffff;
+        color: #0f172a;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #f1f5f9;
+      }
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+      .status-bar {
+        padding: 0.75rem 1rem;
+        border-radius: 8px;
+        background: #e2e8f0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.9rem;
+        margin-bottom: 1rem;
+      }
+      pre {
+        background: #0f172a;
+        color: #f8fafc;
+        padding: 1rem;
+        border-radius: 8px;
+        overflow-x: auto;
+        font-size: 0.85rem;
+        line-height: 1.45;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>aiapp-core Tauri Desktop</h1>
+      <p>DSH Kernel <code>0.2.2-rc.4</code> + <code>device-file-reader@1.1.0</code></p>
+
+      <div class="toolbar">
+        <button id="btn-ping" type="button" accesskey="p">Ping Plugin (Alt+P)</button>
+        <button id="btn-select-read" type="button" accesskey="s">Select &amp; Read File (Alt+S)</button>
+        <button id="btn-release" type="button" accesskey="r">Release Handle (Alt+R)</button>
+        <button id="btn-check-unauth" type="button" accesskey="u">Check Unauth Guards (Alt+U)</button>
+      </div>
+
+      <div id="status-summary" class="status-bar">Initializing...</div>
+      <pre id="details-output">Waiting for user action.</pre>
+    </main>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

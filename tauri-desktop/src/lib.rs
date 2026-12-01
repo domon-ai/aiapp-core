@@ -1,133 +1,222 @@
-mod platform_fs;
+pub mod fs_android;
+pub mod fs_desktop;
+pub mod fs_ios;
+pub mod grant_registry;
+pub mod platform_fs;
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::Mutex;
+use serde::Serialize;
+use tauri::{Manager, State, WebviewWindow, WindowEvent};
 
-use serde_json::Value;
-use tauri::{AppHandle, State};
-use uuid::Uuid;
+use grant_registry::ScopedFileRegistry;
+use platform_fs::{NativeFsError, NativeFsErrorCode, PlatformFsAdapter};
 
-use platform_fs::{active_adapter, authorize_desktop_file, pick_file_desktop_interactive, AuthorizedTarget};
-
-const FILE_REF_PREFIX: &str = "aiapp-file-ref://";
-
-/// In-process registry mapping opaque `aiapp-file-ref://<token>` handles to authorized targets.
-#[derive(Default)]
-pub struct ScopedFileRegistry {
-    entries: Mutex<HashMap<String, AuthorizedTarget>>,
-}
-
-impl ScopedFileRegistry {
-    pub fn mint(&self, target: AuthorizedTarget) -> Result<String, String> {
-        let token = Uuid::new_v4().to_string();
-        let handle = format!("{FILE_REF_PREFIX}{token}");
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_| "scoped file registry lock poisoned".to_string())?;
-        guard.insert(handle.clone(), target);
-        Ok(handle)
-    }
-
-    pub fn resolve(&self, file_ref: &str) -> Result<AuthorizedTarget, String> {
-        if !file_ref.starts_with(FILE_REF_PREFIX) {
-            return Err(format!(
-                "unauthorized: arbitrary file paths are forbidden (expected {FILE_REF_PREFIX}<token>)"
-            ));
-        }
-        let guard = self
-            .entries
-            .lock()
-            .map_err(|_| "scoped file registry lock poisoned".to_string())?;
-        guard
-            .get(file_ref)
-            .cloned()
-            .ok_or_else(|| "unauthorized: unknown or ungranted file handle".to_string())
-    }
-}
+const DEFAULT_APP_SCOPE: &str = "device-file-reader";
+const WINDOW_TITLE_PREFIX: &str = "aiapp-core Tauri Desktop";
+const MAX_STATUS_SUMMARY_BYTES: usize = 160;
 
 #[derive(Default)]
 pub struct AppState {
     pub registry: ScopedFileRegistry,
 }
 
-/// Select a file and mint an opaque `aiapp-file-ref://<token>` handle.
-/// Returns `Ok(None)` on user cancellation without reading or granting access.
-#[tauri::command]
-fn select_test_file(
-    state: State<'_, AppState>,
-    test_path: Option<String>,
-    cancel: Option<bool>,
-) -> Result<Option<String>, String> {
-    if cancel == Some(true)
-        || std::env::var("AIAPP_TAURI_SELECT_CANCEL").as_deref() == Ok("1")
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SelectFileResponse {
+    Selected {
+        handle: String,
+        #[serde(rename = "displayName")]
+        display_name: Option<String>,
+        platform: String,
+    },
+    Cancelled {
+        platform: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadFileResponse {
+    pub content: String,
+    pub utf8_bytes: usize,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseFileResponse {
+    pub released: bool,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostCapabilitiesResponse {
+    pub platform: String,
+    pub supports_device_file_read: bool,
+    pub build_mode: &'static str,
+    pub has_test_harness_commands: bool,
+}
+
+/// Returns the active platform adapter for the current compile target.
+pub fn active_adapter() -> Box<dyn PlatformFsAdapter> {
+    #[cfg(target_os = "android")]
     {
-        return Ok(None);
+        Box::new(fs_android::AndroidSafAdapter)
     }
-
-    let chosen: Option<PathBuf> = if let Some(explicit) = test_path.filter(|s| !s.is_empty()) {
-        Some(PathBuf::from(explicit))
-    } else if let Ok(env_path) = std::env::var("AIAPP_TAURI_TEST_FILE") {
-        if env_path.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(env_path))
-        }
-    } else {
-        pick_file_desktop_interactive()?
-    };
-
-    match chosen {
-        None => Ok(None),
-        Some(path) => {
-            let target = authorize_desktop_file(&path)?;
-            let handle = state.registry.mint(target)?;
-            Ok(Some(handle))
-        }
+    #[cfg(target_os = "ios")]
+    {
+        Box::new(fs_ios::IosSecurityScopedAdapter)
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        Box::new(fs_desktop::DesktopFsAdapter)
     }
 }
 
-/// Read an authorized file strictly via its opaque `aiapp-file-ref://<token>` handle.
-/// Rejects arbitrary filesystem paths and ungranted handles.
-#[tauri::command]
-fn read_scoped_file(state: State<'_, AppState>, file_ref: String) -> Result<String, String> {
-    let target = state.registry.resolve(&file_ref)?;
-    let adapter = active_adapter();
-    adapter.read_authorized(&target)
-}
-
-/// Record automated E2E verification output to `AIAPP_TAURI_REPORT_PATH` and optionally exit.
-#[tauri::command]
-fn report_verification_result(app: AppHandle, report: Value) -> Result<(), String> {
-    if let Ok(report_path) = std::env::var("AIAPP_TAURI_REPORT_PATH") {
-        if !report_path.is_empty() {
-            let serialized = serde_json::to_string_pretty(&report)
-                .map_err(|e| format!("failed to serialize verification report: {e}"))?;
-            std::fs::write(&report_path, serialized)
-                .map_err(|e| format!("failed to write verification report: {e}"))?;
-        }
+fn validate_status_summary(summary: &str, platform: &str) -> Result<(), NativeFsError> {
+    if summary.is_empty() || summary.len() > MAX_STATUS_SUMMARY_BYTES {
+        return Err(NativeFsError::new(
+            NativeFsErrorCode::InvalidInput,
+            platform,
+            format!("status_summary must be 1..={MAX_STATUS_SUMMARY_BYTES} bytes"),
+        ));
     }
-
-    let should_exit = std::env::var("AIAPP_TAURI_AUTO_EXIT").as_deref() == Ok("1")
-        || report
-            .get("autoExit")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-    if should_exit {
-        app.exit(0);
+    if !summary.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return Err(NativeFsError::new(
+            NativeFsErrorCode::InvalidInput,
+            platform,
+            "status_summary must be single-line printable ASCII without control characters",
+        ));
     }
     Ok(())
+}
+
+/// Prompt the user via the OS native file picker and mint a window- and app-scoped handle.
+#[tauri::command]
+fn select_scoped_file(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<SelectFileResponse, NativeFsError> {
+    let adapter = active_adapter();
+    let platform = adapter.platform_name().to_string();
+    match adapter.pick_file()? {
+        None => Ok(SelectFileResponse::Cancelled { platform }),
+        Some(selection) => {
+            let display_name = selection
+                .display_name
+                .or_else(|| selection.target.display_name());
+            let handle = state
+                .registry
+                .mint(window.label(), DEFAULT_APP_SCOPE, selection.target)?;
+            Ok(SelectFileResponse::Selected {
+                handle,
+                display_name,
+                platform,
+            })
+        }
+    }
+}
+
+/// Read an authorized file strictly via its opaque `aiapp-file-ref://<uuid>` handle.
+#[tauri::command]
+fn read_scoped_file(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    file_ref: String,
+) -> Result<ReadFileResponse, NativeFsError> {
+    let adapter = active_adapter();
+    let platform = adapter.platform_name().to_string();
+    let target = state
+        .registry
+        .resolve(window.label(), DEFAULT_APP_SCOPE, &file_ref)?;
+    let raw_bytes = adapter.read_authorized(&target)?;
+    let utf8_bytes = raw_bytes.len();
+    let content = String::from_utf8(raw_bytes).map_err(|_| {
+        NativeFsError::new(
+            NativeFsErrorCode::InvalidInput,
+            platform.clone(),
+            "selected file is not valid UTF-8",
+        )
+    })?;
+    Ok(ReadFileResponse {
+        content,
+        utf8_bytes,
+        platform,
+    })
+}
+
+/// Release a previously minted handle and revoke any underlying platform authorization.
+#[tauri::command]
+fn release_scoped_file(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    file_ref: String,
+) -> Result<ReleaseFileResponse, NativeFsError> {
+    let adapter = active_adapter();
+    let platform = adapter.platform_name().to_string();
+    let target = state
+        .registry
+        .release(window.label(), DEFAULT_APP_SCOPE, &file_ref)?;
+    adapter.release_authorized(&target)?;
+    Ok(ReleaseFileResponse {
+        released: true,
+        platform,
+    })
+}
+
+/// Report host runtime capabilities for the normal production build.
+#[tauri::command]
+fn get_host_capabilities() -> HostCapabilitiesResponse {
+    let adapter = active_adapter();
+    HostCapabilitiesResponse {
+        platform: adapter.platform_name().to_string(),
+        supports_device_file_read: true,
+        build_mode: "normal",
+        has_test_harness_commands: false,
+    }
+}
+
+/// Update the window title with a validated non-sensitive single-line ASCII status summary.
+#[tauri::command]
+fn update_window_status_title(
+    window: WebviewWindow,
+    status_summary: String,
+) -> Result<(), NativeFsError> {
+    let adapter = active_adapter();
+    let platform = adapter.platform_name();
+    validate_status_summary(&status_summary, platform)?;
+    let title = format!("{WINDOW_TITLE_PREFIX} | {status_summary}");
+    window.set_title(&title).map_err(|e| {
+        NativeFsError::new(
+            NativeFsErrorCode::IoError,
+            platform,
+            format!("failed to update window title: {e}"),
+        )
+    })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
+        .on_window_event(|window, event| {
+            if let WindowEvent::Destroyed = event {
+                let state = window.state::<AppState>();
+                let targets = state.registry.release_window(window.label());
+                if !targets.is_empty() {
+                    let adapter = active_adapter();
+                    for target in targets {
+                        let _ = adapter.release_authorized(&target);
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
-            select_test_file,
+            select_scoped_file,
             read_scoped_file,
-            report_verification_result
+            release_scoped_file,
+            get_host_capabilities,
+            update_window_status_title
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
