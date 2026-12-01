@@ -646,13 +646,33 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
     return;
   }
   const method = req.method ?? '';
-  const byRole = new Map(lock.artifacts.map((artifact) => [artifact.role, artifact] as const));
+  const byRole = new Map<string, CompositionLock['artifacts'][number]>(
+    lock.artifacts.map((artifact) => [artifact.role as string, artifact] as const),
+  );
   const hostInterfaceVersion = lockHostInterfaceVersion(lock);
 
   try {
     // GET / -> index.html artifact (canonical Link header + Server-Timing page info)
     if (method === 'GET' && pathname === '/') {
       const artifact = byRole.get('index-html');
+      if (artifact === undefined) {
+        sendEmpty(res, 404);
+        return;
+      }
+      const body = await loadVerifiedArtifact(state, artifact.digest);
+      const link = canonicalLinkHeader(originsOf(resolution));
+      const timing = serverTimingHeader(releaseId, hostInterfaceVersion);
+      const extra: Record<string, string> = {};
+      if (link !== null) extra['link'] = link;
+      if (timing !== null) extra['server-timing'] = timing;
+      sendBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra);
+      return;
+    }
+
+    // GET /detail -> public-detail artifact (purely static, never constructs HostExecutor
+    // or dispatches host calls; only serves the lock's explicit 'public-detail' role)
+    if (method === 'GET' && pathname === '/detail') {
+      const artifact = byRole.get('public-detail');
       if (artifact === undefined) {
         sendEmpty(res, 404);
         return;
