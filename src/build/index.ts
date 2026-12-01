@@ -21,6 +21,7 @@
 //   traced separately in build-info.json, which is written next to lock.json,
 //   is not part of the lock and does not participate in any digest.
 // - Never touches any database and never reads or writes .sqlite files.
+import { readFileSync } from 'node:fs';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -583,10 +584,14 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   }
   let lockedDshKernel: DshKernelPin | undefined;
   if (app.dshKernel !== undefined && target === 'workerd') {
-    lockedDshKernel = verifyDshKernelBase(app.id, app.dshKernel, opts.dshKernelBase);
+    // Integration seam (R7 main session): when no explicit dshKernelBase was provided,
+    // default to the vendor'd upstream distilled artifact for the pinned version. The
+    // runtime loader performs (and reports) the deterministic workerd pre-adaptation.
+    const dshKernelBase = opts.dshKernelBase ?? loadDefaultDshKernelBase(app.dshKernel);
+    lockedDshKernel = verifyDshKernelBase(app.id, app.dshKernel, dshKernelBase);
     produced.push({
       role: 'dsh-kernel-base',
-      bytes: opts.dshKernelBase!.content,
+      bytes: dshKernelBase.content,
       mediaType: 'text/javascript; charset=utf-8',
     });
   }
@@ -1299,6 +1304,20 @@ function assertBuildOptions(opts: BuildOptions): void {
       throw new ContractError('buildApp: options.dshKernelBase.content must be a Buffer');
     }
   }
+}
+
+function loadDefaultDshKernelBase(expected: DshKernelPin): { pin: DshKernelPin; content: Buffer } {
+  const base = path.join(REPO_ROOT, 'vendor', 'dsh-kernel', expected.version, 'base.mjs');
+  let content: Buffer;
+  try {
+    content = readFileSync(base);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new ContractError(
+      `buildApp: no options.dshKernelBase provided and the default vendored kernel at ${base} is unreadable: ${reason}`,
+    );
+  }
+  return { pin: expected, content };
 }
 
 function verifyDshKernelBase(
