@@ -81,6 +81,7 @@ import type {
   WorkerdModuleRole,
 } from './module-map.js';
 import {
+  assembleShellStylesheets,
   injectClientScript,
   injectServicesManifest,
   injectViewsManifest,
@@ -300,14 +301,24 @@ export async function buildPackageExport(
           `${decl.kind} exports cannot declare module dependencies`,
       );
     }
-    bytes = await readFile(entryAbs);
-    await validateShellHtml(bytes.toString('utf8'), {
+    const rawBytes = await readFile(entryAbs);
+    const validationCtx = {
       pluginId: manifest.id,
       pluginVersion: manifest.version,
       exportName: opts.exportName,
       sourcePath: entryAbs,
       pluginDir,
-    });
+    };
+    if (decl.kind === 'shell') {
+      const assembled = await assembleShellStylesheets(rawBytes.toString('utf8'), validationCtx);
+      bytes =
+        assembled.inlinedStylesheets.length > 0
+          ? Buffer.from(assembled.html, 'utf8')
+          : rawBytes;
+    } else {
+      await validateShellHtml(rawBytes.toString('utf8'), validationCtx);
+      bytes = rawBytes;
+    }
     mediaType = 'text/html';
   } else {
     const target = opts.target ?? 'workerd';
@@ -420,22 +431,24 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   const assembled = resolveAssembledExports(app, publishedMap);
   enforceSlotConstraints(app, selection, plugins, assembled);
 
-  // 2. Shell: read raw bytes (or reuse assembled shell) and enforce static HTML constraints.
+  // 2. Shell: read raw bytes (or reuse assembled shell), enforce static HTML
+  //    constraints, and inline any validated local static `.css` stylesheets.
   const localShell = selection.shells[0];
   const assembledShell = assembled.find((a) => a.ref.asRole === 'shell');
   let shellBytes: Buffer;
-  let shellText: string;
+  let shellAssembledInputText: string;
   let shellCtx: ShellSourceContext;
   if (localShell !== undefined) {
     shellBytes = await readFile(localShell.entryAbs);
-    shellText = Buffer.from(shellBytes).toString('utf8');
-    await validateShellHtml(shellText, {
+    const shellText = Buffer.from(shellBytes).toString('utf8');
+    const inlined = await assembleShellStylesheets(shellText, {
       pluginId: localShell.ref.id,
       pluginVersion: localShell.ref.version,
       exportName: localShell.name,
       sourcePath: localShell.entryAbs,
       pluginDir: localShell.pluginDir,
     });
+    shellAssembledInputText = inlined.html;
     shellCtx = {
       pluginId: localShell.ref.id,
       pluginVersion: localShell.ref.version,
@@ -444,7 +457,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     };
   } else if (assembledShell !== undefined) {
     shellBytes = assembledShell.pub.bytes;
-    shellText = Buffer.from(shellBytes).toString('utf8');
+    shellAssembledInputText = Buffer.from(shellBytes).toString('utf8');
     shellCtx = {
       pluginId: assembledShell.pub.packageId,
       pluginVersion: assembledShell.pub.version,
@@ -566,7 +579,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   //    module script before </body> when a client is selected.
   const shellDigest = digestOf(shellBytes);
   const assembledMarker = `<!-- aiapp-core assembled from shell ${shellDigest} (kernel ${kernelVersion}) -->`;
-  let assembledHtml = insertAssembledMarker(shellText, assembledMarker);
+  let assembledHtml = insertAssembledMarker(shellAssembledInputText, assembledMarker);
   if (app.views !== undefined) {
     const publicManifest: PublicViewManifest = {
       default: app.views.default,
