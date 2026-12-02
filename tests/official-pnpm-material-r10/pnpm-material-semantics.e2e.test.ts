@@ -185,6 +185,19 @@ test.describe('Official pnpm Material Semantics & Private-Dir Preparation R10 (S
         'version-recheck',
       ]);
 
+      // 2a-prefixed. The `sha256:`-prefixed form of the SAME correct digest
+      // (as commonly exported for DSH_PNPM_SHA256) must verify identically,
+      // not produce a false checksum-mismatch.
+      const digestPrefixed = await resolveExactPnpmToolchain({
+        artifactDirs: [artifactDir],
+        binaryPaths: [],
+        expectedSha256: `sha256:${sha256}`,
+        ignoreEnvSha256: true,
+      });
+      expect(digestPrefixed.rejections.map((r) => r.reason)).not.toContain('checksum-mismatch');
+      expect(digestPrefixed.materialStatus).toBe('identified-tarball');
+      expect(digestPrefixed.identifiedTarball?.digestVerified).toBe(true);
+
       // 2b. privateDir provided, but no expectedSha256 -> refuses to unpack unverified tarball.
       const noDigest = await resolveExactPnpmToolchain({
         artifactDirs: [artifactDir],

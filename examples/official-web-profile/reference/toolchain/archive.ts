@@ -41,7 +41,12 @@ export async function computeFileSha256(filePath: string): Promise<string> {
 }
 
 export function normalizeSha256(value: string): string {
-  return value.trim().toLowerCase();
+  const trimmed = value.trim().toLowerCase();
+  // Accept the common `sha256:<hex>` prefixed form (e.g. values exported for
+  // DSH_PNPM_SHA256) so it compares equal to the unprefixed hex digest
+  // computed from file bytes. Validation still requires exactly 64 hex chars
+  // after the optional prefix is stripped.
+  return trimmed.startsWith('sha256:') ? trimmed.slice('sha256:'.length) : trimmed;
 }
 
 export function isValidSha256Hex(value: string): boolean {
