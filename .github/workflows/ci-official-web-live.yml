@@ -1,0 +1,67 @@
+name: CI Official Web Live
+
+on:
+  workflow_dispatch:
+    inputs:
+      expect_blocked:
+        description: Expect non-zero exit when pnpm@11.28.5 / prebuilt web distribution is absent
+        type: boolean
+        default: true
+
+jobs:
+  official-web-live-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install chromium --with-deps
+
+      - name: Run official web live test
+        env:
+          EXPECT_BLOCKED: ${{ inputs.expect_blocked }}
+        run: |
+          set +e
+          pnpm run test:live:official
+          EXIT_CODE=$?
+          set -e
+
+          if [ "${EXPECT_BLOCKED}" = "true" ]; then
+            if [ "${EXIT_CODE}" -eq 0 ]; then
+              echo "Expected non-zero exit when blocked, but test:live:official exited with 0."
+              exit 1
+            fi
+            {
+              echo "### Official Web Live Gate"
+              echo "- Status: \`blocked-offline\`"
+              echo "- Expect blocked: \`true\`"
+              echo "- Observed exit code: \`${EXIT_CODE}\` (non-zero as expected when pnpm@11.28.5 / prebuilt web distribution is absent)"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            if [ "${EXIT_CODE}" -ne 0 ]; then
+              echo "Expected exit code 0, but test:live:official exited with ${EXIT_CODE}."
+              exit "${EXIT_CODE}"
+            fi
+            {
+              echo "### Official Web Live Gate"
+              echo "- Status: \`passed\`"
+              echo "- Expect blocked: \`false\`"
+              echo "- Observed exit code: \`0\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

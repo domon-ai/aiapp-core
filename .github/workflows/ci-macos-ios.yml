@@ -1,0 +1,214 @@
+name: CI macOS & iOS
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  macos-desktop-core:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tauri-desktop
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Prepare first-screen examples
+        run: node scripts/prepare-first-screen-examples.mjs
+
+      - name: Install official-web-profile adapter dependencies
+        run: pnpm --dir examples/official-web-profile/adapter install --frozen-lockfile
+
+      - name: Build Tauri desktop crate
+        run: cargo build --manifest-path tauri-desktop/Cargo.toml
+
+      - name: Test Tauri desktop crate
+        run: cargo test --manifest-path tauri-desktop/Cargo.toml
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install chromium
+
+      - name: Run Playwright core E2E suite
+        run: >-
+          pnpm exec playwright test
+          tests/hello.e2e.test.ts
+          tests/scenario12-dsh-minimal-kernel.e2e.test.ts
+          tests/scoped-host-behavior-r11/
+          tests/published-guide-lifecycle-r10/
+          --retries=0
+
+  ios-simulator:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Rust toolchain with iOS Simulator target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tauri-desktop
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Hard check 1 - Rust iOS Simulator target check
+        run: cargo check --manifest-path tauri-desktop/Cargo.toml --target aarch64-apple-ios-sim
+
+      - name: Hard check 2 - Verify Xcode and boot iPhone Simulator
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          SIM_LINE="$(xcrun simctl list devices available | grep -E 'iPhone.*\((Booted|Shutdown)\)' | head -n 1 || true)"
+          if [ -z "${SIM_LINE}" ]; then
+            echo "Error: No available iPhone simulator found." >&2
+            xcrun simctl list devices available
+            exit 1
+          fi
+          UDID="$(printf '%s' "${SIM_LINE}" | sed -nE 's/.*\(([0-9A-Fa-f-]{36})\)[[:space:]]+\((Booted|Shutdown)\).*/\1/p')"
+          if [ -z "${UDID}" ]; then
+            echo "Error: Failed to parse iPhone simulator UDID from: ${SIM_LINE}" >&2
+            exit 1
+          fi
+          echo "Selected simulator: ${SIM_LINE} (UDID=${UDID})"
+          xcrun simctl boot "${UDID}" || true
+          xcrun simctl bootstatus "${UDID}" -b
+          echo "SIMULATOR_UDID=${UDID}" >> "${GITHUB_ENV}"
+
+      - name: Initialize Tauri iOS, build unsigned Simulator app, and install/launch
+        run: |
+          set -euo pipefail
+          mkdir -p ios-simulator-report
+          LOG_FILE="${GITHUB_WORKSPACE}/ios-simulator-report/ios-build-and-launch.log"
+          : > "${LOG_FILE}"
+
+          {
+            echo "=== tauri ios init --ci ==="
+            (cd tauri-desktop && pnpm dlx @tauri-apps/cli@2 ios init --ci)
+
+            WORKSPACE="$(find tauri-desktop/gen/apple -maxdepth 2 -name '*.xcworkspace' | head -n 1 || true)"
+            if [ -z "${WORKSPACE}" ]; then
+              echo "No .xcworkspace found under tauri-desktop/gen/apple" >&2
+              exit 1
+            fi
+            SCHEME="$(xcodebuild -workspace "${WORKSPACE}" -list -json | python3 -c "import json,sys; d=json.load(sys.stdin); schemes=d.get('workspace',{}).get('schemes',[]); ios=[s for s in schemes if 'iOS' in s]; print(ios[0] if ios else (schemes[0] if schemes else 'tauri-desktop_iOS'))")"
+            echo "Using workspace=${WORKSPACE} scheme=${SCHEME} destination=id=${SIMULATOR_UDID}"
+
+            echo "=== xcodebuild unsigned iphonesimulator build ==="
+            xcodebuild \
+              -workspace "${WORKSPACE}" \
+              -scheme "${SCHEME}" \
+              -sdk iphonesimulator \
+              -destination "id=${SIMULATOR_UDID}" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              build
+
+            BUILD_SETTINGS="$(xcodebuild -workspace "${WORKSPACE}" -scheme "${SCHEME}" -sdk iphonesimulator -destination "id=${SIMULATOR_UDID}" -showBuildSettings)"
+            BUILT_PRODUCTS_DIR="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/BUILT_PRODUCTS_DIR =/{print $2; exit}' | tr -d '\r')"
+            FULL_PRODUCT_NAME="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/FULL_PRODUCT_NAME =/{print $2; exit}' | tr -d '\r')"
+            BUNDLE_ID="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/PRODUCT_BUNDLE_IDENTIFIER =/{print $2; exit}' | tr -d '\r')"
+            APP_PATH="${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}"
+
+            echo "APP_PATH=${APP_PATH}"
+            echo "BUNDLE_ID=${BUNDLE_ID}"
+            if [ -z "${BUILT_PRODUCTS_DIR}" ] || [ -z "${FULL_PRODUCT_NAME}" ] || [ ! -d "${APP_PATH}" ] || [ -z "${BUNDLE_ID}" ]; then
+              echo "Built .app bundle or bundle ID not found." >&2
+              exit 1
+            fi
+
+            echo "=== xcrun simctl install & launch ==="
+            xcrun simctl install "${SIMULATOR_UDID}" "${APP_PATH}"
+            xcrun simctl launch "${SIMULATOR_UDID}" "${BUNDLE_ID}"
+          } 2>&1 | tee -a "${LOG_FILE}"
+
+      - name: Run scoped-file iOS Simulator probe and write summary
+        if: always()
+        run: |
+          set -euo pipefail
+          mkdir -p ios-simulator-report
+          PROBE_JSON="ios-simulator-report/probe-report.json"
+          PROBE_LOG="ios-simulator-report/probe.log"
+
+          bash tauri-desktop/plugins/scoped-file/ios/probe-and-run-sim.sh > "${PROBE_JSON}" 2> "${PROBE_LOG}" || true
+
+          {
+            echo "## iOS Simulator Probe Report"
+            echo ""
+            if [ -s "${PROBE_JSON}" ]; then
+              echo '```json'
+              cat "${PROBE_JSON}"
+              echo '```'
+            else
+              echo "_No JSON output produced by probe-and-run-sim.sh._"
+            fi
+            if [ -s "${PROBE_LOG}" ]; then
+              echo ""
+              echo "### Probe stderr"
+              echo '```text'
+              tail -n 100 "${PROBE_LOG}"
+              echo '```'
+            fi
+            if [ -s ios-simulator-report/ios-build-and-launch.log ]; then
+              echo ""
+              echo "### Build & Launch Log (tail 120 lines)"
+              echo '```text'
+              tail -n 120 ios-simulator-report/ios-build-and-launch.log
+              echo '```'
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload iOS Simulator report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-simulator-report
+          path: ios-simulator-report/
+          if-no-files-found: warn

@@ -1,0 +1,177 @@
+name: CI Android Emulator
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: '${{ github.workflow }}-${{ github.ref }}'
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  android-kvm-emulator:
+    name: Android KVM Emulator (API 34 x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable /dev/kvm
+        run: |
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm || true
+          fi
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+          ls -la /dev/kvm || echo "/dev/kvm not present on runner"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Rust toolchain with Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tauri-desktop
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Resolve ANDROID_HOME and ANDROID_NDK_HOME
+        run: |
+          ANDROID_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$ANDROID_ROOT" ]; then
+            echo "ERROR: Android SDK not found at $ANDROID_ROOT" >&2
+            exit 1
+          fi
+
+          SDKMANAGER=""
+          if command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          elif [ -x "$ANDROID_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$ANDROID_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            SDKMANAGER="$(find "$ANDROID_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          fi
+
+          NDK_DIR=""
+          if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "${ANDROID_NDK_HOME}" ]; then
+            NDK_DIR="${ANDROID_NDK_HOME}"
+          elif [ -d "$ANDROID_ROOT/ndk" ]; then
+            NDK_DIR="$(find "$ANDROID_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1 || true)"
+          fi
+
+          if [ -z "$NDK_DIR" ]; then
+            if [ -z "$SDKMANAGER" ]; then
+              echo "ERROR: sdkmanager not found and no preinstalled NDK under $ANDROID_ROOT/ndk" >&2
+              exit 1
+            fi
+            yes | "$SDKMANAGER" --licenses >/dev/null || true
+            "$SDKMANAGER" "ndk;26.3.11579264"
+            NDK_DIR="$ANDROID_ROOT/ndk/26.3.11579264"
+          fi
+
+          echo "ANDROID_HOME=$ANDROID_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Resolved ANDROID_HOME=$ANDROID_ROOT"
+          echo "Resolved ANDROID_NDK_HOME=$NDK_DIR"
+
+      - name: Hard check 1 - cargo check Android targets
+        run: |
+          cargo check --manifest-path tauri-desktop/Cargo.toml --target aarch64-linux-android
+          cargo check --manifest-path tauri-desktop/Cargo.toml --target x86_64-linux-android
+
+      - name: Initialize Tauri Android and attempt debug x86_64 APK build
+        run: |
+          set -o pipefail
+          cd tauri-desktop
+          pnpm dlx @tauri-apps/cli@2 android init --ci 2>&1 | tee ../android-init.log
+
+          set +e
+          pnpm dlx @tauri-apps/cli@2 android build --apk --debug --target x86_64 2>&1 | tee ../android-build.log
+          BUILD_EXIT=${PIPESTATUS[0]}
+          set -e
+
+          echo "ANDROID_APK_BUILD_EXIT=$BUILD_EXIT" >> "$GITHUB_ENV"
+          echo "Tauri Android debug x86_64 APK build exited with code $BUILD_EXIT"
+
+      - name: Run Android Emulator (API 34 x86_64)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            set -e
+            echo "=== ADB Devices ==="
+            adb devices
+
+            APK_PATH="$(find tauri-desktop/gen/android/app/build/outputs/apk -type f -name '*.apk' 2>/dev/null | head -n 1 || true)"
+            if [ -n "$APK_PATH" ] && [ -f "$APK_PATH" ]; then
+              echo "Installing debug APK: $APK_PATH"
+              adb install -r "$APK_PATH"
+              echo "Launching com.aiapp.core.desktop..."
+              adb shell monkey -p com.aiapp.core.desktop -c android.intent.category.LAUNCHER 1 || true
+              sleep 3
+              echo "Checking process pidof com.aiapp.core.desktop..."
+              adb shell pidof com.aiapp.core.desktop || echo "Process com.aiapp.core.desktop not running"
+            else
+              echo "No debug APK found (build exit: ${ANDROID_APK_BUILD_EXIT:-unknown}); skipping adb install and app launch."
+            fi
+
+            echo "Capturing adb logcat..."
+            adb logcat -d > android-logcat.txt || true
+
+            echo "Running scoped-file Android probe-and-run..."
+            bash tauri-desktop/plugins/scoped-file/android/probe-and-run.sh | tee android-probe-report.json
+
+            {
+              echo "## Android KVM Emulator Report"
+              echo ""
+              echo "- **APK Build Exit Code**: \`${ANDROID_APK_BUILD_EXIT:-unknown}\`"
+              echo "- **APK Path**: \`${APK_PATH:-none}\`"
+              echo ""
+              echo "### \`probe-and-run.sh\` Output"
+              echo '```json'
+              cat android-probe-report.json
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Android emulator report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-report
+          if-no-files-found: warn
+          path: |
+            android-init.log
+            android-build.log
+            android-logcat.txt
+            android-probe-report.json
