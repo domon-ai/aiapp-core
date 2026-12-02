@@ -1,0 +1,47 @@
+name: ScopedFileBehaviorUITestsRunner
+options:
+  bundleIdPrefix: com.aiapp.core.desktop
+  deploymentTarget:
+    iOS: "14.0"
+targets:
+  ScopedFileUITestHost:
+    type: application
+    platform: iOS
+    deploymentTarget: "14.0"
+    sources:
+      - RunnerHostApp.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.aiapp.core.desktop.uitest-host
+        INFOPLIST_FILE: RunnerHost-Info.plist
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+  ScopedFileBehaviorUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: ../ScopedFileBehaviorUITests.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.aiapp.core.desktop.uitests
+        TEST_TARGET_NAME: ScopedFileUITestHost
+        GENERATE_INFOPLIST_FILE: "YES"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+    dependencies:
+      - target: ScopedFileUITestHost
+schemes:
+  ScopedFileBehaviorUITests:
+    build:
+      targets:
+        ScopedFileUITestHost:
+          - testing
+          - running
+        ScopedFileBehaviorUITests:
+          - testing
+    test:
+      targets:
+        - ScopedFileBehaviorUITests

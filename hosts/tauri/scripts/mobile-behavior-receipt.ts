@@ -9,6 +9,7 @@ export const EXPECTED_PLUGIN_ID = 'device-file-reader' as const;
 export const EXPECTED_PLUGIN_VERSION = '1.1.0' as const;
 export const OPAQUE_HANDLE_PREFIX = 'aiapp-file-ref://' as const;
 export const EXPECTED_REREAD_CODE = 'handle_released' as const;
+export const EXPECTED_IOS_TARGET_BUNDLE_ID = 'com.aiapp.core.desktop' as const;
 
 export type MobilePlatform = 'android' | 'ios';
 
@@ -29,6 +30,10 @@ export interface MobileBehaviorReceipt {
   version: typeof EXPECTED_PLUGIN_VERSION;
   platform: MobilePlatform;
   runNonce: string;
+  targetBundleId?: string;
+  ready?: {
+    passed: boolean;
+  };
   cancel: {
     passed: boolean;
     bytes: number;
@@ -36,24 +41,47 @@ export interface MobileBehaviorReceipt {
   };
   select: {
     passed: boolean;
-    handle: string;
+    handle?: string;
+    handleScheme?: string;
+    handleFingerprint?: string;
     utf8Bytes: number;
     sha256Prefix16: string;
+    sha256Full?: string;
   };
   read: {
     passed: boolean;
+    handleFingerprint?: string;
     utf8Bytes: number;
     sha256Prefix16: string;
+    sha256Full?: string;
   };
   release: {
     passed: boolean;
     released: boolean;
     rereadCode: string;
+    handleFingerprint?: string;
+    rereadHandleFingerprint?: string;
   };
   unauth: {
     passed: boolean;
     pathDenied: boolean;
     handleDenied: boolean;
+  };
+  xcuitest?: {
+    executedTestCount: number;
+    passedTestCount: number;
+    failedTestCount: number;
+    skippedTestCount: number;
+  };
+  staging?: {
+    outsideTargetAppContainer: boolean;
+  };
+  bridgeObservation?: {
+    selectMintedFp: string;
+    readOkFp: string;
+    releaseOkFp: string;
+    rereadDeniedFp: string;
+    rereadDeniedCode: string;
   };
 }
 
@@ -79,6 +107,16 @@ const FORBIDDEN_HANDLE_PATH_SEGMENTS = [
   '/data/',
   '/private/',
   '\\',
+] as const;
+
+const PLACEHOLDER_MARKERS = [
+  'ios-ui-opaque-session-handle',
+  'dummy',
+  'placeholder',
+  'fake',
+  'mock',
+  '00000000-0000-0000-0000-000000000000',
+  '0000000000000000',
 ] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -188,6 +226,126 @@ function assertOpaqueHandle(handle: unknown): string {
   return handle;
 }
 
+function assertNoPlaceholderValue(value: string, fieldName: string): void {
+  const normalized = value.toLowerCase();
+  for (const marker of PLACEHOLDER_MARKERS) {
+    if (normalized.includes(marker)) {
+      throw new Error(`${fieldName} contains forbidden placeholder/fixed value "${marker}": "${value}"`);
+    }
+  }
+  const stripped = normalized.startsWith(OPAQUE_HANDLE_PREFIX)
+    ? normalized.slice(OPAQUE_HANDLE_PREFIX.length)
+    : normalized;
+  if (/^0+$/.test(stripped.replaceAll('-', ''))) {
+    throw new Error(`${fieldName} must not be an all-zero placeholder value: "${value}"`);
+  }
+}
+
+function assertHex16Fingerprint(value: unknown, fieldName: string): string {
+  if (typeof value !== 'string' || !/^[0-9a-f]{16}$/.test(value)) {
+    throw new Error(`${fieldName} must be 16 lowercase hex chars, got "${String(value)}"`);
+  }
+  assertNoPlaceholderValue(value, fieldName);
+  return value;
+}
+
+function assertSha256FullMatch(value: unknown, expectedSha256Full: string, fieldName: string): void {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) {
+    throw new Error(`${fieldName} must be 64 lowercase hex chars, got "${String(value)}"`);
+  }
+  if (value !== expectedSha256Full) {
+    throw new Error(`${fieldName} mismatch: expected "${expectedSha256Full}", got "${value}"`);
+  }
+}
+
+function validateIosSpecificReceipt(
+  expected: ExpectedFixture,
+  receiptRaw: Record<string, unknown>,
+  select: Record<string, unknown>,
+  read: Record<string, unknown>,
+  release: Record<string, unknown>,
+): void {
+  if (receiptRaw.targetBundleId !== EXPECTED_IOS_TARGET_BUNDLE_ID) {
+    throw new Error(
+      `targetBundleId must be "${EXPECTED_IOS_TARGET_BUNDLE_ID}" for iOS receipt, got "${String(receiptRaw.targetBundleId)}"`,
+    );
+  }
+  if (!isRecord(receiptRaw.ready) || receiptRaw.ready.passed !== true) {
+    throw new Error('ready.passed must be true for iOS receipt');
+  }
+
+  if (select.handle !== undefined) {
+    const handle = assertOpaqueHandle(select.handle);
+    assertNoPlaceholderValue(handle, 'select.handle');
+    if (select.handleScheme !== undefined && select.handleScheme !== OPAQUE_HANDLE_PREFIX) {
+      throw new Error(
+        `select.handleScheme must be "${OPAQUE_HANDLE_PREFIX}", got "${String(select.handleScheme)}"`,
+      );
+    }
+  } else if (select.handleScheme !== OPAQUE_HANDLE_PREFIX) {
+    throw new Error(
+      `select.handleScheme must be "${OPAQUE_HANDLE_PREFIX}" when select.handle is omitted, got "${String(select.handleScheme)}"`,
+    );
+  }
+
+  const selectFp = assertHex16Fingerprint(select.handleFingerprint, 'select.handleFingerprint');
+  assertSha256FullMatch(select.sha256Full, expected.expectedSha256Full, 'select.sha256Full');
+  assertSha256FullMatch(read.sha256Full, expected.expectedSha256Full, 'read.sha256Full');
+
+  const readFp = assertHex16Fingerprint(read.handleFingerprint, 'read.handleFingerprint');
+  if (readFp !== selectFp) {
+    throw new Error(`read.handleFingerprint mismatch: expected "${selectFp}", got "${readFp}"`);
+  }
+
+  const releaseFp = assertHex16Fingerprint(release.handleFingerprint, 'release.handleFingerprint');
+  if (releaseFp !== selectFp) {
+    throw new Error(`release.handleFingerprint mismatch: expected "${selectFp}", got "${releaseFp}"`);
+  }
+
+  const rereadFp = assertHex16Fingerprint(release.rereadHandleFingerprint, 'release.rereadHandleFingerprint');
+  if (rereadFp !== selectFp) {
+    throw new Error(`release.rereadHandleFingerprint mismatch: expected "${selectFp}", got "${rereadFp}"`);
+  }
+
+  if (!isRecord(receiptRaw.xcuitest)) {
+    throw new Error('Missing or invalid "xcuitest" section in iOS receipt');
+  }
+  const { executedTestCount, passedTestCount, failedTestCount, skippedTestCount } = receiptRaw.xcuitest;
+  if (typeof executedTestCount !== 'number' || !Number.isSafeInteger(executedTestCount) || executedTestCount < 1) {
+    throw new Error(`xcuitest.executedTestCount must be >= 1, got ${String(executedTestCount)}`);
+  }
+  if (typeof passedTestCount !== 'number' || !Number.isSafeInteger(passedTestCount) || passedTestCount < 1) {
+    throw new Error(`xcuitest.passedTestCount must be >= 1, got ${String(passedTestCount)}`);
+  }
+  if (failedTestCount !== 0) {
+    throw new Error(`xcuitest.failedTestCount must be 0, got ${String(failedTestCount)}`);
+  }
+  if (skippedTestCount !== 0) {
+    throw new Error(`xcuitest.skippedTestCount must be 0, got ${String(skippedTestCount)}`);
+  }
+
+  if (!isRecord(receiptRaw.staging) || receiptRaw.staging.outsideTargetAppContainer !== true) {
+    throw new Error('staging.outsideTargetAppContainer must be true for iOS receipt');
+  }
+
+  if (receiptRaw.bridgeObservation !== undefined) {
+    if (!isRecord(receiptRaw.bridgeObservation)) {
+      throw new Error('bridgeObservation must be an object when present');
+    }
+    for (const fpField of ['selectMintedFp', 'readOkFp', 'releaseOkFp', 'rereadDeniedFp'] as const) {
+      const fp = assertHex16Fingerprint(receiptRaw.bridgeObservation[fpField], `bridgeObservation.${fpField}`);
+      if (fp !== selectFp) {
+        throw new Error(`bridgeObservation.${fpField} mismatch: expected "${selectFp}", got "${fp}"`);
+      }
+    }
+    if (receiptRaw.bridgeObservation.rereadDeniedCode !== EXPECTED_REREAD_CODE) {
+      throw new Error(
+        `bridgeObservation.rereadDeniedCode must be "${EXPECTED_REREAD_CODE}", got "${String(receiptRaw.bridgeObservation.rereadDeniedCode)}"`,
+      );
+    }
+  }
+}
+
 export function validateBehaviorReceipt(expectedRaw: unknown, receiptRaw: unknown): ValidationSummary {
   const expected = validateExpectedFixture(expectedRaw);
 
@@ -229,7 +387,9 @@ export function validateBehaviorReceipt(expectedRaw: unknown, receiptRaw: unknow
   if (receiptRaw.select.passed !== true) {
     throw new Error('select.passed must be true');
   }
-  assertOpaqueHandle(receiptRaw.select.handle);
+  if (expected.platform === 'android') {
+    assertOpaqueHandle(receiptRaw.select.handle);
+  }
   if (receiptRaw.select.utf8Bytes !== expected.expectedUtf8Bytes) {
     throw new Error(
       `select.utf8Bytes mismatch: expected ${expected.expectedUtf8Bytes}, got ${String(receiptRaw.select.utf8Bytes)}`,
@@ -284,6 +444,16 @@ export function validateBehaviorReceipt(expectedRaw: unknown, receiptRaw: unknow
   }
   if (receiptRaw.unauth.handleDenied !== true) {
     throw new Error(`unauth.handleDenied must be true, got ${String(receiptRaw.unauth.handleDenied)}`);
+  }
+
+  if (expected.platform === 'ios') {
+    validateIosSpecificReceipt(
+      expected,
+      receiptRaw,
+      receiptRaw.select,
+      receiptRaw.read,
+      receiptRaw.release,
+    );
   }
 
   return {

@@ -73,8 +73,11 @@ jobs:
     timeout-minutes: 35
     env:
       IOS_REPORT_DIR: ${{ github.workspace }}/ios-simulator-report
+      IOS_STAGE1_MANIFEST_PATH: ${{ github.workspace }}/ios-simulator-report/ios-stage1-manifest.json
+      IOS_E2E_SUMMARY_PATH: ${{ github.workspace }}/ios-simulator-report/ios-e2e-summary.json
       IOS_EXPECTED_RECEIPT_PATH: ${{ github.workspace }}/ios-simulator-report/ios-expected.json
       IOS_BEHAVIOR_RECEIPT_PATH: ${{ github.workspace }}/ios-simulator-report/ios-behavior-receipt.json
+      IOS_XCRESULT_PATH: ${{ github.workspace }}/ios-simulator-report/ios-uitest.xcresult
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -131,6 +134,8 @@ jobs:
           set -euo pipefail
           mkdir -p ios-simulator-report
           LOG_FILE="${GITHUB_WORKSPACE}/ios-simulator-report/ios-build-and-launch.log"
+          STAGE1_RUNTIME_LOG="${GITHUB_WORKSPACE}/ios-simulator-report/ios-stage1-sim-runtime.log"
+          MANIFEST_PATH="${IOS_STAGE1_MANIFEST_PATH}"
           : > "${LOG_FILE}"
 
           {
@@ -167,9 +172,66 @@ jobs:
             echo "=== xcrun simctl install & launch ==="
             xcrun simctl install "${SIMULATOR_UDID}" "${APP_PATH}"
             xcrun simctl launch "${SIMULATOR_UDID}" "${BUNDLE_ID}"
-            sleep 6
-            mkdir -p ios-simulator-report
-            xcrun simctl spawn "${SIMULATOR_UDID}" log show --style compact --last 2m --predicate 'process == "aiapp-core-tauri-desktop" OR eventMessage CONTAINS "[aiapp-status]" OR eventMessage CONTAINS "[aiapp-bridge:ios]"' > ios-simulator-report/ios-sim-runtime.log 2>&1 || true
+
+            for _attempt in 1 2 3 4 5; do
+              sleep 2
+              xcrun simctl spawn "${SIMULATOR_UDID}" log show --style compact --last 2m --predicate 'process == "aiapp-core-tauri-desktop" OR eventMessage CONTAINS "[aiapp-status]" OR eventMessage CONTAINS "[aiapp-bridge:ios]"' > "${STAGE1_RUNTIME_LOG}" 2>&1 || true
+              if grep -q '\[aiapp-status\] ready=1' "${STAGE1_RUNTIME_LOG}" 2>/dev/null; then
+                echo "Observed [aiapp-status] ready=1 in Stage 1 launch log."
+                break
+              fi
+            done
+
+            xcrun simctl terminate "${SIMULATOR_UDID}" "${BUNDLE_ID}" >/dev/null 2>&1 || true
+
+            XCODE_VERSION="$(xcodebuild -version 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+            SIM_INFO="$(python3 - "${SIMULATOR_UDID}" <<'PY'
+          import json, subprocess, sys
+          udid = sys.argv[1]
+          device = ""
+          os_ver = ""
+          try:
+              raw = subprocess.check_output(["xcrun", "simctl", "list", "devices", "-j"], text=True)
+              data = json.loads(raw)
+              for runtime, devices in data.get("devices", {}).items():
+                  for dev in devices:
+                      if dev.get("udid") == udid:
+                          device = dev.get("name") or ""
+                          os_ver = runtime.replace("com.apple.CoreSimulator.SimRuntime.", "")
+                          break
+                  if device:
+                      break
+          except Exception:
+              pass
+          print(f"{device}\t{os_ver}")
+          PY
+          )"
+            SIMULATOR_DEVICE="${SIM_INFO%%$'\t'*}"
+            SIMULATOR_OS_VERSION="${SIM_INFO#*$'\t'}"
+
+            python3 - "${MANIFEST_PATH}" "${APP_PATH}" "${BUNDLE_ID}" "${SIMULATOR_UDID}" "${SIMULATOR_DEVICE}" "${SIMULATOR_OS_VERSION}" "${XCODE_VERSION}" <<'PY'
+          import json, sys
+          out_path, app_path, bundle_id, udid, device, os_ver, xcode_ver = sys.argv[1:8]
+          manifest = {
+              "appPath": app_path,
+              "bundleId": bundle_id,
+              "simulatorUdid": udid,
+              "simulatorDevice": device or None,
+              "simulatorOsVersion": os_ver or None,
+              "xcodeVersion": xcode_ver or None,
+              "appInstalled": True,
+              "appLaunched": True,
+          }
+          with open(out_path, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+
+            {
+              echo "IOS_APP_PATH=${APP_PATH}"
+              echo "IOS_BUNDLE_ID=${BUNDLE_ID}"
+              echo "IOS_STAGE1_MANIFEST_PATH=${MANIFEST_PATH}"
+            } >> "${GITHUB_ENV}"
           } 2>&1 | tee -a "${LOG_FILE}"
 
       - name: "Stage 2: XCUITest Picker Behavior Acceptance"
@@ -181,16 +243,22 @@ jobs:
       - name: "Stage 2: Run scoped-file iOS Simulator probe and write summary"
         if: ${{ !cancelled() }}
         env:
+          IOS_STAGE1_MANIFEST_PATH: ${{ env.IOS_STAGE1_MANIFEST_PATH }}
+          IOS_E2E_SUMMARY_PATH: ${{ env.IOS_E2E_SUMMARY_PATH }}
           IOS_EXPECTED_RECEIPT_PATH: ${{ env.IOS_EXPECTED_RECEIPT_PATH }}
           IOS_BEHAVIOR_RECEIPT_PATH: ${{ env.IOS_BEHAVIOR_RECEIPT_PATH }}
+          IOS_XCRESULT_PATH: ${{ env.IOS_XCRESULT_PATH }}
         run: |
           set -euo pipefail
           mkdir -p ios-simulator-report
           PROBE_JSON="ios-simulator-report/probe-report.json"
           PROBE_LOG="ios-simulator-report/probe.log"
 
+          IOS_STAGE1_MANIFEST_PATH="${IOS_STAGE1_MANIFEST_PATH}" \
+          IOS_E2E_SUMMARY_PATH="${IOS_E2E_SUMMARY_PATH}" \
           IOS_EXPECTED_RECEIPT_PATH="${IOS_EXPECTED_RECEIPT_PATH}" \
           IOS_BEHAVIOR_RECEIPT_PATH="${IOS_BEHAVIOR_RECEIPT_PATH}" \
+          IOS_XCRESULT_PATH="${IOS_XCRESULT_PATH}" \
           bash hosts/tauri/src-tauri/plugins/scoped-file/ios/probe-and-run-sim.sh > "${PROBE_JSON}" 2> "${PROBE_LOG}" || true
 
           python3 - "${PROBE_JSON}" <<'PY' >> "${GITHUB_STEP_SUMMARY}"
@@ -208,10 +276,23 @@ jobs:
               and probes.get("appInstalled") is True
               and probes.get("appLaunched") is True
           )
+          executed_count = probes.get("executedTestCount", 0)
+          passed_count = probes.get("passedTestCount", 0)
+          failed_count = probes.get("failedTestCount", 0)
+          skipped_count = probes.get("skippedTestCount", 0)
+          xcresult_present = probes.get("xcresultPresent") is True
+          last_succeeded = probes.get("lastSucceededAction")
+          first_failed = probes.get("firstFailedAction")
+          first_error = probes.get("firstErrorText")
+
           stage2_ok = (
               data.get("status") == "verified"
               and data.get("behaviorPassed") is True
               and probes.get("behaviorReceiptVerified") is True
+              and isinstance(executed_count, int) and executed_count >= 1
+              and failed_count == 0
+              and skipped_count == 0
+              and xcresult_present
           )
 
           print("## iOS Simulator Verification Report\n")
@@ -219,7 +300,12 @@ jobs:
                 f"(compiled={data.get('compiled')}, appInstalled={probes.get('appInstalled')}, appLaunched={probes.get('appLaunched')})")
           print(f"- **Stage 2 — XCUITest Picker Behavior Acceptance**: `{'PASS' if stage2_ok else 'FAIL'}` "
                 f"(status={data.get('status')!r}, behaviorPassed={data.get('behaviorPassed')}, "
-                f"behaviorReceiptVerified={probes.get('behaviorReceiptVerified')})\n")
+                f"behaviorReceiptVerified={probes.get('behaviorReceiptVerified')}, "
+                f"executedTestCount={executed_count}, passedTestCount={passed_count}, "
+                f"failedTestCount={failed_count}, skippedTestCount={skipped_count}, "
+                f"xcresultPresent={xcresult_present})")
+          print(f"- **XCUITest Action Trace**: lastSucceededAction=`{last_succeeded}`, "
+                f"firstFailedAction=`{first_failed}`, firstErrorText=`{first_error}`\n")
           PY
 
           {
@@ -230,6 +316,20 @@ jobs:
               echo '```'
             else
               echo "_No JSON output produced by probe-and-run-sim.sh._"
+            fi
+            if [ -s "${IOS_STAGE1_MANIFEST_PATH}" ]; then
+              echo ""
+              echo "### Stage 1 Manifest (\`ios-stage1-manifest.json\`)"
+              echo '```json'
+              cat "${IOS_STAGE1_MANIFEST_PATH}"
+              echo '```'
+            fi
+            if [ -s "${IOS_E2E_SUMMARY_PATH}" ]; then
+              echo ""
+              echo "### Stage 2 E2E Summary (\`ios-e2e-summary.json\`)"
+              echo '```json'
+              cat "${IOS_E2E_SUMMARY_PATH}"
+              echo '```'
             fi
             if [ -s "${PROBE_LOG}" ]; then
               echo ""
@@ -245,6 +345,13 @@ jobs:
               tail -n 120 ios-simulator-report/ios-uitest.log
               echo '```'
             fi
+            if [ -s ios-simulator-report/ios-runner-build.log ]; then
+              echo ""
+              echo "### Stage 2 Runner Build Log (tail 80 lines)"
+              echo '```text'
+              tail -n 80 ios-simulator-report/ios-runner-build.log
+              echo '```'
+            fi
             if [ -s ios-simulator-report/ios-build-and-launch.log ]; then
               echo ""
               echo "### Stage 1 Build & Launch Log (tail 120 lines)"
@@ -252,9 +359,16 @@ jobs:
               tail -n 120 ios-simulator-report/ios-build-and-launch.log
               echo '```'
             fi
+            if [ -s ios-simulator-report/ios-stage1-sim-runtime.log ]; then
+              echo ""
+              echo "### Stage 1 Simulator Runtime Log (tail 60 lines)"
+              echo '```text'
+              tail -n 60 ios-simulator-report/ios-stage1-sim-runtime.log
+              echo '```'
+            fi
             if [ -s ios-simulator-report/ios-sim-runtime.log ]; then
               echo ""
-              echo "### Simulator Runtime Log (tail 60 lines)"
+              echo "### Stage 2 Simulator Runtime Log (tail 60 lines)"
               echo '```text'
               tail -n 60 ios-simulator-report/ios-sim-runtime.log
               echo '```'
@@ -289,7 +403,26 @@ jobs:
           assert probes.get("behaviorReceiptVerified") is True, (
               f"Hard Behavior Gate failed: expected behaviorReceiptVerified is True, got {probes.get('behaviorReceiptVerified')!r}"
           )
-          print("Verified iOS Simulator Hard Behavior Gate:", data.get("status"), "behaviorPassed=", data.get("behaviorPassed"))
+          executed_count = probes.get("executedTestCount")
+          assert isinstance(executed_count, int) and executed_count >= 1, (
+              f"Hard Behavior Gate failed: expected executedTestCount >= 1, got {executed_count!r}"
+          )
+          assert probes.get("failedTestCount") == 0, (
+              f"Hard Behavior Gate failed: expected failedTestCount == 0, got {probes.get('failedTestCount')!r}"
+          )
+          assert probes.get("skippedTestCount") == 0, (
+              f"Hard Behavior Gate failed: expected skippedTestCount == 0, got {probes.get('skippedTestCount')!r}"
+          )
+          assert probes.get("xcresultPresent") is True, (
+              f"Hard Behavior Gate failed: expected xcresultPresent is True, got {probes.get('xcresultPresent')!r}"
+          )
+          print(
+              "Verified iOS Simulator Hard Behavior Gate:",
+              data.get("status"),
+              "behaviorPassed=", data.get("behaviorPassed"),
+              "executedTestCount=", executed_count,
+              "passedTestCount=", probes.get("passedTestCount"),
+          )
           PY
 
       - name: Upload iOS Simulator report artifact

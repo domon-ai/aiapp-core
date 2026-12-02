@@ -71,15 +71,19 @@ function extractErrorCode(err: unknown): string {
   return String(err);
 }
 
-async function sha256HexPrefix16(text: string): Promise<string> {
+async function sha256HexFull(text: string): Promise<string> {
   const bytes = new TextEncoder().encode(text);
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   const view = new Uint8Array(digest);
   let hex = '';
-  for (let i = 0; i < 8; i += 1) {
+  for (let i = 0; i < view.length; i += 1) {
     hex += view[i].toString(16).padStart(2, '0');
   }
   return hex;
+}
+
+async function handleFingerprintHex16(handle: string): Promise<string> {
+  return (await sha256HexFull(handle)).slice(0, 16);
 }
 
 function renderStatus(statusSummary: string, details: unknown): void {
@@ -90,6 +94,7 @@ function renderStatus(statusSummary: string, details: unknown): void {
   }
   if (detailsEl) {
     detailsEl.textContent = JSON.stringify(details, null, 2);
+    detailsEl.setAttribute('aria-label', JSON.stringify(details));
   }
   document.title = `aiapp-core Tauri Desktop | ${statusSummary}`;
 }
@@ -137,6 +142,8 @@ async function handleSelectAndRead(): Promise<void> {
       await updateStatus('select=cancelled|bytes=0', {
         status: 'cancelled',
         platform: sel?.platform ?? 'unknown',
+        bytes: 0,
+        handleIssued: false,
       });
       return;
     }
@@ -145,7 +152,10 @@ async function handleSelectAndRead(): Promise<void> {
     }
     lastHandle = sel.handle;
     const res = await services.readSelectedFile({ fileRef: sel.handle });
-    const sha256Prefix = await sha256HexPrefix16(res.content);
+    const sha256Full = await sha256HexFull(res.content);
+    const sha256Prefix = sha256Full.slice(0, 16);
+    const handleScheme = sel.handle.startsWith('aiapp-file-ref://') ? 'aiapp-file-ref://' : 'invalid';
+    const handleFingerprint = await handleFingerprintHex16(sel.handle);
     await updateStatus(`select=ok|utf8Bytes=${res.utf8Bytes}|sha256=${sha256Prefix}`, {
       status: 'selected',
       platform: sel.platform,
@@ -153,7 +163,10 @@ async function handleSelectAndRead(): Promise<void> {
       version: res.version,
       utf8Bytes: res.utf8Bytes,
       charLength: res.charLength,
+      sha256Full,
       sha256Prefix16: sha256Prefix,
+      handleScheme,
+      handleFingerprint,
     });
   });
 }
@@ -166,6 +179,7 @@ async function handleRelease(): Promise<void> {
       return;
     }
     const targetHandle = lastHandle;
+    const handleFingerprint = await handleFingerprintHex16(targetHandle);
     await invoke('release_scoped_file', { fileRef: targetHandle });
 
     let rereadCode = 'unexpected_success';
@@ -181,6 +195,8 @@ async function handleRelease(): Promise<void> {
     await updateStatus(`release=ok|reread=${rereadCode}`, {
       released: true,
       rereadCode,
+      handleFingerprint,
+      rereadHandleFingerprint: handleFingerprint,
     });
   });
 }

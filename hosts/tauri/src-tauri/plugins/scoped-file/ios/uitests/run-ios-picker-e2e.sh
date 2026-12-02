@@ -3,47 +3,184 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../../../../.." && pwd)"
-APPLE_GEN_DIR="${REPO_ROOT}/hosts/tauri/src-tauri/gen/apple"
+TAURI_DIR="${REPO_ROOT}/hosts/tauri"
+APPLE_GEN_DIR="${TAURI_DIR}/src-tauri/gen/apple"
+
 REPORT_DIR="${IOS_REPORT_DIR:-${REPO_ROOT}/ios-simulator-report}"
 EXPECTED_JSON_PATH="${IOS_EXPECTED_RECEIPT_PATH:-${REPORT_DIR}/ios-expected.json}"
 BEHAVIOR_RECEIPT_PATH="${IOS_BEHAVIOR_RECEIPT_PATH:-${REPORT_DIR}/ios-behavior-receipt.json}"
 UITEST_LOG_PATH="${IOS_UITEST_LOG_PATH:-${REPORT_DIR}/ios-uitest.log}"
-BUNDLE_ID="${IOS_BUNDLE_ID:-com.aiapp.core.desktop}"
-UITEST_SWIFT_PATH="${SCRIPT_DIR}/ScopedFileBehaviorUITests.swift"
+XCRESULT_PATH="${IOS_XCRESULT_PATH:-${REPORT_DIR}/ios-uitest.xcresult}"
+SIM_RUNTIME_LOG_PATH="${IOS_SIM_RUNTIME_LOG_PATH:-${REPORT_DIR}/ios-sim-runtime.log}"
+SUMMARY_JSON_PATH="${IOS_E2E_SUMMARY_PATH:-${REPORT_DIR}/ios-e2e-summary.json}"
 
-mkdir -p "${REPORT_DIR}" "$(dirname "${EXPECTED_JSON_PATH}")" "$(dirname "${BEHAVIOR_RECEIPT_PATH}")" "$(dirname "${UITEST_LOG_PATH}")"
+BUNDLE_ID="${IOS_BUNDLE_ID:-com.aiapp.core.desktop}"
+TEST_HOST_BUNDLE_ID="${IOS_TEST_HOST_BUNDLE_ID:-com.aiapp.core.desktop.uitest-host}"
+IOS_STAGE1_MANIFEST_PATH="${IOS_STAGE1_MANIFEST_PATH:-}"
+
+RUNNER_DIR="${SCRIPT_DIR}/runner"
+RUNNER_PROJECT="${RUNNER_DIR}/ScopedFileBehaviorUITestsRunner.xcodeproj"
+RUNNER_SCHEME="ScopedFileBehaviorUITests"
+export IOS_RUNNER_BUILD_LOG="${IOS_RUNNER_BUILD_LOG:-${REPORT_DIR}/ios-runner-build.log}"
+export IOS_RUNNER_DERIVED_DATA="${IOS_RUNNER_DERIVED_DATA:-${RUNNER_DIR}/DerivedData}"
+export IOS_BUNDLE_ID="${BUNDLE_ID}"
+
+BUILD_APP=false
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --build-app)
+      BUILD_APP=true
+      shift
+      ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: run-ios-picker-e2e.sh [--build-app]
+
+Options:
+  --build-app   Force running tauri ios init/build and reinstalling com.aiapp.core.desktop
+                even if it is already installed on the target iOS Simulator.
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Error: Unknown argument: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
+mkdir -p \
+  "${REPORT_DIR}" \
+  "$(dirname "${EXPECTED_JSON_PATH}")" \
+  "$(dirname "${BEHAVIOR_RECEIPT_PATH}")" \
+  "$(dirname "${UITEST_LOG_PATH}")" \
+  "$(dirname "${SIM_RUNTIME_LOG_PATH}")" \
+  "$(dirname "${SUMMARY_JSON_PATH}")" \
+  "$(dirname "${IOS_RUNNER_BUILD_LOG}")"
 
 TMP_FIXTURE_DIR="$(mktemp -d)"
+
+LAST_SUCCEEDED_ACTION=""
+CURRENT_ACTION="preflight"
+FIRST_FAILED_ACTION=""
+FIRST_ERROR_TEXT=""
+EXECUTED_TEST_COUNT=0
+PASSED_TEST_COUNT=0
+FAILED_TEST_COUNT=0
+SKIPPED_TEST_COUNT=0
+STAGING_MODE=""
+STAGING_FOLDER=""
+SIMULATOR_UDID="${SIMULATOR_UDID:-}"
+SIMULATOR_OS_VERSION="unknown"
+
+die() {
+  local msg="$1"
+  if [ -z "${FIRST_FAILED_ACTION}" ]; then
+    FIRST_FAILED_ACTION="${CURRENT_ACTION}"
+  fi
+  if [ -z "${FIRST_ERROR_TEXT}" ]; then
+    FIRST_ERROR_TEXT="${msg}"
+  fi
+  echo "Error: ${msg}" >&2
+  exit 1
+}
+
+on_err() {
+  local exit_code=$?
+  local line_no=$1
+  if [ -z "${FIRST_FAILED_ACTION}" ]; then
+    FIRST_FAILED_ACTION="${CURRENT_ACTION}"
+  fi
+  if [ -z "${FIRST_ERROR_TEXT}" ]; then
+    FIRST_ERROR_TEXT="Command failed at line ${line_no} during ${CURRENT_ACTION} (exit=${exit_code})"
+  fi
+}
+
+write_summary_json() {
+  local xcresult_present="false"
+  if [ -e "${XCRESULT_PATH}" ]; then
+    xcresult_present="true"
+  fi
+  python3 - "${SUMMARY_JSON_PATH}" \
+    "${LAST_SUCCEEDED_ACTION}" \
+    "${FIRST_FAILED_ACTION}" \
+    "${FIRST_ERROR_TEXT}" \
+    "${EXECUTED_TEST_COUNT}" \
+    "${PASSED_TEST_COUNT}" \
+    "${FAILED_TEST_COUNT}" \
+    "${SKIPPED_TEST_COUNT}" \
+    "${xcresult_present}" \
+    "${STAGING_MODE}" \
+    "${BUNDLE_ID}" <<'PY' || true
+import json, sys
+
+(
+    out_path,
+    last_ok,
+    first_fail,
+    first_err,
+    executed,
+    passed,
+    failed,
+    skipped,
+    xcresult_present,
+    staging_mode,
+    target_bundle_id,
+) = sys.argv[1:12]
+
+def to_int(val):
+    try:
+        return int(val)
+    except Exception:
+        return 0
+
+summary = {
+    "lastSucceededAction": last_ok or None,
+    "firstFailedAction": first_fail or None,
+    "firstErrorText": first_err or None,
+    "executedTestCount": to_int(executed),
+    "passedTestCount": to_int(passed),
+    "failedTestCount": to_int(failed),
+    "skippedTestCount": to_int(skipped),
+    "xcresultPresent": xcresult_present == "true",
+    "stagingMode": staging_mode or None,
+    "targetBundleId": target_bundle_id,
+}
+
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(summary, f, indent=2)
+    f.write("\n")
+PY
+}
+
 cleanup() {
+  write_summary_json
   rm -rf "${TMP_FIXTURE_DIR}"
 }
+
+trap 'on_err $LINENO' ERR
 trap cleanup EXIT
 
+# 0. Preflight checks
 if [ "$(uname -s)" != "Darwin" ]; then
-  echo "Error: run-ios-picker-e2e.sh requires macOS (Darwin) with Xcode and iOS Simulator." >&2
-  exit 1
+  die "run-ios-picker-e2e.sh requires macOS (Darwin) with Xcode and iOS Simulator."
 fi
 
-if ! command -v xcodebuild >/dev/null 2>&1 || ! command -v xcrun >/dev/null 2>&1; then
-  echo "Error: xcodebuild or xcrun is not available." >&2
-  exit 1
-fi
+for cmd in xcodebuild xcrun python3 pnpm; do
+  if ! command -v "${cmd}" >/dev/null 2>&1; then
+    die "Required tool '${cmd}' is not available."
+  fi
+done
 
-if [ ! -d "${APPLE_GEN_DIR}" ]; then
-  echo "Error: ${APPLE_GEN_DIR} does not exist. Run 'tauri ios init --ci' first." >&2
-  exit 1
-fi
-
-# Resolve Simulator UDID
-SIMULATOR_UDID="${SIMULATOR_UDID:-}"
+# Resolve and boot Simulator UDID
 if [ -z "${SIMULATOR_UDID}" ]; then
   SIM_LINE="$(xcrun simctl list devices available | grep -E 'iPhone.*\((Booted|Shutdown)\)' | head -n 1 || true)"
   SIMULATOR_UDID="$(printf '%s' "${SIM_LINE}" | sed -nE 's/.*\(([0-9A-Fa-f-]{36})\)[[:space:]]+\((Booted|Shutdown)\).*/\1/p')"
 fi
 if [ -z "${SIMULATOR_UDID}" ]; then
-  echo "Error: No available iPhone Simulator UDID found." >&2
-  exit 1
+  die "No available iPhone Simulator UDID found."
 fi
+export SIMULATOR_UDID
 
 SIMULATOR_OS_VERSION="$(python3 - "${SIMULATOR_UDID}" <<'PY'
 import json, subprocess, sys
@@ -65,239 +202,324 @@ PY
 
 xcrun simctl boot "${SIMULATOR_UDID}" >/dev/null 2>&1 || true
 xcrun simctl bootstatus "${SIMULATOR_UDID}" -b
+LAST_SUCCEEDED_ACTION="simulator_booted"
 
-# 1. Generate per-run unique multi-byte UTF-8 test file and expected fixture JSON
+# 1. Stage-1 CI mode vs standalone clean-checkout execution
+# NOTE: Never mutate hosts/tauri/src-tauri/gen/apple/**/Info.plist or project.yml.
+CURRENT_ACTION="prepare_target_app"
+if [ -n "${IOS_STAGE1_MANIFEST_PATH}" ] && [ ! -f "${IOS_STAGE1_MANIFEST_PATH}" ]; then
+  die "IOS_STAGE1_MANIFEST_PATH was set to '${IOS_STAGE1_MANIFEST_PATH}' but the file does not exist."
+fi
+
+INSTALLED_APP_CONTAINER="$(xcrun simctl get_app_container "${SIMULATOR_UDID}" "${BUNDLE_ID}" app 2>/dev/null || true)"
+if [ "${BUILD_APP}" = "true" ] || [ -z "${INSTALLED_APP_CONTAINER}" ]; then
+  echo "Building and installing ${BUNDLE_ID} on Simulator ${SIMULATOR_UDID}..."
+  (cd "${TAURI_DIR}" && pnpm dlx @tauri-apps/cli@2 ios init --ci)
+  (cd "${TAURI_DIR}" && pnpm dlx @tauri-apps/cli@2 ios build --debug --target aarch64-sim --ci)
+
+  BUILT_APP_PATH="$(find "${APPLE_GEN_DIR}" -type d -name '*.app' 2>/dev/null | head -n 1 || true)"
+  if [ -z "${BUILT_APP_PATH}" ]; then
+    APPLE_WORKSPACE="$(find "${APPLE_GEN_DIR}" -maxdepth 2 -name '*.xcworkspace' 2>/dev/null | head -n 1 || true)"
+    if [ -n "${APPLE_WORKSPACE}" ]; then
+      IOS_SCHEME="$(xcodebuild -workspace "${APPLE_WORKSPACE}" -list -json | python3 -c "import json,sys; d=json.load(sys.stdin); schemes=d.get('workspace',{}).get('schemes',[]); ios=[s for s in schemes if 'iOS' in s]; print(ios[0] if ios else (schemes[0] if schemes else 'tauri-desktop_iOS'))")"
+      BUILD_SETTINGS="$(xcodebuild -workspace "${APPLE_WORKSPACE}" -scheme "${IOS_SCHEME}" -sdk iphonesimulator -destination "id=${SIMULATOR_UDID}" -showBuildSettings 2>/dev/null)"
+      BUILT_PRODUCTS_DIR="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/BUILT_PRODUCTS_DIR =/{print $2; exit}' | tr -d '\r')"
+      FULL_PRODUCT_NAME="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/FULL_PRODUCT_NAME =/{print $2; exit}' | tr -d '\r')"
+      BUILT_APP_PATH="${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}"
+    fi
+  fi
+  if [ -z "${BUILT_APP_PATH}" ] || [ ! -d "${BUILT_APP_PATH}" ]; then
+    die "Built .app bundle not found under ${APPLE_GEN_DIR}."
+  fi
+
+  xcrun simctl install "${SIMULATOR_UDID}" "${BUILT_APP_PATH}"
+  INSTALLED_APP_CONTAINER="$(xcrun simctl get_app_container "${SIMULATOR_UDID}" "${BUNDLE_ID}" app 2>/dev/null || true)"
+fi
+
+if [ -z "${INSTALLED_APP_CONTAINER}" ]; then
+  die "${BUNDLE_ID} is not installed on Simulator ${SIMULATOR_UDID}."
+fi
+LAST_SUCCEEDED_ACTION="prepare_target_app"
+
+# 2. Generate per-run random multi-byte UTF-8 test file + ios-expected.json
+CURRENT_ACTION="generate_expected_fixture"
 RAW_FIXTURE_FILE="${TMP_FIXTURE_DIR}/fixture.txt"
 pnpm --dir "${REPO_ROOT}" exec tsx "${REPO_ROOT}/hosts/tauri/scripts/mobile-behavior-receipt.ts" generate \
   --platform ios \
   --out-file "${RAW_FIXTURE_FILE}" \
   --out-expected "${EXPECTED_JSON_PATH}"
 
-read -r FILE_NAME RUN_NONCE EXPECTED_BYTES EXPECTED_SHA256 < <(python3 - "${EXPECTED_JSON_PATH}" <<'PY'
+read -r FILE_NAME RUN_NONCE EXPECTED_BYTES EXPECTED_SHA256_PREFIX16 EXPECTED_SHA256_FULL < <(python3 - "${EXPECTED_JSON_PATH}" <<'PY'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
     d = json.load(f)
-print(d["fileName"], d["runNonce"], d["expectedUtf8Bytes"], d["expectedSha256Prefix16"])
+print(
+    d["fileName"],
+    d["runNonce"],
+    d["expectedUtf8Bytes"],
+    d["expectedSha256Prefix16"],
+    d["expectedSha256Full"],
+)
 PY
 )
 
 STAGED_FIXTURE_FILE="${TMP_FIXTURE_DIR}/${FILE_NAME}"
 cp "${RAW_FIXTURE_FILE}" "${STAGED_FIXTURE_FILE}"
+LAST_SUCCEEDED_ACTION="generate_expected_fixture"
 
-# 2. Patch generated Info.plist for iOS Files app visibility
-python3 - "${APPLE_GEN_DIR}" <<'PY'
-import os, plistlib, sys
+# 3. Build and verify standalone XCUITest runner
+CURRENT_ACTION="build_runner"
+bash "${SCRIPT_DIR}/runner/build-and-verify-runner.sh"
+LAST_SUCCEEDED_ACTION="build_runner"
 
-apple_dir = sys.argv[1]
-patched = 0
-for root, dirs, files in os.walk(apple_dir):
-    dirs[:] = [d for d in dirs if d not in ("Pods", "DerivedData", "build") and not d.endswith(".xcodeproj") and not d.endswith(".xcworkspace")]
-    for name in files:
-        if name != "Info.plist":
-            continue
-        path = os.path.join(root, name)
-        if "UITests" in path or "Mac" in path or "macOS" in path:
-            continue
-        with open(path, "rb") as f:
-            plist = plistlib.load(f)
-        plist["UIFileSharingEnabled"] = True
-        plist["LSSupportsOpeningDocumentsInPlace"] = True
-        with open(path, "wb") as f:
-            plistlib.dump(plist, f)
-        patched += 1
-        print(f"Patched Info.plist: {path}")
-
-if patched == 0:
-    print("Warning: no iOS Info.plist found to patch under", apple_dir, file=sys.stderr)
-PY
-
-# 3. Wire ScopedFileBehaviorUITests into project.yml and regenerate Xcode project
-PROJECT_YML="${APPLE_GEN_DIR}/project.yml"
-if [ ! -f "${PROJECT_YML}" ]; then
-  echo "Error: ${PROJECT_YML} not found; cannot wire ScopedFileBehaviorUITests target." >&2
-  exit 1
+# 4. Stage test file in a Files-visible directory strictly OUTSIDE com.aiapp.core.desktop's data container
+CURRENT_ACTION="stage_fixture_outside_app"
+TARGET_APP_DATA_CONTAINER="$(xcrun simctl get_app_container "${SIMULATOR_UDID}" "${BUNDLE_ID}" data)"
+if [ -z "${TARGET_APP_DATA_CONTAINER}" ]; then
+  die "Could not resolve data container for ${BUNDLE_ID} on Simulator ${SIMULATOR_UDID}."
 fi
 
-REL_UITEST_SWIFT="$(python3 -c 'import os, sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "${UITEST_SWIFT_PATH}" "${APPLE_GEN_DIR}")"
+probe_file_provider_storage() {
+  local app_group_root="${HOME}/Library/Developer/CoreSimulator/Devices/${SIMULATOR_UDID}/data/Containers/Shared/AppGroup"
+  if [ ! -d "${app_group_root}" ]; then
+    return 0
+  fi
+  find "${app_group_root}" -maxdepth 2 -type d -name "File Provider Storage" 2>/dev/null | head -n 1 || true
+}
 
-MAIN_IOS_TARGET="$(python3 - "${PROJECT_YML}" "${REL_UITEST_SWIFT}" <<'PY'
-import sys
+FILE_PROVIDER_STORAGE_DIR="$(probe_file_provider_storage)"
+if [ -z "${FILE_PROVIDER_STORAGE_DIR}" ]; then
+  xcrun simctl launch "${SIMULATOR_UDID}" com.apple.DocumentsApp >/dev/null 2>&1 || true
+  sleep 2
+  xcrun simctl terminate "${SIMULATOR_UDID}" com.apple.DocumentsApp >/dev/null 2>&1 || true
+  FILE_PROVIDER_STORAGE_DIR="$(probe_file_provider_storage)"
+fi
 
-project_yml_path = sys.argv[1]
-rel_swift = sys.argv[2]
-
-try:
-    import yaml
-    with open(project_yml_path, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f) or {}
-    targets = data.setdefault("targets", {})
-    main_target = None
-    for tname, tcfg in targets.items():
-        if isinstance(tcfg, dict) and tcfg.get("platform") == "iOS" and tcfg.get("type") == "application":
-            main_target = tname
-            break
-    if not main_target:
-        for tname in targets.keys():
-            if "iOS" in str(tname):
-                main_target = tname
-                break
-    if not main_target:
-        main_target = next(iter(targets.keys()))
-
-    targets["ScopedFileBehaviorUITests"] = {
-        "type": "bundle.ui-testing",
-        "platform": "iOS",
-        "sources": [{"path": rel_swift}],
-        "settings": {
-            "base": {
-                "PRODUCT_BUNDLE_IDENTIFIER": "com.aiapp.core.desktop.uitests",
-                "TEST_TARGET_NAME": main_target,
-                "CODE_SIGNING_ALLOWED": "NO",
-                "CODE_SIGNING_REQUIRED": "NO",
-                "SWIFT_VERSION": "5.0",
-            }
-        },
-        "dependencies": [{"target": main_target}],
-    }
-
-    schemes = data.setdefault("schemes", {})
-    schemes["ScopedFileBehaviorUITests"] = {
-        "build": {
-            "targets": {
-                main_target: ["run", "testing"],
-                "ScopedFileBehaviorUITests": ["testing"],
-            }
-        },
-        "test": {
-            "targets": ["ScopedFileBehaviorUITests"],
-        },
-    }
-
-    with open(project_yml_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump(data, f, sort_keys=False)
-    print(main_target)
-except ImportError:
-    with open(project_yml_path, "r", encoding="utf-8") as f:
-        text = f.read()
-    main_target = "tauri-desktop_iOS"
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.endswith("_iOS:"):
-            main_target = stripped[:-1]
-            break
-    if "ScopedFileBehaviorUITests:" not in text:
-        addition = f"""
-  ScopedFileBehaviorUITests:
-    type: bundle.ui-testing
-    platform: iOS
-    sources:
-      - path: {rel_swift}
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.aiapp.core.desktop.uitests
-        TEST_TARGET_NAME: {main_target}
-        CODE_SIGNING_ALLOWED: "NO"
-        CODE_SIGNING_REQUIRED: "NO"
-        SWIFT_VERSION: "5.0"
-    dependencies:
-      - target: {main_target}
-schemes:
-  ScopedFileBehaviorUITests:
-    build:
-      targets:
-        {main_target}: [run, testing]
-        ScopedFileBehaviorUITests: [testing]
-    test:
-      targets:
-        - ScopedFileBehaviorUITests
-"""
-        text = text.rstrip() + "\n" + addition
-        with open(project_yml_path, "w", encoding="utf-8") as f:
-            f.write(text)
-    print(main_target)
-PY
-)"
-
-if command -v xcodegen >/dev/null 2>&1; then
-  (cd "${APPLE_GEN_DIR}" && xcodegen generate)
+if [ -n "${FILE_PROVIDER_STORAGE_DIR}" ] && [ -d "${FILE_PROVIDER_STORAGE_DIR}" ]; then
+  STAGING_MODE="local_file_provider_storage"
+  STAGING_FOLDER="On My iPhone"
+  STAGED_FILE_PATH="${FILE_PROVIDER_STORAGE_DIR}/${FILE_NAME}"
+  cp "${STAGED_FIXTURE_FILE}" "${STAGED_FILE_PATH}"
 else
-  echo "Error: xcodegen is required to regenerate the Xcode project with ScopedFileBehaviorUITests." >&2
-  exit 1
+  TEST_HOST_DATA_CONTAINER="$(xcrun simctl get_app_container "${SIMULATOR_UDID}" "${TEST_HOST_BUNDLE_ID}" data 2>/dev/null || true)"
+  if [ -z "${TEST_HOST_DATA_CONTAINER}" ]; then
+    die "Neither File Provider Storage nor ${TEST_HOST_BUNDLE_ID} data container was found for staging."
+  fi
+  STAGING_MODE="external_test_host_documents"
+  STAGING_FOLDER="AIAppTestFixtures"
+  mkdir -p "${TEST_HOST_DATA_CONTAINER}/Documents"
+  STAGED_FILE_PATH="${TEST_HOST_DATA_CONTAINER}/Documents/${FILE_NAME}"
+  cp "${STAGED_FIXTURE_FILE}" "${STAGED_FILE_PATH}"
 fi
 
-APPLE_WORKSPACE="$(find "${APPLE_GEN_DIR}" -maxdepth 2 -name '*.xcworkspace' 2>/dev/null | head -n 1 || true)"
-APPLE_PROJECT="$(find "${APPLE_GEN_DIR}" -maxdepth 2 -name '*.xcodeproj' 2>/dev/null | head -n 1 || true)"
-if [ -n "${APPLE_WORKSPACE}" ]; then
-  XCODE_CONTAINER_ARGS=(-workspace "${APPLE_WORKSPACE}")
-elif [ -n "${APPLE_PROJECT}" ]; then
-  XCODE_CONTAINER_ARGS=(-project "${APPLE_PROJECT}")
-else
-  echo "Error: No .xcworkspace or .xcodeproj found under ${APPLE_GEN_DIR}" >&2
-  exit 1
-fi
+python3 - "${STAGED_FILE_PATH}" "${TARGET_APP_DATA_CONTAINER}" <<'PY'
+import os, sys
 
-# 4. Build app with patched Info.plist and install onto Simulator
-xcodebuild "${XCODE_CONTAINER_ARGS[@]}" \
-  -scheme "${MAIN_IOS_TARGET}" \
-  -sdk iphonesimulator \
-  -destination "id=${SIMULATOR_UDID}" \
-  CODE_SIGNING_ALLOWED=NO \
-  CODE_SIGNING_REQUIRED=NO \
-  build > "${REPORT_DIR}/ios-uitest-build.log" 2>&1
+staged = os.path.realpath(sys.argv[1])
+target_data = os.path.realpath(sys.argv[2])
 
-BUILD_SETTINGS="$(xcodebuild "${XCODE_CONTAINER_ARGS[@]}" -scheme "${MAIN_IOS_TARGET}" -sdk iphonesimulator -destination "id=${SIMULATOR_UDID}" -showBuildSettings 2>/dev/null)"
-BUILT_PRODUCTS_DIR="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/BUILT_PRODUCTS_DIR =/{print $2; exit}' | tr -d '\r')"
-FULL_PRODUCT_NAME="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/FULL_PRODUCT_NAME =/{print $2; exit}' | tr -d '\r')"
-APP_PATH="${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}"
+if not os.path.isfile(staged):
+    print(f"Staged file missing at {staged}", file=sys.stderr)
+    sys.exit(1)
 
-if [ -z "${APP_PATH}" ] || [ ! -d "${APP_PATH}" ]; then
-  echo "Error: Built .app bundle not found at ${APP_PATH}" >&2
-  exit 1
-fi
-
-xcrun simctl install "${SIMULATOR_UDID}" "${APP_PATH}"
-
-# Stage per-run test file into app's Files-visible Documents directory
-APP_DATA_CONTAINER="$(xcrun simctl get_app_container "${SIMULATOR_UDID}" "${BUNDLE_ID}" data)"
-mkdir -p "${APP_DATA_CONTAINER}/Documents"
-cp "${STAGED_FIXTURE_FILE}" "${APP_DATA_CONTAINER}/Documents/${FILE_NAME}"
+if staged == target_data or staged.startswith(target_data + os.sep):
+    print(
+        f"Security violation: staged file {staged} is inside target app data container {target_data}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+LAST_SUCCEEDED_ACTION="stage_fixture_outside_app"
 
 # 5. Run real XCUITest driving WebView + UIDocumentPickerViewController
+CURRENT_ACTION="run_xcuitest"
+rm -rf "${XCRESULT_PATH}"
+if [ ! -d "${RUNNER_PROJECT}" ]; then
+  die "Standalone runner project not found at ${RUNNER_PROJECT}"
+fi
+
 set +e
 TEST_RUNNER_AIAPP_TEST_FILENAME="${FILE_NAME}" \
 TEST_RUNNER_AIAPP_RUN_NONCE="${RUN_NONCE}" \
 TEST_RUNNER_AIAPP_EXPECTED_BYTES="${EXPECTED_BYTES}" \
-TEST_RUNNER_AIAPP_EXPECTED_SHA256="${EXPECTED_SHA256}" \
-xcodebuild test \
-  "${XCODE_CONTAINER_ARGS[@]}" \
-  -scheme "ScopedFileBehaviorUITests" \
+TEST_RUNNER_AIAPP_EXPECTED_SHA256_PREFIX16="${EXPECTED_SHA256_PREFIX16}" \
+TEST_RUNNER_AIAPP_EXPECTED_SHA256_FULL="${EXPECTED_SHA256_FULL}" \
+TEST_RUNNER_AIAPP_TARGET_BUNDLE_ID="${BUNDLE_ID}" \
+TEST_RUNNER_AIAPP_STAGING_MODE="${STAGING_MODE}" \
+TEST_RUNNER_AIAPP_STAGING_FOLDER="${STAGING_FOLDER}" \
+xcodebuild test-without-building \
+  -project "${RUNNER_PROJECT}" \
+  -scheme "${RUNNER_SCHEME}" \
   -sdk iphonesimulator \
   -destination "id=${SIMULATOR_UDID}" \
+  -derivedDataPath "${IOS_RUNNER_DERIVED_DATA}" \
+  -resultBundlePath "${XCRESULT_PATH}" \
   CODE_SIGNING_ALLOWED=NO \
   CODE_SIGNING_REQUIRED=NO \
   2>&1 | tee "${UITEST_LOG_PATH}"
 XCODE_TEST_EXIT=${PIPESTATUS[0]}
 set -e
 
-# 6. Extract observed [AIAPP_IOS_BEHAVIOR_RECEIPT] JSON line (never pre-written!)
+if [ "${XCODE_TEST_EXIT}" -eq 0 ]; then
+  LAST_SUCCEEDED_ACTION="run_xcuitest"
+fi
+
+# 6. Collect Simulator logs
+xcrun simctl spawn "${SIMULATOR_UDID}" log show --style compact --last 5m \
+  --predicate 'process == "aiapp-core-tauri-desktop" OR eventMessage CONTAINS "[aiapp-status]" OR eventMessage CONTAINS "[aiapp-bridge:ios]"' \
+  > "${SIM_RUNTIME_LOG_PATH}" 2>&1 || true
+
+# 7. Parse ios-uitest.xcresult (with fallback regex on ios-uitest.log)
+read -r EXECUTED_TEST_COUNT PASSED_TEST_COUNT FAILED_TEST_COUNT SKIPPED_TEST_COUNT < <(python3 - "${XCRESULT_PATH}" "${UITEST_LOG_PATH}" <<'PY'
+import json, os, re, subprocess, sys
+
+xcresult_path, log_path = sys.argv[1], sys.argv[2]
+executed = passed = failed = skipped = None
+
+if os.path.exists(xcresult_path):
+    try:
+        raw = subprocess.check_output(
+            ["xcrun", "xcresulttool", "get", "test-results", "summary", "--path", xcresult_path],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            if "totalTestCount" in data:
+                executed = int(data.get("totalTestCount") or 0)
+                passed = int(data.get("passedTests") or 0)
+                failed = int(data.get("failedTests") or 0)
+                skipped = int(data.get("skippedTests") or 0)
+            elif "metrics" in data and isinstance(data["metrics"], dict):
+                m = data["metrics"]
+                executed = int(m.get("testsCount") or 0)
+                failed = int(m.get("testsFailedCount") or 0)
+                skipped = int(m.get("testsSkippedCount") or 0)
+                passed = max(0, executed - failed - skipped)
+    except Exception:
+        pass
+
+if executed is None and os.path.isfile(log_path):
+    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    matches = re.findall(
+        r"Executed\s+(\d+)\s+tests?,\s+with\s+(\d+)\s+failures?(?:\s+\((\d+)\s+skipped\))?",
+        text,
+    )
+    if matches:
+        last = matches[-1]
+        executed = int(last[0])
+        failed = int(last[1])
+        skipped = int(last[2] or 0)
+        passed = max(0, executed - failed - skipped)
+
+if executed is None:
+    executed = passed = failed = skipped = 0
+
+print(executed, passed, failed, skipped)
+PY
+)
+
+# 8. Extract [AIAPP_IOS_BEHAVIOR_RECEIPT] and enrich receipt
+CURRENT_ACTION="extract_and_enrich_receipt"
 RECEIPT_LINE="$(grep -F '[AIAPP_IOS_BEHAVIOR_RECEIPT] ' "${UITEST_LOG_PATH}" | tail -n 1 || true)"
 if [ -z "${RECEIPT_LINE}" ]; then
   DIAG_LINE="$(grep -F '[AIAPP_IOS_DIAG] ' "${UITEST_LOG_PATH}" | tail -n 1 || true)"
-  echo "Error: [AIAPP_IOS_BEHAVIOR_RECEIPT] not found in ${UITEST_LOG_PATH} (xcodebuild exit=${XCODE_TEST_EXIT}, simulatorOsVersion=${SIMULATOR_OS_VERSION}). ${DIAG_LINE}" >&2
-  exit 1
+  die "[AIAPP_IOS_BEHAVIOR_RECEIPT] not found in ${UITEST_LOG_PATH} (xcodebuild exit=${XCODE_TEST_EXIT}, simulatorOsVersion=${SIMULATOR_OS_VERSION}). ${DIAG_LINE}"
 fi
 
 RECEIPT_JSON="${RECEIPT_LINE#*\[AIAPP_IOS_BEHAVIOR_RECEIPT\] }"
-printf '%s\n' "${RECEIPT_JSON}" > "${BEHAVIOR_RECEIPT_PATH}"
 
-# 7. Strictly validate observed receipt against ios-expected.json
+python3 - \
+  "${RECEIPT_JSON}" \
+  "${BEHAVIOR_RECEIPT_PATH}" \
+  "${SIM_RUNTIME_LOG_PATH}" \
+  "${EXECUTED_TEST_COUNT}" \
+  "${PASSED_TEST_COUNT}" \
+  "${FAILED_TEST_COUNT}" \
+  "${SKIPPED_TEST_COUNT}" \
+  "${XCODE_TEST_EXIT}" \
+  "${STAGING_MODE}" \
+  "${STAGING_FOLDER}" <<'PY'
+import json, os, re, sys
+
+(
+    receipt_raw,
+    out_path,
+    sim_log_path,
+    executed,
+    passed,
+    failed,
+    skipped,
+    xcode_exit,
+    staging_mode,
+    staging_folder,
+) = sys.argv[1:11]
+
+receipt = json.loads(receipt_raw)
+
+receipt["xcuitest"] = {
+    "executedTestCount": int(executed),
+    "passedTestCount": int(passed),
+    "failedTestCount": int(failed),
+    "skippedTestCount": int(skipped),
+    "xcodeTestExit": int(xcode_exit),
+}
+receipt["staging"] = {
+    "mode": staging_mode,
+    "folder": staging_folder,
+    "outsideTargetAppContainer": True,
+}
+
+bridge_obs = {}
+if os.path.isfile(sim_log_path):
+    with open(sim_log_path, "r", encoding="utf-8", errors="replace") as f:
+        sim_log = f.read()
+    m_sel = re.findall(r"\[aiapp-bridge:ios\]\s+select_minted\s+fp=([0-9a-fA-F]+)", sim_log)
+    if m_sel:
+        bridge_obs["selectMintedFp"] = m_sel[-1]
+    m_rok = re.findall(r"\[aiapp-bridge:ios\]\s+read_ok\s+fp=([0-9a-fA-F]+)\s+bytes=(\d+)", sim_log)
+    if m_rok:
+        bridge_obs["readOkFp"] = m_rok[-1][0]
+        bridge_obs["readOkBytes"] = int(m_rok[-1][1])
+    m_rel = re.findall(r"\[aiapp-bridge:ios\]\s+release_ok\s+fp=([0-9a-fA-F]+)", sim_log)
+    if m_rel:
+        bridge_obs["releaseOkFp"] = m_rel[-1]
+    m_rden = re.findall(r"\[aiapp-bridge:ios\]\s+read_denied\s+fp=([0-9a-fA-F]+)\s+code=([^\s]+)", sim_log)
+    if m_rden:
+        bridge_obs["rereadDeniedFp"] = m_rden[-1][0]
+        bridge_obs["rereadDeniedCode"] = m_rden[-1][1]
+
+if bridge_obs:
+    receipt["bridgeObservation"] = bridge_obs
+
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(receipt, f, indent=2)
+    f.write("\n")
+PY
+LAST_SUCCEEDED_ACTION="extract_and_enrich_receipt"
+
+# 9. Strictly validate observed receipt and enforce XCUITest execution gates
+CURRENT_ACTION="validate_behavior_receipt"
 pnpm --dir "${REPO_ROOT}" exec tsx "${REPO_ROOT}/hosts/tauri/scripts/mobile-behavior-receipt.ts" validate \
   --expected "${EXPECTED_JSON_PATH}" \
   --receipt "${BEHAVIOR_RECEIPT_PATH}"
 
 if [ "${XCODE_TEST_EXIT}" -ne 0 ]; then
-  echo "Error: xcodebuild test exited with ${XCODE_TEST_EXIT} even though receipt was emitted." >&2
-  exit "${XCODE_TEST_EXIT}"
+  die "xcodebuild test-without-building exited with ${XCODE_TEST_EXIT}."
+fi
+if [ "${EXECUTED_TEST_COUNT}" -lt 1 ]; then
+  die "No XCUITest cases executed (executedTestCount=${EXECUTED_TEST_COUNT})."
+fi
+if [ "${FAILED_TEST_COUNT}" -gt 0 ]; then
+  die "XCUITest reported ${FAILED_TEST_COUNT} failed test(s)."
+fi
+if [ "${SKIPPED_TEST_COUNT}" -gt 0 ]; then
+  die "XCUITest reported ${SKIPPED_TEST_COUNT} skipped test(s)."
 fi
 
-echo "iOS XCUITest picker E2E succeeded (simulatorOsVersion=${SIMULATOR_OS_VERSION}, receipt=${BEHAVIOR_RECEIPT_PATH})."
+LAST_SUCCEEDED_ACTION="validate_behavior_receipt"
+FIRST_FAILED_ACTION=""
+FIRST_ERROR_TEXT=""
+
+echo "iOS XCUITest picker E2E succeeded (simulatorOsVersion=${SIMULATOR_OS_VERSION}, executed=${EXECUTED_TEST_COUNT}, passed=${PASSED_TEST_COUNT}, stagingMode=${STAGING_MODE}, receipt=${BEHAVIOR_RECEIPT_PATH})."

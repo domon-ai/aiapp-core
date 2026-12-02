@@ -25,14 +25,14 @@
     "nativePlatform": "linux",
     "kernelArtifactSha256": "sha256:3db187610e8a1d2d7b25feb58ed98aeedb6cac1ae8834029b05ef81b2b80e0b8",
     "kernelByteSize": 109798,
-    "moduleGraphDigest": "sha256:1dcabbabc5f3c2963d0dd69fc48ef9d71e04bb2cf7d68332c42416ab5c46ca88"
+    "moduleGraphDigest": "sha256:abf7485c3901700c23571defaf7c863bd77ec25d0f53cc40419b073263035f85"
   },
   "finalModules": [
     {
       "name": "app.js",
       "role": "wrapper",
-      "sha256": "sha256:046b19ff6c83f46f726bd3f9b54ed0c0ab2753844ff29309df7274913b545b43",
-      "byteSize": 11946
+      "sha256": "sha256:a63541aae4af557c1a0bed7fc9ec33c07d35360889b42fe49406844a855cae8a",
+      "byteSize": 12600
     },
     {
       "name": "cordis.js",
@@ -81,8 +81,8 @@
   },
   "files": {
     "app.js": {
-      "sha256": "sha256:046b19ff6c83f46f726bd3f9b54ed0c0ab2753844ff29309df7274913b545b43",
-      "bytes": 11946
+      "sha256": "sha256:a63541aae4af557c1a0bed7fc9ec33c07d35360889b42fe49406844a855cae8a",
+      "bytes": 12600
     },
     "cordis.js": {
       "sha256": "sha256:d284f99257ec2af23b9b7ff2becb57b98635cecedf1160df0aed33c8071dde9f",

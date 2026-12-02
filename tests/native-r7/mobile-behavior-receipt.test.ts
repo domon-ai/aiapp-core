@@ -8,10 +8,12 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  EXPECTED_IOS_TARGET_BUNDLE_ID,
   EXPECTED_PLUGIN_ID,
   EXPECTED_PLUGIN_VERSION,
   EXPECTED_REREAD_CODE,
   EXPECTED_SCHEMA,
+  OPAQUE_HANDLE_PREFIX,
   RECEIPT_SCHEMA,
   generateExpectedFixture,
   validateBehaviorReceipt,
@@ -24,7 +26,7 @@ const REPO_ROOT = resolve(fileURLToPath(import.meta.url), '..', '..', '..');
 const CLI_SCRIPT = resolve(REPO_ROOT, 'hosts', 'tauri', 'scripts', 'mobile-behavior-receipt.ts');
 
 function buildValidReceipt(expected: ExpectedFixture): MobileBehaviorReceipt {
-  return {
+  const base: MobileBehaviorReceipt = {
     schema: RECEIPT_SCHEMA,
     pluginId: EXPECTED_PLUGIN_ID,
     version: EXPECTED_PLUGIN_VERSION,
@@ -57,6 +59,38 @@ function buildValidReceipt(expected: ExpectedFixture): MobileBehaviorReceipt {
       handleDenied: true,
     },
   };
+
+  if (expected.platform === 'ios') {
+    const fp = createHash('sha256').update(`ios-fp-${expected.runNonce}`).digest('hex').slice(0, 16);
+    base.targetBundleId = EXPECTED_IOS_TARGET_BUNDLE_ID;
+    base.ready = { passed: true };
+    delete base.select.handle;
+    base.select.handleScheme = OPAQUE_HANDLE_PREFIX;
+    base.select.handleFingerprint = fp;
+    base.select.sha256Full = expected.expectedSha256Full;
+    base.read.handleFingerprint = fp;
+    base.read.sha256Full = expected.expectedSha256Full;
+    base.release.handleFingerprint = fp;
+    base.release.rereadHandleFingerprint = fp;
+    base.xcuitest = {
+      executedTestCount: 1,
+      passedTestCount: 1,
+      failedTestCount: 0,
+      skippedTestCount: 0,
+    };
+    base.staging = {
+      outsideTargetAppContainer: true,
+    };
+    base.bridgeObservation = {
+      selectMintedFp: fp,
+      readOkFp: fp,
+      releaseOkFp: fp,
+      rereadDeniedFp: fp,
+      rereadDeniedCode: EXPECTED_REREAD_CODE,
+    };
+  }
+
+  return base;
 }
 
 for (const platform of ['android', 'ios'] as const satisfies readonly MobilePlatform[]) {
@@ -275,4 +309,174 @@ test('CLI generate and validate end-to-end (pass and fail exit codes)', () => {
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
+});
+
+test('iOS receipt requires targetBundleId, ready.passed, and sha256Full in select and read', () => {
+  const { expected } = generateExpectedFixture('ios');
+
+  const badBundle = buildValidReceipt(expected);
+  badBundle.targetBundleId = 'com.example.other';
+  assert.throws(() => validateBehaviorReceipt(expected, badBundle), /targetBundleId/i);
+
+  const notReady = buildValidReceipt(expected);
+  notReady.ready = { passed: false };
+  assert.throws(() => validateBehaviorReceipt(expected, notReady), /ready\.passed/i);
+
+  const missingSelectSha = buildValidReceipt(expected);
+  delete missingSelectSha.select.sha256Full;
+  assert.throws(() => validateBehaviorReceipt(expected, missingSelectSha), /select\.sha256Full/i);
+
+  const badReadSha = buildValidReceipt(expected);
+  badReadSha.read.sha256Full = 'a'.repeat(64);
+  assert.throws(() => validateBehaviorReceipt(expected, badReadSha), /read\.sha256Full mismatch/i);
+});
+
+test('iOS receipt rejects placeholder/fixed handles and fingerprints', () => {
+  const { expected } = generateExpectedFixture('ios');
+
+  const placeholderHandles = [
+    'aiapp-file-ref://ios-ui-opaque-session-handle',
+    'aiapp-file-ref://dummy-handle',
+    'aiapp-file-ref://placeholder-id',
+    'aiapp-file-ref://fake-123',
+    'aiapp-file-ref://mock-456',
+    'aiapp-file-ref://00000000-0000-0000-0000-000000000000',
+  ];
+
+  for (const handle of placeholderHandles) {
+    const receipt = buildValidReceipt(expected);
+    receipt.select.handle = handle;
+    assert.throws(
+      () => validateBehaviorReceipt(expected, receipt),
+      /placeholder/i,
+      `Expected placeholder handle "${handle}" to be rejected`,
+    );
+  }
+
+  const zeroFp = buildValidReceipt(expected);
+  zeroFp.select.handleFingerprint = '0000000000000000';
+  zeroFp.read.handleFingerprint = '0000000000000000';
+  zeroFp.release.handleFingerprint = '0000000000000000';
+  zeroFp.release.rereadHandleFingerprint = '0000000000000000';
+  assert.throws(() => validateBehaviorReceipt(expected, zeroFp), /placeholder/i);
+
+  const validWithHandle = buildValidReceipt(expected);
+  validWithHandle.select.handle = `aiapp-file-ref://8f1c9a2b3d4e5f60`;
+  assert.equal(validateBehaviorReceipt(expected, validWithHandle).ok, true);
+});
+
+test('iOS receipt requires handleScheme when handle omitted and matching 16-hex fingerprints across lifecycle', () => {
+  const { expected } = generateExpectedFixture('ios');
+
+  const badScheme = buildValidReceipt(expected);
+  badScheme.select.handleScheme = 'file://';
+  assert.throws(() => validateBehaviorReceipt(expected, badScheme), /select\.handleScheme/i);
+
+  const mismatchRead = buildValidReceipt(expected);
+  mismatchRead.read.handleFingerprint = '1111222233334444';
+  assert.throws(() => validateBehaviorReceipt(expected, mismatchRead), /read\.handleFingerprint mismatch/i);
+
+  const mismatchRelease = buildValidReceipt(expected);
+  mismatchRelease.release.handleFingerprint = '1111222233334444';
+  assert.throws(() => validateBehaviorReceipt(expected, mismatchRelease), /release\.handleFingerprint mismatch/i);
+
+  const mismatchReread = buildValidReceipt(expected);
+  mismatchReread.release.rereadHandleFingerprint = '1111222233334444';
+  assert.throws(() => validateBehaviorReceipt(expected, mismatchReread), /release\.rereadHandleFingerprint mismatch/i);
+});
+
+test('iOS receipt enforces xcuitest counts and staging.outsideTargetAppContainer', () => {
+  const { expected } = generateExpectedFixture('ios');
+
+  const zeroExec = buildValidReceipt(expected);
+  zeroExec.xcuitest = { executedTestCount: 0, passedTestCount: 1, failedTestCount: 0, skippedTestCount: 0 };
+  assert.throws(() => validateBehaviorReceipt(expected, zeroExec), /xcuitest\.executedTestCount/i);
+
+  const zeroPass = buildValidReceipt(expected);
+  zeroPass.xcuitest = { executedTestCount: 1, passedTestCount: 0, failedTestCount: 0, skippedTestCount: 0 };
+  assert.throws(() => validateBehaviorReceipt(expected, zeroPass), /xcuitest\.passedTestCount/i);
+
+  const failedTest = buildValidReceipt(expected);
+  failedTest.xcuitest = { executedTestCount: 1, passedTestCount: 1, failedTestCount: 1, skippedTestCount: 0 };
+  assert.throws(() => validateBehaviorReceipt(expected, failedTest), /xcuitest\.failedTestCount/i);
+
+  const skippedTest = buildValidReceipt(expected);
+  skippedTest.xcuitest = { executedTestCount: 1, passedTestCount: 1, failedTestCount: 0, skippedTestCount: 1 };
+  assert.throws(() => validateBehaviorReceipt(expected, skippedTest), /xcuitest\.skippedTestCount/i);
+
+  const insideContainer = buildValidReceipt(expected);
+  insideContainer.staging = { outsideTargetAppContainer: false };
+  assert.throws(() => validateBehaviorReceipt(expected, insideContainer), /staging\.outsideTargetAppContainer/i);
+});
+
+test('iOS receipt validates bridgeObservation fingerprints and rereadDeniedCode when present', () => {
+  const { expected } = generateExpectedFixture('ios');
+
+  const badBridgeFp = buildValidReceipt(expected);
+  assert.ok(badBridgeFp.bridgeObservation);
+  badBridgeFp.bridgeObservation.readOkFp = 'deadbeefcafebabe';
+  assert.throws(() => validateBehaviorReceipt(expected, badBridgeFp), /bridgeObservation\.readOkFp mismatch/i);
+
+  const badBridgeCode = buildValidReceipt(expected);
+  assert.ok(badBridgeCode.bridgeObservation);
+  badBridgeCode.bridgeObservation.rereadDeniedCode = 'unexpected_ok';
+  assert.throws(() => validateBehaviorReceipt(expected, badBridgeCode), /bridgeObservation\.rereadDeniedCode/i);
+
+  const withoutBridge = buildValidReceipt(expected);
+  delete withoutBridge.bridgeObservation;
+  assert.equal(validateBehaviorReceipt(expected, withoutBridge).ok, true);
+});
+
+test('regression: verbatim archived Android R12 receipt remains valid', () => {
+  const archivedAndroidExpected = {
+    schema: 'aiapp-mobile-expected-v1',
+    platform: 'android',
+    runNonce: '92c20683f71a5fa30687d0c14fd44787',
+    fileName: 'aiapp-r12-android-92c20683f71a5fa30687d0c14fd44787.txt',
+    expectedUtf8Bytes: 68,
+    expectedSha256Prefix16: '466bb18c1c921750',
+    expectedSha256Full: '466bb18c1c921750bb9ed85ae615e214ec1fb35dcc85ed152f75cf9a7df76e26',
+    createdAt: '2026-12-02T05:50:52.032Z',
+  };
+
+  const archivedAndroidReceipt = {
+    schema: 'aiapp-mobile-behavior-receipt-v1',
+    pluginId: 'device-file-reader',
+    version: '1.1.0',
+    platform: 'android',
+    runNonce: '92c20683f71a5fa30687d0c14fd44787',
+    cancel: {
+      passed: true,
+      bytes: 0,
+      handleIssued: false,
+    },
+    select: {
+      passed: true,
+      handle: 'aiapp-file-ref://f4d2ecfe-567d-4f0c-8c74-732f30bef622',
+      utf8Bytes: 68,
+      sha256Prefix16: '466bb18c1c921750',
+    },
+    read: {
+      passed: true,
+      utf8Bytes: 68,
+      sha256Prefix16: '466bb18c1c921750',
+    },
+    release: {
+      passed: true,
+      released: true,
+      rereadCode: 'handle_released',
+    },
+    unauth: {
+      passed: true,
+      pathDenied: true,
+      handleDenied: true,
+    },
+  };
+
+  const summary = validateBehaviorReceipt(archivedAndroidExpected, archivedAndroidReceipt);
+  assert.equal(summary.ok, true);
+  assert.equal(summary.platform, 'android');
+  assert.equal(summary.runNonce, '92c20683f71a5fa30687d0c14fd44787');
+  assert.equal(summary.utf8Bytes, 68);
+  assert.equal(summary.sha256Prefix16, '466bb18c1c921750');
 });
