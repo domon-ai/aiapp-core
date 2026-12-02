@@ -163,6 +163,9 @@ jobs:
             echo "=== xcrun simctl install & launch ==="
             xcrun simctl install "${SIMULATOR_UDID}" "${APP_PATH}"
             xcrun simctl launch "${SIMULATOR_UDID}" "${BUNDLE_ID}"
+            sleep 6
+            mkdir -p ios-simulator-report
+            xcrun simctl spawn "${SIMULATOR_UDID}" log show --style compact --last 2m --predicate 'process == "aiapp-core-tauri-desktop" OR eventMessage CONTAINS "[aiapp-status]"' > ios-simulator-report/ios-sim-runtime.log 2>&1 || true
           } 2>&1 | tee -a "${LOG_FILE}"
 
       - name: Run scoped-file iOS Simulator probe and write summary
@@ -197,6 +200,13 @@ jobs:
               echo "### Build & Launch Log (tail 120 lines)"
               echo '```text'
               tail -n 120 ios-simulator-report/ios-build-and-launch.log
+              echo '```'
+            fi
+            if [ -s ios-simulator-report/ios-sim-runtime.log ]; then
+              echo ""
+              echo "### Simulator Runtime Log (tail 60 lines)"
+              echo '```text'
+              tail -n 60 ios-simulator-report/ios-sim-runtime.log
               echo '```'
             fi
           } >> "${GITHUB_STEP_SUMMARY}"

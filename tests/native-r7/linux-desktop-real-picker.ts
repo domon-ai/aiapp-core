@@ -256,28 +256,30 @@ export async function runLinuxDesktopRealPickerTest(opts: {
       10_000,
       'zenity Select File dialog (for cancel)',
     );
+    await sleep(300);
     tryXTool('xdotool', ['windowactivate', '--sync', cancelDialogId], isolatedEnv);
     tryXTool('xdotool', ['windowfocus', '--sync', cancelDialogId], isolatedEnv);
-    tryXTool('xdotool', ['mousemove', '--window', cancelDialogId, '40', '40', 'click', '1'], isolatedEnv);
     await sleep(200);
     runXTool('xdotool', ['key', '--clearmodifiers', 'Escape'], isolatedEnv);
 
-    let cancelRetriedEscape = false;
-    let cancelRetriedClose = false;
+    let cancelRetried800 = false;
+    let cancelRetried2000 = false;
     const cancelWaitStart = Date.now();
     const cancelTitle = await waitFor(() => {
       const t = getWindowTitle(mainWinId, isolatedEnv);
       if (t && t.includes('select=cancelled|bytes=0')) return t;
       const elapsed = Date.now() - cancelWaitStart;
-      if (!cancelRetriedEscape && elapsed > 700) {
-        cancelRetriedEscape = true;
+      if (!cancelRetried800 && elapsed > 800) {
+        cancelRetried800 = true;
         tryXTool('xdotool', ['windowactivate', '--sync', cancelDialogId], isolatedEnv);
         tryXTool('xdotool', ['windowfocus', '--sync', cancelDialogId], isolatedEnv);
         tryXTool('xdotool', ['key', '--clearmodifiers', 'Escape'], isolatedEnv);
       }
-      if (!cancelRetriedClose && elapsed > 4000) {
-        cancelRetriedClose = true;
-        tryXTool('xdotool', ['windowclose', cancelDialogId], isolatedEnv);
+      if (!cancelRetried2000 && elapsed > 2000) {
+        cancelRetried2000 = true;
+        tryXTool('xdotool', ['windowactivate', '--sync', cancelDialogId], isolatedEnv);
+        tryXTool('xdotool', ['windowfocus', '--sync', cancelDialogId], isolatedEnv);
+        tryXTool('xdotool', ['key', '--clearmodifiers', 'Escape'], isolatedEnv);
       }
       return null;
     }, 10_000, () => {
@@ -303,9 +305,9 @@ export async function runLinuxDesktopRealPickerTest(opts: {
       10_000,
       'zenity Select File dialog (for select)',
     );
+    await sleep(300);
     tryXTool('xdotool', ['windowactivate', '--sync', selectDialogId], isolatedEnv);
     tryXTool('xdotool', ['windowfocus', '--sync', selectDialogId], isolatedEnv);
-    tryXTool('xdotool', ['mousemove', '--window', selectDialogId, '40', '40', 'click', '1'], isolatedEnv);
     await sleep(250);
     runXTool('xdotool', ['key', '--clearmodifiers', 'ctrl+l'], isolatedEnv);
     await sleep(200);

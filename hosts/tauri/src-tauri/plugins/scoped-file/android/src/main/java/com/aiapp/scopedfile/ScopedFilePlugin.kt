@@ -14,7 +14,6 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import org.json.JSONObject
-import java.util.concurrent.ConcurrentHashMap
 
 @InvokeArg
 class ReadScopedUriArgs {
@@ -26,15 +25,9 @@ class ReleaseScopedUriArgs {
     lateinit var uri: String
 }
 
-private data class GrantRecord(
-    val uri: String,
-    val displayName: String?,
-    val persistableGranted: Boolean
-)
-
 @TauriPlugin
 class ScopedFilePlugin(private val activity: Activity) : Plugin(activity) {
-    private val activeGrants = ConcurrentHashMap<String, GrantRecord>()
+    private val grantStore = ScopedGrantStore()
 
     @Command
     fun selectScopedFile(invoke: Invoke) {
@@ -69,7 +62,7 @@ class ScopedFilePlugin(private val activity: Activity) : Plugin(activity) {
         }
 
         val uriString = uri.toString()
-        if (!uriString.startsWith("content://")) {
+        if (!ScopedFileGuard.isPermittedContentUri(uriString)) {
             invoke.reject("Unauthorized URI scheme: expected content:// URI")
             return
         }
@@ -85,7 +78,7 @@ class ScopedFilePlugin(private val activity: Activity) : Plugin(activity) {
         }
 
         val displayName = queryDisplayName(uri)
-        activeGrants[uriString] = GrantRecord(
+        grantStore.recordGrant(
             uri = uriString,
             displayName = displayName,
             persistableGranted = persistableGranted
@@ -113,12 +106,12 @@ class ScopedFilePlugin(private val activity: Activity) : Plugin(activity) {
         }
 
         val uriString = args.uri
-        if (!uriString.startsWith("content://")) {
+        if (!ScopedFileGuard.isPermittedContentUri(uriString)) {
             invoke.reject("Unauthorized URI: only content:// URIs are permitted")
             return
         }
 
-        if (!activeGrants.containsKey(uriString)) {
+        if (!grantStore.hasGrant(uriString)) {
             invoke.reject("Unauthorized: URI has not been granted or was already released")
             return
         }
@@ -157,12 +150,12 @@ class ScopedFilePlugin(private val activity: Activity) : Plugin(activity) {
         }
 
         val uriString = args.uri
-        if (!uriString.startsWith("content://")) {
+        if (!ScopedFileGuard.isPermittedContentUri(uriString)) {
             invoke.reject("Unauthorized URI: only content:// URIs are permitted")
             return
         }
 
-        val removed = activeGrants.remove(uriString)
+        val removed = grantStore.releaseGrant(uriString)
         if (removed?.persistableGranted == true) {
             try {
                 activity.contentResolver.releasePersistableUriPermission(

@@ -243,14 +243,23 @@ fn update_window_status_title(
     let adapter = active_adapter();
     let platform = adapter.platform_name();
     validate_status_summary(&status_summary, platform)?;
-    let title = format!("{WINDOW_TITLE_PREFIX} | {status_summary}");
-    window.set_title(&title).map_err(|e| {
-        NativeFsError::new(
-            NativeFsErrorCode::IoError,
-            platform,
-            format!("failed to update window title: {e}"),
-        )
-    })
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let title = format!("{WINDOW_TITLE_PREFIX} | {status_summary}");
+        window.set_title(&title).map_err(|e| {
+            NativeFsError::new(
+                NativeFsErrorCode::IoError,
+                platform,
+                format!("failed to update window title: {e}"),
+            )
+        })
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = window;
+        eprintln!("[aiapp-status] {status_summary}");
+        Ok(())
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -279,4 +288,32 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_status_summary_accepts_valid_summary() {
+        assert!(validate_status_summary("ready=1|mode=normal|ver=1.1.0", "android").is_ok());
+        let max_len = "a".repeat(MAX_STATUS_SUMMARY_BYTES);
+        assert!(validate_status_summary(&max_len, "desktop").is_ok());
+    }
+
+    #[test]
+    fn validate_status_summary_rejects_empty_control_chars_and_oversized() {
+        let empty_err = validate_status_summary("", "android").unwrap_err();
+        assert_eq!(empty_err.code, NativeFsErrorCode::InvalidInput);
+
+        let newline_err = validate_status_summary("ready=1\nmode=normal", "android").unwrap_err();
+        assert_eq!(newline_err.code, NativeFsErrorCode::InvalidInput);
+
+        let esc_err = validate_status_summary("ready=1\x1b[31m", "ios").unwrap_err();
+        assert_eq!(esc_err.code, NativeFsErrorCode::InvalidInput);
+
+        let oversized = "a".repeat(MAX_STATUS_SUMMARY_BYTES + 1);
+        let oversized_err = validate_status_summary(&oversized, "desktop").unwrap_err();
+        assert_eq!(oversized_err.code, NativeFsErrorCode::InvalidInput);
+    }
 }

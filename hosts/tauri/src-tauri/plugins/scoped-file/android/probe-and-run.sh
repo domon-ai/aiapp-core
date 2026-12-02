@@ -195,7 +195,11 @@ else
 fi
 
 # Step 2: Optional Gradle unit tests (never marks compiled/executed/verified by itself).
-if [[ -x "${SCRIPT_DIR}/gradlew" ]]; then
+if [[ -x "${ANDROID_GEN_DIR}/gradlew" ]]; then
+  if (cd "${ANDROID_GEN_DIR}" && ./gradlew :tauri-plugin-scoped-file:testDebugUnitTest >/dev/null 2>&1); then
+    GRADLE_TEST_PASSED=true
+  fi
+elif [[ -x "${SCRIPT_DIR}/gradlew" ]]; then
   if (cd "${SCRIPT_DIR}" && ./gradlew test >/dev/null 2>&1); then
     GRADLE_TEST_PASSED=true
   fi

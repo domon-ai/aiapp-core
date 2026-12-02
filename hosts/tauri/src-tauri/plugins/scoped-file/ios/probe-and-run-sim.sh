@@ -39,14 +39,14 @@ if command -v xcrun >/dev/null 2>&1; then
       MATCHED_LINE="$(printf '%s\n' "${SIM_LIST}" | grep -F "(${SIMULATOR_UDID})" | head -n 1 || true)"
       if [ -n "${MATCHED_LINE}" ]; then
         AVAILABLE_SIMULATOR=true
-        SIMULATOR_DEVICE="$(printf '%s' "${MATCHED_LINE}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+\([^)]+\)[[:space:]]+\((Booted|Shutdown)\).*/\1/; s/[[:space:]]+\([0-9A-Fa-f-]{36}\).*$//')"
+        SIMULATOR_DEVICE="$(printf '%s' "${MATCHED_LINE}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+\([0-9A-Fa-f-]{36}\)[[:space:]]+\((Booted|Shutdown)\).*$//; s/[[:space:]]+\([0-9A-Fa-f-]{36}\).*$//')"
       fi
     fi
     if [ "${AVAILABLE_SIMULATOR}" = false ]; then
       FIRST_IPHONE_LINE="$(printf '%s\n' "${SIM_LIST}" | grep -E "iPhone.*\((Booted|Shutdown)\)" | head -n 1 || true)"
       if [ -n "${FIRST_IPHONE_LINE}" ]; then
         AVAILABLE_SIMULATOR=true
-        SIMULATOR_DEVICE="$(printf '%s' "${FIRST_IPHONE_LINE}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+\([^)]+\)[[:space:]]+\((Booted|Shutdown)\).*$//')"
+        SIMULATOR_DEVICE="$(printf '%s' "${FIRST_IPHONE_LINE}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+\([0-9A-Fa-f-]{36}\)[[:space:]]+\((Booted|Shutdown)\).*$//')"
         SIMULATOR_UDID="$(printf '%s' "${FIRST_IPHONE_LINE}" | sed -nE 's/.*\(([0-9A-Fa-f-]{36})\)[[:space:]]+\((Booted|Shutdown)\).*/\1/p')"
       fi
     fi
