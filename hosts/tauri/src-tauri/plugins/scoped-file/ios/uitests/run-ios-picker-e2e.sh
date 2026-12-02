@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../../../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../../../../.." && pwd)"
 APPLE_GEN_DIR="${REPO_ROOT}/hosts/tauri/src-tauri/gen/apple"
 REPORT_DIR="${IOS_REPORT_DIR:-${REPO_ROOT}/ios-simulator-report}"
 EXPECTED_JSON_PATH="${IOS_EXPECTED_RECEIPT_PATH:-${REPORT_DIR}/ios-expected.json}"
