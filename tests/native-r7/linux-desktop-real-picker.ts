@@ -255,7 +255,7 @@ export async function runLinuxDesktopRealPickerTest(opts: {
     tryXTool('xdotool', ['windowactivate', '--sync', cancelDialogId], isolatedEnv);
     tryXTool('xdotool', ['windowfocus', '--sync', cancelDialogId], isolatedEnv);
     await sleep(150);
-    runXTool('xdotool', ['key', 'Escape'], isolatedEnv);
+    runXTool('xdotool', ['key', '--window', cancelDialogId, '--clearmodifiers', 'Escape'], isolatedEnv);
 
     const cancelTitle = await waitFor(() => {
       const t = getWindowTitle(mainWinId, isolatedEnv);
@@ -279,13 +279,14 @@ export async function runLinuxDesktopRealPickerTest(opts: {
       10_000,
       'zenity Select File dialog (for select)',
     );
+    tryXTool('xdotool', ['windowactivate', '--sync', selectDialogId], isolatedEnv);
     tryXTool('xdotool', ['windowfocus', '--sync', selectDialogId], isolatedEnv);
     await sleep(250);
-    runXTool('xdotool', ['key', '--clearmodifiers', 'ctrl+l'], isolatedEnv);
+    runXTool('xdotool', ['key', '--window', selectDialogId, '--clearmodifiers', 'ctrl+l'], isolatedEnv);
     await sleep(200);
-    runXTool('xdotool', ['key', '--clearmodifiers', 'ctrl+v'], isolatedEnv);
+    runXTool('xdotool', ['key', '--window', selectDialogId, '--clearmodifiers', 'ctrl+v'], isolatedEnv);
     await sleep(200);
-    runXTool('xdotool', ['key', '--clearmodifiers', 'Return'], isolatedEnv);
+    runXTool('xdotool', ['key', '--window', selectDialogId, '--clearmodifiers', 'Return'], isolatedEnv);
 
     const expectedSelectFragment = `select=ok|utf8Bytes=${expectedUtf8Bytes}|sha256=${expectedSha256Prefix}`;
     const selectTitle = await waitFor(
