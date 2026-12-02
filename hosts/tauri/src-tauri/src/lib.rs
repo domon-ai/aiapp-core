@@ -164,6 +164,7 @@ fn select_scoped_file(
             let handle = state
                 .registry
                 .mint(window.label(), DEFAULT_APP_SCOPE, selection.target)?;
+            eprintln!("[aiapp-bridge] select_minted handle={handle}");
             Ok(SelectFileResponse::Selected {
                 handle,
                 display_name,
@@ -214,6 +215,7 @@ fn release_scoped_file(
         .registry
         .release(window.label(), DEFAULT_APP_SCOPE, &file_ref)?;
     adapter.release_authorized(&target)?;
+    eprintln!("[aiapp-bridge] release_ok handle={file_ref}");
     Ok(ReleaseFileResponse {
         released: true,
         platform,

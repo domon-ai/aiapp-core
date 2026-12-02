@@ -536,11 +536,11 @@ async function main() {
       );
     }
 
-    const cancelObserved =
-      cancelState.observedSelectCount > prevSelectCount ? cancelState.lastObservedSelect : null;
-    const cancelHandleIssued = Boolean(cancelObserved?.handle);
+    const logcatAfterCancel = runAdb(['logcat', '-d'], { allowFailure: true }).replace(/\r/g, '');
+    const cancelMinted = [...logcatAfterCancel.matchAll(/\[aiapp-bridge\] select_minted handle=(aiapp-file-ref:\/\/[0-9a-fA-F-]+)/g)];
+    const cancelHandleIssued = cancelMinted.length > 0;
     if (cancelHandleIssued) {
-      throw new Error(`Expected no handle on cancel, got ${cancelObserved.handle}`);
+      throw new Error(`Expected no handle on cancel, got ${cancelMinted[cancelMinted.length - 1][1]}`);
     }
     report.steps.cancel = {
       summary: cancelState.summary,
@@ -569,9 +569,9 @@ async function main() {
       throw new Error(`Select summary mismatch: expected "${expectedSelectSummary}", got "${selectState.summary}"`);
     }
 
-    const selectObserved =
-      selectState.observedSelectCount > preSelectCount ? selectState.lastObservedSelect : null;
-    const opaqueHandle = selectObserved?.handle;
+    const logcatAfterSelect = runAdb(['logcat', '-d'], { allowFailure: true }).replace(/\r/g, '');
+    const mintedMatches = [...logcatAfterSelect.matchAll(/\[aiapp-bridge\] select_minted handle=(aiapp-file-ref:\/\/[0-9a-fA-F-]+)/g)];
+    const opaqueHandle = mintedMatches.length > 0 ? mintedMatches[mintedMatches.length - 1][1] : undefined;
     if (typeof opaqueHandle !== 'string' || !opaqueHandle.startsWith('aiapp-file-ref://')) {
       throw new Error(`Expected opaque aiapp-file-ref:// handle, got "${String(opaqueHandle)}"`);
     }
