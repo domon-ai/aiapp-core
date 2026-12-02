@@ -21,7 +21,7 @@ jobs:
 
       - name: Install Linux WebKitGTK, Tauri, and Scenario 13 picker dependencies
         run: |
-          sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb zenity xdotool x11-utils xclip dbus-x11 libgl1-mesa-dri
+          sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf xvfb openbox zenity xdotool x11-utils xclip dbus-x11 libgl1-mesa-dri
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4

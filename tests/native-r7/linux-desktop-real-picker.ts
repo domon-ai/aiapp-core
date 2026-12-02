@@ -155,7 +155,7 @@ export async function runLinuxDesktopRealPickerTest(opts: {
         '--server-args=-screen 0 1280x800x24',
         'bash',
         '-c',
-        'printf "DISPLAY=%s\\nXAUTHORITY=%s\\n" "$DISPLAY" "$XAUTHORITY" > "$1"; exec "$2"',
+        'printf "DISPLAY=%s\\nXAUTHORITY=%s\\n" "$DISPLAY" "$XAUTHORITY" > "$1"; if command -v openbox >/dev/null 2>&1; then openbox >/dev/null 2>&1 & sleep 0.2; fi; exec "$2"',
         '_',
         envFile,
         tauriBin,
@@ -254,8 +254,8 @@ export async function runLinuxDesktopRealPickerTest(opts: {
     );
     tryXTool('xdotool', ['windowactivate', '--sync', cancelDialogId], isolatedEnv);
     tryXTool('xdotool', ['windowfocus', '--sync', cancelDialogId], isolatedEnv);
-    await sleep(150);
-    runXTool('xdotool', ['key', '--window', cancelDialogId, '--clearmodifiers', 'Escape'], isolatedEnv);
+    await sleep(200);
+    runXTool('xdotool', ['key', '--clearmodifiers', 'Escape'], isolatedEnv);
 
     const cancelTitle = await waitFor(() => {
       const t = getWindowTitle(mainWinId, isolatedEnv);
@@ -282,11 +282,11 @@ export async function runLinuxDesktopRealPickerTest(opts: {
     tryXTool('xdotool', ['windowactivate', '--sync', selectDialogId], isolatedEnv);
     tryXTool('xdotool', ['windowfocus', '--sync', selectDialogId], isolatedEnv);
     await sleep(250);
-    runXTool('xdotool', ['key', '--window', selectDialogId, '--clearmodifiers', 'ctrl+l'], isolatedEnv);
+    runXTool('xdotool', ['key', '--clearmodifiers', 'ctrl+l'], isolatedEnv);
     await sleep(200);
-    runXTool('xdotool', ['key', '--window', selectDialogId, '--clearmodifiers', 'ctrl+v'], isolatedEnv);
+    runXTool('xdotool', ['key', '--clearmodifiers', 'ctrl+v'], isolatedEnv);
     await sleep(200);
-    runXTool('xdotool', ['key', '--window', selectDialogId, '--clearmodifiers', 'Return'], isolatedEnv);
+    runXTool('xdotool', ['key', '--clearmodifiers', 'Return'], isolatedEnv);
 
     const expectedSelectFragment = `select=ok|utf8Bytes=${expectedUtf8Bytes}|sha256=${expectedSha256Prefix}`;
     const selectTitle = await waitFor(
