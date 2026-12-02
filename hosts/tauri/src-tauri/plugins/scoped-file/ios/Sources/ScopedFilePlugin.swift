@@ -59,6 +59,7 @@ private struct ActiveBookmarkEntry {
             lock.unlock()
 
             guard let authorized = entry else {
+                NSLog("[aiapp-bridge:ios] read_denied_unauth")
                 invoke.reject("Unauthorized: bookmark is not registered or has been released")
                 return
             }
@@ -72,6 +73,7 @@ private struct ActiveBookmarkEntry {
             )
 
             guard url.startAccessingSecurityScopedResource() else {
+                NSLog("[aiapp-bridge:ios] read_denied_unauth")
                 invoke.reject("Unauthorized: startAccessingSecurityScopedResource returned false")
                 return
             }
@@ -80,6 +82,7 @@ private struct ActiveBookmarkEntry {
             }
 
             let fileData = try Data(contentsOf: url)
+            NSLog("[aiapp-bridge:ios] read_ok bytes=\(fileData.count) stale=\(isStale)")
             invoke.resolve([
                 "base64": fileData.base64EncodedString(),
                 "utf8Bytes": fileData.count,
@@ -114,6 +117,7 @@ private struct ActiveBookmarkEntry {
                 }
             }
 
+            NSLog("[aiapp-bridge:ios] release_ok released=\(removed != nil)")
             invoke.resolve([
                 "released": removed != nil
             ])
@@ -126,6 +130,7 @@ private struct ActiveBookmarkEntry {
 
     public func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
         guard let invoke = takePendingSelectInvoke() else { return }
+        NSLog("[aiapp-bridge:ios] select_cancelled")
         invoke.resolve([
             "status": "cancelled"
         ])
@@ -134,6 +139,7 @@ private struct ActiveBookmarkEntry {
     public func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         guard let invoke = takePendingSelectInvoke() else { return }
         guard let url = urls.first else {
+            NSLog("[aiapp-bridge:ios] select_cancelled")
             invoke.resolve([
                 "status": "cancelled"
             ])
@@ -164,6 +170,7 @@ private struct ActiveBookmarkEntry {
             )
             lock.unlock()
 
+            NSLog("[aiapp-bridge:ios] select_granted")
             invoke.resolve([
                 "status": "selected",
                 "bookmarkBase64": bookmarkBase64,

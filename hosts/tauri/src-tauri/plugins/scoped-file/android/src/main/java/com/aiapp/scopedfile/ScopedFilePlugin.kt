@@ -43,6 +43,7 @@ class ScopedFilePlugin(private val activity: Activity) : Plugin(activity) {
     @ActivityCallback
     fun handleSelectResult(invoke: Invoke, result: ActivityResult) {
         if (result.resultCode == Activity.RESULT_CANCELED) {
+            android.util.Log.i("AiappScopedFile", "select_cancelled")
             val ret = JSObject().apply {
                 put("status", "cancelled")
             }
@@ -83,6 +84,10 @@ class ScopedFilePlugin(private val activity: Activity) : Plugin(activity) {
             displayName = displayName,
             persistableGranted = persistableGranted
         )
+        android.util.Log.i(
+            "AiappScopedFile",
+            "select_granted scheme=content persistable=$persistableGranted"
+        )
 
         val ret = JSObject().apply {
             put("status", "selected")
@@ -107,11 +112,13 @@ class ScopedFilePlugin(private val activity: Activity) : Plugin(activity) {
 
         val uriString = args.uri
         if (!ScopedFileGuard.isPermittedContentUri(uriString)) {
+            android.util.Log.i("AiappScopedFile", "read_denied_unauth")
             invoke.reject("Unauthorized URI: only content:// URIs are permitted")
             return
         }
 
         if (!grantStore.hasGrant(uriString)) {
+            android.util.Log.i("AiappScopedFile", "read_denied_unauth")
             invoke.reject("Unauthorized: URI has not been granted or was already released")
             return
         }
@@ -125,12 +132,15 @@ class ScopedFilePlugin(private val activity: Activity) : Plugin(activity) {
                 return
             }
         } catch (e: SecurityException) {
+            android.util.Log.i("AiappScopedFile", "read_denied_unauth")
             invoke.reject("Permission denied reading URI: ${e.message}")
             return
         } catch (e: Exception) {
             invoke.reject("I/O error reading URI: ${e.message}")
             return
         }
+
+        android.util.Log.i("AiappScopedFile", "read_ok bytes=${bytes.size}")
 
         val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
         val ret = JSObject().apply {
@@ -171,6 +181,7 @@ class ScopedFilePlugin(private val activity: Activity) : Plugin(activity) {
             put("released", true)
             put("uri", uriString)
         }
+        android.util.Log.i("AiappScopedFile", "release_ok")
         invoke.resolve(ret)
     }
 

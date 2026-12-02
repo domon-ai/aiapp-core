@@ -63,41 +63,18 @@ UNVERIFIED_REASON=""
 RERUN_COMMAND="export ANDROID_HOME=/opt/android-sdk ANDROID_NDK_HOME=/opt/android-sdk/ndk/26.1.10909125 && rustup target add aarch64-linux-android && cargo check --manifest-path ${TAURI_DIR}/Cargo.toml --target aarch64-linux-android && (cd ${REPO_ROOT}/hosts/tauri && pnpm dlx @tauri-apps/cli@2 android init --ci && pnpm dlx @tauri-apps/cli@2 android build --apk --debug) && bash ${SCRIPT_DIR}/probe-and-run.sh"
 
 verify_android_behavior_receipt() {
-  local receipt_file="$1"
+  local expected_file="$1"
+  local receipt_file="$2"
+  if [[ -z "${expected_file}" || ! -f "${expected_file}" ]]; then
+    return 1
+  fi
   if [[ -z "${receipt_file}" || ! -f "${receipt_file}" ]]; then
     return 1
   fi
-  if ! command -v python3 >/dev/null 2>&1; then
+  if ! command -v pnpm >/dev/null 2>&1; then
     return 1
   fi
-  python3 - "${receipt_file}" <<'PY'
-import json, sys
-
-path = sys.argv[1]
-try:
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-except Exception:
-    sys.exit(1)
-
-if data.get("pluginId") != "device-file-reader" or data.get("version") != "1.1.0":
-    sys.exit(1)
-
-for key in ("select", "read", "cancel", "release"):
-    val = data.get(key)
-    if isinstance(val, dict):
-        ok = val.get("passed") is True or val.get("status") == "passed"
-    else:
-        ok = val is True or val == "passed"
-    if not ok:
-        sys.exit(1)
-
-read_val = data.get("read")
-if not isinstance(read_val, dict) or not isinstance(read_val.get("utf8Bytes"), int) or read_val.get("utf8Bytes", 0) <= 0:
-    sys.exit(1)
-
-sys.exit(0)
-PY
+  pnpm --dir "${REPO_ROOT}" exec tsx "${REPO_ROOT}/hosts/tauri/scripts/mobile-behavior-receipt.ts" validate --expected "${expected_file}" --receipt "${receipt_file}" >/dev/null 2>&1
 }
 
 emit_json() {
@@ -257,16 +234,31 @@ fi
 
 # Step 5: Pull and verify behavior receipt from running app (only path to verified).
 if [[ "${EXECUTED}" == "true" ]]; then
-  RECEIPT_TMP="$(mktemp)"
-  trap 'rm -f "${RECEIPT_TMP}"' EXIT
-  if adb shell run-as "${APP_PACKAGE_ID}" cat files/scoped-file-behavior-receipt.json > "${RECEIPT_TMP}" 2>/dev/null; then
-    if verify_android_behavior_receipt "${RECEIPT_TMP}"; then
+  EXPECTED_PATH="${ANDROID_EXPECTED_RECEIPT_PATH:-}"
+  RECEIPT_PATH="${ANDROID_BEHAVIOR_RECEIPT_PATH:-}"
+  RECEIPT_TMP=""
+  if [[ -z "${RECEIPT_PATH}" || ! -f "${RECEIPT_PATH}" ]]; then
+    RECEIPT_TMP="$(mktemp)"
+    trap 'rm -f "${RECEIPT_TMP}"' EXIT
+    if adb shell run-as "${APP_PACKAGE_ID}" cat files/scoped-file-behavior-receipt.json > "${RECEIPT_TMP}" 2>/dev/null; then
+      RECEIPT_PATH="${RECEIPT_TMP}"
+    fi
+  fi
+
+  if [[ -n "${EXPECTED_PATH}" && -f "${EXPECTED_PATH}" && -n "${RECEIPT_PATH}" && -f "${RECEIPT_PATH}" ]]; then
+    if verify_android_behavior_receipt "${EXPECTED_PATH}" "${RECEIPT_PATH}"; then
       BEHAVIOR_RECEIPT_VERIFIED=true
       BEHAVIOR_PASSED=true
       STATUS="verified"
       FIRST_MISSING=""
       UNVERIFIED_REASON=""
+    else
+      FIRST_MISSING="behavior_receipt_invalid"
+      UNVERIFIED_REASON="Android behavior receipt failed strict mobile-behavior-receipt.ts validate against expected run receipt."
     fi
+  elif [[ -z "${EXPECTED_PATH}" || ! -f "${EXPECTED_PATH}" ]]; then
+    FIRST_MISSING="behavior_expected_missing"
+    UNVERIFIED_REASON="ANDROID_EXPECTED_RECEIPT_PATH is missing or not found; cannot strictly validate behavior receipt."
   fi
 fi
 

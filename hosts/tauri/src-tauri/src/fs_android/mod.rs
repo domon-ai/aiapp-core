@@ -264,9 +264,12 @@ impl PlatformFsAdapter for AndroidSafAdapter {
         {
             let bridge = get_android_bridge()?;
             let selection = bridge.select_scoped_file()?;
-            if let Some(ref sel) = selection {
-                match &sel.target {
-                    AuthorizedTarget::AndroidSafUri { uri, .. } => validate_saf_uri(uri)?,
+            match &selection {
+                Some(sel) => match &sel.target {
+                    AuthorizedTarget::AndroidSafUri { uri, .. } => {
+                        validate_saf_uri(uri)?;
+                        eprintln!("[aiapp-bridge:android] pick_file selected scheme=content");
+                    }
                     _ => {
                         return Err(NativeFsError::new(
                             NativeFsErrorCode::InvalidInput,
@@ -274,6 +277,9 @@ impl PlatformFsAdapter for AndroidSafAdapter {
                             "android SAF bridge returned non-Android target",
                         ))
                     }
+                },
+                None => {
+                    eprintln!("[aiapp-bridge:android] pick_file cancelled");
                 }
             }
             Ok(selection)
@@ -305,7 +311,12 @@ impl PlatformFsAdapter for AndroidSafAdapter {
         #[cfg(target_os = "android")]
         {
             let bridge = get_android_bridge()?;
-            bridge.read_scoped_uri(uri)
+            let bytes = bridge.read_scoped_uri(uri)?;
+            eprintln!(
+                "[aiapp-bridge:android] read_authorized bytes={}",
+                bytes.len()
+            );
+            Ok(bytes)
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -334,7 +345,9 @@ impl PlatformFsAdapter for AndroidSafAdapter {
         #[cfg(target_os = "android")]
         {
             let bridge = get_android_bridge()?;
-            bridge.release_scoped_uri(uri)
+            bridge.release_scoped_uri(uri)?;
+            eprintln!("[aiapp-bridge:android] release_authorized ok");
+            Ok(())
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -586,6 +599,48 @@ mod tests {
         );
         assert_eq!(
             map_plugin_error_message("Invalid arguments: missing uri").code,
+            NativeFsErrorCode::InvalidInput
+        );
+    }
+
+    #[test]
+    fn post_release_and_invalid_uri_behavior() {
+        let uri = "content://com.android.externalstorage.documents/document/primary%3ADownload%2Fr12.txt".to_string();
+        let mut map = HashMap::new();
+        map.insert(uri.clone(), b"r12-payload".to_vec());
+        let mock = MockAndroidBridge {
+            files: Mutex::new(map),
+        };
+
+        assert_eq!(mock.read_scoped_uri(&uri).unwrap(), b"r12-payload");
+        mock.release_scoped_uri(&uri).unwrap();
+        assert_eq!(
+            mock.read_scoped_uri(&uri).unwrap_err().code,
+            NativeFsErrorCode::Unauthorized
+        );
+
+        assert_eq!(
+            mock.release_scoped_uri("file:///sdcard/r12.txt")
+                .unwrap_err()
+                .code,
+            NativeFsErrorCode::Unauthorized
+        );
+        assert_eq!(
+            mock.release_scoped_uri("content://").unwrap_err().code,
+            NativeFsErrorCode::InvalidInput
+        );
+
+        let adapter = AndroidSafAdapter;
+        let bare_target = AuthorizedTarget::AndroidSafUri {
+            uri: "content://".to_string(),
+            display_name: None,
+        };
+        assert_eq!(
+            adapter.read_authorized(&bare_target).unwrap_err().code,
+            NativeFsErrorCode::InvalidInput
+        );
+        assert_eq!(
+            adapter.release_authorized(&bare_target).unwrap_err().code,
             NativeFsErrorCode::InvalidInput
         );
     }

@@ -32,6 +32,7 @@ fi
 
 AVAILABLE_SIMULATOR=false
 SIMULATOR_DEVICE=""
+SIMULATOR_OS_VERSION=""
 SIMULATOR_UDID="${SIMULATOR_UDID:-}"
 if command -v xcrun >/dev/null 2>&1; then
   if SIM_LIST="$(xcrun simctl list devices available 2>/dev/null)"; then
@@ -49,6 +50,19 @@ if command -v xcrun >/dev/null 2>&1; then
         SIMULATOR_DEVICE="$(printf '%s' "${FIRST_IPHONE_LINE}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+\([0-9A-Fa-f-]{36}\)[[:space:]]+\((Booted|Shutdown)\).*$//')"
         SIMULATOR_UDID="$(printf '%s' "${FIRST_IPHONE_LINE}" | sed -nE 's/.*\(([0-9A-Fa-f-]{36})\)[[:space:]]+\((Booted|Shutdown)\).*/\1/p')"
       fi
+    fi
+    if [ -n "${SIMULATOR_UDID}" ]; then
+      SIMULATOR_OS_VERSION="$(printf '%s\n' "${SIM_LIST}" | awk -v udid="${SIMULATOR_UDID}" '
+        /^-- / {
+          hdr = $0
+          sub(/^-- /, "", hdr)
+          sub(/ --$/, "", hdr)
+        }
+        index($0, "(" udid ")") > 0 {
+          print hdr
+          exit
+        }
+      ')"
     fi
   fi
 fi
@@ -70,35 +84,22 @@ BEHAVIOR_RECEIPT_VERIFIED=false
 FIRST_MISSING=""
 UNVERIFIED_REASON=""
 
+IOS_EXPECTED_RECEIPT_PATH="${IOS_EXPECTED_RECEIPT_PATH:-}"
+IOS_BEHAVIOR_RECEIPT_PATH="${IOS_BEHAVIOR_RECEIPT_PATH:-}"
+
 verify_behavior_receipt() {
-  local receipt_file="$1"
+  local expected_file="$1"
+  local receipt_file="$2"
+  if [ -z "${expected_file}" ] || [ ! -f "${expected_file}" ]; then
+    return 1
+  fi
   if [ -z "${receipt_file}" ] || [ ! -f "${receipt_file}" ]; then
     return 1
   fi
-  if ! command -v python3 >/dev/null 2>&1; then
+  if ! command -v pnpm >/dev/null 2>&1; then
     return 1
   fi
-  python3 - "${receipt_file}" <<'PY'
-import json, sys
-
-path = sys.argv[1]
-try:
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-except Exception:
-    sys.exit(1)
-
-required = ("select", "read", "cancel", "release")
-for key in required:
-    val = data.get(key)
-    if isinstance(val, dict):
-        ok = val.get("passed") is True or val.get("status") == "passed"
-    else:
-        ok = val is True or val == "passed"
-    if not ok:
-        sys.exit(1)
-sys.exit(0)
-PY
+  pnpm --dir "${REPO_ROOT}" exec tsx "${REPO_ROOT}/hosts/tauri/scripts/mobile-behavior-receipt.ts" validate --expected "${expected_file}" --receipt "${receipt_file}" >/dev/null 2>&1
 }
 
 if [ "${IS_DARWIN}" = false ]; then
@@ -178,12 +179,15 @@ else
                 fi
               fi
 
-              if verify_behavior_receipt "${RECEIPT_CANDIDATE}"; then
+              if verify_behavior_receipt "${IOS_EXPECTED_RECEIPT_PATH}" "${RECEIPT_CANDIDATE}"; then
                 BEHAVIOR_RECEIPT_VERIFIED=true
                 BEHAVIOR_PASSED=true
                 STATUS="verified"
                 FIRST_MISSING=""
                 UNVERIFIED_REASON=""
+              elif [ -n "${RECEIPT_CANDIDATE}" ] && [ -f "${RECEIPT_CANDIDATE}" ]; then
+                FIRST_MISSING="ios_behavior_receipt_invalid"
+                UNVERIFIED_REASON="App built, installed, and launched on iOS Simulator, but behavior receipt failed strict validation via mobile-behavior-receipt.ts validate."
               fi
             else
               FIRST_MISSING="simulator_launch_failed"
@@ -213,6 +217,7 @@ if command -v python3 >/dev/null 2>&1; then
   RUST_IOS_SIM_TARGET="${RUST_IOS_SIM_TARGET}" \
   AVAILABLE_SIMULATOR="${AVAILABLE_SIMULATOR}" \
   SIMULATOR_DEVICE="${SIMULATOR_DEVICE}" \
+  SIMULATOR_OS_VERSION="${SIMULATOR_OS_VERSION}" \
   SIMULATOR_BOOTED="${SIMULATOR_BOOTED}" \
   APP_INSTALLED="${APP_INSTALLED}" \
   APP_LAUNCHED="${APP_LAUNCHED}" \
@@ -246,6 +251,7 @@ payload = {
         "rustIosSimTarget": b("RUST_IOS_SIM_TARGET"),
         "availableSimulator": b("AVAILABLE_SIMULATOR"),
         "simulatorDevice": os.environ["SIMULATOR_DEVICE"] or None,
+        "simulatorOsVersion": os.environ["SIMULATOR_OS_VERSION"] or None,
         "simulatorBooted": b("SIMULATOR_BOOTED"),
         "appInstalled": b("APP_INSTALLED"),
         "appLaunched": b("APP_LAUNCHED"),
@@ -260,9 +266,9 @@ payload = {
 print(json.dumps(payload, ensure_ascii=False, indent=2))
 PY
 else
-  printf '{"host":"tauri-ios","status":"%s","implemented":%s,"compiled":%s,"executed":%s,"behaviorPassed":%s,"probes":{"hostOs":"%s","isDarwin":%s,"xcodeAvailable":%s,"rustIosSimTarget":%s,"availableSimulator":%s,"simulatorBooted":%s,"appInstalled":%s,"appLaunched":%s,"behaviorReceiptVerified":%s},"firstMissing":"%s","unverifiedReason":"%s","signingRequired":false,"paidAccountRequired":false,"rerunCommand":"%s"}\n' \
+  printf '{"host":"tauri-ios","status":"%s","implemented":%s,"compiled":%s,"executed":%s,"behaviorPassed":%s,"probes":{"hostOs":"%s","isDarwin":%s,"xcodeAvailable":%s,"rustIosSimTarget":%s,"availableSimulator":%s,"simulatorOsVersion":"%s","simulatorBooted":%s,"appInstalled":%s,"appLaunched":%s,"behaviorReceiptVerified":%s},"firstMissing":"%s","unverifiedReason":"%s","signingRequired":false,"paidAccountRequired":false,"rerunCommand":"%s"}\n' \
     "${STATUS}" "${IMPLEMENTED}" "${COMPILED}" "${EXECUTED}" "${BEHAVIOR_PASSED}" \
     "${HOST_OS}" "${IS_DARWIN}" "${XCODE_AVAILABLE}" "${RUST_IOS_SIM_TARGET}" "${AVAILABLE_SIMULATOR}" \
-    "${SIMULATOR_BOOTED}" "${APP_INSTALLED}" "${APP_LAUNCHED}" "${BEHAVIOR_RECEIPT_VERIFIED}" \
+    "${SIMULATOR_OS_VERSION}" "${SIMULATOR_BOOTED}" "${APP_INSTALLED}" "${APP_LAUNCHED}" "${BEHAVIOR_RECEIPT_VERIFIED}" \
     "${FIRST_MISSING}" "${UNVERIFIED_REASON}" "${RERUN_COMMAND}"
 fi

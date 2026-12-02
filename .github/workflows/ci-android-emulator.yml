@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      require_behavior:
+        description: 'Require full Android SAF behavior acceptance (status == verified and behaviorPassed == true)'
+        type: boolean
+        required: false
+        default: true
 
 concurrency:
   group: '${{ github.workflow }}-${{ github.ref }}'
@@ -15,6 +21,11 @@ jobs:
     name: Android KVM Emulator (API 34 x86_64)
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      REQUIRE_BEHAVIOR: ${{ github.event_name != 'workflow_dispatch' || inputs.require_behavior }}
+      ANDROID_REQUIRE_BEHAVIOR: ${{ github.event_name != 'workflow_dispatch' || inputs.require_behavior }}
+      ANDROID_EXPECTED_RECEIPT_PATH: ${{ github.workspace }}/android-expected.json
+      ANDROID_BEHAVIOR_RECEIPT_PATH: ${{ github.workspace }}/android-behavior-receipt.json
 
     steps:
       - name: Checkout repository
@@ -101,12 +112,12 @@ jobs:
           echo "Resolved ANDROID_HOME=$ANDROID_ROOT"
           echo "Resolved ANDROID_NDK_HOME=$NDK_DIR"
 
-      - name: Hard check 1 - cargo check Android targets
+      - name: "Stage 1: Build & Unit Test - cargo check Android targets"
         run: |
           cargo check --manifest-path hosts/tauri/src-tauri/Cargo.toml --target aarch64-linux-android
           cargo check --manifest-path hosts/tauri/src-tauri/Cargo.toml --target x86_64-linux-android
 
-      - name: Initialize Tauri Android and build debug x86_64 APK
+      - name: "Stage 1: Build & Unit Test - Initialize Tauri Android and build debug x86_64 APK"
         run: |
           set -o pipefail
           cd hosts/tauri
@@ -114,17 +125,81 @@ jobs:
           pnpm dlx @tauri-apps/cli@2 android build --apk --debug --target x86_64 2>&1 | tee ../../android-build.log
           echo "ANDROID_APK_BUILD_EXIT=0" >> "$GITHUB_ENV"
 
-      - name: Run Android Emulator (API 34 x86_64)
+      - name: "Stage 2: Boot Emulator & Run SAF Behavior E2E"
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
           arch: x86_64
-          target: aosp_atd
+          target: default
           profile: pixel_6
           emulator-boot-timeout: 600
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: bash .github/scripts/run-android-emulator.sh
+
+      - name: "Stage 2: Hard Behavior Gate"
+        if: ${{ !cancelled() }}
+        run: |
+          python3 - android-probe-report.json "${REQUIRE_BEHAVIOR:-true}" <<'PY'
+          import json, os, sys
+
+          report_path = sys.argv[1]
+          require_behavior = sys.argv[2].lower() == "true"
+
+          if not os.path.isfile(report_path):
+              print(f"ERROR: Missing {report_path}; cannot verify Android build/boot or behavior.", file=sys.stderr)
+              sys.exit(1)
+
+          with open(report_path, "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          probes = data.get("probes") or {}
+          stage1_ok = (
+              data.get("compiled") is True
+              and data.get("executed") is True
+              and probes.get("apkBuilt") is True
+              and probes.get("adbInstalled") is True
+              and probes.get("appLaunched") is True
+          )
+          stage2_ok = (
+              data.get("status") == "verified"
+              and data.get("behaviorPassed") is True
+              and probes.get("behaviorReceiptVerified") is True
+          )
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n### Android Gate Summary\n\n")
+                  sf.write(
+                      f"- **Stage 1 (Build & Boot)**: `{'PASS' if stage1_ok else 'FAIL'}` "
+                      f"(compiled={data.get('compiled')}, executed={data.get('executed')}, "
+                      f"apkBuilt={probes.get('apkBuilt')}, adbInstalled={probes.get('adbInstalled')}, "
+                      f"appLaunched={probes.get('appLaunched')})\n"
+                  )
+                  sf.write(
+                      f"- **Stage 2 (SAF Behavior Acceptance)**: `{'PASS' if stage2_ok else 'FAIL'}` "
+                      f"(require_behavior={require_behavior}, status={data.get('status')!r}, "
+                      f"behaviorPassed={data.get('behaviorPassed')}, "
+                      f"behaviorReceiptVerified={probes.get('behaviorReceiptVerified')})\n"
+                  )
+
+          assert stage1_ok, f"Stage 1 (Build & Boot) failed: {json.dumps(data)}"
+          if require_behavior:
+              assert data.get("status") == "verified", (
+                  f"Hard Behavior Gate failed: expected status=='verified', got {data.get('status')!r}"
+              )
+              assert data.get("behaviorPassed") is True, (
+                  f"Hard Behavior Gate failed: expected behaviorPassed is True, got {data.get('behaviorPassed')!r}"
+              )
+              assert probes.get("behaviorReceiptVerified") is True, (
+                  f"Hard Behavior Gate failed: expected behaviorReceiptVerified is True, got {probes.get('behaviorReceiptVerified')!r}"
+              )
+          print(
+              f"Android gate passed (require_behavior={require_behavior}, "
+              f"status={data.get('status')}, behaviorPassed={data.get('behaviorPassed')})"
+          )
+          PY
 
       - name: Upload Android emulator report artifact
         if: always()
@@ -136,4 +211,7 @@ jobs:
             android-init.log
             android-build.log
             android-logcat.txt
+            android-expected.json
+            android-behavior-receipt.json
+            android-runtime-checks.json
             android-probe-report.json

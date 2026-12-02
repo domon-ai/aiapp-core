@@ -263,10 +263,20 @@ impl PlatformFsAdapter for IosSecurityScopedAdapter {
     fn pick_file(&self) -> Result<Option<NativeFileSelection>, NativeFsError> {
         #[cfg(target_os = "ios")]
         {
-            self.bridge()?.pick_file()
+            match self.bridge()?.pick_file() {
+                Ok(selection) => {
+                    eprintln!("[aiapp-bridge:ios] pick_file selected={}", selection.is_some());
+                    Ok(selection)
+                }
+                Err(err) => {
+                    eprintln!("[aiapp-bridge:ios] pick_file err code={:?}", err.code);
+                    Err(err)
+                }
+            }
         }
         #[cfg(not(target_os = "ios"))]
         {
+            eprintln!("[aiapp-bridge:ios] pick_file unsupported_host");
             Err(ios_error(
                 NativeFsErrorCode::Unsupported,
                 "ios-security-scoped: UIDocumentPickerViewController is only available on iOS",
@@ -279,11 +289,21 @@ impl PlatformFsAdapter for IosSecurityScopedAdapter {
 
         #[cfg(target_os = "ios")]
         {
-            self.bridge()?.read_bookmark(bookmark_data)
+            match self.bridge()?.read_bookmark(bookmark_data) {
+                Ok(bytes) => {
+                    eprintln!("[aiapp-bridge:ios] read_authorized ok bytes={}", bytes.len());
+                    Ok(bytes)
+                }
+                Err(err) => {
+                    eprintln!("[aiapp-bridge:ios] read_authorized denied code={:?}", err.code);
+                    Err(err)
+                }
+            }
         }
         #[cfg(not(target_os = "ios"))]
         {
             let _ = bookmark_data;
+            eprintln!("[aiapp-bridge:ios] read_authorized unsupported_host");
             Err(ios_error(
                 NativeFsErrorCode::Unsupported,
                 "ios-security-scoped: NSURL bookmark resolution is only available on iOS",
@@ -296,11 +316,21 @@ impl PlatformFsAdapter for IosSecurityScopedAdapter {
 
         #[cfg(target_os = "ios")]
         {
-            self.bridge()?.release_bookmark(bookmark_data)
+            match self.bridge()?.release_bookmark(bookmark_data) {
+                Ok(()) => {
+                    eprintln!("[aiapp-bridge:ios] release_authorized ok");
+                    Ok(())
+                }
+                Err(err) => {
+                    eprintln!("[aiapp-bridge:ios] release_authorized err code={:?}", err.code);
+                    Err(err)
+                }
+            }
         }
         #[cfg(not(target_os = "ios"))]
         {
             let _ = bookmark_data;
+            eprintln!("[aiapp-bridge:ios] release_authorized unsupported_host");
             Err(ios_error(
                 NativeFsErrorCode::Unsupported,
                 "ios-security-scoped: bookmark release is only available on iOS",
