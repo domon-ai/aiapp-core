@@ -443,6 +443,57 @@ export async function loadOperateBackend(operateModulePath?: string): Promise<St
   const root: Record<string, unknown> =
     isPlainObject(loaded['default']) ? loaded['default'] : loaded;
 
+  // Integrator bridge (S193 canonical exports → StorePublishBackend):
+  // storePublishOperation nests the flat publish fields into `scope` and
+  // takes a candidateWorkDirResolver; getOperation is positional and reports
+  // unknown operations as a typed result instead of null; getStorePublishStatus
+  // already matches StoreStatusResult.
+  const canonicalPublish = root['storePublishOperation'];
+  const canonicalGetOperation = root['getOperation'];
+  const canonicalStatus = root['getStorePublishStatus'];
+  if (
+    typeof canonicalPublish === 'function' &&
+    typeof canonicalGetOperation === 'function' &&
+    typeof canonicalStatus === 'function'
+  ) {
+    return {
+      publish: (input: StorePublishInput) =>
+        (canonicalPublish as (op: unknown) => StorePublishSuccess)({
+          dbPath: input.dbPath,
+          publisher: input.publisher,
+          operationId: input.operationId,
+          appId: input.appId,
+          environment: input.environment,
+          candidateReleaseId: input.candidateReleaseId,
+          expectedGeneration: input.expectedGeneration,
+          scope: {
+            appId: input.appId,
+            environment: input.environment,
+            allowedOrigins: input.allowedOrigins,
+            workRoot: input.workRoot,
+          },
+          candidateWorkDirResolver: (releaseId: string) =>
+            releaseId === input.candidateReleaseId ? input.workDir : undefined,
+        }),
+      getResult: (input: StoreGetResultInput) => {
+        const outcome = (canonicalGetOperation as (...a: unknown[]) => { status?: string })(
+          input.dbPath,
+          input.publisher,
+          input.operationId,
+        );
+        return outcome === null || outcome === undefined || outcome.status === 'unknown-operation'
+          ? null
+          : (outcome as StorePublishSuccess);
+      },
+      status: (input: StoreStatusInput) =>
+        (canonicalStatus as (i: unknown) => StoreStatusResult)({
+          dbPath: input.dbPath,
+          appId: input.appId,
+          environment: input.environment,
+        }),
+    };
+  }
+
   const publishFn = pickFn(root, ['publish', 'storePublish', 'publishRelease']) as
     | StorePublishBackend['publish']
     | undefined;
