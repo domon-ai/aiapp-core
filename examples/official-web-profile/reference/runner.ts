@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, stat } from 'node:fs/promises';
+import { createWriteStream, existsSync, type WriteStream } from 'node:fs';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve, sep } from 'node:path';
@@ -37,6 +37,71 @@ export const ALLOWED_PARENT_ENV_KEYS = [
   'NODE_ENV',
   'SYSTEMROOT',
 ] as const;
+
+export const ISOLATED_DIRECTORY_ENV_KEYS = [
+  'HOME',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_CACHE_HOME',
+  'DSH_HOME',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+] as const;
+
+export const OFFLINE_GUARD_ENV_KEYS = [
+  'npm_config_offline',
+  'pnpm_config_offline',
+  'pnpm_config_manage_package_manager_versions',
+  'COREPACK_ENABLE_NETWORK',
+  'COREPACK_ENABLE_DOWNLOAD_PROMPT',
+] as const;
+
+/**
+ * Explicit registry of every environment variable consulted for material discovery
+ * or injected into isolated child processes by the official Web reference runner.
+ */
+export const RUNNER_ENV_INJECTION_PATHS = {
+  discovery: {
+    distributionIndexDir: 'DSH_DISTRIBUTION_INDEX_DIR',
+    upstreamGitDir: 'DSH_UPSTREAM_GIT_DIR',
+    pnpmArtifactDir: 'DSH_PNPM_ARTIFACT_DIR',
+    pnpmSha256: 'DSH_PNPM_SHA256',
+    pnpmStoreDirs: ['PNPM_STORE_DIR', 'npm_config_store_dir'] as const,
+  },
+  inheritedParentAllowlist: ALLOWED_PARENT_ENV_KEYS,
+  isolatedDirectoryVars: ISOLATED_DIRECTORY_ENV_KEYS,
+  offlineGuardVars: OFFLINE_GUARD_ENV_KEYS,
+} as const;
+
+export interface OfficialWebEnvInjectionSummary {
+  discoveryInputs: {
+    distributionIndexDirs: {
+      envVar: 'DSH_DISTRIBUTION_INDEX_DIR';
+      source: 'option' | 'env' | 'none';
+      resolvedDirs: string[];
+    };
+    upstreamGitDir: {
+      envVar: 'DSH_UPSTREAM_GIT_DIR';
+      source: 'option' | 'env' | 'none';
+      configured: boolean;
+    };
+    pnpmArtifactDirs: {
+      envVar: 'DSH_PNPM_ARTIFACT_DIR';
+      source: 'option' | 'env' | 'none';
+      configured: boolean;
+    };
+    pnpmStoreDir: {
+      envVars: readonly ['PNPM_STORE_DIR', 'npm_config_store_dir'];
+      source: 'option' | 'env' | 'none';
+      configured: boolean;
+    };
+  };
+  inheritedParentKeys: string[];
+  isolatedDirectoryEnv: Record<(typeof ISOLATED_DIRECTORY_ENV_KEYS)[number], string>;
+  offlineGuardKeys: string[];
+  extraSafeVarKeys: string[];
+}
 
 export interface BuildBoundedIsolatedEnvOptions {
   tempDir: string;
@@ -136,6 +201,16 @@ export interface OfficialWebReferenceStage {
   status: OfficialWebReferenceStageStatus;
   durationMs: number;
   detail: string;
+  /** ISO-8601 timestamp when this stage was entered. */
+  enteredAt: string;
+  /** ISO-8601 timestamp when this stage exited. */
+  exitedAt: string;
+  /** Summary of material / inputs inspected in this stage. */
+  materialSummary: string;
+  /** Concrete artifacts (paths or URLs) resolved or produced in this stage. */
+  artifacts: string[];
+  /** Exit code when applicable (0 on success, non-zero on failure, null when N/A or skipped). */
+  exitCode: number | null;
 }
 
 export interface OfficialWebReferenceBlocker {
@@ -207,11 +282,19 @@ export interface OfficialWebReferenceOptions {
   host?: string;
   port?: number;
   timeoutMs?: number;
+  /** Optional explicit HTTP readiness probe timeout (defaults to min(timeoutMs, 30_000)). */
+  readinessTimeoutMs?: number;
   keepTempDir?: boolean;
   artifactDirs?: string[];
   binaryPaths?: string[];
   distributionIndexDirs?: string[];
   pnpmStoreDir?: string;
+  /** Optional explicit safe child env overrides injected via buildBoundedIsolatedEnv. */
+  extraSafeVars?: Record<string, string | undefined>;
+  /** Optional custom offline-safety patch path (`null` omits `--patch`; `undefined` uses bundled patch). */
+  patchPath?: string | null;
+  /** Optional directory where child stdout/stderr logs (`dsh-web.stdout.log`, `dsh-web.stderr.log`) are persisted. */
+  logDir?: string;
   /**
    * Pre-verified executable pnpm material (standard package directory + re-verified version +
    * SHA-256 digest). Runner still re-verifies packageDir on disk before execution.
@@ -236,9 +319,13 @@ export interface OfficialWebReferenceResult {
   url: string | null;
   port: number | null;
   pid: number | null;
+  bootCommand: string | null;
+  readiness: LoopbackHttpReadinessResult | null;
+  logPaths: { stdout: string; stderr: string } | null;
   tempDir: string;
   isolatedHome: string;
   isolatedEnvKeys: string[];
+  envInjection: OfficialWebEnvInjectionSummary;
   toolchain: PnpmToolchainResolutionResult | null;
   distribution: OfficialWebDistributionResult | null;
   nextRequiredInput: string | null;
@@ -264,16 +351,27 @@ function tailText(text: string, limit = TAIL_LIMIT): string {
   return trimmed.slice(-limit);
 }
 
+function isoNow(ms = Date.now()): string {
+  return new Date(ms).toISOString();
+}
+
 function buildSkippedStages(
   afterStage: OfficialWebReferenceStageName,
   reason?: string,
+  materialSummary = 'none (skipped)',
 ): OfficialWebReferenceStage[] {
   const idx = STAGE_ORDER.indexOf(afterStage);
+  const ts = isoNow();
   return STAGE_ORDER.slice(idx + 1).map((name) => ({
     name,
     status: 'skipped',
     durationMs: 0,
     detail: reason ?? `Skipped because ${afterStage} failed.`,
+    enteredAt: ts,
+    exitedAt: ts,
+    materialSummary,
+    artifacts: [],
+    exitCode: null,
   }));
 }
 
@@ -376,10 +474,15 @@ export class OfficialWebReadinessError extends Error {
   readonly port: number;
   readonly url: string;
   readonly command: string;
+  readonly bootCommand: string | null;
   readonly exitCode: number | null;
   readonly pid: number | null;
   readonly bootDurationMs: number;
   readonly readinessDurationMs: number;
+  readonly bootStartedAt: string;
+  readonly bootFinishedAt: string;
+  readonly readinessStartedAt: string | null;
+  readonly readinessFinishedAt: string | null;
   readonly stderrTail: string;
 
   constructor(params: {
@@ -388,10 +491,15 @@ export class OfficialWebReadinessError extends Error {
     port: number;
     url: string;
     command: string;
+    bootCommand?: string | null;
     exitCode: number | null;
     pid?: number | null;
     bootDurationMs?: number;
     readinessDurationMs?: number;
+    bootStartedAt?: string;
+    bootFinishedAt?: string;
+    readinessStartedAt?: string | null;
+    readinessFinishedAt?: string | null;
     reason: string;
     stderrTail?: string;
   }) {
@@ -402,10 +510,17 @@ export class OfficialWebReadinessError extends Error {
     this.port = params.port;
     this.url = params.url;
     this.command = params.command;
+    this.bootCommand =
+      params.bootCommand ?? (params.stage === 'boot-official-web-cli' ? params.command : null);
     this.exitCode = params.exitCode;
     this.pid = params.pid ?? null;
     this.bootDurationMs = params.bootDurationMs ?? 0;
     this.readinessDurationMs = params.readinessDurationMs ?? 0;
+    const nowIso = isoNow();
+    this.bootStartedAt = params.bootStartedAt ?? nowIso;
+    this.bootFinishedAt = params.bootFinishedAt ?? nowIso;
+    this.readinessStartedAt = params.readinessStartedAt ?? null;
+    this.readinessFinishedAt = params.readinessFinishedAt ?? null;
     this.stderrTail = params.stderrTail ?? '';
   }
 }
@@ -421,6 +536,8 @@ export interface WaitForLoopbackHttpReadinessOptions {
   command?: string;
   bootDurationMs?: number;
   getStderrTail?: () => string;
+  /** Optional dynamic probe URL resolver (e.g. authenticated launch URL announced on stdout for the exact same host:port). */
+  getProbeUrl?: () => string;
 }
 
 export interface LoopbackHttpReadinessResult {
@@ -431,6 +548,39 @@ export interface LoopbackHttpReadinessResult {
   port: number;
   attempts: number;
   durationMs: number;
+}
+
+function extractCookieHeader(headers: Headers): string | null {
+  const getSetCookie = (headers as Headers & { getSetCookie?: () => string[] }).getSetCookie;
+  const rawCookies =
+    typeof getSetCookie === 'function'
+      ? getSetCookie.call(headers)
+      : headers.get('set-cookie')
+        ? [headers.get('set-cookie')!]
+        : [];
+  const pairs = rawCookies
+    .map((entry) => entry.split(';')[0]?.trim() ?? '')
+    .filter((pair) => pair.includes('='));
+  return pairs.length > 0 ? pairs.join('; ') : null;
+}
+
+function parseUrlPort(parsed: URL): number {
+  return parsed.port ? Number(parsed.port) : parsed.protocol === 'https:' ? 443 : 80;
+}
+
+function extractAnnouncedLoopbackUrl(stdout: string, host: string, port: number): string | null {
+  const match = /^dsh web:\s+(https?:\/\/\S+)\s*$/m.exec(stdout);
+  if (!match || !match[1]) return null;
+  try {
+    const candidate = new URL(match[1]);
+    const normalizedExpectedHost = host.replace(/^\[|\]$/g, '');
+    const normalizedCandidateHost = candidate.hostname.replace(/^\[|\]$/g, '');
+    if (normalizedCandidateHost !== normalizedExpectedHost) return null;
+    if (parseUrlPort(candidate) !== port) return null;
+    return candidate.href;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -452,6 +602,7 @@ export async function waitForLoopbackHttpReadiness(
     command = `GET ${url}`,
     bootDurationMs = 0,
     getStderrTail,
+    getProbeUrl,
   } = options;
 
   const start = Date.now();
@@ -518,24 +669,70 @@ export async function waitForLoopbackHttpReadiness(
     }
 
     attempts += 1;
+    const activeUrl = getProbeUrl ? getProbeUrl() : url;
     const remainingMs = Math.max(1, deadline - Date.now());
     const perAttemptTimeoutMs = Math.min(requestTimeoutMs, remainingMs);
 
     try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(perAttemptTimeoutMs) });
-      await response.arrayBuffer().catch(() => {});
-      if (response.status === 200) {
-        return {
-          ready: true,
-          status: response.status,
-          url,
-          host,
-          port,
-          attempts,
-          durationMs: Date.now() - start,
-        };
+      const activeParsed = new URL(activeUrl);
+      if (parseUrlPort(activeParsed) !== port) {
+        lastProbeError = `Probe URL port (${String(parseUrlPort(activeParsed))}) does not match CLI port (${String(port)})`;
+      } else {
+        const response = await fetch(activeUrl, {
+          redirect: 'manual',
+          signal: AbortSignal.timeout(perAttemptTimeoutMs),
+        });
+        await response.arrayBuffer().catch(() => {});
+        if (response.status === 200) {
+          return {
+            ready: true,
+            status: response.status,
+            url: activeUrl,
+            host,
+            port,
+            attempts,
+            durationMs: Date.now() - start,
+          };
+        }
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get('location');
+          if (location) {
+            const redirectTarget = new URL(location, activeUrl);
+            if (
+              redirectTarget.origin === activeParsed.origin &&
+              parseUrlPort(redirectTarget) === port
+            ) {
+              const cookieHeader = extractCookieHeader(response.headers);
+              const followRemainingMs = Math.max(1, deadline - Date.now());
+              const followTimeoutMs = Math.min(requestTimeoutMs, followRemainingMs);
+              const followRes = await fetch(redirectTarget.href, {
+                redirect: 'manual',
+                headers: cookieHeader ? { cookie: cookieHeader } : undefined,
+                signal: AbortSignal.timeout(followTimeoutMs),
+              });
+              await followRes.arrayBuffer().catch(() => {});
+              if (followRes.status === 200) {
+                return {
+                  ready: true,
+                  status: followRes.status,
+                  url: activeUrl,
+                  host,
+                  port,
+                  attempts,
+                  durationMs: Date.now() - start,
+                };
+              }
+              lastProbeError = `Received HTTP ${followRes.status} from ${redirectTarget.href} after ${response.status} redirect from ${activeUrl}`;
+            } else {
+              lastProbeError = `Refused cross-origin redirect from ${activeUrl} to ${redirectTarget.href}`;
+            }
+          } else {
+            lastProbeError = `Received HTTP ${response.status} without Location from ${activeUrl}`;
+          }
+        } else {
+          lastProbeError = `Received HTTP ${response.status} from ${activeUrl}`;
+        }
       }
-      lastProbeError = `Received HTTP ${response.status} from ${url}`;
     } catch (err) {
       lastProbeError = err instanceof Error ? err.message : String(err);
     }
@@ -593,6 +790,8 @@ export interface BootLoopbackCliOptions {
   immediateExitCheckMs?: number;
   probeIntervalMs?: number;
   requestTimeoutMs?: number;
+  stdoutLogPath?: string;
+  stderrLogPath?: string;
 }
 
 export interface BootLoopbackCliResult {
@@ -601,6 +800,11 @@ export interface BootLoopbackCliResult {
   cliCommand: string;
   pid: number | null;
   bootDurationMs: number;
+  bootStartedAt: string;
+  bootFinishedAt: string;
+  readinessStartedAt: string;
+  readinessFinishedAt: string;
+  logPaths: { stdout: string; stderr: string } | null;
   readiness: LoopbackHttpReadinessResult;
   childProc: ChildProcess;
   getCombinedOutputTail: () => string;
@@ -616,6 +820,7 @@ export async function bootLoopbackCliAndProbeReadiness(
   options: BootLoopbackCliOptions,
 ): Promise<BootLoopbackCliResult> {
   const s4Start = Date.now();
+  const bootStartedAt = isoNow(s4Start);
   const endpoint = await resolveRunnerLoopbackEndpoint({
     host: options.host,
     port: options.port,
@@ -633,6 +838,7 @@ export async function bootLoopbackCliAndProbeReadiness(
   const cliHostArg = hostIdx >= 0 ? cliArgs[hostIdx + 1] : undefined;
   const cliPortArg = portIdx >= 0 ? cliArgs[portIdx + 1] : undefined;
   if (cliHostArg !== endpoint.host || cliPortArg !== String(endpoint.port)) {
+    const bootFinishedAt = isoNow();
     throw new OfficialWebReadinessError({
       stage: 'boot-official-web-cli',
       host: endpoint.host,
@@ -641,12 +847,44 @@ export async function bootLoopbackCliAndProbeReadiness(
       command: cliCommand,
       exitCode: null,
       bootDurationMs: Date.now() - s4Start,
+      bootStartedAt,
+      bootFinishedAt,
       reason: `CLI host/port args (${String(cliHostArg)}:${String(cliPortArg)}) do not match resolved endpoint (${endpoint.host}:${String(endpoint.port)})`,
     });
   }
 
+  let stdoutStream: WriteStream | null = null;
+  let stderrStream: WriteStream | null = null;
+  let logPaths: { stdout: string; stderr: string } | null = null;
+
+  if (options.stdoutLogPath || options.stderrLogPath) {
+    const stdoutPath = options.stdoutLogPath ? resolve(options.stdoutLogPath) : '';
+    const stderrPath = options.stderrLogPath ? resolve(options.stderrLogPath) : '';
+    if (stdoutPath) {
+      await mkdir(dirname(stdoutPath), { recursive: true });
+      stdoutStream = createWriteStream(stdoutPath, { flags: 'a' });
+    }
+    if (stderrPath) {
+      await mkdir(dirname(stderrPath), { recursive: true });
+      stderrStream = createWriteStream(stderrPath, { flags: 'a' });
+    }
+    if (stdoutPath && stderrPath) {
+      logPaths = { stdout: stdoutPath, stderr: stderrPath };
+    }
+  }
+
+  const closeLogStreams = (): void => {
+    if (stdoutStream && !stdoutStream.destroyed) {
+      stdoutStream.end();
+    }
+    if (stderrStream && !stderrStream.destroyed) {
+      stderrStream.end();
+    }
+  };
+
   let cliStdout = '';
   let cliStderr = '';
+  let announcedUrl: string | null = null;
   const childProc = spawn(process.execPath, cliArgs, {
     cwd: options.cwd,
     env: options.env,
@@ -654,17 +892,26 @@ export async function bootLoopbackCliAndProbeReadiness(
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   childProc.stdout?.on('data', (chunk: Buffer) => {
+    stdoutStream?.write(chunk);
     cliStdout += chunk.toString('utf8');
+    if (announcedUrl === null) {
+      announcedUrl = extractAnnouncedLoopbackUrl(cliStdout, endpoint.host, endpoint.port);
+    }
     if (cliStdout.length > TAIL_LIMIT * 4) cliStdout = cliStdout.slice(-TAIL_LIMIT * 2);
   });
   childProc.stderr?.on('data', (chunk: Buffer) => {
+    stderrStream?.write(chunk);
     cliStderr += chunk.toString('utf8');
     if (cliStderr.length > TAIL_LIMIT * 4) cliStderr = cliStderr.slice(-TAIL_LIMIT * 2);
+  });
+  childProc.once('close', () => {
+    closeLogStreams();
   });
 
   const getCombinedOutputTail = (): string => summarizeCombinedTail(cliStdout, cliStderr);
   const stop = async (): Promise<void> => {
     await stopChildProcess(childProc);
+    closeLogStreams();
   };
 
   const immediateExitCheckMs = options.immediateExitCheckMs ?? 500;
@@ -683,7 +930,9 @@ export async function bootLoopbackCliAndProbeReadiness(
     },
   );
 
-  const bootDurationMs = Date.now() - s4Start;
+  const bootEndMs = Date.now();
+  const bootDurationMs = bootEndMs - s4Start;
+  const bootFinishedAt = isoNow(bootEndMs);
   if (immediateExit.exited) {
     await stop();
     const reason = immediateExit.error
@@ -698,31 +947,44 @@ export async function bootLoopbackCliAndProbeReadiness(
       exitCode: immediateExit.code,
       pid: childProc.pid ?? null,
       bootDurationMs,
+      bootStartedAt,
+      bootFinishedAt,
       reason,
       stderrTail: getCombinedOutputTail(),
     });
   }
 
+  const s5StartMs = Date.now();
+  const readinessStartedAt = isoNow(s5StartMs);
   try {
     const readiness = await waitForLoopbackHttpReadiness({
       host: endpoint.host,
       port: endpoint.port,
       url: endpoint.url,
-      timeoutMs: Math.min(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, 30_000),
+      timeoutMs: options.timeoutMs ?? 30_000,
       probeIntervalMs: options.probeIntervalMs,
       requestTimeoutMs: options.requestTimeoutMs,
       childProc,
       command: `GET ${endpoint.url}`,
       bootDurationMs,
       getStderrTail: getCombinedOutputTail,
+      getProbeUrl: () => announcedUrl ?? endpoint.url,
     });
+    const readinessFinishedAt = isoNow();
+    const resolvedEndpoint: ResolvedRunnerEndpoint =
+      announcedUrl !== null ? { ...endpoint, url: announcedUrl } : endpoint;
 
     return {
-      endpoint,
+      endpoint: resolvedEndpoint,
       cliArgs,
       cliCommand,
       pid: childProc.pid ?? null,
       bootDurationMs,
+      bootStartedAt,
+      bootFinishedAt,
+      readinessStartedAt,
+      readinessFinishedAt,
+      logPaths,
       readiness,
       childProc,
       getCombinedOutputTail,
@@ -730,6 +992,27 @@ export async function bootLoopbackCliAndProbeReadiness(
     };
   } catch (err) {
     await stop();
+    if (err instanceof OfficialWebReadinessError) {
+      const readinessFinishedAt = isoNow();
+      throw new OfficialWebReadinessError({
+        stage: err.stage,
+        host: err.host,
+        port: err.port,
+        url: err.url,
+        command: err.command,
+        bootCommand: cliCommand,
+        exitCode: err.exitCode,
+        pid: err.pid,
+        bootDurationMs: err.bootDurationMs,
+        readinessDurationMs: err.readinessDurationMs,
+        bootStartedAt,
+        bootFinishedAt,
+        readinessStartedAt,
+        readinessFinishedAt,
+        reason: err.message.replace(/^\[[^\]]+\]\s*/, '').replace(/\s*\([^)]*\)$/, ''),
+        stderrTail: err.stderrTail,
+      });
+    }
     throw err;
   }
 }
@@ -1095,6 +1378,174 @@ async function ensureIsolatedDirs(tempDir: string): Promise<string> {
   return isolatedHome;
 }
 
+function resolveExplicitEnvDirList(raw: string | undefined): string[] {
+  if (!raw || raw.trim().length === 0) return [];
+  return raw
+    .split(delimiter)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0)
+    .map((entry) => resolve(entry));
+}
+
+function buildEnvInjectionSummary(params: {
+  options: OfficialWebReferenceOptions;
+  isolatedEnv: NodeJS.ProcessEnv;
+}): OfficialWebEnvInjectionSummary {
+  const { options, isolatedEnv } = params;
+  const optionIndexDirs =
+    options.distributionIndexDirs !== undefined
+      ? options.distributionIndexDirs
+          .map((d) => d.trim())
+          .filter((d) => d.length > 0)
+          .map((d) => resolve(d))
+      : null;
+  const envIndexDirs = resolveExplicitEnvDirList(process.env.DSH_DISTRIBUTION_INDEX_DIR);
+  const distributionIndexSource: 'option' | 'env' | 'none' =
+    optionIndexDirs !== null ? 'option' : envIndexDirs.length > 0 ? 'env' : 'none';
+  const resolvedIndexDirs = optionIndexDirs !== null ? optionIndexDirs : envIndexDirs;
+
+  const hasOptUpstream = Boolean(options.upstreamGitDir && options.upstreamGitDir.trim().length > 0);
+  const hasEnvUpstream = Boolean(
+    process.env.DSH_UPSTREAM_GIT_DIR && process.env.DSH_UPSTREAM_GIT_DIR.trim().length > 0,
+  );
+  const upstreamSource: 'option' | 'env' | 'none' = hasOptUpstream
+    ? 'option'
+    : hasEnvUpstream
+      ? 'env'
+      : 'none';
+
+  const hasOptArtifacts = options.artifactDirs !== undefined;
+  const hasEnvArtifacts = Boolean(
+    process.env.DSH_PNPM_ARTIFACT_DIR && process.env.DSH_PNPM_ARTIFACT_DIR.trim().length > 0,
+  );
+  const artifactSource: 'option' | 'env' | 'none' = hasOptArtifacts
+    ? 'option'
+    : hasEnvArtifacts
+      ? 'env'
+      : 'none';
+
+  const hasOptStore = Boolean(options.pnpmStoreDir && options.pnpmStoreDir.trim().length > 0);
+  const hasEnvStore = Boolean(
+    (process.env.PNPM_STORE_DIR && process.env.PNPM_STORE_DIR.trim().length > 0) ||
+      (process.env.npm_config_store_dir && process.env.npm_config_store_dir.trim().length > 0),
+  );
+  const storeSource: 'option' | 'env' | 'none' = hasOptStore
+    ? 'option'
+    : hasEnvStore
+      ? 'env'
+      : 'none';
+
+  const inheritedParentKeys = ALLOWED_PARENT_ENV_KEYS.filter(
+    (key) => isolatedEnv[key] !== undefined && isolatedEnv[key] !== '',
+  );
+
+  const isolatedDirectoryEnv = {
+    HOME: isolatedEnv.HOME ?? '',
+    XDG_CONFIG_HOME: isolatedEnv.XDG_CONFIG_HOME ?? '',
+    XDG_DATA_HOME: isolatedEnv.XDG_DATA_HOME ?? '',
+    XDG_CACHE_HOME: isolatedEnv.XDG_CACHE_HOME ?? '',
+    DSH_HOME: isolatedEnv.DSH_HOME ?? '',
+    TMPDIR: isolatedEnv.TMPDIR ?? '',
+    TEMP: isolatedEnv.TEMP ?? '',
+    TMP: isolatedEnv.TMP ?? '',
+  };
+
+  const offlineGuardKeys = OFFLINE_GUARD_ENV_KEYS.filter(
+    (key) => isolatedEnv[key] !== undefined && isolatedEnv[key] !== '',
+  );
+
+  const extraSafeVarKeys = options.extraSafeVars
+    ? Object.entries(options.extraSafeVars)
+        .filter(([, val]) => val !== undefined)
+        .map(([key]) => key)
+        .sort()
+    : [];
+
+  return {
+    discoveryInputs: {
+      distributionIndexDirs: {
+        envVar: 'DSH_DISTRIBUTION_INDEX_DIR',
+        source: distributionIndexSource,
+        resolvedDirs: resolvedIndexDirs,
+      },
+      upstreamGitDir: {
+        envVar: 'DSH_UPSTREAM_GIT_DIR',
+        source: upstreamSource,
+        configured: upstreamSource !== 'none',
+      },
+      pnpmArtifactDirs: {
+        envVar: 'DSH_PNPM_ARTIFACT_DIR',
+        source: artifactSource,
+        configured: artifactSource !== 'none',
+      },
+      pnpmStoreDir: {
+        envVars: RUNNER_ENV_INJECTION_PATHS.discovery.pnpmStoreDirs,
+        source: storeSource,
+        configured: storeSource !== 'none',
+      },
+    },
+    inheritedParentKeys,
+    isolatedDirectoryEnv,
+    offlineGuardKeys,
+    extraSafeVarKeys,
+  };
+}
+
+/**
+ * Plugin IDs from offline-safety.patch.yml that must remain active for local
+ * loopback Web boot in dsh-v0.2.2-rc.4:
+ * - `credentials` (`@deepseek-ai/dsh-credentials-local`, isolated inside temp DSH_HOME):
+ *   required by the `(required)` `connection` plugin.
+ * - `typert-gateway`, `remote-access`, `api-remotes`:
+ *   local browser <-> loopback host `/api` RPC transport (not external network).
+ */
+export const LOCAL_LOOPBACK_BOOT_REQUIRED_IDS = new Set<string>([
+  'credentials',
+  'typert-gateway',
+  'remote-access',
+  'api-remotes',
+]);
+
+async function materializeBootableOfflineSafetyPatch(
+  basePatchPath: string,
+  tempDir: string,
+): Promise<string> {
+  const raw = await readFile(basePatchPath, 'utf8');
+  const lines = raw.split(/\r?\n/);
+  const filtered: string[] = [
+    '# Runtime offline-safety overlay materialized by runner.ts',
+    `# Source: ${basePatchPath}`,
+    `# Retained active for local loopback Web boot: ${[...LOCAL_LOOPBACK_BOOT_REQUIRED_IDS].join(', ')}`,
+    '',
+  ];
+
+  let skippingBlock = false;
+  for (const line of lines) {
+    const idMatch = /^- id:\s*(\S+)\s*$/.exec(line);
+    if (idMatch) {
+      skippingBlock = LOCAL_LOOPBACK_BOOT_REQUIRED_IDS.has(idMatch[1]!);
+      if (!skippingBlock) {
+        filtered.push(line);
+      }
+      continue;
+    }
+    if (skippingBlock) {
+      if (line.trim() === '' || line.startsWith('#')) {
+        skippingBlock = false;
+        if (line.startsWith('#')) {
+          filtered.push(line);
+        }
+      }
+      continue;
+    }
+    filtered.push(line);
+  }
+
+  const runtimePatchPath = join(tempDir, 'offline-safety.runtime.patch.yml');
+  await writeFile(runtimePatchPath, `${filtered.join('\n').trimEnd()}\n`, 'utf8');
+  return runtimePatchPath;
+}
+
 /**
  * Run a bounded offline loopback trial of the pinned dsh-v0.2.2-rc.4 official Web profile.
  */
@@ -1137,8 +1588,10 @@ export async function runOfficialWebReference(
   let isolatedEnv = buildBoundedIsolatedEnv({
     tempDir,
     pnpmStoreDir: options.pnpmStoreDir,
+    extraSafeVars: options.extraSafeVars,
   });
   let isolatedEnvKeys = Object.keys(isolatedEnv).sort();
+  let envInjection = buildEnvInjectionSummary({ options, isolatedEnv });
 
   const distResult = await inspectOfficialWebDistribution({
     indexDirs: options.distributionIndexDirs,
@@ -1148,27 +1601,96 @@ export async function runOfficialWebReference(
   let toolchainResult: PnpmToolchainResolutionResult | null = null;
   let bootRootDir = '';
   let entryPath = '';
+  let bootMaterialSummary = '';
+  const bootMaterialArtifacts: string[] = [];
 
   if (distResult.available && distResult.distribution) {
     sourceMode = 'prebuilt-distribution';
-    bootRootDir = distResult.distribution.rootDir;
+    const dist = distResult.distribution;
+    bootRootDir = dist.rootDir;
     const prereqs = validateWebEntryPrerequisites(bootRootDir);
-    entryPath = prereqs.resolvedEntryPath ?? distResult.distribution.cliEntryPath;
 
-    const skipReason = `Skipped because verified prebuilt Web distribution is available at ${bootRootDir}.`;
-    stages.push(
-      { name: 'git-archive-export', status: 'skipped', durationMs: 0, detail: skipReason },
-      { name: 'offline-filtered-install', status: 'skipped', durationMs: 0, detail: skipReason },
-      { name: 'build-host-and-client-libs', status: 'skipped', durationMs: 0, detail: skipReason },
+    const missingRuntimeArtifacts: string[] = [];
+    if (!existsSync(dist.cliEntryPath)) {
+      missingRuntimeArtifacts.push(dist.cliEntryPath);
+    }
+    if (!existsSync(dist.frontendIndexPath)) {
+      missingRuntimeArtifacts.push(dist.frontendIndexPath);
+    }
+    if (!existsSync(dist.webAppEntryPath)) {
+      missingRuntimeArtifacts.push(dist.webAppEntryPath);
+    }
+    if (!existsSync(dist.nodeModulesDir)) {
+      missingRuntimeArtifacts.push(dist.nodeModulesDir);
+    }
+
+    const distArtifactsReady = missingRuntimeArtifacts.length === 0;
+    entryPath = prereqs.ready && prereqs.resolvedEntryPath ? prereqs.resolvedEntryPath : dist.cliEntryPath;
+    const distSummary =
+      `prebuilt distribution ${dist.packageName}@${dist.version} ` +
+      `(commit=${dist.commit ?? 'unspecified'}, tag=${dist.tag ?? 'unspecified'}, root=${bootRootDir}, ` +
+      `indexDirs=${envInjection.discoveryInputs.distributionIndexDirs.resolvedDirs.length})`;
+    bootMaterialSummary = `${distSummary}; cli=${entryPath}; frontend=${dist.frontendIndexPath}; webApp=${dist.webAppEntryPath}`;
+    bootMaterialArtifacts.push(
+      entryPath,
+      dist.frontendIndexPath,
+      dist.webAppEntryPath,
+      dist.nodeModulesDir,
     );
 
-    if (!prereqs.ready) {
-      const reason = `Prebuilt Web distribution at ${bootRootDir} is missing required runtime artifacts: ${prereqs.missingArtifacts.join(', ')}`;
+    const skipReason = `Skipped because verified prebuilt Web distribution is available at ${bootRootDir}.`;
+    const skipTs = isoNow();
+    stages.push(
+      {
+        name: 'git-archive-export',
+        status: 'skipped',
+        durationMs: 0,
+        detail: skipReason,
+        enteredAt: skipTs,
+        exitedAt: skipTs,
+        materialSummary: distSummary,
+        artifacts: [bootRootDir],
+        exitCode: null,
+      },
+      {
+        name: 'offline-filtered-install',
+        status: 'skipped',
+        durationMs: 0,
+        detail: skipReason,
+        enteredAt: skipTs,
+        exitedAt: skipTs,
+        materialSummary: distSummary,
+        artifacts: [dist.nodeModulesDir],
+        exitCode: null,
+      },
+      {
+        name: 'build-host-and-client-libs',
+        status: 'skipped',
+        durationMs: 0,
+        detail: skipReason,
+        enteredAt: skipTs,
+        exitedAt: skipTs,
+        materialSummary: distSummary,
+        artifacts: [entryPath, dist.frontendIndexPath, dist.webAppEntryPath],
+        exitCode: null,
+      },
+    );
+
+    if (!prereqs.ready && !distArtifactsReady) {
+      const missingList =
+        missingRuntimeArtifacts.length > 0 ? missingRuntimeArtifacts : prereqs.missingArtifacts;
+      const reason = `Prebuilt Web distribution at ${bootRootDir} is missing required runtime artifacts: ${missingList.join(', ')}`;
+      const failTs = isoNow();
       stages.push({
         name: 'boot-official-web-cli',
         status: 'failed',
         durationMs: 0,
         detail: reason,
+        enteredAt: failTs,
+        exitedAt: failTs,
+        materialSummary: bootMaterialSummary,
+        artifacts: [],
+        exitCode: null,
       });
       stages.push(...buildSkippedStages('boot-official-web-cli'));
       return {
@@ -1178,12 +1700,17 @@ export async function runOfficialWebReference(
         url: null,
         port: null,
         pid: null,
+        bootCommand: null,
+        readiness: null,
+        logPaths: null,
         tempDir,
         isolatedHome,
         isolatedEnvKeys,
+        envInjection,
         toolchain: toolchainResult,
         distribution: distResult,
-        nextRequiredInput: distResult.nextRequiredInput ?? `Restore missing artifacts: ${prereqs.missingArtifacts.join(', ')}`,
+        nextRequiredInput:
+          distResult.nextRequiredInput ?? `Restore missing artifacts: ${missingList.join(', ')}`,
         stages,
         firstBlocker: {
           stage: 'boot-official-web-cli',
@@ -1193,15 +1720,26 @@ export async function runOfficialWebReference(
       };
     }
   } else {
+    const distCheckSummary =
+      `distributionIndexDirs=${envInjection.discoveryInputs.distributionIndexDirs.resolvedDirs.length} ` +
+      `(candidatesChecked=${distResult.candidatesChecked.length}, rejections=${distResult.rejections.length}); ` +
+      `upstreamGitDir=${upstreamGitDir || '<unset>'}`;
+
     if (!upstreamGitDir || !existsSync(upstreamGitDir)) {
       const reason = !upstreamGitDir
         ? 'upstreamGitDir is not set (provide options.upstreamGitDir or DSH_UPSTREAM_GIT_DIR)'
         : `upstreamGitDir does not exist: ${upstreamGitDir}`;
+      const failTs = isoNow();
       stages.push({
         name: 'git-archive-export',
         status: 'failed',
         durationMs: 0,
         detail: reason,
+        enteredAt: failTs,
+        exitedAt: failTs,
+        materialSummary: distCheckSummary,
+        artifacts: [],
+        exitCode: null,
       });
       stages.push(...buildSkippedStages('git-archive-export'));
       return {
@@ -1211,9 +1749,13 @@ export async function runOfficialWebReference(
         url: null,
         port: null,
         pid: null,
+        bootCommand: null,
+        readiness: null,
+        logPaths: null,
         tempDir,
         isolatedHome,
         isolatedEnvKeys,
+        envInjection,
         toolchain: toolchainResult,
         distribution: distResult,
         nextRequiredInput:
@@ -1233,19 +1775,27 @@ export async function runOfficialWebReference(
 
     // Stage 1: git-archive-export
     const s1Start = Date.now();
+    const s1EnteredAt = isoNow(s1Start);
     const exportRes = await runGitArchiveExport(
       upstreamGitDir,
       checkoutDir,
       isolatedEnv,
       Math.min(timeoutMs, 60_000),
     );
-    const s1Ms = Date.now() - s1Start;
+    const s1End = Date.now();
+    const s1Ms = s1End - s1Start;
+    const s1ExitedAt = isoNow(s1End);
     if (!exportRes.ok) {
       stages.push({
         name: 'git-archive-export',
         status: 'failed',
         durationMs: s1Ms,
         detail: exportRes.reason,
+        enteredAt: s1EnteredAt,
+        exitedAt: s1ExitedAt,
+        materialSummary: `${distCheckSummary}; pinnedCommit=${PINNED_DSH_COMMIT}`,
+        artifacts: [],
+        exitCode: exportRes.exitCode,
       });
       stages.push(...buildSkippedStages('git-archive-export'));
       return {
@@ -1255,9 +1805,13 @@ export async function runOfficialWebReference(
         url: null,
         port: null,
         pid: null,
+        bootCommand: null,
+        readiness: null,
+        logPaths: null,
         tempDir,
         isolatedHome,
         isolatedEnvKeys,
+        envInjection,
         toolchain: toolchainResult,
         distribution: distResult,
         nextRequiredInput: distResult.nextRequiredInput ?? 'Provide valid DSH_UPSTREAM_GIT_DIR',
@@ -1277,10 +1831,16 @@ export async function runOfficialWebReference(
       status: 'passed',
       durationMs: s1Ms,
       detail: exportRes.detail,
+      enteredAt: s1EnteredAt,
+      exitedAt: s1ExitedAt,
+      materialSummary: `${distCheckSummary}; pinnedCommit=${PINNED_DSH_COMMIT}`,
+      artifacts: [checkoutDir],
+      exitCode: 0,
     });
 
     // Stage 2: offline-filtered-install
     const s2Start = Date.now();
+    const s2EnteredAt = isoNow(s2Start);
     let workspaceSummary = '';
     try {
       const pkgJson = JSON.parse(await readFile(join(checkoutDir, 'package.json'), 'utf8')) as {
@@ -1290,12 +1850,18 @@ export async function runOfficialWebReference(
       const wsYaml = await readFile(join(checkoutDir, 'pnpm-workspace.yaml'), 'utf8');
       workspaceSummary = `${pkgJson.name ?? 'unknown'}@${pkgJson.version ?? 'unknown'} (workspace lines=${wsYaml.split('\n').length})`;
     } catch (err) {
+      const s2End = Date.now();
       const reason = `Failed to inspect upstream package.json / pnpm-workspace.yaml: ${err instanceof Error ? err.message : String(err)}`;
       stages.push({
         name: 'offline-filtered-install',
         status: 'failed',
-        durationMs: Date.now() - s2Start,
+        durationMs: s2End - s2Start,
         detail: reason,
+        enteredAt: s2EnteredAt,
+        exitedAt: isoNow(s2End),
+        materialSummary: `checkoutDir=${checkoutDir}`,
+        artifacts: [],
+        exitCode: null,
       });
       stages.push(...buildSkippedStages('offline-filtered-install'));
       return {
@@ -1305,9 +1871,13 @@ export async function runOfficialWebReference(
         url: null,
         port: null,
         pid: null,
+        bootCommand: null,
+        readiness: null,
+        logPaths: null,
         tempDir,
         isolatedHome,
         isolatedEnvKeys,
+        envInjection,
         toolchain: toolchainResult,
         distribution: distResult,
         nextRequiredInput: distResult.nextRequiredInput,
@@ -1430,7 +2000,8 @@ export async function runOfficialWebReference(
     const installCmd = `pnpm ${installArgs.join(' ')}`;
 
     if (!toolchainResult.available || !toolchainResult.toolchain) {
-      const s2Ms = Date.now() - s2Start;
+      const s2End = Date.now();
+      const s2Ms = s2End - s2Start;
       const missingTarball =
         toolchainResult.missingArtifact?.tarballName ?? 'pnpm-11.28.5.tgz';
       const rejectionSummary = toolchainResult.rejections
@@ -1452,6 +2023,11 @@ export async function runOfficialWebReference(
         status: 'failed',
         durationMs: s2Ms,
         detail: reason,
+        enteredAt: s2EnteredAt,
+        exitedAt: isoNow(s2End),
+        materialSummary: `${workspaceSummary}; pnpmMaterialStatus=${toolchainResult.materialStatus ?? 'missing'}; rejections=${toolchainResult.rejections.length}`,
+        artifacts: [],
+        exitCode: null,
       });
       stages.push(...buildSkippedStages('offline-filtered-install'));
       return {
@@ -1461,9 +2037,13 @@ export async function runOfficialWebReference(
         url: null,
         port: null,
         pid: null,
+        bootCommand: null,
+        readiness: null,
+        logPaths: null,
         tempDir,
         isolatedHome,
         isolatedEnvKeys,
+        envInjection,
         toolchain: toolchainResult,
         distribution: distResult,
         nextRequiredInput,
@@ -1483,8 +2063,10 @@ export async function runOfficialWebReference(
       tempDir,
       pathDirs: [dirname(toolchainResult.toolchain.resolvedBinPath)],
       pnpmStoreDir: options.pnpmStoreDir,
+      extraSafeVars: options.extraSafeVars,
     });
     isolatedEnvKeys = Object.keys(isolatedEnv).sort();
+    envInjection = buildEnvInjectionSummary({ options, isolatedEnv });
 
     const pnpmBin = toolchainResult.toolchain.resolvedBinPath;
     const installInvoke = buildPnpmInvocation(pnpmBin, installArgs);
@@ -1493,7 +2075,8 @@ export async function runOfficialWebReference(
       env: isolatedEnv,
       timeoutMs,
     });
-    const s2Ms = Date.now() - s2Start;
+    const s2End = Date.now();
+    const s2Ms = s2End - s2Start;
 
     if (installOutcome.error || installOutcome.timedOut || installOutcome.exitCode !== 0) {
       const stderrTail = summarizeCombinedTail(installOutcome.stdout, installOutcome.stderr);
@@ -1507,6 +2090,11 @@ export async function runOfficialWebReference(
         status: 'failed',
         durationMs: s2Ms,
         detail: reason,
+        enteredAt: s2EnteredAt,
+        exitedAt: isoNow(s2End),
+        materialSummary: `${workspaceSummary}; pnpm=${toolchainResult.toolchain.version} (${pnpmBin})`,
+        artifacts: [pnpmBin],
+        exitCode: installOutcome.exitCode,
       });
       stages.push(...buildSkippedStages('offline-filtered-install'));
       return {
@@ -1516,9 +2104,13 @@ export async function runOfficialWebReference(
         url: null,
         port: null,
         pid: null,
+        bootCommand: null,
+        readiness: null,
+        logPaths: null,
         tempDir,
         isolatedHome,
         isolatedEnvKeys,
+        envInjection,
         toolchain: toolchainResult,
         distribution: distResult,
         nextRequiredInput:
@@ -1539,10 +2131,16 @@ export async function runOfficialWebReference(
       status: 'passed',
       durationMs: s2Ms,
       detail: `Offline filtered install succeeded for ${workspaceSummary} using pnpm@${toolchainResult.toolchain.version}`,
+      enteredAt: s2EnteredAt,
+      exitedAt: isoNow(s2End),
+      materialSummary: `${workspaceSummary}; pnpm=${toolchainResult.toolchain.version} (${pnpmBin})`,
+      artifacts: [join(checkoutDir, 'node_modules')],
+      exitCode: 0,
     });
 
     // Stage 3: build-host-and-client-libs
     const s3Start = Date.now();
+    const s3EnteredAt = isoNow(s3Start);
     const buildArgs = ['run', 'build:lib'];
     const buildCmd = `pnpm ${buildArgs.join(' ')} && pnpm run build:web`;
     const buildLibInvoke = buildPnpmInvocation(pnpmBin, buildArgs);
@@ -1552,7 +2150,8 @@ export async function runOfficialWebReference(
       timeoutMs,
     });
     if (buildLibOutcome.error || buildLibOutcome.timedOut || buildLibOutcome.exitCode !== 0) {
-      const s3Ms = Date.now() - s3Start;
+      const s3End = Date.now();
+      const s3Ms = s3End - s3Start;
       const stderrTail = summarizeCombinedTail(buildLibOutcome.stdout, buildLibOutcome.stderr);
       const reason = buildLibOutcome.error
         ? `Failed to invoke pnpm run build:lib: ${buildLibOutcome.error.message}`
@@ -1564,6 +2163,11 @@ export async function runOfficialWebReference(
         status: 'failed',
         durationMs: s3Ms,
         detail: reason,
+        enteredAt: s3EnteredAt,
+        exitedAt: isoNow(s3End),
+        materialSummary: `checkoutDir=${checkoutDir}; pnpm=${toolchainResult.toolchain.version}`,
+        artifacts: [],
+        exitCode: buildLibOutcome.exitCode,
       });
       stages.push(...buildSkippedStages('build-host-and-client-libs'));
       return {
@@ -1573,9 +2177,13 @@ export async function runOfficialWebReference(
         url: null,
         port: null,
         pid: null,
+        bootCommand: null,
+        readiness: null,
+        logPaths: null,
         tempDir,
         isolatedHome,
         isolatedEnvKeys,
+        envInjection,
         toolchain: toolchainResult,
         distribution: distResult,
         nextRequiredInput: null,
@@ -1597,7 +2205,8 @@ export async function runOfficialWebReference(
       env: isolatedEnv,
       timeoutMs,
     });
-    const s3Ms = Date.now() - s3Start;
+    const s3End = Date.now();
+    const s3Ms = s3End - s3Start;
     if (buildWebOutcome.error || buildWebOutcome.timedOut || buildWebOutcome.exitCode !== 0) {
       const stderrTail = summarizeCombinedTail(buildWebOutcome.stdout, buildWebOutcome.stderr);
       const reason = buildWebOutcome.error
@@ -1610,6 +2219,11 @@ export async function runOfficialWebReference(
         status: 'failed',
         durationMs: s3Ms,
         detail: reason,
+        enteredAt: s3EnteredAt,
+        exitedAt: isoNow(s3End),
+        materialSummary: `checkoutDir=${checkoutDir}; pnpm=${toolchainResult.toolchain.version}`,
+        artifacts: [],
+        exitCode: buildWebOutcome.exitCode,
       });
       stages.push(...buildSkippedStages('build-host-and-client-libs'));
       return {
@@ -1619,9 +2233,13 @@ export async function runOfficialWebReference(
         url: null,
         port: null,
         pid: null,
+        bootCommand: null,
+        readiness: null,
+        logPaths: null,
         tempDir,
         isolatedHome,
         isolatedEnvKeys,
+        envInjection,
         toolchain: toolchainResult,
         distribution: distResult,
         nextRequiredInput: null,
@@ -1636,21 +2254,47 @@ export async function runOfficialWebReference(
         stopAndCleanup,
       };
     }
-    stages.push({
-      name: 'build-host-and-client-libs',
-      status: 'passed',
-      durationMs: s3Ms,
-      detail: 'Built upstream host/client libraries and web frontend dist',
-    });
 
     const prereqs = validateWebEntryPrerequisites(checkoutDir);
     entryPath =
       prereqs.resolvedEntryPath ??
       join(checkoutDir, OFFICIAL_WEB_ENTRY_CONTRACT.cliEntrypoints.built);
+    const builtArtifacts = [entryPath];
+    if (prereqs.frontendIndexPath) {
+      builtArtifacts.push(prereqs.frontendIndexPath);
+    }
+    bootMaterialSummary = `upstream-git-archive ${workspaceSummary}; entry=${entryPath}`;
+    bootMaterialArtifacts.push(...builtArtifacts);
+
+    stages.push({
+      name: 'build-host-and-client-libs',
+      status: 'passed',
+      durationMs: s3Ms,
+      detail: 'Built upstream host/client libraries and web frontend dist',
+      enteredAt: s3EnteredAt,
+      exitedAt: isoNow(s3End),
+      materialSummary: `checkoutDir=${checkoutDir}; pnpm=${toolchainResult.toolchain.version}`,
+      artifacts: builtArtifacts,
+      exitCode: 0,
+    });
   }
 
   // Stage 4 & 5: boot-official-web-cli + http-readiness-probe
-  const patchPath = resolve(dirname(fileURLToPath(import.meta.url)), 'offline-safety.patch.yml');
+  const defaultBasePatchPath = resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    'offline-safety.patch.yml',
+  );
+  const resolvedPatchPath =
+    options.patchPath === null
+      ? undefined
+      : options.patchPath !== undefined
+        ? options.patchPath
+        : await materializeBootableOfflineSafetyPatch(defaultBasePatchPath, tempDir);
+  const resolvedLogDir = options.logDir ? resolve(options.logDir) : null;
+  const stdoutLogPath = resolvedLogDir ? join(resolvedLogDir, 'dsh-web.stdout.log') : undefined;
+  const stderrLogPath = resolvedLogDir ? join(resolvedLogDir, 'dsh-web.stderr.log') : undefined;
+  const readinessTimeoutMs = options.readinessTimeoutMs ?? Math.min(timeoutMs, 30_000);
+
   let bootResult: BootLoopbackCliResult;
   try {
     bootResult = await bootLoopbackCliAndProbeReadiness({
@@ -1659,8 +2303,10 @@ export async function runOfficialWebReference(
       env: isolatedEnv,
       host: options.host,
       port: options.port,
-      patchPath,
-      timeoutMs: Math.min(timeoutMs, 30_000),
+      patchPath: resolvedPatchPath,
+      timeoutMs: readinessTimeoutMs,
+      stdoutLogPath,
+      stderrLogPath,
     });
   } catch (err) {
     if (!(err instanceof OfficialWebReadinessError)) {
@@ -1668,12 +2314,25 @@ export async function runOfficialWebReference(
       throw err;
     }
 
+    const failedLogPaths =
+      stdoutLogPath && stderrLogPath ? { stdout: stdoutLogPath, stderr: stderrLogPath } : null;
+    const bootStageArtifacts = [
+      ...bootMaterialArtifacts,
+      ...(resolvedPatchPath ? [resolvedPatchPath] : []),
+      ...(failedLogPaths ? [failedLogPaths.stdout, failedLogPaths.stderr] : []),
+    ];
+
     if (err.stage === 'boot-official-web-cli') {
       stages.push({
         name: 'boot-official-web-cli',
         status: 'failed',
         durationMs: err.bootDurationMs,
         detail: err.message,
+        enteredAt: err.bootStartedAt,
+        exitedAt: err.bootFinishedAt,
+        materialSummary: `${bootMaterialSummary}; isolatedHome=${isolatedHome}`,
+        artifacts: bootStageArtifacts,
+        exitCode: err.exitCode,
       });
       stages.push(...buildSkippedStages('boot-official-web-cli'));
     } else {
@@ -1682,12 +2341,22 @@ export async function runOfficialWebReference(
         status: 'passed',
         durationMs: err.bootDurationMs,
         detail: `Spawned dsh --profile web on ${err.host}:${err.port} (pid=${String(err.pid ?? 'unknown')})`,
+        enteredAt: err.bootStartedAt,
+        exitedAt: err.bootFinishedAt,
+        materialSummary: `${bootMaterialSummary}; isolatedHome=${isolatedHome}`,
+        artifacts: bootStageArtifacts,
+        exitCode: null,
       });
       stages.push({
         name: 'http-readiness-probe',
         status: 'failed',
         durationMs: err.readinessDurationMs,
         detail: err.message,
+        enteredAt: err.readinessStartedAt ?? err.bootFinishedAt,
+        exitedAt: err.readinessFinishedAt ?? isoNow(),
+        materialSummary: `GET ${err.url} (timeoutMs=${readinessTimeoutMs})`,
+        artifacts: [],
+        exitCode: err.exitCode,
       });
     }
 
@@ -1703,9 +2372,13 @@ export async function runOfficialWebReference(
       url: null,
       port: err.port,
       pid: err.pid,
+      bootCommand: err.bootCommand,
+      readiness: null,
+      logPaths: failedLogPaths,
       tempDir,
       isolatedHome,
       isolatedEnvKeys,
+      envInjection,
       toolchain: toolchainResult,
       distribution: distResult,
       nextRequiredInput: null,
@@ -1722,17 +2395,32 @@ export async function runOfficialWebReference(
   }
 
   childProc = bootResult.childProc;
+  const bootStageArtifacts = [
+    ...bootMaterialArtifacts,
+    ...(resolvedPatchPath ? [resolvedPatchPath] : []),
+    ...(bootResult.logPaths ? [bootResult.logPaths.stdout, bootResult.logPaths.stderr] : []),
+  ];
   stages.push({
     name: 'boot-official-web-cli',
     status: 'passed',
     durationMs: bootResult.bootDurationMs,
     detail: `Spawned dsh --profile web on ${bootResult.endpoint.host}:${bootResult.endpoint.port} (pid=${String(bootResult.pid ?? 'unknown')})`,
+    enteredAt: bootResult.bootStartedAt,
+    exitedAt: bootResult.bootFinishedAt,
+    materialSummary: `${bootMaterialSummary}; isolatedHome=${isolatedHome}; portSource=${bootResult.endpoint.source}`,
+    artifacts: bootStageArtifacts,
+    exitCode: null,
   });
   stages.push({
     name: 'http-readiness-probe',
     status: 'passed',
     durationMs: bootResult.readiness.durationMs,
     detail: `HTTP ${bootResult.readiness.status} ready at ${bootResult.endpoint.url}`,
+    enteredAt: bootResult.readinessStartedAt,
+    exitedAt: bootResult.readinessFinishedAt,
+    materialSummary: `GET ${bootResult.endpoint.url} (attempts=${bootResult.readiness.attempts}, timeoutMs=${readinessTimeoutMs})`,
+    artifacts: [bootResult.endpoint.url],
+    exitCode: 0,
   });
 
   return {
@@ -1742,9 +2430,13 @@ export async function runOfficialWebReference(
     url: bootResult.endpoint.url,
     port: bootResult.endpoint.port,
     pid: bootResult.pid,
+    bootCommand: bootResult.cliCommand,
+    readiness: bootResult.readiness,
+    logPaths: bootResult.logPaths,
     tempDir,
     isolatedHome,
     isolatedEnvKeys,
+    envInjection,
     toolchain: toolchainResult,
     distribution: distResult,
     nextRequiredInput: null,
