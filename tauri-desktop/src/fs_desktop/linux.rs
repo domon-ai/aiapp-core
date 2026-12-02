@@ -26,30 +26,46 @@ pub fn has_display_env(display: Option<&OsStr>, wayland_display: Option<&OsStr>)
 }
 
 /// Returns `true` when stderr indicates a display, GTK, or DBus initialization failure
-/// rather than a user-initiated cancellation.
+/// rather than a user-initiated cancellation or benign optional-service DBus warning.
 pub fn is_fatal_picker_stderr(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    if lower.contains("cannot open display")
-        || lower.contains("could not open display")
-        || lower.contains("unable to open display")
-        || lower.contains("connection refused")
-        || lower.contains("no protocol specified")
-        || lower.contains("failed to connect to bus")
-        || lower.contains("unable to initialize gtk")
-    {
-        return true;
-    }
-
-    if let Some(gtk_pos) = lower.find("gtk-warning") {
-        if lower[gtk_pos..].contains("cannot open") {
+    for raw_line in stderr.lines() {
+        let lower = raw_line.to_ascii_lowercase();
+        if lower.contains("cannot open display")
+            || lower.contains("could not open display")
+            || lower.contains("unable to open display")
+            || lower.contains("failed to open display")
+            || lower.contains("connection refused")
+            || lower.contains("no protocol specified")
+            || lower.contains("failed to connect to bus")
+            || lower.contains("unable to initialize gtk")
+            || lower.contains("cannot autolaunch d-bus")
+            || lower.contains("unable to connect to dbus")
+        {
             return true;
         }
-    }
 
-    if lower.contains("dbus")
-        && (lower.contains("error") || lower.contains("failed") || lower.contains("refused"))
-    {
-        return true;
+        if let Some(gtk_pos) = lower.find("gtk-warning") {
+            if lower[gtk_pos..].contains("cannot open") {
+                return true;
+            }
+        }
+
+        if lower.contains("dbus")
+            && (lower.contains("error") || lower.contains("failed") || lower.contains("refused"))
+        {
+            let is_benign_optional_service = lower.contains("serviceunknown")
+                || lower.contains("namehasnoowner")
+                || lower.contains("org.a11y")
+                || lower.contains("accessibility")
+                || lower.contains("org.freedesktop.portal")
+                || lower.contains("dconf")
+                || lower.contains("gvfs")
+                || lower.contains("ibus")
+                || lower.contains("org.gnome.sessionmanager");
+            if !is_benign_optional_service {
+                return true;
+            }
+        }
     }
 
     false
@@ -323,5 +339,15 @@ mod tests {
         assert!(!has_display_env(Some(OsStr::new("")), Some(OsStr::new(""))));
         assert!(has_display_env(Some(OsStr::new(":0")), None));
         assert!(has_display_env(None, Some(OsStr::new("wayland-0"))));
+    }
+
+    #[test]
+    fn classify_exit_1_with_benign_gtk4_dbus_service_warning_is_cancelled() {
+        let stderr = "\
+dbind-WARNING **: 02:18:09.123: Error retrieving accessibility bus address: org.freedesktop.DBus.Error.ServiceUnknown: The name org.a11y.Bus was not provided by any .service files\n\
+Adwaita-WARNING **: 02:18:09.200: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The name org.freedesktop.portal.Desktop was not provided by any .service files";
+        let res = classify_picker_output(Some(1), "", stderr)
+            .expect("benign optional DBus service warnings on cancel must return Ok(None)");
+        assert!(res.is_none());
     }
 }

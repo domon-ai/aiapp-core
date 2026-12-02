@@ -29,6 +29,8 @@ function buildIsolatedEnv(): NodeJS.ProcessEnv {
     'GTK_THEME',
     'GDK_BACKEND',
     'GDK_GL',
+    'GSK_RENDERER',
+    'NO_AT_BRIDGE',
     'WEBKIT_DISABLE_DMABUF_RENDERER',
     'WEBKIT_DISABLE_COMPOSITING_MODE',
     'LIBGL_ALWAYS_SOFTWARE',
@@ -40,6 +42,8 @@ function buildIsolatedEnv(): NodeJS.ProcessEnv {
   }
   env['LANG'] = 'C.UTF-8';
   env['LC_ALL'] = 'C.UTF-8';
+  env['NO_AT_BRIDGE'] = env['NO_AT_BRIDGE'] ?? '1';
+  env['GSK_RENDERER'] = env['GSK_RENDERER'] ?? 'cairo';
   // Explicitly ensure no AIAPP_TAURI_* or host DISPLAY/XAUTHORITY leaks in
   for (const key of Object.keys(env)) {
     if (key.startsWith('AIAPP_TAURI_')) {
@@ -258,12 +262,20 @@ export async function runLinuxDesktopRealPickerTest(opts: {
     await sleep(200);
     runXTool('xdotool', ['key', '--clearmodifiers', 'Escape'], isolatedEnv);
 
+    let cancelRetriedEscape = false;
     let cancelRetriedClose = false;
     const cancelWaitStart = Date.now();
     const cancelTitle = await waitFor(() => {
       const t = getWindowTitle(mainWinId, isolatedEnv);
       if (t && t.includes('select=cancelled|bytes=0')) return t;
-      if (!cancelRetriedClose && Date.now() - cancelWaitStart > 1500) {
+      const elapsed = Date.now() - cancelWaitStart;
+      if (!cancelRetriedEscape && elapsed > 700) {
+        cancelRetriedEscape = true;
+        tryXTool('xdotool', ['windowactivate', '--sync', cancelDialogId], isolatedEnv);
+        tryXTool('xdotool', ['windowfocus', '--sync', cancelDialogId], isolatedEnv);
+        tryXTool('xdotool', ['key', '--clearmodifiers', 'Escape'], isolatedEnv);
+      }
+      if (!cancelRetriedClose && elapsed > 4000) {
         cancelRetriedClose = true;
         tryXTool('xdotool', ['windowclose', cancelDialogId], isolatedEnv);
       }
