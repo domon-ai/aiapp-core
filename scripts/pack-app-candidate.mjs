@@ -1,7 +1,7 @@
 // Generic portable app candidate packer CLI (`app-candidate.v1`).
 //
 // Usage:
-//   Pack:
+//   Pack from source:
 //     pnpm exec tsx scripts/pack-app-candidate.mjs \
 //       --app-json <path> \
 //       [--plugin-dir <pluginId>=<dir> ...] \
@@ -10,8 +10,20 @@
 //       [--app-version <semver>] \
 //       [--json]
 //
+//   Pack from an already-built workDir (no private plugin source required):
+//     pnpm exec tsx scripts/pack-app-candidate.mjs \
+//       --from-work-dir <work-dir> \
+//       --app-json <path> \
+//       --out <dir> \
+//       --origin <loopback-url> [--origin <loopback-url> ...] \
+//       [--app-version <semver>] \
+//       [--json]
+//
 //   Verify an existing (or relocated) candidate directory:
 //     pnpm exec tsx scripts/pack-app-candidate.mjs --verify <candidate-dir> [--json]
+//
+// Note: Packing a candidate is NOT online publish authorization; publishing still
+// goes through the restricted `store-publish/1` publisher.
 //
 // Admission & portability rules:
 // - Works for any valid appId (/^[a-z][a-z0-9-]*$/); does NOT modify scripts/build-store-candidates.mjs.
@@ -55,7 +67,10 @@ const LOOPBACK_ORIGIN_RE = /^http:\/\/(127\.0\.0\.1|localhost):(\d+)$/;
 const USAGE = [
   'usage:',
   '  tsx scripts/pack-app-candidate.mjs --app-json <path> [--plugin-dir <id=path> ...] --out <dir> --origin <loopback-url> [--origin <loopback-url> ...] [--app-version <semver>] [--json]',
+  '  tsx scripts/pack-app-candidate.mjs --from-work-dir <work-dir> --app-json <path> --out <dir> --origin <loopback-url> [--origin <loopback-url> ...] [--app-version <semver>] [--json]',
   '  tsx scripts/pack-app-candidate.mjs --verify <candidate-dir> [--json]',
+  '',
+  'note: packing a candidate is NOT online publish authorization; publishing still goes through the restricted store-publish/1 publisher.',
 ].join('\n');
 
 class CliUsageError extends Error {
@@ -184,6 +199,7 @@ function parsePluginDirFlag(raw) {
 
 function parseArgs(argv) {
   let appJsonPath = null;
+  let fromWorkDir = null;
   const pluginDirs = {};
   let outDir = null;
   const origins = [];
@@ -205,6 +221,12 @@ function parseArgs(argv) {
         throw new CliUsageError('--app-json requires a path to app.json');
       }
       appJsonPath = resolve(value);
+    } else if (arg === '--from-work-dir') {
+      const value = argv[++i];
+      if (!value || value.startsWith('--')) {
+        throw new CliUsageError('--from-work-dir requires a built workDir path');
+      }
+      fromWorkDir = resolve(value);
     } else if (arg === '--plugin-dir') {
       const value = argv[++i];
       if (!value || value.startsWith('--')) {
@@ -254,10 +276,23 @@ function parseArgs(argv) {
   }
 
   if (verifyDir !== null) {
-    if (appJsonPath !== null || outDir !== null || origins.length > 0 || Object.keys(pluginDirs).length > 0 || appVersion !== null) {
-      throw new CliUsageError('--verify cannot be combined with pack options (--app-json/--plugin-dir/--out/--origin/--app-version)');
+    if (
+      appJsonPath !== null ||
+      fromWorkDir !== null ||
+      outDir !== null ||
+      origins.length > 0 ||
+      Object.keys(pluginDirs).length > 0 ||
+      appVersion !== null
+    ) {
+      throw new CliUsageError(
+        '--verify cannot be combined with pack options (--app-json/--from-work-dir/--plugin-dir/--out/--origin/--app-version)',
+      );
     }
     return { mode: 'verify', verifyDir, json };
+  }
+
+  if (fromWorkDir !== null && Object.keys(pluginDirs).length > 0) {
+    throw new CliUsageError('--from-work-dir cannot be combined with --plugin-dir');
   }
 
   if (!appJsonPath) {
@@ -275,6 +310,7 @@ function parseArgs(argv) {
   return {
     mode: 'pack',
     appJsonPath,
+    fromWorkDir,
     pluginDirs,
     outDir,
     origins,
@@ -518,16 +554,111 @@ export function verifyCandidateDir(candidateDir) {
 }
 
 /**
- * Pack a generic app declaration + local plugin dirs + operator-admitted loopback origins
- * into a portable candidate directory `<outDir>/<appId>-candidate/`.
+ * Validate a pre-built workDir before staging it as a portable candidate:
+ * - Runs verifyWorkDirArtifacts + verifyLockArtifacts
+ * - Recomputes lock canonical digest (releaseId) and verifies appId, environment, and admitted origins
+ * - Verifies every approved artifact is a regular non-symlink file with matching byteSize and sha256
+ * - Rejects any stray/unapproved file or subdirectory inside artifacts/
+ */
+function verifyPrebuiltWorkDir(absFromWorkDir, { appId, expectedEnvironment, admittedOrigins }) {
+  if (!existsSync(absFromWorkDir) || !statSync(absFromWorkDir).isDirectory()) {
+    throw new Error(`--from-work-dir does not exist or is not a directory: ${absFromWorkDir}`);
+  }
+  const lockPath = join(absFromWorkDir, 'lock.json');
+  if (!existsSync(lockPath)) {
+    throw new Error(`--from-work-dir is missing lock.json: ${absFromWorkDir}`);
+  }
+  assertPathWithinRoot(absFromWorkDir, lockPath, '--from-work-dir lock.json');
+  const lockLstat = lstatSync(lockPath);
+  if (!lockLstat.isFile() || lockLstat.isSymbolicLink()) {
+    throw new Error('--from-work-dir lock.json must be a regular non-symlink file');
+  }
+
+  const verifiedLock = verifyWorkDirArtifacts(absFromWorkDir);
+  verifyLockArtifacts(absFromWorkDir, verifiedLock);
+
+  if (verifiedLock.app.id !== appId) {
+    throw new Error(`--from-work-dir lock.app.id (${verifiedLock.app.id}) !== app.json.id (${appId})`);
+  }
+  if (verifiedLock.app.environment !== expectedEnvironment) {
+    throw new Error(
+      `--from-work-dir lock.app.environment (${verifiedLock.app.environment}) !== app.json.environment (${expectedEnvironment})`,
+    );
+  }
+  if (!Array.isArray(verifiedLock.app.domains) || verifiedLock.app.domains.length === 0) {
+    throw new Error('--from-work-dir lock.app.domains is empty');
+  }
+  const disallowedDomains = verifiedLock.app.domains.filter((d) => !admittedOrigins.includes(d));
+  if (disallowedDomains.length > 0) {
+    throw new Error(
+      `--from-work-dir lock.app.domains contains origins not admitted via --origin: ${disallowedDomains.join(', ')}`,
+    );
+  }
+
+  const artifactsRoot = join(absFromWorkDir, 'artifacts');
+  if (!existsSync(artifactsRoot) || !statSync(artifactsRoot).isDirectory()) {
+    throw new Error(`--from-work-dir is missing artifacts/ directory: ${absFromWorkDir}`);
+  }
+
+  const expectedHexes = new Set();
+  for (const artifact of verifiedLock.artifacts) {
+    const hex = artifact.digest.slice('sha256:'.length);
+    const absArtifactPath = join(artifactsRoot, hex);
+    assertPathWithinRoot(artifactsRoot, absArtifactPath, `--from-work-dir artifacts/${hex}`);
+    const lstat = lstatSync(absArtifactPath);
+    if (!lstat.isFile() || lstat.isSymbolicLink()) {
+      throw new Error(`--from-work-dir artifact artifacts/${hex} must be a regular non-symlink file`);
+    }
+    const bytes = readFileSync(absArtifactPath);
+    if (bytes.byteLength !== artifact.byteSize) {
+      throw new Error(
+        `--from-work-dir artifact artifacts/${hex} byteSize mismatch: lock says ${artifact.byteSize}, disk has ${bytes.byteLength}`,
+      );
+    }
+    const recomputedSha = digestOf(bytes);
+    if (recomputedSha !== artifact.digest) {
+      throw new Error(
+        `--from-work-dir artifact artifacts/${hex} sha256 mismatch: lock says ${artifact.digest}, disk hashes to ${recomputedSha}`,
+      );
+    }
+    expectedHexes.add(hex);
+  }
+
+  const diskEntries = readdirSync(artifactsRoot, { withFileTypes: true });
+  for (const dirent of diskEntries) {
+    if (!dirent.isFile() || !expectedHexes.has(dirent.name)) {
+      throw new Error(`--from-work-dir contains unapproved file or directory inside artifacts/: ${dirent.name}`);
+    }
+  }
+  if (diskEntries.length !== expectedHexes.size) {
+    throw new Error(
+      `--from-work-dir artifacts/ entry count (${diskEntries.length}) !== expected approved count (${expectedHexes.size})`,
+    );
+  }
+
+  return {
+    lock: verifiedLock,
+    releaseId: digestOfJson(verifiedLock),
+  };
+}
+
+/**
+ * Pack a generic app declaration + (local plugin dirs OR pre-built workDir) +
+ * operator-admitted loopback origins into a portable candidate directory
+ * `<outDir>/<appId>-candidate/`.
  */
 export async function packAppCandidate({
   appJsonPath,
-  pluginDirs,
+  fromWorkDir = null,
+  pluginDirs = {},
   outDir,
   origins,
   appVersion = null,
 }) {
+  if (fromWorkDir !== null && fromWorkDir !== undefined && Object.keys(pluginDirs ?? {}).length > 0) {
+    throw new Error('--from-work-dir cannot be combined with --plugin-dir');
+  }
+
   const absAppJson = resolve(appJsonPath);
   if (!existsSync(absAppJson) || !statSync(absAppJson).isFile()) {
     throw new Error(`app.json does not exist or is not a file: ${absAppJson}`);
@@ -579,30 +710,45 @@ export async function packAppCandidate({
 
   const scratchRoot = mkdtempSync(join(tmpdir(), `aiapp-pack-cand-${appId}-`));
   try {
-    const stagedAppJsonPath = join(scratchRoot, 'app.json');
-    const stagedBuildWorkDir = join(scratchRoot, 'build-work');
     const stagedCandidateDir = join(scratchRoot, `${appId}-candidate`);
     const stagedArtifactsDir = join(stagedCandidateDir, 'artifacts');
 
-    writeFileSync(stagedAppJsonPath, `${JSON.stringify(stagedAppDecl, null, 2)}\n`, 'utf8');
+    let sourceWorkDir;
+    let built;
 
-    const built = await buildApp({
-      appJsonPath: stagedAppJsonPath,
-      workDir: stagedBuildWorkDir,
-      pluginDirs,
-    });
+    if (fromWorkDir !== null && fromWorkDir !== undefined) {
+      const absFromWorkDir = resolve(fromWorkDir);
+      built = verifyPrebuiltWorkDir(absFromWorkDir, {
+        appId,
+        expectedEnvironment: parsedApp.environment,
+        admittedOrigins,
+      });
+      sourceWorkDir = absFromWorkDir;
+    } else {
+      const stagedAppJsonPath = join(scratchRoot, 'app.json');
+      const stagedBuildWorkDir = join(scratchRoot, 'build-work');
+      writeFileSync(stagedAppJsonPath, `${JSON.stringify(stagedAppDecl, null, 2)}\n`, 'utf8');
 
-    // Assemble portable candidate directory: lock.json + ONLY approved artifacts/<hex> + candidate.json.
-    // Deliberately omit build-info.json (which carries machine-local absolute pluginDirs).
+      built = await buildApp({
+        appJsonPath: stagedAppJsonPath,
+        workDir: stagedBuildWorkDir,
+        pluginDirs,
+      });
+      sourceWorkDir = stagedBuildWorkDir;
+    }
+
+    // Assemble portable candidate directory using strict whitelist:
+    // lock.json + ONLY approved artifacts/<hex> + candidate.json.
+    // Deliberately omit build-info.json, DB files, .env, or any private config from sourceWorkDir.
     mkdirSync(stagedArtifactsDir, { recursive: true });
     const stagedLockPath = join(stagedCandidateDir, 'lock.json');
-    cpSync(join(stagedBuildWorkDir, 'lock.json'), stagedLockPath);
+    cpSync(join(sourceWorkDir, 'lock.json'), stagedLockPath);
 
     const copiedHexes = new Set();
     const manifestArtifacts = built.lock.artifacts.map((artifact) => {
       const hex = artifact.digest.slice('sha256:'.length);
       if (!copiedHexes.has(hex)) {
-        cpSync(join(stagedBuildWorkDir, 'artifacts', hex), join(stagedArtifactsDir, hex));
+        cpSync(join(sourceWorkDir, 'artifacts', hex), join(stagedArtifactsDir, hex));
         copiedHexes.add(hex);
       }
       return {
@@ -692,6 +838,7 @@ async function main() {
 
   const result = await packAppCandidate({
     appJsonPath: args.appJsonPath,
+    fromWorkDir: args.fromWorkDir,
     pluginDirs: args.pluginDirs,
     outDir: args.outDir,
     origins: args.origins,
