@@ -106,19 +106,13 @@ jobs:
           cargo check --manifest-path hosts/tauri/src-tauri/Cargo.toml --target aarch64-linux-android
           cargo check --manifest-path hosts/tauri/src-tauri/Cargo.toml --target x86_64-linux-android
 
-      - name: Initialize Tauri Android and attempt debug x86_64 APK build
+      - name: Initialize Tauri Android and build debug x86_64 APK
         run: |
           set -o pipefail
           cd hosts/tauri
           pnpm dlx @tauri-apps/cli@2 android init --ci 2>&1 | tee ../../android-init.log
-
-          set +e
           pnpm dlx @tauri-apps/cli@2 android build --apk --debug --target x86_64 2>&1 | tee ../../android-build.log
-          BUILD_EXIT=${PIPESTATUS[0]}
-          set -e
-
-          echo "ANDROID_APK_BUILD_EXIT=$BUILD_EXIT" >> "$GITHUB_ENV"
-          echo "Tauri Android debug x86_64 APK build exited with code $BUILD_EXIT"
+          echo "ANDROID_APK_BUILD_EXIT=0" >> "$GITHUB_ENV"
 
       - name: Run Android Emulator (API 34 x86_64)
         uses: reactivecircus/android-emulator-runner@v2

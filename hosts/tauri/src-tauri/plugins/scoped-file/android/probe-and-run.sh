@@ -60,7 +60,7 @@ BEHAVIOR_RECEIPT_VERIFIED=false
 
 FIRST_MISSING=""
 UNVERIFIED_REASON=""
-RERUN_COMMAND="export ANDROID_HOME=/opt/android-sdk ANDROID_NDK_HOME=/opt/android-sdk/ndk/26.1.10909125 && rustup target add aarch64-linux-android && cargo check --manifest-path ${TAURI_DIR}/Cargo.toml --target aarch64-linux-android && pnpm --dir ${REPO_ROOT} exec tauri android init && pnpm --dir ${REPO_ROOT} exec tauri android build --apk && bash ${SCRIPT_DIR}/probe-and-run.sh"
+RERUN_COMMAND="export ANDROID_HOME=/opt/android-sdk ANDROID_NDK_HOME=/opt/android-sdk/ndk/26.1.10909125 && rustup target add aarch64-linux-android && cargo check --manifest-path ${TAURI_DIR}/Cargo.toml --target aarch64-linux-android && (cd ${REPO_ROOT}/hosts/tauri && pnpm dlx @tauri-apps/cli@2 android init --ci && pnpm dlx @tauri-apps/cli@2 android build --apk --debug) && bash ${SCRIPT_DIR}/probe-and-run.sh"
 
 verify_android_behavior_receipt() {
   local receipt_file="$1"
@@ -209,14 +209,17 @@ if [[ ! -d "${ANDROID_GEN_DIR}" ]]; then
   exit 0
 fi
 
-if ! pnpm --dir "${REPO_ROOT}" exec tauri android build --apk >/dev/null 2>&1; then
-  FIRST_MISSING="android_apk_build_failed"
-  UNVERIFIED_REASON="tauri android build --apk failed; compiled remains false."
-  emit_json
-  exit 0
+APK_PATH="$(find "${ANDROID_GEN_DIR}/app/build/outputs/apk" -type f -name '*.apk' 2>/dev/null | head -n 1 || true)"
+if [[ -z "${APK_PATH}" || ! -f "${APK_PATH}" ]]; then
+  if ! (cd "${REPO_ROOT}/hosts/tauri" && pnpm dlx @tauri-apps/cli@2 android build --apk --debug >/dev/null 2>&1); then
+    FIRST_MISSING="android_apk_build_failed"
+    UNVERIFIED_REASON="tauri android build --apk failed; compiled remains false."
+    emit_json
+    exit 0
+  fi
+  APK_PATH="$(find "${ANDROID_GEN_DIR}/app/build/outputs/apk" -type f -name '*.apk' 2>/dev/null | head -n 1 || true)"
 fi
 
-APK_PATH="$(find "${ANDROID_GEN_DIR}/app/build/outputs/apk" -type f -name '*.apk' 2>/dev/null | head -n 1 || true)"
 if [[ -z "${APK_PATH}" || ! -f "${APK_PATH}" ]]; then
   FIRST_MISSING="android_apk_missing"
   UNVERIFIED_REASON="tauri android build completed, but no .apk artifact was produced."
@@ -234,14 +237,17 @@ UNVERIFIED_REASON="Android Rust target and APK compiled, but adb install / app l
 if adb install -r "${APK_PATH}" >/dev/null 2>&1; then
   ADB_INSTALLED=true
   if adb shell monkey -p "${APP_PACKAGE_ID}" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; then
-    sleep 2
-    if adb shell pidof "${APP_PACKAGE_ID}" >/dev/null 2>&1; then
-      APP_LAUNCHED=true
-      EXECUTED=true
-      STATUS="executed_no_behavior_receipt"
-      FIRST_MISSING="behavior_receipt_missing"
-      UNVERIFIED_REASON="Android APK installed and app process launched, but no verified device-file-reader@1.1.0 behavior receipt (select, utf8Bytes read, cancel, release) was pulled from the running app."
-    fi
+    for _ in 1 2 3 4 5; do
+      if adb shell pidof "${APP_PACKAGE_ID}" >/dev/null 2>&1; then
+        APP_LAUNCHED=true
+        EXECUTED=true
+        STATUS="executed_no_behavior_receipt"
+        FIRST_MISSING="behavior_receipt_missing"
+        UNVERIFIED_REASON="Android APK installed and app process launched, but no verified device-file-reader@1.1.0 behavior receipt (select, utf8Bytes read, cancel, release) was pulled from the running app."
+        break
+      fi
+      sleep 2
+    done
   fi
 fi
 

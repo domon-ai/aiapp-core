@@ -13,6 +13,7 @@ import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
 @InvokeArg
@@ -96,7 +97,7 @@ class ScopedFilePlugin(private val activity: Activity) : Plugin(activity) {
             if (displayName != null) {
                 put("displayName", displayName)
             } else {
-                put("displayName", JSObject.NULL)
+                put("displayName", JSONObject.NULL)
             }
         }
         invoke.resolve(ret)

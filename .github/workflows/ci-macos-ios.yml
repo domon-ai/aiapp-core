@@ -201,6 +201,21 @@ jobs:
             fi
           } >> "${GITHUB_STEP_SUMMARY}"
 
+          python3 - "${PROBE_JSON}" <<'PY'
+import json, sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+assert data.get("compiled") is True, f"Expected compiled=true, got {data}"
+assert data.get("executed") is True, f"Expected executed=true, got {data}"
+probes = data.get("probes") or {}
+assert probes.get("appInstalled") is True, f"Expected appInstalled=true, got {data}"
+assert probes.get("appLaunched") is True, f"Expected appLaunched=true, got {data}"
+assert data.get("status") in ("executed_no_behavior_receipt", "verified"), f"Unexpected status: {data}"
+print("Verified iOS Simulator probe status:", data.get("status"))
+PY
+
       - name: Upload iOS Simulator report artifact
         if: always()
         uses: actions/upload-artifact@v4
