@@ -16,12 +16,27 @@ this repository.
 pnpm install --frozen-lockfile
 
 pnpm build:hello      # assemble hello artifacts + composition lock into .local/hello (no DB access)
+
+# One-time per fresh catalog DB: register the vendored DSH minimal kernel the
+# composition lock pins (hello pins 0.2.2-rc.4). Without this step db:init:hello
+# fails closed with "dsh_kernel_bases ... not registered".
+pnpm exec tsx scripts/kernel-admin.ts .local/hello/db.sqlite .local/hello prepare --version 0.2.2-rc.4
+
 pnpm db:init:hello    # migrate + verify + register the hello release (idempotent, never resets)
 pnpm dev:hello        # serve every registered, non-revoked entry (read-only runtime)
 pnpm test:e2e         # black-box acceptance: full hello, shell-only, dual-entry revoke
 pnpm typecheck        # tsc --noEmit over src, scripts and tests
 pnpm test:live:official # strict live gate for the full official Web profile (exits non-zero without external dsh inputs)
 ```
+
+First run vs. reopen: `build:hello` + `kernel-admin ... prepare` + `db:init:hello` are
+needed once per fresh working directory / catalog DB; afterwards only `pnpm dev:hello`
+is required to serve again (the catalog keeps its registered release and entries).
+`dev:hello` stays in the foreground — open a second terminal for any other command.
+It serves two local addresses, `http://127.0.0.1:8787` (canonical primary) and
+`http://127.0.0.1:8788`; see "Local development entry" below. The same
+kernel-prepare prerequisite applies to any other first-time entry point that
+initializes a fresh catalog DB from a kernel-pinned declaration.
 `pnpm test:e2e` runs offline local regressions only; for the full official Web live gate, supply `DSH_UPSTREAM_GIT_DIR` and `DSH_DISTRIBUTION_INDEX_DIR` (or `DSH_PNPM_ARTIFACT_DIR`) and run `pnpm test:live:official`.
 
 
