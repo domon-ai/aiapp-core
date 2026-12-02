@@ -1,0 +1,247 @@
+{
+  "schemaVersion": 1,
+  "fixtureDb": "tests/export-impact-z17/fixtures/generated/catalog.sqlite",
+  "scenarios": {
+    "app-a-direct": "App A: single entry, current active release directly assembles provider-pkg@1.0.0#viewX (static).",
+    "app-b-indirect": "App B: single entry, current active release indirectly depends on provider-pkg@1.0.0#viewX via wrapper-pkg@1.0.0#wrapperQ.",
+    "app-c-other-export": "App C: single entry, selects sibling export provider-pkg@1.0.0#viewY only (no viewX).",
+    "app-d-service-caller": "App D: single entry, only declares serviceRefs to provider-app (no assembled export dependency on viewX).",
+    "app-e-historical": "App E: historical release v1 depended on provider-pkg@1.0.0#viewX; active pointer switched to clean v2.",
+    "app-f-dual-entry": "App F: dual entry (two origins) bound to the same active release directly assembling provider-pkg@1.0.0#viewX.",
+    "app-g-v110": "App G: single entry, current active release directly assembles provider-pkg@1.1.0#viewX (same export name, newer version)."
+  },
+  "queries": {
+    "provider-pkg@1.0.0#viewX": {
+      "query": {
+        "packageId": "provider-pkg",
+        "version": "1.0.0",
+        "exportName": "viewX"
+      },
+      "status": "ok",
+      "registration": {
+        "registered": true,
+        "sourceKind": "local",
+        "exportKind": "view",
+        "providerAppId": "provider-app",
+        "revoked": false
+      },
+      "impactedApps": [
+        {
+          "appId": "app-a-direct",
+          "scenario": "App A: single entry, current active release directly assembles provider-pkg@1.0.0#viewX (static).",
+          "environments": [
+            {
+              "environment": "local",
+              "entries": ["http://127.0.0.1:4101"],
+              "current": {
+                "releaseId": "sha256:1429dd530fef25e372e6e903fc69401a26554c257a793ace4dc85d2c244748ea",
+                "releaseRevoked": false,
+                "entryRevoked": false,
+                "direct": true,
+                "scope": "static",
+                "dependencyKind": "direct"
+              },
+              "historicalReleases": []
+            }
+          ]
+        },
+        {
+          "appId": "app-b-indirect",
+          "scenario": "App B: single entry, current active release indirectly depends on provider-pkg@1.0.0#viewX via wrapper-pkg@1.0.0#wrapperQ.",
+          "environments": [
+            {
+              "environment": "local",
+              "entries": ["http://127.0.0.1:4102"],
+              "current": {
+                "releaseId": "sha256:300f6f516f16900c35497d677000b1925e2fcf3cdbf7165e1c52f24229291c6c",
+                "releaseRevoked": false,
+                "entryRevoked": false,
+                "direct": false,
+                "scope": "static",
+                "dependencyKind": "indirect"
+              },
+              "historicalReleases": []
+            }
+          ]
+        },
+        {
+          "appId": "app-e-historical",
+          "scenario": "App E: historical release v1 depended on provider-pkg@1.0.0#viewX; active pointer switched to clean v2.",
+          "environments": [
+            {
+              "environment": "local",
+              "entries": ["http://127.0.0.1:4105"],
+              "current": null,
+              "historicalReleases": [
+                "sha256:d63964ad7e07d72460e05429d220c666ecb42c78141de07d6626ef0da8f98708"
+              ]
+            }
+          ]
+        },
+        {
+          "appId": "app-f-dual-entry",
+          "scenario": "App F: dual entry (two origins) bound to the same active release directly assembling provider-pkg@1.0.0#viewX.",
+          "environments": [
+            {
+              "environment": "local",
+              "entries": ["http://127.0.0.1:4106", "http://127.0.0.1:4107"],
+              "current": {
+                "releaseId": "sha256:1d8482346708fd960ca00a32402b984bd3a6ba0494a789b663e9b583b64f6da5",
+                "releaseRevoked": false,
+                "entryRevoked": false,
+                "direct": true,
+                "scope": "static",
+                "dependencyKind": "direct"
+              },
+              "historicalReleases": []
+            }
+          ]
+        }
+      ],
+      "notImpacted": [
+        {
+          "appId": "app-c-other-export",
+          "reason": "selects-other-export-of-same-package",
+          "scenario": "App C: single entry, selects sibling export provider-pkg@1.0.0#viewY only (no viewX)."
+        },
+        {
+          "appId": "app-d-service-caller",
+          "reason": "service-caller-only",
+          "scenario": "App D: single entry, only declares serviceRefs to provider-app (no assembled export dependency on viewX)."
+        },
+        {
+          "appId": "app-g-v110",
+          "reason": "no-reference",
+          "scenario": "App G: single entry, current active release directly assembles provider-pkg@1.1.0#viewX (same export name, newer version)."
+        }
+      ],
+      "notes": [],
+      "unprovable": []
+    },
+    "provider-pkg@1.1.0#viewX": {
+      "query": {
+        "packageId": "provider-pkg",
+        "version": "1.1.0",
+        "exportName": "viewX"
+      },
+      "status": "ok",
+      "registration": {
+        "registered": true,
+        "sourceKind": "local",
+        "exportKind": "view",
+        "providerAppId": "provider-app",
+        "revoked": false
+      },
+      "impactedApps": [
+        {
+          "appId": "app-g-v110",
+          "scenario": "App G: single entry, current active release directly assembles provider-pkg@1.1.0#viewX (same export name, newer version).",
+          "environments": [
+            {
+              "environment": "local",
+              "entries": ["http://127.0.0.1:4108"],
+              "current": {
+                "releaseId": "sha256:0ff2437c33bde027a42bb175602940e5bfc232d5b82a2860863e7ef66d753cfc",
+                "releaseRevoked": false,
+                "entryRevoked": false,
+                "direct": true,
+                "scope": "static",
+                "dependencyKind": "direct"
+              },
+              "historicalReleases": []
+            }
+          ]
+        }
+      ],
+      "notImpacted": [
+        {
+          "appId": "app-a-direct",
+          "reason": "no-reference",
+          "scenario": "App A: single entry, current active release directly assembles provider-pkg@1.0.0#viewX (static)."
+        },
+        {
+          "appId": "app-b-indirect",
+          "reason": "no-reference",
+          "scenario": "App B: single entry, current active release indirectly depends on provider-pkg@1.0.0#viewX via wrapper-pkg@1.0.0#wrapperQ."
+        },
+        {
+          "appId": "app-c-other-export",
+          "reason": "selects-other-export-of-same-package",
+          "scenario": "App C: single entry, selects sibling export provider-pkg@1.0.0#viewY only (no viewX)."
+        },
+        {
+          "appId": "app-d-service-caller",
+          "reason": "service-caller-only",
+          "scenario": "App D: single entry, only declares serviceRefs to provider-app (no assembled export dependency on viewX)."
+        },
+        {
+          "appId": "app-e-historical",
+          "reason": "no-reference",
+          "scenario": "App E: historical release v1 depended on provider-pkg@1.0.0#viewX; active pointer switched to clean v2."
+        },
+        {
+          "appId": "app-f-dual-entry",
+          "reason": "no-reference",
+          "scenario": "App F: dual entry (two origins) bound to the same active release directly assembling provider-pkg@1.0.0#viewX."
+        }
+      ],
+      "notes": [],
+      "unprovable": []
+    },
+    "provider-pkg@0.9.0#viewX": {
+      "query": {
+        "packageId": "provider-pkg",
+        "version": "0.9.0",
+        "exportName": "viewX"
+      },
+      "status": "ok",
+      "registration": {
+        "registered": true,
+        "sourceKind": "local",
+        "exportKind": "view",
+        "providerAppId": "provider-app",
+        "revoked": true
+      },
+      "impactedApps": [],
+      "notImpacted": [
+        {
+          "appId": "app-a-direct",
+          "reason": "no-reference",
+          "scenario": "App A: single entry, current active release directly assembles provider-pkg@1.0.0#viewX (static)."
+        },
+        {
+          "appId": "app-b-indirect",
+          "reason": "no-reference",
+          "scenario": "App B: single entry, current active release indirectly depends on provider-pkg@1.0.0#viewX via wrapper-pkg@1.0.0#wrapperQ."
+        },
+        {
+          "appId": "app-c-other-export",
+          "reason": "selects-other-export-of-same-package",
+          "scenario": "App C: single entry, selects sibling export provider-pkg@1.0.0#viewY only (no viewX)."
+        },
+        {
+          "appId": "app-d-service-caller",
+          "reason": "service-caller-only",
+          "scenario": "App D: single entry, only declares serviceRefs to provider-app (no assembled export dependency on viewX)."
+        },
+        {
+          "appId": "app-e-historical",
+          "reason": "no-reference",
+          "scenario": "App E: historical release v1 depended on provider-pkg@1.0.0#viewX; active pointer switched to clean v2."
+        },
+        {
+          "appId": "app-f-dual-entry",
+          "reason": "no-reference",
+          "scenario": "App F: dual entry (two origins) bound to the same active release directly assembling provider-pkg@1.0.0#viewX."
+        },
+        {
+          "appId": "app-g-v110",
+          "reason": "no-reference",
+          "scenario": "App G: single entry, current active release directly assembles provider-pkg@1.1.0#viewX (same export name, newer version)."
+        }
+      ],
+      "notes": ["provider-pkg@0.9.0#viewX is revoked via revokePublishedExport (revoked=1 in published_exports)."],
+      "unprovable": []
+    }
+  }
+}
