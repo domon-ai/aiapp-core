@@ -85,6 +85,106 @@
         background: #64748b;
         border-color: #64748b;
       }
+      #contribution-controls {
+        margin-top: 1rem;
+        padding-top: 1rem;
+        border-top: 1px solid #e2e8f0;
+        display: flex;
+        flex-direction: column;
+        gap: 0.75rem;
+      }
+      [data-contribution-row] {
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+        padding: 0.75rem 0.9rem;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        background: #f8fafc;
+      }
+      .contribution-row-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.5rem;
+      }
+      .contribution-row-meta {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+      }
+      .contribution-label {
+        font-weight: 600;
+        font-size: 0.95rem;
+      }
+      [data-contribution-status-text] {
+        display: inline-flex;
+        align-items: center;
+        padding: 0.12rem 0.55rem;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 600;
+        background: #e2e8f0;
+        color: #334155;
+      }
+      [data-contribution-row][data-contribution-status="loading"] [data-contribution-status-text] {
+        background: #dbeafe;
+        color: #1e40af;
+      }
+      [data-contribution-row][data-contribution-status="enabled"] [data-contribution-status-text] {
+        background: #dcfce7;
+        color: #166534;
+      }
+      [data-contribution-row][data-contribution-status="disabled"] [data-contribution-status-text] {
+        background: #e2e8f0;
+        color: #475569;
+      }
+      [data-contribution-row][data-contribution-status="error"] [data-contribution-status-text] {
+        background: #fee2e2;
+        color: #991b1b;
+      }
+      .contribution-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+      }
+      [data-contribution-action] {
+        font: inherit;
+        font-size: 0.88rem;
+        font-weight: 500;
+        padding: 0.4rem 0.85rem;
+        border-radius: 7px;
+        border: 1px solid #cbd5e1;
+        background: #ffffff;
+        color: #1e293b;
+        cursor: pointer;
+      }
+      [data-contribution-action="enable"],
+      [data-contribution-action="retry"] {
+        border-color: #2b6cb0;
+        background: #2b6cb0;
+        color: #ffffff;
+      }
+      [data-contribution-action]:focus-visible {
+        outline: 2px solid #2563eb;
+        outline-offset: 2px;
+      }
+      [data-contribution-action]:disabled {
+        opacity: 0.6;
+        cursor: not-allowed;
+      }
+      [data-contribution-error] {
+        margin: 0;
+        padding: 0.5rem 0.7rem;
+        border: 1px solid #fca5a5;
+        border-radius: 6px;
+        background: #fef2f2;
+        color: #991b1b;
+        font-size: 0.86rem;
+      }
       @media (prefers-color-scheme: dark) {
         body {
           background: #0f172a;
@@ -104,6 +204,48 @@
           border-color: #475569;
         }
         #shell-error {
+          background: #450a0a;
+          border-color: #7f1d1d;
+          color: #fecaca;
+        }
+        #contribution-controls {
+          border-top-color: #334155;
+        }
+        [data-contribution-row] {
+          background: #0f172a;
+          border-color: #334155;
+        }
+        [data-contribution-row][data-contribution-status="loading"] [data-contribution-status-text] {
+          background: #1e3a8a;
+          color: #bfdbfe;
+        }
+        [data-contribution-row][data-contribution-status="enabled"] [data-contribution-status-text] {
+          background: #14532d;
+          color: #bbf7d0;
+        }
+        [data-contribution-row][data-contribution-status="disabled"] [data-contribution-status-text] {
+          background: #334155;
+          color: #cbd5e1;
+        }
+        [data-contribution-row][data-contribution-status="error"] [data-contribution-status-text] {
+          background: #7f1d1d;
+          color: #fecaca;
+        }
+        [data-contribution-action] {
+          border-color: #475569;
+          background: #1e293b;
+          color: #e2e8f0;
+        }
+        [data-contribution-action="enable"],
+        [data-contribution-action="retry"] {
+          border-color: #3b82f6;
+          background: #2563eb;
+          color: #ffffff;
+        }
+        [data-contribution-action]:focus-visible {
+          outline-color: #60a5fa;
+        }
+        [data-contribution-error] {
           background: #450a0a;
           border-color: #7f1d1d;
           color: #fecaca;
@@ -132,6 +274,12 @@
         <button id="shell-retry-btn" type="button" hidden>Retry loading composer</button>
       </section>
       <div id="composer-mount"></div>
+      <section
+        id="contribution-controls"
+        data-contribution-controls
+        aria-label="Optional contributions"
+        hidden
+      ></section>
     </main>
   </body>
 </html>

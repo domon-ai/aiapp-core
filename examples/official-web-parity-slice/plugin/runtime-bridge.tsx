@@ -232,6 +232,8 @@ export function createUiPrimitives(ReactImpl: typeof React) {
 
     ReactImpl.useEffect(() => {
       if (!open) return;
+      const el = dialogRef.current;
+      const doc = el?.ownerDocument ?? document;
       const onKeyDown = (event: KeyboardEvent) => {
         if (
           event.key === 'Escape' &&
@@ -241,7 +243,7 @@ export function createUiPrimitives(ReactImpl: typeof React) {
           !event.metaKey &&
           !event.shiftKey
         ) {
-          const dialogs = [...document.querySelectorAll(modalSelector)];
+          const dialogs = [...doc.querySelectorAll(modalSelector)];
           if (dialogs.at(-1) === dialogRef.current) {
             event.preventDefault();
             event.stopPropagation();
@@ -250,9 +252,12 @@ export function createUiPrimitives(ReactImpl: typeof React) {
           }
         }
       };
-      document.addEventListener('keydown', onKeyDown, true);
+      doc.addEventListener('keydown', onKeyDown, true);
       return () => {
-        document.removeEventListener('keydown', onKeyDown, true);
+        doc.removeEventListener('keydown', onKeyDown, true);
+        if (el) {
+          modalCloseHandlers.delete(el);
+        }
       };
     }, [open]);
 
@@ -474,9 +479,38 @@ export function createMinimalLocaleService(initialLocale = 'zh'): LocaleFace {
 
 // ── Global window.__ModuleLoader__ installer ─────────────────────────────────
 
+const loaderModulesMap = new WeakMap<ParityModuleLoader, Map<string, unknown>>();
+
 export function installParityModuleLoader(
   overrides?: Partial<Record<string, unknown>>,
 ): ParityModuleLoader {
+  const existingLoader =
+    typeof window !== 'undefined'
+      ? (window as unknown as { __ModuleLoader__?: ParityModuleLoader }).__ModuleLoader__
+      : undefined;
+
+  if (existingLoader) {
+    const existingModules = loaderModulesMap.get(existingLoader);
+    if (existingModules) {
+      if (overrides) {
+        for (const [key, value] of Object.entries(overrides)) {
+          if (value !== undefined) {
+            existingModules.set(key, value);
+          }
+        }
+      }
+      return existingLoader;
+    }
+    if (overrides) {
+      for (const [key, value] of Object.entries(overrides)) {
+        if (value !== undefined) {
+          existingLoader.load({ id: key, factory: () => value });
+        }
+      }
+    }
+    return existingLoader;
+  }
+
   const reactImpl = (overrides?.['react'] as typeof React | undefined) ?? React;
   const uiPrimitives = createUiPrimitives(reactImpl);
 
@@ -527,6 +561,9 @@ export function installParityModuleLoader(
     has: (id) => modules.has(id),
   };
 
-  (window as unknown as { __ModuleLoader__: ParityModuleLoader }).__ModuleLoader__ = loader;
+  loaderModulesMap.set(loader, modules);
+  if (typeof window !== 'undefined') {
+    (window as unknown as { __ModuleLoader__: ParityModuleLoader }).__ModuleLoader__ = loader;
+  }
   return loader;
 }

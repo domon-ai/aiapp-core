@@ -7,6 +7,7 @@ export interface ShortcutsContributionHost {
   localeService: LocaleFace;
   sharedModules?: Partial<Record<string, unknown>>;
   root?: HTMLElement;
+  signal?: AbortSignal;
 }
 
 export interface ShortcutsBundleDigest {
@@ -17,23 +18,41 @@ export interface ShortcutsBundleDigest {
 }
 
 export interface ShortcutsReadinessSnapshot {
+  active: boolean;
+  mountGeneration: number;
   catalogCommandIds: string[];
   shortcutsOpenRegistered: boolean;
   registeredSlots: Array<{ name: string; id: string }>;
   registrationCount: number;
   disposalCount: number;
+  scopeDisposed: boolean;
   bundleDigests: ShortcutsBundleDigest[];
 }
 
 export interface ShortcutsContributionHandle {
-  unmount: () => void;
-  dispose: () => void;
+  unmount: () => Promise<void>;
+  dispose: () => Promise<void>;
   getReadiness: () => ShortcutsReadinessSnapshot;
 }
 
 interface CordisPluginModule {
   inject?: readonly string[];
   apply: (ctx: Context) => void;
+}
+
+const mountGenerations = new WeakMap<Context, number>();
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) {
+    return;
+  }
+  if (signal.reason instanceof Error) {
+    throw signal.reason;
+  }
+  throw new DOMException(
+    typeof signal.reason === 'string' ? signal.reason : 'The operation was aborted.',
+    'AbortError',
+  );
 }
 
 async function sha256Hex(text: string): Promise<string> {
@@ -45,11 +64,17 @@ async function sha256Hex(text: string): Promise<string> {
 export async function mountContribution(
   host: ShortcutsContributionHost,
 ): Promise<ShortcutsContributionHandle> {
+  throwIfAborted(host.signal);
+
+  const mountGeneration = (mountGenerations.get(host.ctx) ?? 0) + 1;
+  mountGenerations.set(host.ctx, mountGeneration);
+
   const loader = installParityModuleLoader(host.sharedModules);
   const bundleDigests: ShortcutsBundleDigest[] = [];
 
   for (const bundle of UPSTREAM_SHORTCUTS_BUNDLES) {
     const actualSha = await sha256Hex(bundle.source);
+    throwIfAborted(host.signal);
     if (actualSha !== bundle.sha256) {
       throw new Error(
         `[shortcuts-contribution] Runtime SHA-256 mismatch for ${bundle.id}: expected ${bundle.sha256}, got ${actualSha}`,
@@ -65,13 +90,16 @@ export async function mountContribution(
     });
   }
 
+  throwIfAborted(host.signal);
+
   const shortcutsMod = loader.require('@deepseek-ai/dsh-client-shortcuts') as CordisPluginModule;
   const uiShortcutsMod = loader.require('@deepseek-ai/dsh-client-ui-shortcuts') as CordisPluginModule;
 
   const registeredSlots: Array<{ name: string; id: string }> = [];
   let registrationCount = 0;
   let disposalCount = 0;
-  let disposed = false;
+  let scopeDisposed = false;
+  let disposePromise: Promise<void> | null = null;
 
   const slotsService = (host.ctx as unknown as {
     slots?: {
@@ -110,17 +138,28 @@ export async function mountContribution(
     };
   }
 
-  let childScope: { dispose: () => void } | undefined;
+  let childScope: { dispose: () => Promise<void> | void } | undefined;
   try {
     const scope = host.ctx.plugin(async (scopeCtx: Context) => {
+      throwIfAborted(host.signal);
       if (!(scopeCtx as unknown as { locale?: unknown }).locale && host.localeService) {
         scopeCtx.provide('locale', host.localeService);
       }
       await scopeCtx.plugin(shortcutsMod);
+      throwIfAborted(host.signal);
       await scopeCtx.plugin(uiShortcutsMod);
+      throwIfAborted(host.signal);
     });
-    childScope = scope;
+    childScope = scope as unknown as { dispose: () => Promise<void> | void };
     await scope;
+    throwIfAborted(host.signal);
+  } catch (err) {
+    try {
+      await childScope?.dispose();
+    } finally {
+      scopeDisposed = true;
+    }
+    throw err;
   } finally {
     trackingActive = false;
     if (slotsService && originalRegister) {
@@ -140,31 +179,36 @@ export async function mountContribution(
     const catalogCommandIds = catalogEntries.map((entry) => entry.id);
 
     return {
+      active: !scopeDisposed && disposePromise === null,
+      mountGeneration,
       catalogCommandIds,
       shortcutsOpenRegistered: catalogCommandIds.includes('shortcuts.open'),
       registeredSlots: registeredSlots.map((slot) => ({ ...slot })),
       registrationCount,
       disposalCount,
+      scopeDisposed,
       bundleDigests: bundleDigests.map((digest) => ({ ...digest })),
     };
   };
 
-  const dispose = () => {
-    if (disposed) {
-      return;
+  const dispose = (): Promise<void> => {
+    if (disposePromise) {
+      return disposePromise;
     }
-    disposed = true;
-    const globalObj = globalThis as unknown as {
-      __AIAPP_SHORTCUTS_READINESS__?: () => ShortcutsReadinessSnapshot;
-    };
-    if (globalObj.__AIAPP_SHORTCUTS_READINESS__ === getReadiness) {
-      delete globalObj.__AIAPP_SHORTCUTS_READINESS__;
-    }
-    const beforeDisposalCount = disposalCount;
-    childScope?.dispose();
-    if (disposalCount === beforeDisposalCount) {
-      disposalCount += 1;
-    }
+    disposePromise = (async () => {
+      const globalObj = globalThis as unknown as {
+        __AIAPP_SHORTCUTS_READINESS__?: () => ShortcutsReadinessSnapshot;
+      };
+      if (globalObj.__AIAPP_SHORTCUTS_READINESS__ === getReadiness) {
+        delete globalObj.__AIAPP_SHORTCUTS_READINESS__;
+      }
+      try {
+        await childScope?.dispose();
+      } finally {
+        scopeDisposed = true;
+      }
+    })();
+    return disposePromise;
   };
 
   (globalThis as unknown as {
