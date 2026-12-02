@@ -3,17 +3,41 @@ name: CI Official Web Live
 on:
   workflow_dispatch:
     inputs:
-      expect_blocked:
-        description: Expect non-zero exit when pnpm@11.28.5 / prebuilt web distribution is absent
-        type: boolean
-        default: true
+      gate:
+        description: >-
+          Gate selection: negative (default safe missing-material contract gate),
+          positive (strict expect_blocked=false live acceptance gate requiring exit 0),
+          or both
+        type: choice
+        options:
+          - negative
+          - positive
+          - both
+        default: negative
       prepare_pnpm:
-        description: Provision pinned pnpm@11.28.5 executable material via scripts/prepare-pnpm-11-28-5.mjs with Actions cache
+        description: Provision digest-pinned pnpm@11.28.5 executable material via scripts/prepare-pnpm-11-28-5.mjs with Actions cache
         type: boolean
         default: true
+      prepare_material:
+        description: Provision official Web material via scripts/prepare-official-web-material.mjs with Actions cache (positive-gate only)
+        type: boolean
+        default: true
+      expected_negative_stage:
+        description: Exact expected firstBlocker.stage for negative-gate missing-material verification
+        type: string
+        default: git-archive-export
+      expected_negative_reason:
+        description: Exact expected firstBlocker.reason for negative-gate missing-material verification
+        type: string
+        default: upstreamGitDir is not set (provide options.upstreamGitDir or DSH_UPSTREAM_GIT_DIR)
+
+permissions:
+  contents: read
 
 jobs:
-  official-web-live-gate:
+  negative-gate:
+    name: Negative Gate (Exact Blocked-Offline Contract)
+    if: ${{ inputs.gate == 'negative' || inputs.gate == 'both' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -49,49 +73,770 @@ jobs:
         run: |
           node scripts/prepare-pnpm-11-28-5.mjs --json > pnpm-11-28-5-manifest.json
           cat pnpm-11-28-5-manifest.json
-          python3 -c '
-          import json, os
-          m = json.load(open("pnpm-11-28-5-manifest.json", encoding="utf-8"))
-          assert m["ok"] is True and m["materialStatus"] == "prepared-executable", m
-          artifact_dir = m["artifactDir"]
-          bin_sha = m["binSha256"]
-          mat_status = m["materialStatus"]
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
-              f.write("DSH_PNPM_ARTIFACT_DIR=" + artifact_dir + "\n")
-              f.write("DSH_PNPM_SHA256=" + bin_sha + "\n")
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-              f.write("- `pnpm@11.28.5` material: `" + mat_status + "` (`" + artifact_dir + "`)\n")
-          '
+          python3 - <<'PY'
+          import json
+          import os
 
-      - name: Run official web live test
-        env:
-          EXPECT_BLOCKED: ${{ inputs.expect_blocked }}
+          with open("pnpm-11-28-5-manifest.json", encoding="utf-8") as fh:
+              manifest = json.load(fh)
+          if manifest.get("ok") is not True or manifest.get("materialStatus") != "prepared-executable":
+              raise SystemExit(f"Invalid pnpm@11.28.5 manifest: {manifest!r}")
+          artifact_dir = manifest["artifactDir"]
+          bin_sha = manifest["binSha256"]
+          mat_status = manifest["materialStatus"]
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write("DSH_PNPM_ARTIFACT_DIR=" + artifact_dir + "\n")
+              env_file.write("DSH_PNPM_SHA256=" + bin_sha + "\n")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as summary_file:
+                  summary_file.write(
+                      "- `pnpm@11.28.5` material: `" + mat_status + "` (`" + artifact_dir + "`)\n"
+                  )
+          PY
+
+      - name: Run official web live test (missing material negative probe)
+        id: run_negative_live
         run: |
+          mkdir -p test-results/official-web-live
           set +e
-          pnpm run test:live:official
+          env -u DSH_UPSTREAM_GIT_DIR -u DSH_DISTRIBUTION_INDEX_DIR \
+            PLAYWRIGHT_JSON_OUTPUT_FILE=test-results/official-web-live/playwright-report.json \
+            pnpm run test:live:official -- --reporter=list,json
           EXIT_CODE=$?
           set -e
+          printf '%s\n' "${EXIT_CODE}" > test-results/official-web-live/exit-code.txt
+          echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          echo "Observed test:live:official exit code under missing-material probe: ${EXIT_CODE} (verdict deferred to strict diagnostic evaluation)."
 
-          if [ "${EXPECT_BLOCKED}" = "true" ]; then
-            if [ "${EXIT_CODE}" -eq 0 ]; then
-              echo "Expected non-zero exit when blocked, but test:live:official exited with 0."
-              exit 1
-            fi
-            {
-              echo "### Official Web Live Gate"
-              echo "- Status: \`blocked-offline\`"
-              echo "- Expect blocked: \`true\`"
-              echo "- Observed exit code: \`${EXIT_CODE}\` (non-zero as expected when pnpm@11.28.5 / prebuilt web distribution is absent)"
-            } >> "$GITHUB_STEP_SUMMARY"
+      - name: Evaluate negative-gate diagnostic contract
+        id: eval_negative_gate
+        env:
+          GATE_MODE: negative
+          OBSERVED_EXIT_CODE: ${{ steps.run_negative_live.outputs.exit_code }}
+          DIAGNOSTIC_JSON_FILE: test-results/official-web-live/diagnostic.json
+          PLAYWRIGHT_REPORT_FILE: test-results/official-web-live/playwright-report.json
+          GATE_DIAGNOSTIC_OUT: test-results/official-web-live/gate-diagnostic.json
+          EXPECTED_OUTCOME_KIND: blocked-offline
+          EXPECTED_NEGATIVE_STAGE: ${{ inputs.expected_negative_stage }}
+          EXPECTED_NEGATIVE_REASON: ${{ inputs.expected_negative_reason }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import sys
+
+          ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+          def strip_ansi(text):
+              return ANSI_RE.sub("", text or "")
+
+
+          def parse_kv_line(text):
+              for raw_line in strip_ansi(text).splitlines():
+                  if "outcomeKind=" not in raw_line:
+                      continue
+                  fields = {}
+                  for segment in raw_line.split(" | "):
+                      part = segment.strip()
+                      if part.startswith("Error:"):
+                          part = part[len("Error:"):].strip()
+                      if "=" not in part:
+                          continue
+                      key, val = part.split("=", 1)
+                      key = key.strip()
+                      if key in (
+                          "outcomeKind",
+                          "sourceMode",
+                          "firstBlocker.stage",
+                          "firstBlocker.reason",
+                          "nextRequiredInput",
+                          "missingArtifact",
+                      ):
+                          fields[key] = val.strip()
+                  if "outcomeKind" in fields:
+                      return {
+                          "outcomeKind": fields.get("outcomeKind"),
+                          "sourceMode": fields.get("sourceMode"),
+                          "firstBlocker": {
+                              "stage": fields.get("firstBlocker.stage"),
+                              "reason": fields.get("firstBlocker.reason"),
+                          },
+                          "nextRequiredInput": fields.get("nextRequiredInput"),
+                          "missingArtifact": fields.get("missingArtifact"),
+                      }
+              return None
+
+
+          def normalize_direct_diag(data):
+              if not isinstance(data, dict):
+                  return None
+              blocker = data.get("firstBlocker")
+              if not isinstance(blocker, dict):
+                  blocker = {}
+              stage = blocker.get("stage", data.get("firstBlocker.stage"))
+              reason = blocker.get("reason", data.get("firstBlocker.reason"))
+              if data.get("outcomeKind") is None and stage is None and reason is None:
+                  return None
+              return {
+                  "outcomeKind": data.get("outcomeKind"),
+                  "sourceMode": data.get("sourceMode"),
+                  "firstBlocker": {
+                      "stage": stage,
+                      "reason": reason,
+                  },
+                  "nextRequiredInput": data.get("nextRequiredInput"),
+                  "missingArtifact": data.get("missingArtifact"),
+              }
+
+
+          def extract_from_playwright_report(report_path):
+              with open(report_path, encoding="utf-8") as fh:
+                  report = json.load(fh)
+
+              texts = []
+              attachments = []
+
+              def walk_suite(suite):
+                  for spec in suite.get("specs", []) or []:
+                      for test in spec.get("tests", []) or []:
+                          for res in test.get("results", []) or []:
+                              for att in res.get("attachments", []) or []:
+                                  attachments.append(att)
+                              for err in res.get("errors", []) or []:
+                                  if isinstance(err, dict) and err.get("message"):
+                                      texts.append(str(err["message"]))
+                              single_err = res.get("error")
+                              if isinstance(single_err, dict) and single_err.get("message"):
+                                  texts.append(str(single_err["message"]))
+                              for stream_key in ("stderr", "stdout"):
+                                  for chunk in res.get(stream_key, []) or []:
+                                      if isinstance(chunk, dict) and chunk.get("text"):
+                                          texts.append(str(chunk["text"]))
+                                      elif isinstance(chunk, str):
+                                          texts.append(chunk)
+                  for child in suite.get("suites", []) or []:
+                      walk_suite(child)
+
+              for top_suite in report.get("suites", []) or []:
+                  walk_suite(top_suite)
+
+              for att in attachments:
+                  if not isinstance(att, dict):
+                      continue
+                  if att.get("contentType") != "application/json":
+                      continue
+                  payload = None
+                  if att.get("body"):
+                      try:
+                          raw = base64.b64decode(att["body"]).decode("utf-8")
+                          payload = json.loads(raw)
+                      except Exception:
+                          payload = None
+                  elif att.get("path") and os.path.isfile(att["path"]):
+                      try:
+                          with open(att["path"], encoding="utf-8") as afh:
+                              payload = json.load(afh)
+                      except Exception:
+                          payload = None
+                  norm = normalize_direct_diag(payload)
+                  if norm is not None:
+                      return norm, report_path + "#attachment"
+
+              for text in texts:
+                  parsed = parse_kv_line(text)
+                  if parsed is not None:
+                      return parsed, report_path + "#error-message"
+
+              return None, None
+
+
+          def load_diagnostic(diag_file, pw_report_file):
+              if diag_file and os.path.isfile(diag_file):
+                  try:
+                      with open(diag_file, encoding="utf-8") as fh:
+                          raw = json.load(fh)
+                      norm = normalize_direct_diag(raw)
+                      if norm is not None:
+                          return norm, diag_file
+                  except Exception as exc:
+                      return None, "parse-error:" + diag_file + ":" + str(exc)
+              if pw_report_file and os.path.isfile(pw_report_file):
+                  try:
+                      return extract_from_playwright_report(pw_report_file)
+                  except Exception as exc:
+                      return None, "parse-error:" + pw_report_file + ":" + str(exc)
+              return None, None
+
+
+          raw_exit = os.environ.get("OBSERVED_EXIT_CODE", "").strip()
+          try:
+              exit_code = int(raw_exit)
+          except ValueError:
+              print("ERROR: Missing or non-integer OBSERVED_EXIT_CODE: " + repr(raw_exit), file=sys.stderr)
+              sys.exit(1)
+
+          expected_outcome = os.environ.get("EXPECTED_OUTCOME_KIND", "blocked-offline")
+          expected_stage = os.environ.get("EXPECTED_NEGATIVE_STAGE", "git-archive-export")
+          expected_reason = os.environ.get(
+              "EXPECTED_NEGATIVE_REASON",
+              "upstreamGitDir is not set (provide options.upstreamGitDir or DSH_UPSTREAM_GIT_DIR)",
+          )
+          diag_file = os.environ.get("DIAGNOSTIC_JSON_FILE", "test-results/official-web-live/diagnostic.json")
+          pw_report_file = os.environ.get(
+              "PLAYWRIGHT_REPORT_FILE", "test-results/official-web-live/playwright-report.json"
+          )
+          out_file = os.environ.get(
+              "GATE_DIAGNOSTIC_OUT", "test-results/official-web-live/gate-diagnostic.json"
+          )
+
+          diag, diag_source = load_diagnostic(diag_file, pw_report_file)
+          observed_outcome = diag.get("outcomeKind") if diag else None
+          observed_blocker = (diag.get("firstBlocker") or {}) if diag else {}
+          observed_stage = observed_blocker.get("stage")
+          observed_reason = observed_blocker.get("reason")
+
+          failures = []
+          if exit_code == 0:
+              failures.append("Expected non-zero exit code for negative-gate, but observed exit code 0.")
+          if diag is None:
+              failures.append(
+                  "No parseable diagnostic JSON found in test artifacts (checked "
+                  + diag_file
+                  + " and "
+                  + pw_report_file
+                  + "); refusing to guess exit code meaning."
+              )
+          else:
+              if observed_outcome != expected_outcome:
+                  failures.append(
+                      "outcomeKind mismatch: expected="
+                      + repr(expected_outcome)
+                      + ", observed="
+                      + repr(observed_outcome)
+                  )
+              if observed_stage != expected_stage:
+                  failures.append(
+                      "firstBlocker.stage mismatch: expected="
+                      + repr(expected_stage)
+                      + ", observed="
+                      + repr(observed_stage)
+                  )
+              if observed_reason != expected_reason:
+                  failures.append(
+                      "firstBlocker.reason mismatch: expected="
+                      + repr(expected_reason)
+                      + ", observed="
+                      + repr(observed_reason)
+                  )
+
+          verdict = "passed" if not failures else "failed"
+          record = {
+              "gate": "negative-gate",
+              "expectBlocked": True,
+              "observedExitCode": exit_code,
+              "diagnosticSource": diag_source,
+              "expected": {
+                  "nonZeroExit": True,
+                  "outcomeKind": expected_outcome,
+                  "firstBlocker": {
+                      "stage": expected_stage,
+                      "reason": expected_reason,
+                  },
+              },
+              "observed": {
+                  "outcomeKind": observed_outcome,
+                  "sourceMode": diag.get("sourceMode") if diag else None,
+                  "firstBlocker": {
+                      "stage": observed_stage,
+                      "reason": observed_reason,
+                  },
+                  "nextRequiredInput": diag.get("nextRequiredInput") if diag else None,
+                  "missingArtifact": diag.get("missingArtifact") if diag else None,
+              },
+              "verdict": verdict,
+              "failures": failures,
+          }
+
+          out_dir = os.path.dirname(out_file)
+          if out_dir:
+              os.makedirs(out_dir, exist_ok=True)
+          with open(out_file, "w", encoding="utf-8") as fh:
+              json.dump(record, fh, indent=2)
+              fh.write("\n")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("### Official Web Negative Gate\n")
+                  sf.write("- Verdict: `" + verdict + "`\n")
+                  sf.write("- Observed exit code: `" + str(exit_code) + "` (required: non-zero)\n")
+                  sf.write("- Diagnostic source: `" + str(diag_source) + "`\n")
+                  sf.write("- Observed `outcomeKind`: `" + str(observed_outcome) + "` (expected: `" + expected_outcome + "`)\n")
+                  sf.write("- Observed `firstBlocker.stage`: `" + str(observed_stage) + "` (expected: `" + expected_stage + "`)\n")
+                  sf.write("- Observed `firstBlocker.reason`: `" + str(observed_reason) + "`\n")
+                  if failures:
+                      sf.write("- Mismatches:\n")
+                      for item in failures:
+                          sf.write("  - " + item + "\n")
+
+          print(json.dumps(record, indent=2))
+          if failures:
+              for item in failures:
+                  print("NEGATIVE-GATE FAILURE: " + item, file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Run Z504 official web negative suite (when present)
+        run: |
+          if [ -f tests/official-web-negative-r12/playwright.negative.config.ts ]; then
+            mkdir -p test-results/official-web-negative
+            env -u DSH_UPSTREAM_GIT_DIR -u DSH_DISTRIBUTION_INDEX_DIR -u DSH_NEGATIVE_PORT \
+              PLAYWRIGHT_JSON_OUTPUT_FILE=test-results/official-web-negative/playwright-report.json \
+              pnpm exec playwright test -c tests/official-web-negative-r12/playwright.negative.config.ts --reporter=list,json
           else
-            if [ "${EXIT_CODE}" -ne 0 ]; then
-              echo "Expected exit code 0, but test:live:official exited with ${EXIT_CODE}."
-              exit "${EXIT_CODE}"
+            echo "Z504 negative suite not present at tests/official-web-negative-r12/playwright.negative.config.ts; skipped supplementary suite."
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              echo "- Supplementary Z504 negative suite: \`not-present-yet\`" >> "$GITHUB_STEP_SUMMARY"
             fi
-            {
-              echo "### Official Web Live Gate"
-              echo "- Status: \`passed\`"
-              echo "- Expect blocked: \`false\`"
-              echo "- Observed exit code: \`0\`"
-            } >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: Upload negative-gate test results and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: official-web-negative-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            test-results/
+            pnpm-11-28-5-manifest.json
+          if-no-files-found: warn
+
+  positive-gate:
+    name: Positive Gate (Strict Live Acceptance, expect_blocked=false)
+    if: ${{ inputs.gate == 'positive' || inputs.gate == 'both' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install chromium --with-deps
+
+      - name: Cache pnpm@11.28.5 executable material
+        if: ${{ inputs.prepare_pnpm }}
+        uses: actions/cache@v4
+        with:
+          path: .local/toolchain/pnpm-11.28.5
+          key: pnpm-11.28.5-1ef4e447a68713656064f3f174c0f44719960a043a3fe2299169d08cf1dbf8ee
+
+      - name: Provision pnpm@11.28.5 executable material
+        if: ${{ inputs.prepare_pnpm }}
+        run: |
+          node scripts/prepare-pnpm-11-28-5.mjs --json > pnpm-11-28-5-manifest.json
+          cat pnpm-11-28-5-manifest.json
+          python3 - <<'PY'
+          import json
+          import os
+
+          with open("pnpm-11-28-5-manifest.json", encoding="utf-8") as fh:
+              manifest = json.load(fh)
+          if manifest.get("ok") is not True or manifest.get("materialStatus") != "prepared-executable":
+              raise SystemExit(f"Invalid pnpm@11.28.5 manifest: {manifest!r}")
+          artifact_dir = manifest["artifactDir"]
+          bin_sha = manifest["binSha256"]
+          mat_status = manifest["materialStatus"]
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write("DSH_PNPM_ARTIFACT_DIR=" + artifact_dir + "\n")
+              env_file.write("DSH_PNPM_SHA256=" + bin_sha + "\n")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as summary_file:
+                  summary_file.write(
+                      "- `pnpm@11.28.5` material: `" + mat_status + "` (`" + artifact_dir + "`)\n"
+                  )
+          PY
+
+      - name: Cache official Web material
+        if: ${{ inputs.prepare_material }}
+        uses: actions/cache@v4
+        with:
+          path: .local/official-web-material
+          key: official-web-material-${{ runner.os }}-dsh-v0.2.2-rc.4-${{ hashFiles('scripts/prepare-official-web-material.mjs', 'examples/official-web-profile/reference/entry-contract/index.ts') }}
+          restore-keys: |
+            official-web-material-${{ runner.os }}-dsh-v0.2.2-rc.4-
+
+      - name: Provision official Web material
+        if: ${{ inputs.prepare_material }}
+        run: |
+          mkdir -p test-results/official-web-live
+          if [ ! -f scripts/prepare-official-web-material.mjs ]; then
+            echo "ERROR: scripts/prepare-official-web-material.mjs is missing; positive-gate cannot prepare official Web material." >&2
+            exit 1
+          fi
+          node scripts/prepare-official-web-material.mjs --dir .local/official-web-material --json > test-results/official-web-live/material-manifest.json
+          cat test-results/official-web-live/material-manifest.json
+          python3 - <<'PY'
+          import json
+          import os
+
+          manifest_path = "test-results/official-web-live/material-manifest.json"
+          with open(manifest_path, encoding="utf-8") as fh:
+              manifest = json.load(fh)
+
+          if not isinstance(manifest, dict) or manifest.get("ok") is not True:
+              raise SystemExit("Official Web material preparation failed: " + repr(manifest))
+
+          mat_status = manifest.get("materialStatus")
+          if mat_status is not None and mat_status != "prepared-executable":
+              raise SystemExit(
+                  "Official Web material is not prepared-executable (got " + repr(mat_status) + "): " + repr(manifest)
+              )
+
+          exported = {}
+          env_block = manifest.get("env")
+          if isinstance(env_block, dict):
+              for k, v in env_block.items():
+                  if isinstance(k, str) and isinstance(v, str) and v.strip():
+                      exported[k] = v.strip()
+
+          pnpm_tc = manifest.get("pnpmToolchain")
+          if isinstance(pnpm_tc, dict):
+              if "DSH_PNPM_ARTIFACT_DIR" not in exported and isinstance(pnpm_tc.get("artifactDir"), str) and pnpm_tc["artifactDir"].strip():
+                  exported["DSH_PNPM_ARTIFACT_DIR"] = pnpm_tc["artifactDir"].strip()
+              if "DSH_PNPM_SHA256" not in exported and isinstance(pnpm_tc.get("binSha256"), str) and pnpm_tc["binSha256"].strip():
+                  exported["DSH_PNPM_SHA256"] = pnpm_tc["binSha256"].strip()
+
+          key_mappings = [
+              ("DSH_DISTRIBUTION_INDEX_DIR", ("indexDir", "distributionIndexDir", "materialIndexDir")),
+              ("DSH_UPSTREAM_GIT_DIR", ("upstreamGitDir", "gitDir")),
+              ("DSH_PNPM_ARTIFACT_DIR", ("pnpmArtifactDir",)),
+              ("DSH_PNPM_SHA256", ("pnpmSha256",)),
+              ("PNPM_STORE_DIR", ("pnpmStoreDir", "storeDir")),
+          ]
+          for env_key, candidates in key_mappings:
+              if env_key in exported:
+                  continue
+              for candidate in candidates:
+                  val = manifest.get(candidate)
+                  if isinstance(val, str) and val.strip():
+                      exported[env_key] = val.strip()
+                      break
+
+          if "DSH_DISTRIBUTION_INDEX_DIR" not in exported and "DSH_UPSTREAM_GIT_DIR" not in exported:
+              raise SystemExit(
+                  "Official Web material manifest did not export DSH_DISTRIBUTION_INDEX_DIR or DSH_UPSTREAM_GIT_DIR: "
+                  + repr(manifest)
+              )
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              for k, v in sorted(exported.items()):
+                  env_file.write(k + "=" + v + "\n")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as summary_file:
+                  summary_file.write(
+                      "- Official Web material status: `" + str(mat_status) + "` (exports: `" + ", ".join(sorted(exported.keys())) + "`)\n"
+                  )
+          PY
+
+      - name: Run official web live test (positive acceptance, expect_blocked=false)
+        id: run_positive_live
+        env:
+          EXPECT_BLOCKED: "false"
+          PLAYWRIGHT_JSON_OUTPUT_FILE: test-results/official-web-live/playwright-report.json
+        run: |
+          mkdir -p test-results/official-web-live
+          set +e
+          pnpm run test:live:official -- --reporter=list,json
+          EXIT_CODE=$?
+          set -e
+          printf '%s\n' "${EXIT_CODE}" > test-results/official-web-live/exit-code.txt
+          echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
+          if [ "${EXIT_CODE}" -ne 0 ]; then
+            echo "POSITIVE-GATE FAILURE: test:live:official exited with code ${EXIT_CODE} (expect_blocked=false requires exit 0)." >&2
+            exit "${EXIT_CODE}"
+          fi
+
+      - name: Evaluate positive-gate strict exit-0 contract
+        id: eval_positive_gate
+        if: ${{ !cancelled() && (steps.run_positive_live.outcome == 'success' || steps.run_positive_live.outcome == 'failure') }}
+        env:
+          GATE_MODE: positive
+          EXPECT_BLOCKED: "false"
+          OBSERVED_EXIT_CODE: ${{ steps.run_positive_live.outputs.exit_code }}
+          DIAGNOSTIC_JSON_FILE: test-results/official-web-live/diagnostic.json
+          PLAYWRIGHT_REPORT_FILE: test-results/official-web-live/playwright-report.json
+          GATE_DIAGNOSTIC_OUT: test-results/official-web-live/gate-diagnostic.json
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import sys
+
+          ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+          def strip_ansi(text):
+              return ANSI_RE.sub("", text or "")
+
+
+          def parse_kv_line(text):
+              for raw_line in strip_ansi(text).splitlines():
+                  if "outcomeKind=" not in raw_line:
+                      continue
+                  fields = {}
+                  for segment in raw_line.split(" | "):
+                      part = segment.strip()
+                      if part.startswith("Error:"):
+                          part = part[len("Error:"):].strip()
+                      if "=" not in part:
+                          continue
+                      key, val = part.split("=", 1)
+                      key = key.strip()
+                      if key in (
+                          "outcomeKind",
+                          "sourceMode",
+                          "firstBlocker.stage",
+                          "firstBlocker.reason",
+                          "nextRequiredInput",
+                          "missingArtifact",
+                      ):
+                          fields[key] = val.strip()
+                  if "outcomeKind" in fields:
+                      return {
+                          "outcomeKind": fields.get("outcomeKind"),
+                          "sourceMode": fields.get("sourceMode"),
+                          "firstBlocker": {
+                              "stage": fields.get("firstBlocker.stage"),
+                              "reason": fields.get("firstBlocker.reason"),
+                          },
+                          "nextRequiredInput": fields.get("nextRequiredInput"),
+                          "missingArtifact": fields.get("missingArtifact"),
+                      }
+              return None
+
+
+          def normalize_direct_diag(data):
+              if not isinstance(data, dict):
+                  return None
+              blocker = data.get("firstBlocker")
+              if not isinstance(blocker, dict):
+                  blocker = {}
+              stage = blocker.get("stage", data.get("firstBlocker.stage"))
+              reason = blocker.get("reason", data.get("firstBlocker.reason"))
+              if data.get("outcomeKind") is None and stage is None and reason is None:
+                  return None
+              return {
+                  "outcomeKind": data.get("outcomeKind"),
+                  "sourceMode": data.get("sourceMode"),
+                  "firstBlocker": {
+                      "stage": stage,
+                      "reason": reason,
+                  },
+                  "nextRequiredInput": data.get("nextRequiredInput"),
+                  "missingArtifact": data.get("missingArtifact"),
+              }
+
+
+          def extract_from_playwright_report(report_path):
+              with open(report_path, encoding="utf-8") as fh:
+                  report = json.load(fh)
+
+              texts = []
+              attachments = []
+
+              def walk_suite(suite):
+                  for spec in suite.get("specs", []) or []:
+                      for test in spec.get("tests", []) or []:
+                          for res in test.get("results", []) or []:
+                              for att in res.get("attachments", []) or []:
+                                  attachments.append(att)
+                              for err in res.get("errors", []) or []:
+                                  if isinstance(err, dict) and err.get("message"):
+                                      texts.append(str(err["message"]))
+                              single_err = res.get("error")
+                              if isinstance(single_err, dict) and single_err.get("message"):
+                                  texts.append(str(single_err["message"]))
+                              for stream_key in ("stderr", "stdout"):
+                                  for chunk in res.get(stream_key, []) or []:
+                                      if isinstance(chunk, dict) and chunk.get("text"):
+                                          texts.append(str(chunk["text"]))
+                                      elif isinstance(chunk, str):
+                                          texts.append(chunk)
+                  for child in suite.get("suites", []) or []:
+                      walk_suite(child)
+
+              for top_suite in report.get("suites", []) or []:
+                  walk_suite(top_suite)
+
+              for att in attachments:
+                  if not isinstance(att, dict):
+                      continue
+                  if att.get("contentType") != "application/json":
+                      continue
+                  payload = None
+                  if att.get("body"):
+                      try:
+                          raw = base64.b64decode(att["body"]).decode("utf-8")
+                          payload = json.loads(raw)
+                      except Exception:
+                          payload = None
+                  elif att.get("path") and os.path.isfile(att["path"]):
+                      try:
+                          with open(att["path"], encoding="utf-8") as afh:
+                              payload = json.load(afh)
+                      except Exception:
+                          payload = None
+                  norm = normalize_direct_diag(payload)
+                  if norm is not None:
+                      return norm, report_path + "#attachment"
+
+              for text in texts:
+                  parsed = parse_kv_line(text)
+                  if parsed is not None:
+                      return parsed, report_path + "#error-message"
+
+              return None, None
+
+
+          def load_diagnostic(diag_file, pw_report_file):
+              if diag_file and os.path.isfile(diag_file):
+                  try:
+                      with open(diag_file, encoding="utf-8") as fh:
+                          raw = json.load(fh)
+                      norm = normalize_direct_diag(raw)
+                      if norm is not None:
+                          return norm, diag_file
+                  except Exception as exc:
+                      return None, "parse-error:" + diag_file + ":" + str(exc)
+              if pw_report_file and os.path.isfile(pw_report_file):
+                  try:
+                      return extract_from_playwright_report(pw_report_file)
+                  except Exception as exc:
+                      return None, "parse-error:" + pw_report_file + ":" + str(exc)
+              return None, None
+
+
+          expect_blocked = os.environ.get("EXPECT_BLOCKED", "").strip().lower()
+          raw_exit = os.environ.get("OBSERVED_EXIT_CODE", "").strip()
+          try:
+              exit_code = int(raw_exit)
+          except ValueError:
+              print("ERROR: Missing or non-integer OBSERVED_EXIT_CODE: " + repr(raw_exit), file=sys.stderr)
+              sys.exit(1)
+
+          diag_file = os.environ.get("DIAGNOSTIC_JSON_FILE", "test-results/official-web-live/diagnostic.json")
+          pw_report_file = os.environ.get(
+              "PLAYWRIGHT_REPORT_FILE", "test-results/official-web-live/playwright-report.json"
+          )
+          out_file = os.environ.get(
+              "GATE_DIAGNOSTIC_OUT", "test-results/official-web-live/gate-diagnostic.json"
+          )
+
+          diag, diag_source = load_diagnostic(diag_file, pw_report_file)
+          observed_outcome = diag.get("outcomeKind") if diag else ("live-page-reached" if exit_code == 0 else None)
+          observed_blocker = (diag.get("firstBlocker") or {}) if diag else {}
+          observed_stage = observed_blocker.get("stage")
+          observed_reason = observed_blocker.get("reason")
+
+          failures = []
+          final_exit = 0
+          if expect_blocked != "false":
+              failures.append(
+                  "Positive-gate invariant violated: EXPECT_BLOCKED must be 'false', got " + repr(expect_blocked)
+              )
+              final_exit = 1
+          if exit_code != 0:
+              failures.append(
+                  "Positive-gate requires exit code 0 (expect_blocked=false), but test:live:official exited with "
+                  + str(exit_code)
+              )
+              final_exit = exit_code
+          elif diag is not None and diag.get("outcomeKind") == "blocked-offline":
+              failures.append(
+                  "Positive-gate refused green: exit code was 0, but diagnostic reported outcomeKind='blocked-offline'."
+              )
+              final_exit = 1
+
+          verdict = "passed" if not failures else "failed"
+          record = {
+              "gate": "positive-gate",
+              "expectBlocked": False,
+              "observedExitCode": exit_code,
+              "finalExitCode": final_exit,
+              "diagnosticSource": diag_source,
+              "observed": {
+                  "outcomeKind": observed_outcome,
+                  "sourceMode": diag.get("sourceMode") if diag else None,
+                  "firstBlocker": {
+                      "stage": observed_stage,
+                      "reason": observed_reason,
+                  },
+                  "nextRequiredInput": diag.get("nextRequiredInput") if diag else None,
+                  "missingArtifact": diag.get("missingArtifact") if diag else None,
+              },
+              "verdict": verdict,
+              "failures": failures,
+          }
+
+          out_dir = os.path.dirname(out_file)
+          if out_dir:
+              os.makedirs(out_dir, exist_ok=True)
+          with open(out_file, "w", encoding="utf-8") as fh:
+              json.dump(record, fh, indent=2)
+              fh.write("\n")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("### Official Web Positive Gate\n")
+                  sf.write("- Verdict: `" + verdict + "`\n")
+                  sf.write("- Expect blocked: `false`\n")
+                  sf.write("- Observed exit code: `" + str(exit_code) + "` (required: `0`)\n")
+                  sf.write("- Diagnostic source: `" + str(diag_source) + "`\n")
+                  sf.write("- Observed `outcomeKind`: `" + str(observed_outcome) + "`\n")
+                  if observed_stage or observed_reason:
+                      sf.write("- First blocker stage: `" + str(observed_stage) + "`\n")
+                      sf.write("- First blocker reason: `" + str(observed_reason) + "`\n")
+                  if failures:
+                      sf.write("- Failures:\n")
+                      for item in failures:
+                          sf.write("  - " + item + "\n")
+
+          print(json.dumps(record, indent=2))
+          if failures:
+              for item in failures:
+                  print("POSITIVE-GATE FAILURE: " + item, file=sys.stderr)
+              sys.exit(final_exit)
+          PY
+
+      - name: Upload positive-gate test results and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: official-web-positive-gate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            test-results/
+            pnpm-11-28-5-manifest.json
+          if-no-files-found: warn
