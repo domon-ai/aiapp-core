@@ -490,8 +490,39 @@ test.describe('React 首屏接管与同窗基线（R8 真实浏览器黑盒验�
       });
 
       await page.addInitScript(`
-        window.__aiappTiming = { navStart: performance.now() };
+        window.__aiappTiming = { navStart: performance.now(), shellVisibleBeforeReact: false };
+        let reactReadyFired = false;
+        const checkStaticShell = () => {
+          const t = window.__aiappTiming;
+          if (!t || t.shellVisibleBeforeReact || reactReadyFired) return false;
+          const el = document.getElementById('static-shell');
+          if (!el) return false;
+          if (!(el.textContent || '').trim()) return false;
+          const style = window.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden') return false;
+          if (el.getBoundingClientRect().height <= 0) return false;
+          t.shellVisibleMs = Number((performance.now() - t.navStart).toFixed(2));
+          t.shellVisibleBeforeReact = true;
+          return true;
+        };
+        const observer = new MutationObserver(() => {
+          if (checkStaticShell()) {
+            observer.disconnect();
+          }
+        });
+        observer.observe(document, { childList: true, subtree: true });
+        document.addEventListener(
+          'DOMContentLoaded',
+          () => {
+            if (checkStaticShell()) {
+              observer.disconnect();
+            }
+          },
+          { once: true },
+        );
         window.addEventListener('aiapp:react-ready', () => {
+          reactReadyFired = true;
+          observer.disconnect();
           const t = window.__aiappTiming;
           if (t) t.reactReadyMs = Number((performance.now() - t.navStart).toFixed(2));
         });
@@ -506,14 +537,32 @@ test.describe('React 首屏接管与同窗基线（R8 真实浏览器黑盒验�
       const loaderGetsBefore = statsBefore.loaderGets;
       const loaderBindsBefore = statsBefore.loaderBinds;
       const dispatchesBefore = statsBefore.businessDispatches ?? 0;
-      const tStart = performance.now();
       await page.goto(app.origin, { waitUntil: 'domcontentloaded' });
-      await expect(page.locator('#static-shell')).toBeVisible();
-      const shellVisibleMs = Number((performance.now() - tStart).toFixed(2));
 
       await page.waitForFunction(
         () => (globalThis as unknown as Record<string, unknown>).__deferredAutoSettled === true,
       );
+
+      const timings = await page.evaluate(
+        () =>
+          (
+            globalThis as unknown as {
+              __aiappTiming?: {
+                navStart: number;
+                shellVisibleMs?: number;
+                shellVisibleBeforeReact?: boolean;
+                reactReadyMs?: number;
+                deferredAutoSettledMs?: number;
+              };
+            }
+          ).__aiappTiming,
+      );
+      expect(timings?.shellVisibleBeforeReact).toBe(true);
+      expect(typeof timings?.shellVisibleMs).toBe('number');
+      expect(typeof timings?.reactReadyMs).toBe('number');
+      expect(timings!.shellVisibleMs!).toBeLessThanOrEqual(timings!.reactReadyMs!);
+      await expect(page.locator('#react-workspace')).toBeVisible();
+      await expect(page.locator('#static-shell')).toHaveCount(0);
 
       await expect(page.locator('[data-deferred-module="auto-outline"]')).toHaveAttribute(
         'data-deferred-state',
@@ -557,13 +606,10 @@ test.describe('React 首屏接管与同窗基线（R8 真实浏览器黑盒验�
       expect(hostResp.status()).toBe(200);
       const firstHostActionMs = Number((performance.now() - tActionStart).toFixed(2));
 
-      const timings = await page.evaluate(
-        () => (globalThis as unknown as Record<string, Record<string, number>>).__aiappTiming,
-      );
       const baselineReport = {
-        shellVisibleMs,
-        reactReadyMs: timings?.['reactReadyMs'] ?? null,
-        deferredAutoSettledMs: timings?.['deferredAutoSettledMs'] ?? null,
+        shellVisibleMs: timings?.shellVisibleMs ?? null,
+        reactReadyMs: timings?.reactReadyMs ?? null,
+        deferredAutoSettledMs: timings?.deferredAutoSettledMs ?? null,
         firstHostActionMs,
         shellOnlyComparison: {
           shellOnlyVisibleMs,

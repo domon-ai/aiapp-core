@@ -22,9 +22,17 @@ const REPO_ROOT = resolve(THIS_DIR, '../..');
 const TSX_BIN = join(REPO_ROOT, 'node_modules', '.bin', 'tsx');
 const BOOT_HANDOFF_BUILD = join(REPO_ROOT, 'examples', 'dsh-boot-handoff', 'scripts', 'build.ts');
 const COMPOSER_BUILD = join(REPO_ROOT, 'examples', 'dsh-official-composer', 'scripts', 'build.ts');
+const REACT_FIRST_SCREEN_BUILD = join(
+  REPO_ROOT,
+  'examples',
+  'react-first-screen',
+  'scripts',
+  'build.ts',
+);
 
 const BOOT_TEMP_PREFIX = 'aiapp-dsh-boot-handoff-input-';
 const COMPOSER_TEMP_PREFIX = 'aiapp-dsh-official-composer-input-';
+const REACT_TEMP_PREFIX = 'aiapp-react-first-screen-input-';
 
 interface CliRunResult {
   exitCode: number | null;
@@ -240,6 +248,78 @@ test.describe('first-screen build scripts temp input isolation (Z22 / F8)', () =
     }
   });
 
+  test('react-first-screen normal --origin build preserves caller sentinel, cleans up temp input, and keeps deterministic releaseId', async () => {
+    const testRoot = mkdtempSync(join(tmpdir(), 'aiapp-z22-react-ok-'));
+    const isolatedTmpDir = join(testRoot, 'tmpdir');
+    mkdirSync(isolatedTmpDir, { recursive: true });
+
+    const observedTempDirs = new Set<string>();
+    const watcher = watch(isolatedTmpDir, (_event, filename) => {
+      if (typeof filename === 'string' && filename.startsWith(REACT_TEMP_PREFIX)) {
+        observedTempDirs.add(filename);
+      }
+    });
+
+    try {
+      const origin = 'http://127.0.0.1:18792';
+      const workDirA = join(testRoot, 'work-a');
+      const sentinelA = createSentinel(
+        workDirA,
+        'app.resolved.json',
+        'SYNTHETIC_MARKER_REACT_FIRST_SCREEN_A::do-not-overwrite-or-delete\n',
+      );
+
+      const runA = await runTsxBuild(
+        REACT_FIRST_SCREEN_BUILD,
+        ['--work-dir', workDirA, '--origin', origin],
+        isolatedTmpDir,
+      );
+      expect(runA.exitCode, `stderr:\n${runA.stderr}`).toBe(0);
+      expect(runA.stdout).toContain('build ok');
+
+      expectSentinelUnchanged(sentinelA);
+      expect(readdirSync(workDirA).sort()).toEqual([
+        'app.resolved.json',
+        'artifacts',
+        'build-info.json',
+        'db.sqlite',
+        'kernels',
+        'lock.json',
+      ]);
+
+      const lockA = JSON.parse(readFileSync(join(workDirA, 'lock.json'), 'utf8')) as {
+        app: { domains: string[] };
+      };
+      expect(lockA.app.domains).toEqual([origin]);
+      const releaseIdA = extractReleaseId(runA.stdout);
+      expect(releaseIdA).toBe(digestOfJson(lockA));
+      expect(listMatchingEntries(isolatedTmpDir, REACT_TEMP_PREFIX)).toEqual([]);
+
+      // Deterministic releaseId check: second invocation with identical input in a new workDir
+      // uses its own fresh temp input dir and produces the exact same releaseId.
+      const workDirB = join(testRoot, 'work-b');
+      const sentinelB = createSentinel(
+        workDirB,
+        'app.resolved.json',
+        'SYNTHETIC_MARKER_REACT_FIRST_SCREEN_B::do-not-overwrite-or-delete\n',
+      );
+
+      const runB = await runTsxBuild(
+        REACT_FIRST_SCREEN_BUILD,
+        ['--work-dir', workDirB, '--origin', origin],
+        isolatedTmpDir,
+      );
+      expect(runB.exitCode, `stderr:\n${runB.stderr}`).toBe(0);
+      expectSentinelUnchanged(sentinelB);
+      expect(extractReleaseId(runB.stdout)).toBe(releaseIdA);
+      expect(listMatchingEntries(isolatedTmpDir, REACT_TEMP_PREFIX)).toEqual([]);
+      expect(observedTempDirs.size).toBeGreaterThanOrEqual(2);
+    } finally {
+      watcher.close();
+      rmSync(testRoot, { recursive: true, force: true });
+    }
+  });
+
   test('early failure on bad declaration preserves caller sentinels, cleans up temp inputs, and returns exit code 1', async () => {
     const testRoot = mkdtempSync(join(tmpdir(), 'aiapp-z22-bad-decl-'));
     const isolatedTmpDir = join(testRoot, 'tmpdir');
@@ -247,10 +327,12 @@ test.describe('first-screen build scripts temp input isolation (Z22 / F8)', () =
 
     const observedBootTempDirs = new Set<string>();
     const observedComposerTempDirs = new Set<string>();
+    const observedReactTempDirs = new Set<string>();
     const watcher = watch(isolatedTmpDir, (_event, filename) => {
       if (typeof filename !== 'string') return;
       if (filename.startsWith(BOOT_TEMP_PREFIX)) observedBootTempDirs.add(filename);
       if (filename.startsWith(COMPOSER_TEMP_PREFIX)) observedComposerTempDirs.add(filename);
+      if (filename.startsWith(REACT_TEMP_PREFIX)) observedReactTempDirs.add(filename);
     });
 
     try {
@@ -295,6 +377,26 @@ test.describe('first-screen build scripts temp input isolation (Z22 / F8)', () =
       expect(readdirSync(composerWorkDir)).toEqual(['.app-full.resolved.json']);
       expect(listMatchingEntries(isolatedTmpDir, COMPOSER_TEMP_PREFIX)).toEqual([]);
       expect(observedComposerTempDirs.size).toBeGreaterThanOrEqual(1);
+
+      // Failure path 3: react-first-screen with pre-existing caller sentinel
+      const reactWorkDir = join(testRoot, 'react-fail-work');
+      const reactSentinel = createSentinel(
+        reactWorkDir,
+        'app.resolved.json',
+        'SYNTHETIC_MARKER_REACT_FAIL::must-survive-early-throw\n',
+      );
+      const reactFail = await runTsxBuild(
+        REACT_FIRST_SCREEN_BUILD,
+        ['--work-dir', reactWorkDir, '--origin', badOrigin],
+        isolatedTmpDir,
+      );
+      expect(reactFail.exitCode).toBe(1);
+      expect(reactFail.stderr).toContain('build failed:');
+      expect(reactFail.stderr).toContain('app.json.domains[0]');
+      expectSentinelUnchanged(reactSentinel);
+      expect(readdirSync(reactWorkDir)).toEqual(['app.resolved.json']);
+      expect(listMatchingEntries(isolatedTmpDir, REACT_TEMP_PREFIX)).toEqual([]);
+      expect(observedReactTempDirs.size).toBeGreaterThanOrEqual(1);
 
       // Non-existent workDir must not even be created when bad declaration fails early.
       const untouchedMissingDir = join(testRoot, 'never-created-workdir');
