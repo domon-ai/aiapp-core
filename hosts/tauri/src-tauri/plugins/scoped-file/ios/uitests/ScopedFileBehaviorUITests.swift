@@ -164,7 +164,11 @@ final class ScopedFileBehaviorUITests: XCTestCase {
                 }
             }
         }
-        let containsPred = NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", name, name)
+        let containsPred = NSPredicate(
+            format: "(label CONTAINS %@ OR value CONTAINS %@) AND NOT (label BEGINSWITH 'Name Contains') AND NOT (label BEGINSWITH 'Filename Contains')",
+            name,
+            name
+        )
         for root in running {
             for query in [root.cells, root.staticTexts, root.buttons] {
                 let el = query.matching(containsPred).firstMatch
@@ -253,7 +257,7 @@ final class ScopedFileBehaviorUITests: XCTestCase {
                     if let locEl = findAnyElement(named: locationName, in: roots) {
                         tapElementSafely(locEl)
                         tappedOnMyPhone = true
-                        RunLoop.current.run(until: Date().addingTimeInterval(0.8))
+                        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
                         break
                     }
                 }
@@ -288,9 +292,9 @@ final class ScopedFileBehaviorUITests: XCTestCase {
                     let searchField = root.searchFields.firstMatch
                     if searchField.exists && searchField.isHittable {
                         searchField.tap()
-                        searchField.typeText(fileStem)
+                        searchField.typeText(fileStem + "\n")
                         triedSearch = true
-                        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+                        RunLoop.current.run(until: Date().addingTimeInterval(2.0))
                         break
                     }
                 }
