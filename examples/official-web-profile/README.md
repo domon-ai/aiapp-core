@@ -40,6 +40,24 @@ Evaluated under `{ platform: 'linux', profile: 'web', offline: true }`:
   - `offline-filtered-install`, `build-host-and-client-libs`, `boot-official-web-cli`, `http-readiness-probe`, and live official Web page Chromium zero-click / first-local-action checks are **NOT RUN** offline because neither exact `pnpm@11.28.5` nor a complete prebuilt `dsh-v0.2.2-rc.4` Web distribution is present locally.
   - `tests/official-web-live-r10/` exits non-zero when the live official Web page is unreachable.
 
+## Quickstart: Provisioning `pnpm@11.28.5` Executable Material
+
+Other developers can obtain a digest-verified `prepared-executable` `pnpm@11.28.5` directory with a single command (stored in gitignored `.local/toolchain/pnpm-11.28.5/`):
+
+```bash
+# 1. Download, verify SHA-256 + SHA-512 SRI, extract safely, and verify `--version === 11.28.5`:
+pnpm run prepare:pnpm-11.28.5
+
+# 2. Export DSH_PNPM_ARTIFACT_DIR & DSH_PNPM_SHA256 into your shell:
+eval "$(pnpm run --silent prepare:pnpm-11.28.5 -- --print-env)"
+
+# Offline / air-gapped from a pre-downloaded tarball (still digest-verified):
+pnpm run prepare:pnpm-11.28.5 -- --tarball /path/to/pnpm-11.28.5.tgz
+
+# Verify existing material offline without touching network or disk:
+pnpm run prepare:pnpm-11.28.5 -- --verify-only --json
+```
+
 ## Verification Commands
 
 ```bash

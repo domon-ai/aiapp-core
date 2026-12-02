@@ -22,6 +22,7 @@
     "release:admin": "tsx scripts/release-admin.ts .local/hello/db.sqlite .local/hello",
     "test:e2e": "playwright test",
     "typecheck": "tsc --noEmit",
+    "prepare:pnpm-11.28.5": "node scripts/prepare-pnpm-11-28-5.mjs",
     "test:live:official": "playwright test -c tests/official-web-live-r10/playwright.live.config.ts"
   },
   "devDependencies": {

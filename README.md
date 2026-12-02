@@ -172,6 +172,8 @@ pnpm exec tsx scripts/release-admin.ts .local/demo/db.sqlite .local/demo activat
 pnpm kernel:admin prepare --db .local/demo/db.sqlite --work-dir .local/demo --version 0.2.2-rc.4
 pnpm kernel:admin list --db .local/demo/db.sqlite
 cargo build --offline --manifest-path hosts/tauri/src-tauri/Cargo.toml
+# Optional: provision digest-pinned pnpm@11.28.5 executable material for Official Web Profile:
+pnpm run prepare:pnpm-11.28.5
 ```
 
 ## Dual-version DSH kernel walkthrough (rc.4 & rc.5 from an empty directory)

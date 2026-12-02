@@ -7,6 +7,10 @@ on:
         description: Expect non-zero exit when pnpm@11.28.5 / prebuilt web distribution is absent
         type: boolean
         default: true
+      prepare_pnpm:
+        description: Provision pinned pnpm@11.28.5 executable material via scripts/prepare-pnpm-11-28-5.mjs with Actions cache
+        type: boolean
+        default: true
 
 jobs:
   official-web-live-gate:
@@ -32,6 +36,29 @@ jobs:
 
       - name: Install Playwright Chromium
         run: pnpm exec playwright install chromium --with-deps
+
+      - name: Cache pnpm@11.28.5 executable material
+        if: ${{ inputs.prepare_pnpm }}
+        uses: actions/cache@v4
+        with:
+          path: .local/toolchain/pnpm-11.28.5
+          key: pnpm-11.28.5-1ef4e447a68713656064f3f174c0f44719960a043a3fe2299169d08cf1dbf8ee
+
+      - name: Provision pnpm@11.28.5 executable material
+        if: ${{ inputs.prepare_pnpm }}
+        run: |
+          node scripts/prepare-pnpm-11-28-5.mjs --json > pnpm-11-28-5-manifest.json
+          cat pnpm-11-28-5-manifest.json
+          python3 -c '
+          import json, os
+          m = json.load(open("pnpm-11-28-5-manifest.json", encoding="utf-8"))
+          assert m["ok"] is True and m["materialStatus"] == "prepared-executable", m
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"DSH_PNPM_ARTIFACT_DIR={m[\"artifactDir\"]}\n")
+              f.write(f"DSH_PNPM_SHA256={m[\"binSha256\"]}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(f"- `pnpm@11.28.5` material: `{m[\"materialStatus\"]}` (`{m[\"artifactDir\"]}`)\n")
+          '
 
       - name: Run official web live test
         env:
