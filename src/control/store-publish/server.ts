@@ -141,6 +141,7 @@ export interface StorePublishInput {
   workDir: string;
   workRoot: string;
   allowedOrigins: readonly string[];
+  allowedCandidateReleaseIds?: readonly string[];
   expectedGeneration: number;
 }
 
@@ -471,6 +472,7 @@ export async function loadOperateBackend(operateModulePath?: string): Promise<St
             environment: input.environment,
             allowedOrigins: input.allowedOrigins,
             workRoot: input.workRoot,
+            allowedCandidateReleaseIds: input.allowedCandidateReleaseIds ?? [input.candidateReleaseId],
           },
           candidateWorkDirResolver: (releaseId: string) =>
             releaseId === input.candidateReleaseId ? input.workDir : undefined,
@@ -1030,6 +1032,7 @@ export async function startStorePublishServer(
           workDir: candidate.workDir,
           workRoot: config.workRoot,
           allowedOrigins: config.allowedOrigins,
+          allowedCandidateReleaseIds: config.candidates.map((c) => c.releaseId),
           expectedGeneration: payload.expectedGeneration,
         });
         sendJson(res, 200, formatPublishResponse(result));
