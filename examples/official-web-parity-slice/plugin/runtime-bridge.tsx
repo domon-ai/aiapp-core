@@ -150,14 +150,6 @@ interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: string;
 }
 
-function Button({ variant = 'secondary', type = 'button', children, ...rest }: ButtonProps) {
-  return (
-    <button type={type} data-variant={variant} {...rest}>
-      {children}
-    </button>
-  );
-}
-
 interface ModalProps {
   open: boolean;
   onClose?: () => void;
@@ -170,177 +162,255 @@ interface ModalProps {
   children?: React.ReactNode;
 }
 
-function Modal({
-  open,
-  onClose,
-  title,
-  description,
-  closeLabel,
-  headless,
-  shortcutModal,
-  className,
-  children,
-}: ModalProps) {
-  const dialogRef = React.useRef<HTMLDivElement>(null);
-  const onCloseRef = React.useRef(onClose);
-  onCloseRef.current = onClose;
+export function createUiPrimitives(ReactImpl: typeof React) {
+  const h = ReactImpl.createElement;
 
-  React.useLayoutEffect(() => {
-    const el = dialogRef.current;
-    if (!open || !el) return;
-    modalCloseHandlers.set(el, () => onCloseRef.current?.());
-    return () => {
-      modalCloseHandlers.delete(el);
-    };
-  }, [open]);
-
-  React.useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.key === 'Escape' &&
-        !event.defaultPrevented &&
-        !event.ctrlKey &&
-        !event.altKey &&
-        !event.metaKey &&
-        !event.shiftKey
-      ) {
-        const dialogs = [...document.querySelectorAll(modalSelector)];
-        if (dialogs.at(-1) === dialogRef.current) {
-          event.preventDefault();
-          event.stopPropagation();
-          onCloseRef.current?.();
-        }
-      }
-    };
-    document.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      document.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [open]);
-
-  if (!open) {
-    return null;
+  function Button({ variant = 'secondary', type = 'button', children, ...rest }: ButtonProps) {
+    return h('button', { type, 'data-variant': variant, ...rest }, children);
   }
 
-  return (
-    <div
-      ref={dialogRef}
-      role="dialog"
-      aria-modal="true"
-      aria-label={title}
-      data-shortcut-modal={shortcutModal}
-      className={className}
-      tabIndex={-1}
-      style={{
-        position: 'fixed',
-        inset: '10% auto auto 50%',
-        transform: 'translateX(-50%)',
-        zIndex: 1000,
-        background: '#ffffff',
-        color: '#0f172a',
-        border: '1px solid #cbd5e1',
-        borderRadius: '12px',
-        padding: '16px',
-        minWidth: 'min(520px, 90vw)',
-        maxHeight: '75vh',
-        overflow: 'auto',
-        boxShadow: '0 20px 45px rgba(15, 23, 42, 0.22)',
-      }}
-    >
-      {!headless && title ? (
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
-          <h2 style={{ margin: 0, fontSize: '16px' }}>{title}</h2>
-          {closeLabel ? (
-            <button type="button" aria-label={closeLabel} onClick={() => onCloseRef.current?.()}>
-              ×
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-      {!headless && description ? <p style={{ margin: '0 0 12px 0' }}>{description}</p> : null}
-      {children}
-    </div>
-  );
-}
+  function Modal({
+    open,
+    onClose,
+    title,
+    description,
+    closeLabel,
+    headless,
+    shortcutModal,
+    className,
+    children,
+  }: ModalProps) {
+    const dialogRef = ReactImpl.useRef<HTMLDivElement>(null);
+    const onCloseRef = ReactImpl.useRef(onClose);
+    onCloseRef.current = onClose;
+    const previousActiveElementRef = ReactImpl.useRef<HTMLElement | null>(null);
+    const wasOpenRef = ReactImpl.useRef(false);
 
-function ShortcutKeys({ keys, className }: { keys: readonly string[]; className?: string }) {
-  return (
-    <span className={className} style={{ display: 'inline-flex', gap: '4px', alignItems: 'center' }}>
-      {keys.map((key, index) => (
-        <kbd
-          key={`${key}-${index}`}
-          style={{
-            padding: '2px 6px',
-            borderRadius: '4px',
-            border: '1px solid #cbd5e1',
-            background: '#f8fafc',
-            fontSize: '12px',
-          }}
-        >
-          {key}
-        </kbd>
-      ))}
-    </span>
-  );
-}
+    if (open && !wasOpenRef.current && previousActiveElementRef.current === null && typeof document !== 'undefined') {
+      const active = document.activeElement;
+      previousActiveElementRef.current = active instanceof HTMLElement ? active : null;
+    }
 
-function Tooltip({
-  label,
-  disabled,
-  children,
-}: {
-  label?: string;
-  disabled?: boolean;
-  shortcutKeys?: readonly string[];
-  children: React.ReactNode;
-}) {
-  return <span title={disabled ? undefined : label}>{children}</span>;
-}
+    ReactImpl.useLayoutEffect(() => {
+      const wasOpen = wasOpenRef.current;
+      wasOpenRef.current = open;
+      if (!wasOpen && open) {
+        if (previousActiveElementRef.current === null && typeof document !== 'undefined') {
+          const active = document.activeElement;
+          previousActiveElementRef.current = active instanceof HTMLElement ? active : null;
+        }
+      } else if (wasOpen && !open) {
+        const prev = previousActiveElementRef.current;
+        previousActiveElementRef.current = null;
+        if (prev && prev.isConnected) {
+          focusWithoutRing(prev);
+        }
+      }
+    }, [open]);
 
-function Toast({
-  text,
-  onDone,
-  icon,
-}: {
-  text: string;
-  onDone?: () => void;
-  icon?: React.ReactNode;
-}) {
-  React.useEffect(() => {
-    if (!onDone) return;
-    const timer = setTimeout(onDone, 3000);
-    return () => clearTimeout(timer);
-  }, [onDone, text]);
+    ReactImpl.useEffect(() => {
+      return () => {
+        if (wasOpenRef.current) {
+          wasOpenRef.current = false;
+          const prev = previousActiveElementRef.current;
+          previousActiveElementRef.current = null;
+          if (prev && prev.isConnected) {
+            focusWithoutRing(prev);
+          }
+        }
+      };
+    }, []);
 
-  return (
-    <div role="status" style={{ marginTop: '8px', fontSize: '13px', display: 'flex', gap: '6px' }}>
-      {icon}
-      <span>{text}</span>
-    </div>
-  );
-}
+    ReactImpl.useLayoutEffect(() => {
+      const el = dialogRef.current;
+      if (!open || !el) return;
+      modalCloseHandlers.set(el, () => onCloseRef.current?.());
+      return () => {
+        modalCloseHandlers.delete(el);
+      };
+    }, [open]);
 
-function IconCloseOutlineRegular(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" {...props}>
-      <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-    </svg>
-  );
-}
+    ReactImpl.useEffect(() => {
+      if (!open) return;
+      const onKeyDown = (event: KeyboardEvent) => {
+        if (
+          event.key === 'Escape' &&
+          !event.defaultPrevented &&
+          !event.ctrlKey &&
+          !event.altKey &&
+          !event.metaKey &&
+          !event.shiftKey
+        ) {
+          const dialogs = [...document.querySelectorAll(modalSelector)];
+          if (dialogs.at(-1) === dialogRef.current) {
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation?.();
+            onCloseRef.current?.();
+          }
+        }
+      };
+      document.addEventListener('keydown', onKeyDown, true);
+      return () => {
+        document.removeEventListener('keydown', onKeyDown, true);
+      };
+    }, [open]);
 
-function IconRefreshOutlineRegular(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true" {...props}>
-      <path
-        d="M13 8A5 5 0 1 1 11.5 4.5M13 2.5V5.5H10"
-        stroke="currentColor"
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
+    if (!open) {
+      return null;
+    }
+
+    return h(
+      'div',
+      {
+        ref: dialogRef,
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': title,
+        'data-shortcut-modal': shortcutModal,
+        className,
+        tabIndex: -1,
+        style: {
+          position: 'fixed',
+          inset: '10% auto auto 50%',
+          transform: 'translateX(-50%)',
+          zIndex: 1000,
+          background: '#ffffff',
+          color: '#0f172a',
+          border: '1px solid #cbd5e1',
+          borderRadius: '12px',
+          padding: '16px',
+          minWidth: 'min(520px, 90vw)',
+          maxHeight: '75vh',
+          overflow: 'auto',
+          boxShadow: '0 20px 45px rgba(15, 23, 42, 0.22)',
+        },
+      },
+      !headless && title
+        ? h(
+            'div',
+            {
+              style: {
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                marginBottom: '8px',
+              },
+            },
+            h('h2', { style: { margin: 0, fontSize: '16px' } }, title),
+            closeLabel
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    'aria-label': closeLabel,
+                    onClick: () => onCloseRef.current?.(),
+                  },
+                  '×',
+                )
+              : null,
+          )
+        : null,
+      !headless && description ? h('p', { style: { margin: '0 0 12px 0' } }, description) : null,
+      children,
+    );
+  }
+
+  function ShortcutKeys({ keys, className }: { keys: readonly string[]; className?: string }) {
+    return h(
+      'span',
+      { className, style: { display: 'inline-flex', gap: '4px', alignItems: 'center' } },
+      keys.map((key, index) =>
+        h(
+          'kbd',
+          {
+            key: `${key}-${index}`,
+            style: {
+              padding: '2px 6px',
+              borderRadius: '4px',
+              border: '1px solid #cbd5e1',
+              background: '#f8fafc',
+              fontSize: '12px',
+            },
+          },
+          key,
+        ),
+      ),
+    );
+  }
+
+  function Tooltip({
+    label,
+    disabled,
+    children,
+  }: {
+    label?: string;
+    disabled?: boolean;
+    shortcutKeys?: readonly string[];
+    children: React.ReactNode;
+  }) {
+    return h('span', { title: disabled ? undefined : label }, children);
+  }
+
+  function Toast({
+    text,
+    onDone,
+    icon,
+  }: {
+    text: string;
+    onDone?: () => void;
+    icon?: React.ReactNode;
+  }) {
+    ReactImpl.useEffect(() => {
+      if (!onDone) return;
+      const timer = setTimeout(onDone, 3000);
+      return () => clearTimeout(timer);
+    }, [onDone, text]);
+
+    return h(
+      'div',
+      { role: 'status', style: { marginTop: '8px', fontSize: '13px', display: 'flex', gap: '6px' } },
+      icon,
+      h('span', null, text),
+    );
+  }
+
+  function IconCloseOutlineRegular(props: React.SVGProps<SVGSVGElement>) {
+    return h(
+      'svg',
+      { width: '16', height: '16', viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true', ...props },
+      h('path', {
+        d: 'M4 4L12 12M12 4L4 12',
+        stroke: 'currentColor',
+        strokeWidth: '1.5',
+        strokeLinecap: 'round',
+      }),
+    );
+  }
+
+  function IconRefreshOutlineRegular(props: React.SVGProps<SVGSVGElement>) {
+    return h(
+      'svg',
+      { width: '16', height: '16', viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': 'true', ...props },
+      h('path', {
+        d: 'M13 8A5 5 0 1 1 11.5 4.5M13 2.5V5.5H10',
+        stroke: 'currentColor',
+        strokeWidth: '1.5',
+        strokeLinecap: 'round',
+        strokeLinejoin: 'round',
+      }),
+    );
+  }
+
+  return {
+    Button,
+    Modal,
+    ShortcutKeys,
+    Tooltip,
+    Toast,
+    IconCloseOutlineRegular,
+    IconRefreshOutlineRegular,
+  };
 }
 
 // ── Minimal ctx.locale service ───────────────────────────────────────────────
@@ -404,25 +474,24 @@ export function createMinimalLocaleService(initialLocale = 'zh'): LocaleFace {
 
 // ── Global window.__ModuleLoader__ installer ─────────────────────────────────
 
-export function installParityModuleLoader(): ParityModuleLoader {
+export function installParityModuleLoader(
+  overrides?: Partial<Record<string, unknown>>,
+): ParityModuleLoader {
+  const reactImpl = (overrides?.['react'] as typeof React | undefined) ?? React;
+  const uiPrimitives = createUiPrimitives(reactImpl);
+
   const modules = new Map<string, unknown>([
-    ['react', React],
-    ['react/jsx-runtime', ReactJSXRuntime],
-    ['react-dom', ReactDOM],
-    ['react-dom/client', ReactDOMClient],
-    ['@deepseek-ai/cordis', Cordis],
-    ['@deepseek-ai/dsh-client-ui-slots', UiSlots],
-    ['@deepseek-ai/dsh-client-store', { defineStore, createSnapshotStore }],
+    ['react', reactImpl],
+    ['react/jsx-runtime', overrides?.['react/jsx-runtime'] ?? ReactJSXRuntime],
+    ['react-dom', overrides?.['react-dom'] ?? ReactDOM],
+    ['react-dom/client', overrides?.['react-dom/client'] ?? ReactDOMClient],
+    ['@deepseek-ai/cordis', overrides?.['@deepseek-ai/cordis'] ?? Cordis],
+    ['@deepseek-ai/dsh-client-ui-slots', overrides?.['@deepseek-ai/dsh-client-ui-slots'] ?? UiSlots],
+    ['@deepseek-ai/dsh-client-store', overrides?.['@deepseek-ai/dsh-client-store'] ?? { defineStore, createSnapshotStore }],
     [
       '@deepseek-ai/dsh-client-ui-primitives',
-      {
-        Button,
-        Modal,
-        ShortcutKeys,
-        Tooltip,
-        Toast,
-        IconCloseOutlineRegular,
-        IconRefreshOutlineRegular,
+      overrides?.['@deepseek-ai/dsh-client-ui-primitives'] ?? {
+        ...uiPrimitives,
         closeTopModal,
         focusWithoutRing,
         isBehindModal,
@@ -432,6 +501,14 @@ export function installParityModuleLoader(): ParityModuleLoader {
       },
     ],
   ]);
+
+  if (overrides) {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value !== undefined && !modules.has(key)) {
+        modules.set(key, value);
+      }
+    }
+  }
 
   const requireModule = (id: string): unknown => {
     if (!modules.has(id)) {

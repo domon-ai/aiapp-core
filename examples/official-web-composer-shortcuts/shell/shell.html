@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en" data-handoff-phase="static-shell">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DSH Official Composer &amp; Shortcuts</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #f6f7f9;
+        color: #1c2430;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        line-height: 1.5;
+      }
+      #app-shell {
+        width: 100%;
+        max-width: 48rem;
+        margin: 2rem 1rem;
+        padding: 1.75rem;
+        border: 1px solid #d7dce3;
+        border-radius: 12px;
+        background: #ffffff;
+        box-sizing: border-box;
+      }
+      h1 {
+        margin: 0 0 0.5rem;
+        font-size: 1.4rem;
+      }
+      .shell-note {
+        margin: 0 0 1rem;
+        color: #4b5563;
+      }
+      label {
+        display: block;
+        margin-bottom: 0.35rem;
+        font-weight: 600;
+      }
+      textarea {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 0.7rem 0.8rem;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        font: inherit;
+        resize: vertical;
+        margin-bottom: 0.85rem;
+      }
+      #shell-status {
+        margin: 0.5rem 0 0;
+        color: #475569;
+        font-size: 0.92rem;
+      }
+      #shell-error {
+        margin: 0.75rem 0 0;
+        padding: 0.65rem 0.8rem;
+        border: 1px solid #fca5a5;
+        border-radius: 8px;
+        background: #fef2f2;
+        color: #991b1b;
+        font-size: 0.92rem;
+      }
+      #shell-retry-btn {
+        margin-top: 0.75rem;
+        font: inherit;
+        padding: 0.5rem 1.05rem;
+        border: 1px solid #2b6cb0;
+        border-radius: 8px;
+        background: #2b6cb0;
+        color: #ffffff;
+        cursor: pointer;
+      }
+      #shell-retry-btn:disabled {
+        opacity: 0.65;
+        cursor: not-allowed;
+        background: #64748b;
+        border-color: #64748b;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #0f172a;
+          color: #e2e8f0;
+        }
+        #app-shell {
+          background: #1e293b;
+          border-color: #334155;
+        }
+        .shell-note,
+        #shell-status {
+          color: #94a3b8;
+        }
+        textarea {
+          background: #0f172a;
+          color: #e2e8f0;
+          border-color: #475569;
+        }
+        #shell-error {
+          background: #450a0a;
+          border-color: #7f1d1d;
+          color: #fecaca;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main id="app-shell">
+      <section id="static-shell" data-composer-layer="static-shell">
+        <h1>DSH Official Composer</h1>
+        <p class="shell-note">
+          The static shell is ready immediately. You can type your draft below while the official
+          DSH composer loads.
+        </p>
+        <label for="shell-draft-input">Draft</label>
+        <textarea
+          id="shell-draft-input"
+          data-shell-draft
+          name="draft"
+          rows="5"
+          placeholder="Type your draft before the official composer mounts..."
+        ></textarea>
+        <p id="shell-status" role="status">Static shell ready. Loading official composer...</p>
+        <p id="shell-error" role="alert" hidden></p>
+        <button id="shell-retry-btn" type="button" hidden>Retry loading composer</button>
+      </section>
+      <div id="composer-mount"></div>
+    </main>
+  </body>
+</html>

@@ -177,8 +177,29 @@ export async function mount(mountCtx: ParitySliceMountContext): Promise<ParitySl
     RootShellView,
   );
 
+  const autoStartedPlugins: string[] = [];
+  if (
+    (ctx as unknown as { uiRenderer?: unknown; slots?: unknown }).uiRenderer &&
+    (ctx as unknown as { slots?: unknown }).slots
+  ) {
+    autoStartedPlugins.push('@deepseek-ai/dsh-client-ui-renderer');
+  }
+
   await ctx.plugin(shortcutsMod);
+  const shortcutsService = (ctx as unknown as {
+    shortcuts?: {
+      catalog?: { getSnapshot: () => readonly Array<{ id: string }> };
+    };
+  }).shortcuts;
+  if (shortcutsService?.catalog) {
+    autoStartedPlugins.push('@deepseek-ai/dsh-client-shortcuts');
+  }
+
   await ctx.plugin(uiShortcutsMod);
+  const catalogIds = shortcutsService?.catalog?.getSnapshot().map((entry) => entry.id) ?? [];
+  if (catalogIds.includes('shortcuts.open')) {
+    autoStartedPlugins.push('@deepseek-ai/dsh-client-ui-shortcuts');
+  }
 
   const uiRendererService = (ctx as unknown as {
     uiRenderer: { mount: (container: HTMLElement) => () => void };
@@ -187,11 +208,7 @@ export async function mount(mountCtx: ParitySliceMountContext): Promise<ParitySl
 
   const globalState: ParitySliceGlobalState = {
     verifiedBundles,
-    autoStartedPlugins: [
-      '@deepseek-ai/dsh-client-ui-renderer',
-      '@deepseek-ai/dsh-client-shortcuts',
-      '@deepseek-ai/dsh-client-ui-shortcuts',
-    ],
+    autoStartedPlugins,
     onDemandLoaded: false,
   };
   (window as unknown as { __AIAPP_PARITY_SLICE__: ParitySliceGlobalState }).__AIAPP_PARITY_SLICE__ =

@@ -11,6 +11,10 @@
     "onDemandPanel": {
       "kind": "view",
       "entry": "./on-demand-panel.ts"
+    },
+    "shortcutsContribution": {
+      "kind": "view",
+      "entry": "./shortcuts-contribution.tsx"
     }
   }
 }
