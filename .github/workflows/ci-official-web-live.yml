@@ -53,11 +53,14 @@ jobs:
           import json, os
           m = json.load(open("pnpm-11-28-5-manifest.json", encoding="utf-8"))
           assert m["ok"] is True and m["materialStatus"] == "prepared-executable", m
+          artifact_dir = m["artifactDir"]
+          bin_sha = m["binSha256"]
+          mat_status = m["materialStatus"]
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
-              f.write(f"DSH_PNPM_ARTIFACT_DIR={m[\"artifactDir\"]}\n")
-              f.write(f"DSH_PNPM_SHA256={m[\"binSha256\"]}\n")
+              f.write("DSH_PNPM_ARTIFACT_DIR=" + artifact_dir + "\n")
+              f.write("DSH_PNPM_SHA256=" + bin_sha + "\n")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
-              f.write(f"- `pnpm@11.28.5` material: `{m[\"materialStatus\"]}` (`{m[\"artifactDir\"]}`)\n")
+              f.write("- `pnpm@11.28.5` material: `" + mat_status + "` (`" + artifact_dir + "`)\n")
           '
 
       - name: Run official web live test
