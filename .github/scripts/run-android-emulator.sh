@@ -4,7 +4,7 @@ set -euo pipefail
 echo "=== ADB Devices ==="
 adb devices
 
-APK_PATH="$(find tauri-desktop/gen/android/app/build/outputs/apk -type f -name '*.apk' 2>/dev/null | head -n 1 || true)"
+APK_PATH="$(find hosts/tauri/src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' 2>/dev/null | head -n 1 || true)"
 if [ -n "${APK_PATH}" ] && [ -f "${APK_PATH}" ]; then
   echo "Installing debug APK: ${APK_PATH}"
   adb install -r "${APK_PATH}"
@@ -21,7 +21,7 @@ echo "Capturing adb logcat..."
 adb logcat -d > android-logcat.txt || true
 
 echo "Running scoped-file Android probe-and-run..."
-bash tauri-desktop/plugins/scoped-file/android/probe-and-run.sh | tee android-probe-report.json
+bash hosts/tauri/src-tauri/plugins/scoped-file/android/probe-and-run.sh | tee android-probe-report.json
 
 {
   echo "## Android KVM Emulator Report"

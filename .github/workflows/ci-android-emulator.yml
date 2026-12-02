@@ -55,7 +55,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: tauri-desktop
+          workspaces: hosts/tauri/src-tauri
 
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
@@ -103,17 +103,17 @@ jobs:
 
       - name: Hard check 1 - cargo check Android targets
         run: |
-          cargo check --manifest-path tauri-desktop/Cargo.toml --target aarch64-linux-android
-          cargo check --manifest-path tauri-desktop/Cargo.toml --target x86_64-linux-android
+          cargo check --manifest-path hosts/tauri/src-tauri/Cargo.toml --target aarch64-linux-android
+          cargo check --manifest-path hosts/tauri/src-tauri/Cargo.toml --target x86_64-linux-android
 
       - name: Initialize Tauri Android and attempt debug x86_64 APK build
         run: |
           set -o pipefail
-          cd tauri-desktop
-          pnpm dlx @tauri-apps/cli@2 android init --ci 2>&1 | tee ../android-init.log
+          cd hosts/tauri
+          pnpm dlx @tauri-apps/cli@2 android init --ci 2>&1 | tee ../../android-init.log
 
           set +e
-          pnpm dlx @tauri-apps/cli@2 android build --apk --debug --target x86_64 2>&1 | tee ../android-build.log
+          pnpm dlx @tauri-apps/cli@2 android build --apk --debug --target x86_64 2>&1 | tee ../../android-build.log
           BUILD_EXIT=${PIPESTATUS[0]}
           set -e
 

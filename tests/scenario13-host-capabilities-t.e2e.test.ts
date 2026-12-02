@@ -94,7 +94,7 @@ test.describe('场景十三：同源 device-file-reader@1.1.0 跨宿主能力对
       // ---------------------------------------------------------------------
       // 0. 默认正常包纯净校验（二进制 + bundle-manifest.json）
       // ---------------------------------------------------------------------
-      const tauriBin = join(repoRoot, 'tauri-desktop', 'target', 'debug', 'tauri-desktop');
+      const tauriBin = join(repoRoot, 'hosts', 'tauri', 'src-tauri', 'target', 'debug', 'tauri-desktop');
       expect(existsSync(tauriBin)).toBe(true);
 
       const binaryAscii = readFileSync(tauriBin).toString('latin1');
@@ -102,7 +102,7 @@ test.describe('场景十三：同源 device-file-reader@1.1.0 跨宿主能力对
         expect(binaryAscii.includes(forbidden)).toBe(false);
       }
 
-      const manifestPath = join(repoRoot, 'tauri-desktop', 'dist', 'bundle-manifest.json');
+      const manifestPath = join(repoRoot, 'hosts', 'tauri', 'dist', 'bundle-manifest.json');
       expect(existsSync(manifestPath)).toBe(true);
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
         buildMode?: string;
@@ -119,13 +119,13 @@ test.describe('场景十三：同源 device-file-reader@1.1.0 跨宿主能力对
 
       for (const relFile of Object.keys(manifest.files ?? {})) {
         if (relFile === 'dsh-kernel-base.js') continue; // verified by exact SHA-256 below
-        const fileContent = readFileSync(join(repoRoot, 'tauri-desktop', 'dist', relFile), 'utf8');
+        const fileContent = readFileSync(join(repoRoot, 'hosts', 'tauri', 'dist', relFile), 'utf8');
         for (const forbidden of FORBIDDEN_BINARY_AND_BUNDLE_TOKENS) {
           expect(fileContent.includes(forbidden)).toBe(false);
         }
       }
 
-      const tauriKernelBytes = readFileSync(join(repoRoot, 'tauri-desktop', 'dist', 'dsh-kernel-base.js'));
+      const tauriKernelBytes = readFileSync(join(repoRoot, 'hosts', 'tauri', 'dist', 'dsh-kernel-base.js'));
       expect(digestOfBytes(tauriKernelBytes)).toBe(EXPECTED_DSH_SHA256);
 
       // ---------------------------------------------------------------------
@@ -214,10 +214,10 @@ test.describe('场景十三：同源 device-file-reader@1.1.0 跨宿主能力对
       // 宿主 3 & 4: Android & iOS（动态调用探测脚本，绝不硬编码）
       // ---------------------------------------------------------------------
       const androidProbe = runProbeScript(
-        join(repoRoot, 'tauri-desktop', 'plugins', 'scoped-file', 'android', 'probe-and-run.sh'),
+        join(repoRoot, 'hosts', 'tauri', 'src-tauri', 'plugins', 'scoped-file', 'android', 'probe-and-run.sh'),
       );
       const iosProbe = runProbeScript(
-        join(repoRoot, 'tauri-desktop', 'plugins', 'scoped-file', 'ios', 'probe-and-run-sim.sh'),
+        join(repoRoot, 'hosts', 'tauri', 'src-tauri', 'plugins', 'scoped-file', 'ios', 'probe-and-run-sim.sh'),
       );
 
       const androidStatus = String(androidProbe.status ?? 'unverified');
@@ -271,7 +271,7 @@ test.describe('场景十三：同源 device-file-reader@1.1.0 跨宿主能力对
             rerunCommand:
               typeof androidProbe.rerunCommand === 'string' && androidProbe.rerunCommand.length > 0
                 ? androidProbe.rerunCommand
-                : 'bash tauri-desktop/plugins/scoped-file/android/probe-and-run.sh',
+                : 'bash hosts/tauri/src-tauri/plugins/scoped-file/android/probe-and-run.sh',
             probe: androidProbe,
           },
           {
@@ -291,7 +291,7 @@ test.describe('场景十三：同源 device-file-reader@1.1.0 跨宿主能力对
             rerunCommand:
               typeof iosProbe.rerunCommand === 'string' && iosProbe.rerunCommand.length > 0
                 ? iosProbe.rerunCommand
-                : 'bash tauri-desktop/plugins/scoped-file/ios/probe-and-run-sim.sh',
+                : 'bash hosts/tauri/src-tauri/plugins/scoped-file/ios/probe-and-run-sim.sh',
             probe: iosProbe,
           },
         ],

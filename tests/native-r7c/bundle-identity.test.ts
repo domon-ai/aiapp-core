@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const REPO_ROOT = resolve(__dirname, '../..');
-const BUILD_SCRIPT = join(REPO_ROOT, 'tauri-desktop/scripts/build-device-bundle.ts');
+const BUILD_SCRIPT = join(REPO_ROOT, 'hosts/tauri/scripts/build-device-bundle.ts');
 const BASE_KERNEL_SOURCE = join(REPO_ROOT, 'vendor/dsh-kernel/0.2.2-rc.4/base.mjs');
 const TSX_BIN = join(REPO_ROOT, 'node_modules/.bin/tsx');
 

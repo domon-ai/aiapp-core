@@ -2,9 +2,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
-TAURI_MANIFEST="${REPO_ROOT}/tauri-desktop/Cargo.toml"
-APPLE_WORKSPACE="${REPO_ROOT}/tauri-desktop/gen/apple/tauri-desktop.xcworkspace"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../../../.." && pwd)"
+TAURI_MANIFEST="${REPO_ROOT}/hosts/tauri/src-tauri/Cargo.toml"
+APPLE_WORKSPACE="${REPO_ROOT}/hosts/tauri/src-tauri/gen/apple/tauri-desktop.xcworkspace"
 
 HOST_OS="$(uname -s)"
 IS_DARWIN=false

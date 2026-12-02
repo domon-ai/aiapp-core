@@ -1,4 +1,4 @@
-// tauri-desktop/frontend-src/kernel-identity.ts
+// hosts/tauri/frontend-src/kernel-identity.ts
 var KernelIdentityError = class extends Error {
   code;
   constructor(code, message) {
@@ -97,7 +97,7 @@ async function resolveAndVerifyKernelIdentity(loaderActive) {
   };
 }
 
-// tauri-desktop/frontend-src/app.ts
+// hosts/tauri/frontend-src/app.ts
 var UNKNOWN_HANDLE = "aiapp-file-ref://00000000-0000-0000-0000-000000000000";
 var UNAUTH_PATH = "/etc/hostname";
 var activeServices = null;

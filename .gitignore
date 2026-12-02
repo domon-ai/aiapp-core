@@ -4,6 +4,7 @@ test-results/
 playwright-report/
 blob-report/
 playwright/.cache/
-tauri-desktop/target/
-tauri-desktop/src-tauri/target/
+hosts/tauri/src-tauri/target/
+hosts/tauri/src-tauri/gen/android/
+hosts/tauri/src-tauri/gen/apple/
 *.log

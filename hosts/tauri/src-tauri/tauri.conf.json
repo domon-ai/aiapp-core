@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "com.aiapp.core.desktop",
   "build": {
-    "frontendDist": "./dist"
+    "frontendDist": "../dist"
   },
   "app": {
     "withGlobalTauri": true,

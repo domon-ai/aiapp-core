@@ -36,7 +36,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: tauri-desktop
+          workspaces: hosts/tauri/src-tauri
 
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
@@ -51,10 +51,10 @@ jobs:
         run: pnpm --dir examples/official-web-profile/adapter install --frozen-lockfile
 
       - name: Build Tauri desktop crate
-        run: cargo build --manifest-path tauri-desktop/Cargo.toml
+        run: cargo build --manifest-path hosts/tauri/src-tauri/Cargo.toml
 
       - name: Test Tauri desktop crate
-        run: cargo test --manifest-path tauri-desktop/Cargo.toml
+        run: cargo test --manifest-path hosts/tauri/src-tauri/Cargo.toml
 
       - name: Install Playwright Chromium
         run: pnpm exec playwright install chromium
@@ -94,13 +94,13 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: tauri-desktop
+          workspaces: hosts/tauri/src-tauri
 
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Hard check 1 - Rust iOS Simulator target check
-        run: cargo check --manifest-path tauri-desktop/Cargo.toml --target aarch64-apple-ios-sim
+        run: cargo check --manifest-path hosts/tauri/src-tauri/Cargo.toml --target aarch64-apple-ios-sim
 
       - name: Hard check 2 - Verify Xcode and boot iPhone Simulator
         run: |
@@ -131,20 +131,20 @@ jobs:
 
           {
             echo "=== tauri ios init --ci ==="
-            (cd tauri-desktop && pnpm dlx @tauri-apps/cli@2 ios init --ci)
+            (cd hosts/tauri && pnpm dlx @tauri-apps/cli@2 ios init --ci)
 
-            WORKSPACE="$(find tauri-desktop/gen/apple -maxdepth 2 -name '*.xcworkspace' | head -n 1 || true)"
+            WORKSPACE="$(find hosts/tauri/src-tauri/gen/apple -maxdepth 2 -name '*.xcworkspace' | head -n 1 || true)"
             if [ -z "${WORKSPACE}" ]; then
-              echo "No .xcworkspace found under tauri-desktop/gen/apple" >&2
+              echo "No .xcworkspace found under hosts/tauri/src-tauri/gen/apple" >&2
               exit 1
             fi
             SCHEME="$(xcodebuild -workspace "${WORKSPACE}" -list -json | python3 -c "import json,sys; d=json.load(sys.stdin); schemes=d.get('workspace',{}).get('schemes',[]); ios=[s for s in schemes if 'iOS' in s]; print(ios[0] if ios else (schemes[0] if schemes else 'tauri-desktop_iOS'))")"
             echo "Using workspace=${WORKSPACE} scheme=${SCHEME} destination=id=${SIMULATOR_UDID}"
 
             echo "=== tauri ios build --debug --target aarch64-sim --ci ==="
-            (cd tauri-desktop && pnpm dlx @tauri-apps/cli@2 ios build --debug --target aarch64-sim --ci)
+            (cd hosts/tauri && pnpm dlx @tauri-apps/cli@2 ios build --debug --target aarch64-sim --ci)
 
-            APP_PATH="$(find tauri-desktop/gen/apple -type d -name '*.app' 2>/dev/null | head -n 1 || true)"
+            APP_PATH="$(find hosts/tauri/src-tauri/gen/apple -type d -name '*.app' 2>/dev/null | head -n 1 || true)"
             if [ -z "${APP_PATH}" ]; then
               BUILD_SETTINGS="$(xcodebuild -workspace "${WORKSPACE}" -scheme "${SCHEME}" -sdk iphonesimulator -destination "id=${SIMULATOR_UDID}" -showBuildSettings)"
               BUILT_PRODUCTS_DIR="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/BUILT_PRODUCTS_DIR =/{print $2; exit}' | tr -d '\r')"
@@ -173,7 +173,7 @@ jobs:
           PROBE_JSON="ios-simulator-report/probe-report.json"
           PROBE_LOG="ios-simulator-report/probe.log"
 
-          bash tauri-desktop/plugins/scoped-file/ios/probe-and-run-sim.sh > "${PROBE_JSON}" 2> "${PROBE_LOG}" || true
+          bash hosts/tauri/src-tauri/plugins/scoped-file/ios/probe-and-run-sim.sh > "${PROBE_JSON}" 2> "${PROBE_LOG}" || true
 
           {
             echo "## iOS Simulator Probe Report"

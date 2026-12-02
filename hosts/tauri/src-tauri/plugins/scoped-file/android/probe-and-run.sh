@@ -2,8 +2,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
-TAURI_DIR="${REPO_ROOT}/tauri-desktop"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../../../.." && pwd)"
+TAURI_DIR="${REPO_ROOT}/hosts/tauri/src-tauri"
 ANDROID_GEN_DIR="${TAURI_DIR}/gen/android"
 APP_PACKAGE_ID="com.aiapp.core.desktop"
 

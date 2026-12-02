@@ -172,7 +172,7 @@ function parseArgs(argv: string[]): CliOptions {
   let expectedKernelSha256: string | undefined;
   let expectedUpstreamTag: string | undefined;
   let expectedUpstreamCommit: string | undefined;
-  let outDir = 'tauri-desktop/dist';
+  let outDir = 'hosts/tauri/dist';
   let verifyOnly = false;
 
   const takeValue = (flag: string, idx: number): [string, number] => {
@@ -892,8 +892,8 @@ async function verifyBundle(
 
 async function main(): Promise<void> {
   const scriptDir = dirname(fileURLToPath(import.meta.url));
-  const repoRoot = resolve(scriptDir, '../..');
-  const tauriRoot = resolve(repoRoot, 'tauri-desktop');
+  const repoRoot = resolve(scriptDir, '../../..');
+  const tauriRoot = resolve(repoRoot, 'hosts/tauri');
   const frontendSrcDir = resolve(tauriRoot, 'frontend-src');
   const pluginDir = resolve(repoRoot, 'examples/dsh-plugins/device-file-reader-v1_1');
   const pluginHostSrc = resolve(pluginDir, 'host.ts');

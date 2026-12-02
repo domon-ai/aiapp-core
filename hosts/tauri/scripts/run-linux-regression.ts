@@ -102,7 +102,7 @@ function parseCliArgs(argv: string[]): CliOptions {
     } else if (arg === '--help' || arg === '-h') {
       console.error(
         [
-          'Usage: tsx tauri-desktop/scripts/run-linux-regression.ts [options]',
+          'Usage: tsx hosts/tauri/scripts/run-linux-regression.ts [options]',
           '',
           'Options:',
           '  --force-rebuild           Force cargo rebuild even when build fingerprint matches',
@@ -147,19 +147,19 @@ function collectFilesRecursively(dir: string, predicate?: (filePath: string) => 
   return results;
 }
 
-function computeBuildFingerprint(repoRoot: string, tauriRoot: string): {
+function computeBuildFingerprint(repoRoot: string, hostRoot: string, srcTauriRoot: string): {
   fingerprint: string;
   rustcVersion: string;
   fileCount: number;
 } {
   const staticInputs = [
-    join(tauriRoot, 'Cargo.toml'),
-    join(tauriRoot, 'Cargo.lock'),
-    join(tauriRoot, 'build.rs'),
-    join(tauriRoot, 'tauri.conf.json'),
+    join(srcTauriRoot, 'Cargo.toml'),
+    join(srcTauriRoot, 'Cargo.lock'),
+    join(srcTauriRoot, 'build.rs'),
+    join(srcTauriRoot, 'tauri.conf.json'),
   ];
-  const rustFiles = collectFilesRecursively(join(tauriRoot, 'src'), (p) => p.endsWith('.rs'));
-  const distFiles = collectFilesRecursively(join(tauriRoot, 'dist'));
+  const rustFiles = collectFilesRecursively(join(srcTauriRoot, 'src'), (p) => p.endsWith('.rs'));
+  const distFiles = collectFilesRecursively(join(hostRoot, 'dist'));
 
   const allFiles = [...staticInputs, ...rustFiles, ...distFiles];
   for (const filePath of allFiles) {
@@ -303,15 +303,20 @@ async function main(): Promise<void> {
   );
 
   const scriptDir = dirname(fileURLToPath(import.meta.url));
-  const tauriRoot = resolve(scriptDir, '..');
-  const repoRoot = resolve(tauriRoot, '..');
-  const manifestPath = join(tauriRoot, 'Cargo.toml');
-  const targetDebugDir = join(tauriRoot, 'target', 'debug');
+  const hostRoot = resolve(scriptDir, '..');
+  const repoRoot = resolve(hostRoot, '../..');
+  const srcTauriRoot = join(hostRoot, 'src-tauri');
+  const manifestPath = join(srcTauriRoot, 'Cargo.toml');
+  const targetDebugDir = join(srcTauriRoot, 'target', 'debug');
   const tauriBin = join(targetDebugDir, 'tauri-desktop');
   const fingerprintCachePath = join(targetDebugDir, '.aiapp-build-fingerprint.json');
-  const cargoLockPath = resolveCargoLockPath(tauriRoot, cliCargoLockPath);
+  const cargoLockPath = resolveCargoLockPath(srcTauriRoot, cliCargoLockPath);
 
-  const { fingerprint, rustcVersion, fileCount } = computeBuildFingerprint(repoRoot, tauriRoot);
+  const { fingerprint, rustcVersion, fileCount } = computeBuildFingerprint(
+    repoRoot,
+    hostRoot,
+    srcTauriRoot,
+  );
   const cached = readCachedFingerprint(fingerprintCachePath);
 
   const canReuseBinary =

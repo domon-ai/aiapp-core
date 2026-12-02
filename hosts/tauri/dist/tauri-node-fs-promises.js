@@ -1,4 +1,4 @@
-// tauri-desktop/frontend-src/tauri-node-fs-promises.ts
+// hosts/tauri/frontend-src/tauri-node-fs-promises.ts
 function getTauriInvoke() {
   const tauriGlobal = globalThis.__TAURI__;
   const tauriInvoke = tauriGlobal?.core?.invoke;

@@ -251,8 +251,8 @@ function runSingleKernelVersion(
 ): DualKernelVersionResult {
   const trustedManifest = readTrustedManifest(opts.manifestPath, opts.expectedVersion);
 
-  // Step A: Build tauri-desktop/dist/ and verify with --verify-only
-  runPnpmTsx(repoRoot, 'tauri-desktop/scripts/build-device-bundle.ts', [
+  // Step A: Build hosts/tauri/dist/ and verify with --verify-only
+  runPnpmTsx(repoRoot, 'hosts/tauri/scripts/build-device-bundle.ts', [
     '--target',
     'tauri-desktop',
     '--kernel-version',
@@ -261,13 +261,13 @@ function runSingleKernelVersion(
     opts.manifestPath,
   ]);
 
-  runPnpmTsx(repoRoot, 'tauri-desktop/scripts/build-device-bundle.ts', [
+  runPnpmTsx(repoRoot, 'hosts/tauri/scripts/build-device-bundle.ts', [
     '--verify-only',
     '--kernel-manifest',
     opts.manifestPath,
   ]);
 
-  const bundleManifestPath = join(repoRoot, 'tauri-desktop', 'dist', 'bundle-manifest.json');
+  const bundleManifestPath = join(repoRoot, 'hosts', 'tauri', 'dist', 'bundle-manifest.json');
   const bundleManifest = JSON.parse(readFileSync(bundleManifestPath, 'utf8')) as BundleManifest;
 
   assert.equal(bundleManifest.declaredSelection.kernelVersion, opts.expectedVersion);
@@ -284,7 +284,7 @@ function runSingleKernelVersion(
   if (opts.cargoLockPath) {
     regArgs.push('--cargo-lock', opts.cargoLockPath);
   }
-  const regStdout = runPnpmTsx(repoRoot, 'tauri-desktop/scripts/run-linux-regression.ts', regArgs);
+  const regStdout = runPnpmTsx(repoRoot, 'hosts/tauri/scripts/run-linux-regression.ts', regArgs);
   const regOutput = JSON.parse(regStdout.trim()) as LinuxRegressionOutput;
 
   // Step C: Verify pickerResult titles and identity

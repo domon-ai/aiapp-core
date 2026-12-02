@@ -40,7 +40,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: tauri-desktop
+          workspaces: hosts/tauri/src-tauri
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -55,10 +55,10 @@ jobs:
         run: pnpm --dir examples/official-web-profile/adapter install --frozen-lockfile
 
       - name: Build Tauri desktop
-        run: cargo build --manifest-path tauri-desktop/Cargo.toml
+        run: cargo build --manifest-path hosts/tauri/src-tauri/Cargo.toml
 
       - name: Test Tauri desktop
-        run: cargo test --manifest-path tauri-desktop/Cargo.toml
+        run: cargo test --manifest-path hosts/tauri/src-tauri/Cargo.toml
 
       - name: Install Playwright Chromium
         run: pnpm exec playwright install chromium --with-deps

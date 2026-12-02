@@ -159,8 +159,8 @@ function verifyDeviceBundle(repoRoot: string): {
   stdout: string;
   manifestPath: string;
 } {
-  const scriptPath = join(repoRoot, 'tauri-desktop', 'scripts', 'build-device-bundle.ts');
-  const manifestPath = join(repoRoot, 'tauri-desktop', 'dist', 'bundle-manifest.json');
+  const scriptPath = join(repoRoot, 'hosts', 'tauri', 'scripts', 'build-device-bundle.ts');
+  const manifestPath = join(repoRoot, 'hosts', 'tauri', 'dist', 'bundle-manifest.json');
   const stdout = execFileSync('pnpm', ['exec', 'tsx', scriptPath, '--verify-only'], {
     cwd: repoRoot,
     encoding: 'utf8',
@@ -256,7 +256,7 @@ function buildDesktopEntry(
   opts: CliOptions,
   delivery: DeliveryR7File | null,
 ): HostMatrixEntry {
-  const regScriptRel = 'tauri-desktop/scripts/run-linux-regression.ts';
+  const regScriptRel = 'hosts/tauri/scripts/run-linux-regression.ts';
   const regScriptPath = join(repoRoot, regScriptRel);
   const desktopDelivery = delivery?.fourHostMatrix?.find((h) =>
     String(h.target ?? '').includes('tauri-desktop'),
@@ -272,14 +272,14 @@ function buildDesktopEntry(
       status: passed ? 'verified' : 'unverified',
       evidenceOrigin,
       implemented: {
-        passed: existsSync(join(repoRoot, 'tauri-desktop', 'src', 'fs_desktop', 'mod.rs')),
+        passed: existsSync(join(repoRoot, 'hosts', 'tauri', 'src-tauri', 'src', 'fs_desktop', 'mod.rs')),
         evidence: 'DesktopFsAdapter + ScopedFileRegistry + normal binary purity',
-        sourcePath: 'tauri-desktop/src/fs_desktop/mod.rs',
+        sourcePath: 'hosts/tauri/src-tauri/src/fs_desktop/mod.rs',
       },
       compiled: {
-        passed: existsSync(join(repoRoot, 'tauri-desktop', 'target', 'debug', 'tauri-desktop')),
+        passed: existsSync(join(repoRoot, 'hosts', 'tauri', 'src-tauri', 'target', 'debug', 'tauri-desktop')),
         evidence: 'tauri-desktop normal debug binary present',
-        sourcePath: 'tauri-desktop/target/debug/tauri-desktop',
+        sourcePath: 'hosts/tauri/src-tauri/target/debug/tauri-desktop',
       },
       executed: {
         passed: passed && Boolean(desktopDelivery?.executed),
@@ -337,12 +337,12 @@ function buildDesktopEntry(
     implemented: {
       passed: true,
       evidence: 'DesktopFsAdapter + ScopedFileRegistry + scoped-file startup plugin',
-      sourcePath: 'tauri-desktop/src/lib.rs',
+      sourcePath: 'hosts/tauri/src-tauri/src/lib.rs',
     },
     compiled: {
       passed: true,
       evidence: `cargoReused=${parsed.cargoReused}, cargoBuildMs=${parsed.cargoBuildMs}, fingerprint=${parsed.fingerprint.slice(0, 16)}`,
-      sourcePath: 'tauri-desktop/target/debug/.aiapp-build-fingerprint.json',
+      sourcePath: 'hosts/tauri/src-tauri/target/debug/.aiapp-build-fingerprint.json',
     },
     executed: {
       passed: true,
@@ -460,14 +460,14 @@ function main(): void {
     runProbeAndBuildEntry(
       repoRoot,
       'tauri-android',
-      'tauri-desktop/plugins/scoped-file/android/probe-and-run.sh',
-      'tauri-desktop/src/fs_android/mod.rs',
+      'hosts/tauri/src-tauri/plugins/scoped-file/android/probe-and-run.sh',
+      'hosts/tauri/src-tauri/src/fs_android/mod.rs',
     ),
     runProbeAndBuildEntry(
       repoRoot,
       'tauri-ios',
-      'tauri-desktop/plugins/scoped-file/ios/probe-and-run-sim.sh',
-      'tauri-desktop/src/fs_ios/mod.rs',
+      'hosts/tauri/src-tauri/plugins/scoped-file/ios/probe-and-run-sim.sh',
+      'hosts/tauri/src-tauri/src/fs_ios/mod.rs',
     ),
   ];
 

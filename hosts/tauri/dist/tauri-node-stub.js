@@ -1,4 +1,4 @@
-// tauri-desktop/frontend-src/tauri-node-stub.ts
+// hosts/tauri/frontend-src/tauri-node-stub.ts
 function createRequire() {
   return function require2(id) {
     throw new Error(`node:module require("${String(id)}") is not supported in Tauri WebView host`);
