@@ -13,6 +13,7 @@
     "build:hello:views": "tsx scripts/build.ts examples/hello/views.app.json .local/hello --plugin hello-plugin=examples/hello/plugin --plugin hello-view-host=examples/hello/plugins/view-host --plugin hello-view-alpha=examples/hello/plugins/view-alpha --plugin hello-view-beta=examples/hello/plugins/view-beta --plugin hello-view-broken=examples/hello/plugins/view-broken",
     "db:init:hello": "tsx scripts/db-init.ts .local/hello/db.sqlite .local/hello --origins config/local-origins.json",
     "dev:hello": "tsx scripts/dev.ts .local/hello/db.sqlite .local/hello --ports 8787,8788",
+    "dev:apps": "tsx scripts/dev-apps.ts",
     "dev:demo": "tsx scripts/dev-demo.ts",
     "entry:admin": "tsx scripts/entry-admin.ts .local/hello/db.sqlite",
     "export:admin": "tsx scripts/export-admin.ts .local/hello/db.sqlite .local/hello",
