@@ -16,6 +16,7 @@ private struct ActiveBookmarkEntry {
     let displayName: String
 }
 
+@available(iOS 14.0, *)
 @objc public class ScopedFilePlugin: Plugin, UIDocumentPickerDelegate {
     private let lock = NSLock()
     private var activeBookmarks: [String: ActiveBookmarkEntry] = [:]
@@ -189,7 +190,7 @@ private struct ActiveBookmarkEntry {
     }
 
     private func resolvePresenterViewController() -> UIViewController? {
-        if let vc = self.manager?.viewController {
+        if let vc = self.manager.viewController {
             return vc
         }
         let scenes = UIApplication.shared.connectedScenes
@@ -208,6 +209,7 @@ private struct ActiveBookmarkEntry {
     }
 }
 
+@available(iOS 14.0, *)
 @_cdecl("init_plugin_scoped_file")
 public func initPlugin() -> Plugin {
     return ScopedFilePlugin()
