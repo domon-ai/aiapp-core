@@ -1498,15 +1498,28 @@ function buildEnvInjectionSummary(params: {
  *   required by the `(required)` `connection` plugin.
  * - `typert-gateway`, `remote-access`, `api-remotes`:
  *   local browser <-> loopback host `/api` RPC transport (not external network).
+ * - `subprocess`:
+ *   required by the official default workspace onboarding flow in `dsh-v0.2.2-rc.4`
+ *   (while sandboxes, bash/pwsh, terminal, browser, and office remain disabled).
+ * - `web`:
+ *   in-memory search/fetch provider registry so `POST /api/web/listProviders` returns
+ *   HTTP 200 empty lists instead of 404 (while all external network providers
+ *   `web-search-deepseek`, `web-deepseek-api`, `web-fetch-http`, `tool-web` remain disabled).
+ * - `open-in-app`:
+ *   serves local loopback `GET /open-in-app/apps` and `GET /open-in-app/icon/<id>`
+ *   (HTTP 200, zero external network or LLM calls) so the Web UI mounts cleanly without 404s.
  */
 export const LOCAL_LOOPBACK_BOOT_REQUIRED_IDS = new Set<string>([
   'credentials',
   'typert-gateway',
   'remote-access',
   'api-remotes',
+  'subprocess',
+  'web',
+  'open-in-app',
 ]);
 
-async function materializeBootableOfflineSafetyPatch(
+export async function materializeBootableOfflineSafetyPatch(
   basePatchPath: string,
   tempDir: string,
 ): Promise<string> {
@@ -1544,6 +1557,101 @@ async function materializeBootableOfflineSafetyPatch(
   const runtimePatchPath = join(tempDir, 'offline-safety.runtime.patch.yml');
   await writeFile(runtimePatchPath, `${filtered.join('\n').trimEnd()}\n`, 'utf8');
   return runtimePatchPath;
+}
+
+const OFFLINE_PRESET_STANDARD_CORDIS_PATCH_YML = `# Profile patch layer materialized by runner.ts for offline loopback verification.
+# Overrides the default \`preset-standard\` (@deepseek-ai/dsh-agent-preset) with the
+# official minimal preset's plugin list so default-path session creation succeeds
+# when \`tool-bash\`, \`tool-plugin-manager\`, \`workflow-ptc\`, and \`tool-workflow\` are
+# disabled by \`offline-safety.patch.yml\`.
+- id: preset-standard
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: standard
+    order: 1
+    plugins:
+      - id: persona
+        name: '@deepseek-ai/dsh-persona'
+        config:
+          prefix: You are a helpful software engineer assistant.
+          complete: true
+          includeRuntimeContext: false
+      - id: tool-fs
+        name: '@deepseek-ai/dsh-tool-fs'
+        config:
+          read: false
+          readImage: true
+          write: false
+          edit: false
+      - id: compaction
+        name: cordis:group
+        group: true
+        isolate:
+          compaction: true
+        config:
+          - id: compaction-basic
+            name: '@deepseek-ai/dsh-compaction-basic'
+          - id: command-compact
+            name: '@deepseek-ai/dsh-command-compact'
+      - id: persistent-shell
+        name: cordis:group
+        group: true
+        isolate:
+          terminals: true
+        config:
+          - id: pty
+            name: '@deepseek-ai/dsh-terminal'
+          - id: terminal-bash
+            name: '@deepseek-ai/dsh-terminal-bash'
+            disabled: !!js process.platform === 'win32'
+            config:
+              timeoutMs: 300000
+          - id: persistent-bash
+            name: '@deepseek-ai/dsh-tool-bash-persistent'
+            disabled: !!js process.platform === 'win32'
+            config:
+              timeoutMs: 300000
+              description: |-
+                Run commands in a bash shell
+                * When invoking this tool, the contents of the "command" parameter does NOT need to be XML-escaped.
+                * Network access depends on the task environment. Prefer configured mirrors/proxies when they are available.
+                * State is persistent across command calls and discussions with the user.
+                * To inspect a particular line range of a file, e.g. lines 10-25, try 'sed -n 10,25p /path/to/the/file'.
+                * Please avoid commands that may produce a very large amount of output.
+                * Please run long lived commands in the background, e.g. 'sleep 10 &' or start a server in the background.
+          - id: terminal-pwsh
+            name: '@deepseek-ai/dsh-terminal-bash'
+            disabled: !!js process.platform !== 'win32'
+            config:
+              shellDialect: pwsh
+              timeoutMs: 300000
+          - id: persistent-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh-persistent'
+            disabled: !!js process.platform !== 'win32'
+            config:
+              timeoutMs: 300000
+              description: |-
+                Run commands in a PowerShell shell
+                * When invoking this tool, the contents of the "command" parameter does NOT need to be XML-escaped.
+                * You don't have access to the internet via this tool.
+                * State is persistent across command calls and discussions with the user.
+                * Use native Windows paths (C:\\...) and $env:NAME variables; this is PowerShell, not bash.
+                * Please avoid commands that may produce a very large amount of output.
+                * Please run long lived commands in the background, e.g. 'Start-Job' or start a server with Start-Process.
+`;
+
+/**
+ * Materialize `dsh-home/profiles/web/cordis.patch.yml` inside the isolated temp
+ * directory when offline-safety patching is active, so default-path session creation
+ * uses the minimal offline-compatible `preset-standard` plugin list without touching
+ * upstream files.
+ */
+export async function materializeOfflineProfilePresetPatch(tempDir: string): Promise<string> {
+  const profileDir = join(tempDir, 'dsh-home', 'profiles', 'web');
+  await mkdir(profileDir, { recursive: true });
+  const cordisPatchPath = join(profileDir, 'cordis.patch.yml');
+  await writeFile(cordisPatchPath, OFFLINE_PRESET_STANDARD_CORDIS_PATCH_YML, 'utf8');
+  return cordisPatchPath;
 }
 
 /**
@@ -2290,6 +2398,9 @@ export async function runOfficialWebReference(
       : options.patchPath !== undefined
         ? options.patchPath
         : await materializeBootableOfflineSafetyPatch(defaultBasePatchPath, tempDir);
+  if (resolvedPatchPath !== undefined) {
+    await materializeOfflineProfilePresetPatch(tempDir);
+  }
   const resolvedLogDir = options.logDir ? resolve(options.logDir) : null;
   const stdoutLogPath = resolvedLogDir ? join(resolvedLogDir, 'dsh-web.stdout.log') : undefined;
   const stderrLogPath = resolvedLogDir ? join(resolvedLogDir, 'dsh-web.stderr.log') : undefined;

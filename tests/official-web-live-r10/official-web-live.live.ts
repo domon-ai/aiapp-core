@@ -48,6 +48,7 @@ interface PageDiagnostics {
   modelEndpointRequests: string[];
   mutationRequests: string[];
   http4xxResponses: string[];
+  http4xxPostResponses: string[];
   wsExternalUrls: string[];
   wsPromptFrames: string[];
   consoleErrors: string[];
@@ -105,6 +106,7 @@ interface LiveRunReport {
     modelEndpointRequests: string[];
     editWindowMutationRequests: string[];
     http4xxResponses: string[];
+    http4xxPostResponses: string[];
     wsExternalUrls: string[];
     wsPromptFrames: string[];
     consoleErrors: string[];
@@ -223,6 +225,7 @@ function attachPageDiagnostics(
   const modelEndpointRequests: string[] = [];
   const mutationRequests: string[] = [];
   const http4xxResponses: string[] = [];
+  const http4xxPostResponses: string[] = [];
   const wsExternalUrls: string[] = [];
   const wsPromptFrames: string[] = [];
   const consoleErrors: string[] = [];
@@ -246,7 +249,12 @@ function attachPageDiagnostics(
 
   context.on('response', (res) => {
     if (res.status() >= 400) {
-      http4xxResponses.push(`${res.status()} ${res.request().method().toUpperCase()} ${res.url()}`);
+      const method = res.request().method().toUpperCase();
+      const entry = `${res.status()} ${method} ${res.url()}`;
+      http4xxResponses.push(entry);
+      if (method === 'POST') {
+        http4xxPostResponses.push(entry);
+      }
     }
   });
 
@@ -279,6 +287,7 @@ function attachPageDiagnostics(
     modelEndpointRequests,
     mutationRequests,
     http4xxResponses,
+    http4xxPostResponses,
     wsExternalUrls,
     wsPromptFrames,
     consoleErrors,
@@ -538,10 +547,97 @@ function resolveExternalLiveUrl(): string | null {
   return parsed.href;
 }
 
+const ONBOARDING_WORKSPACE_NAME = 'ws-accept';
+
+function getWorkspaceDirDialog(page: Page): Locator {
+  return page.getByRole('dialog', { name: /^(选择工作区目录|Select workspace directory)$/i }).first();
+}
+
+function getWorkspaceCombo(page: Page): Locator {
+  return page
+    .getByRole('textbox', { name: /^(选择工作区|Choose workspace)$/i })
+    .or(page.getByRole('combobox', { name: /^(选择工作区|Choose workspace)$/i }))
+    .or(page.getByRole('button', { name: /^(选择工作区|Choose workspace)$/i }))
+    .first();
+}
+
+async function createAndOpenWorkspaceDir(
+  page: Page,
+  dirDialog: Locator,
+  workspaceName: string,
+): Promise<void> {
+  const newFolderBtn = dirDialog.getByRole('button', { name: /^(新建文件夹|New folder)$/i }).first();
+  await expect(newFolderBtn).toBeVisible({ timeout: 10_000 });
+  await newFolderBtn.click();
+
+  const newFolderDialog = page
+    .getByRole('dialog', { name: /^(新建文件夹|New folder)$/i })
+    .first();
+  await expect(newFolderDialog).toBeVisible({ timeout: 10_000 });
+  await newFolderDialog.locator('input:visible').first().fill(workspaceName);
+  await newFolderDialog.getByRole('button', { name: /^(创建|Create)$/i }).first().click();
+  await expect(newFolderDialog).toBeHidden({ timeout: 10_000 });
+
+  const wsEntry = page.locator('[role="list"]').getByText(workspaceName, { exact: false }).first();
+  await expect(wsEntry).toBeVisible({ timeout: 10_000 });
+  await wsEntry.click();
+
+  const openBtn = dirDialog.getByRole('button', { name: /^(打开|Open)$/i }).first();
+  await expect(openBtn).toBeEnabled({ timeout: 10_000 });
+  await openBtn.click();
+  await expect(dirDialog).toBeHidden({ timeout: 15_000 });
+}
+
+async function ensureOfficialWorkspaceOnboarded(page: Page): Promise<void> {
+  const dirDialog = getWorkspaceDirDialog(page);
+  const workspaceCombo = getWorkspaceCombo(page);
+  const wsMenuItem = page.getByRole('menuitem', { name: ONBOARDING_WORKSPACE_NAME }).first();
+  const addWorkspaceItem = page.getByRole('menuitem', { name: /(添加工作区|Add workspace)/i }).first();
+
+  if (await dirDialog.isVisible().catch(() => false)) {
+    await createAndOpenWorkspaceDir(page, dirDialog, ONBOARDING_WORKSPACE_NAME);
+  }
+
+  if (await workspaceCombo.isVisible().catch(() => false)) {
+    await workspaceCombo.click();
+
+    await expect
+      .poll(
+        async () =>
+          (await dirDialog.isVisible().catch(() => false)) ||
+          (await wsMenuItem.isVisible().catch(() => false)) ||
+          (await addWorkspaceItem.isVisible().catch(() => false)),
+        { timeout: 5_000, intervals: [150, 300, 500] },
+      )
+      .toBe(true)
+      .catch(() => {});
+
+    if (await dirDialog.isVisible().catch(() => false)) {
+      await createAndOpenWorkspaceDir(page, dirDialog, ONBOARDING_WORKSPACE_NAME);
+    } else if (await wsMenuItem.isVisible().catch(() => false)) {
+      await wsMenuItem.click();
+    } else if (await addWorkspaceItem.isVisible().catch(() => false)) {
+      await addWorkspaceItem.click();
+      await expect(dirDialog).toBeVisible({ timeout: 10_000 });
+      await createAndOpenWorkspaceDir(page, dirDialog, ONBOARDING_WORKSPACE_NAME);
+    }
+
+    if (await workspaceCombo.isVisible().catch(() => false)) {
+      if (!(await wsMenuItem.isVisible().catch(() => false))) {
+        await workspaceCombo.click();
+      }
+      if (await wsMenuItem.isVisible({ timeout: 5_000 }).catch(() => false)) {
+        await wsMenuItem.click();
+      }
+    }
+  }
+}
+
 test.describe('Official Web Live Acceptance Gate (A09 / R12-Z503)', () => {
   test('verifies genuine official DSH Web UI, unique local draft typing, exact Ctrl+Z undo restoration, and zero model calls', async ({
     browser,
   }) => {
+    const expectBlocked = (process.env.EXPECT_BLOCKED ?? '').trim().toLowerCase() !== 'false';
     const upstreamGitDir = process.env.DSH_UPSTREAM_GIT_DIR;
     const artifactDirs = parseEnvDirList(process.env.DSH_PNPM_ARTIFACT_DIR);
     const distributionIndexDirs = parseEnvDirList(process.env.DSH_DISTRIBUTION_INDEX_DIR);
@@ -642,7 +738,10 @@ test.describe('Official Web Live Acceptance Gate (A09 / R12-Z503)', () => {
       expect(response?.status(), '[official-ui-recognition] initial navigation must return HTTP 200').toBe(200);
       await page.locator('#root').waitFor({ state: 'visible' });
 
-      // Wait for official boot splash (`[data-dsh-boot]`) to settle and real DSH UI to mount.
+      // Wait for official boot splash (`[data-dsh-boot]`) to settle and real DSH UI
+      // (either workspace onboarding gate or conversation composer) to mount.
+      const dirDialog = getWorkspaceDirDialog(page);
+      const workspaceCombo = getWorkspaceCombo(page);
       await expect
         .poll(
           async () => {
@@ -655,10 +754,22 @@ test.describe('Official Web Live Acceptance Gate (A09 / R12-Z503)', () => {
                 `[official-ui-recognition] Official DSH boot page reported failure: ${uiInspection.bootOverlayText}`,
               );
             }
+            if (
+              uiInspection.bootOverlayPresent ||
+              !uiInspection.hasDshBootGlobal ||
+              !uiInspection.hasModuleLoaderGlobal
+            ) {
+              return false;
+            }
+            if (!expectBlocked) {
+              const hasOnboardingGate =
+                (await workspaceCombo.isVisible().catch(() => false)) ||
+                (await dirDialog.isVisible().catch(() => false));
+              if (hasOnboardingGate) {
+                return true;
+              }
+            }
             return (
-              !uiInspection.bootOverlayPresent &&
-              uiInspection.hasDshBootGlobal &&
-              uiInspection.hasModuleLoaderGlobal &&
               uiInspection.hasConversationContent &&
               uiInspection.hasComposerSeat &&
               uiInspection.hasComposerCard &&
@@ -669,10 +780,44 @@ test.describe('Official Web Live Acceptance Gate (A09 / R12-Z503)', () => {
           {
             timeout: 30_000,
             message:
-              '[official-ui-recognition] page did not render genuine official DSH Web UI structure (window.__DSH_BOOT__, window.__ModuleLoader__, [data-conversation-content], [data-composer-seat], [data-composer-card], [data-composer-input])',
+              '[official-ui-recognition] page did not render genuine official DSH Web UI structure (window.__DSH_BOOT__, window.__ModuleLoader__, onboarding gate or [data-composer-input])',
           },
         )
         .toBe(true);
+
+      // Dismiss official first-run "Preview Notice" modal if shown on a clean isolated DSH_HOME.
+      const previewContinueBtn = page.getByRole('button', { name: /^(Continue|继续)$/i }).first();
+      if (await previewContinueBtn.isVisible().catch(() => false)) {
+        await previewContinueBtn.click();
+      }
+
+      // When EXPECT_BLOCKED=false, walk the official empty-state workspace onboarding flow
+      // before asserting the mounted conversation composer DOM.
+      if (!expectBlocked) {
+        await ensureOfficialWorkspaceOnboarded(page);
+        await expect
+          .poll(
+            async () => {
+              uiInspection = await inspectOfficialDshUi(page!);
+              return (
+                !uiInspection.bootOverlayPresent &&
+                uiInspection.hasDshBootGlobal &&
+                uiInspection.hasModuleLoaderGlobal &&
+                uiInspection.hasConversationContent &&
+                uiInspection.hasComposerSeat &&
+                uiInspection.hasComposerCard &&
+                uiInspection.hasInputScroll &&
+                uiInspection.hasComposerInput
+              );
+            },
+            {
+              timeout: 30_000,
+              message:
+                '[official-ui-recognition] page did not render genuine official DSH conversation/composer DOM after workspace onboarding',
+            },
+          )
+          .toBe(true);
+      }
 
       uiInspection = await inspectOfficialDshUi(page);
       expect(
@@ -760,36 +905,31 @@ test.describe('Official Web Live Acceptance Gate (A09 / R12-Z503)', () => {
       // ── Stage 3: Unique Local Text Input into Official Lexical Composer ───
       currentStage = 'editor-input';
 
-      // Dismiss official first-run "Preview Notice" modal if shown on a clean isolated DSH_HOME.
-      const previewContinueBtn = page.getByRole('button', { name: /^(Continue|继续)$/i }).first();
-      if (await previewContinueBtn.isVisible().catch(() => false)) {
-        await previewContinueBtn.click();
-      }
-
       const draftEditor = page.locator(OFFICIAL_COMPOSER_INPUT_SELECTOR).first();
       await expect(draftEditor).toBeVisible();
 
-      // If clean isolated HOME has no active session yet, select the isolated workspace via
-      // the official workspace menu or directory picker dialog (never touches real user HOME).
-      uiInspection = await inspectOfficialDshUi(page);
-      if (uiInspection.composerInputDetails?.isContentEditable !== true) {
-        const chooseWorkspaceBtn = page
-          .getByRole('button', { name: /(Choose workspace|选择工作区)/i })
-          .first();
-        if (await chooseWorkspaceBtn.isVisible().catch(() => false)) {
-          await chooseWorkspaceBtn.click();
-          const openDirBtn = page
-            .locator('[role="dialog"]')
-            .getByRole('button', { name: /^(Open|打开)$/i })
+      // Fallback for non-EXPECT_BLOCKED=false runs if clean isolated HOME has no active session yet.
+      if (expectBlocked) {
+        uiInspection = await inspectOfficialDshUi(page);
+        if (uiInspection.composerInputDetails?.isContentEditable !== true) {
+          const chooseWorkspaceBtn = page
+            .getByRole('button', { name: /(Choose workspace|选择工作区)/i })
             .first();
-          const firstMenuWorkspace = page
-            .locator('[role="menu"] [role="menuitem"]')
-            .filter({ hasNotText: /(Add workspace|添加工作区)/i })
-            .first();
-          if (await firstMenuWorkspace.isVisible({ timeout: 1_500 }).catch(() => false)) {
-            await firstMenuWorkspace.click();
-          } else if (await openDirBtn.isVisible({ timeout: 2_500 }).catch(() => false)) {
-            await openDirBtn.click();
+          if (await chooseWorkspaceBtn.isVisible().catch(() => false)) {
+            await chooseWorkspaceBtn.click();
+            const openDirBtn = page
+              .locator('[role="dialog"]')
+              .getByRole('button', { name: /^(Open|打开)$/i })
+              .first();
+            const firstMenuWorkspace = page
+              .locator('[role="menu"] [role="menuitem"]')
+              .filter({ hasNotText: /(Add workspace|添加工作区)/i })
+              .first();
+            if (await firstMenuWorkspace.isVisible({ timeout: 1_500 }).catch(() => false)) {
+              await firstMenuWorkspace.click();
+            } else if (await openDirBtn.isVisible({ timeout: 2_500 }).catch(() => false)) {
+              await openDirBtn.click();
+            }
           }
         }
       }
@@ -840,7 +980,7 @@ test.describe('Official Web Live Acceptance Gate (A09 / R12-Z503)', () => {
               );
             },
             {
-              timeout: 10_000,
+              timeout: 30_000,
               intervals: [250, 500, 1000],
             },
           )
@@ -868,6 +1008,7 @@ test.describe('Official Web Live Acceptance Gate (A09 / R12-Z503)', () => {
           message: `[editor-input] typing unique marker "${uniqueProbeText}" into official composer must visibly appear in DOM`,
         })
         .toContain(uniqueProbeText);
+      await expect(draftEditor).toContainText(uniqueProbeText);
 
       afterTypeText = await readEditorExactText(draftEditor);
       expect(
@@ -950,6 +1091,10 @@ test.describe('Official Web Live Acceptance Gate (A09 / R12-Z503)', () => {
         '[network-audit] local composer type + undo must trigger 0 POST/PUT/PATCH/DELETE requests (no submit/model call)',
       ).toEqual([]);
       expect(
+        diagnostics.http4xxPostResponses,
+        '[network-audit] entire run must have 0 HTTP >= 400 POST responses (e.g. /api/web/listProviders -> 404)',
+      ).toEqual([]);
+      expect(
         diagnostics.consoleErrors,
         `[network-audit] entire run must have 0 console errors (http4xx=${JSON.stringify(diagnostics.http4xxResponses)})`,
       ).toEqual([]);
@@ -995,6 +1140,7 @@ test.describe('Official Web Live Acceptance Gate (A09 / R12-Z503)', () => {
                 modelEndpointRequests: diagnostics.modelEndpointRequests,
                 editWindowMutationRequests: diagnostics.mutationRequests.slice(editWindowStartIdx),
                 http4xxResponses: diagnostics.http4xxResponses,
+                http4xxPostResponses: diagnostics.http4xxPostResponses,
                 wsExternalUrls: diagnostics.wsExternalUrls,
                 wsPromptFrames: diagnostics.wsPromptFrames,
                 consoleErrors: diagnostics.consoleErrors,

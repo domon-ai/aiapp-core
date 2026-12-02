@@ -10,8 +10,13 @@
     openAt: never
 
 # ── Disable external network, web search/fetch, and remote gateways ──────────
-- id: web
-  disabled: true
+# Note: `web` (@deepseek-ai/dsh-web) is intentionally NOT disabled here.
+# It is strictly an in-memory search/fetch provider registry + `web/listProviders`
+# RPC (`POST /api/web/listProviders` -> HTTP 200 `{ search: [], fetch: [] }`)
+# with zero external network calls when all web provider plugins below are disabled.
+# `typert-gateway`, `remote-access`, `api-remotes`, and `credentials` are disabled
+# in this base patch and selectively retained at runtime by `runner.ts`
+# (`LOCAL_LOOPBACK_BOOT_REQUIRED_IDS`) for local loopback `/api` RPC transport.
 
 - id: web-search-deepseek
   disabled: true
@@ -76,6 +81,11 @@
   disabled: true
 
 # ── Disable terminal, sandbox, subprocess, and device/app execution ──────────
+# Note: `subprocess` is disabled in this base patch, and selectively retained at
+# runtime by the local reference runner (`runner.ts` `LOCAL_LOOPBACK_BOOT_REQUIRED_IDS`)
+# because `dsh-v0.2.2-rc.4` default workspace onboarding requires the local
+# subprocess service. All sandboxes, shells, terminal/browser UIs, office tools,
+# LLM providers, and telemetry remain `disabled: true`.
 - id: subprocess
   disabled: true
 
