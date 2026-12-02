@@ -356,6 +356,12 @@ export interface RuntimeState {
   readonly syntheticAuthSecret: string;
   /** Optional demo user for loopback-only `POST /_aiapp/demo-session`. */
   readonly demoSessionUser?: SyntheticUser;
+  /**
+   * Optional authoritative session verifier (ZA01). When defined it replaces
+   * synthetic-token resolution for BOTH entry forms (`/host/*` and
+   * `/service/<alias>`): its `null` verdict means guest, with no fallback.
+   */
+  readonly verifySession?: DevServerOptions['verifySession'];
   /** True only when the server is bound to a loopback address (`127.0.0.1` / `::1`). */
   isLoopback: boolean;
   /** Optional test hook invoked right before `executor.dispatch(...)`. */
@@ -372,6 +378,7 @@ export function createRuntimeState(init: {
   ownsGateway?: boolean;
   syntheticAuthSecret?: string;
   demoSessionUser?: SyntheticUser;
+  verifySession?: DevServerOptions['verifySession'];
   isLoopback?: boolean;
   onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
   resolveEntry?: typeof resolveActiveEntry;
@@ -391,6 +398,7 @@ export function createRuntimeState(init: {
     lastServiceDispatch: null,
     syntheticAuthSecret: init.syntheticAuthSecret ?? DEFAULT_LOCAL_SYNTHETIC_SECRET,
     demoSessionUser: init.demoSessionUser,
+    verifySession: init.verifySession,
     isLoopback: init.isLoopback ?? false,
     onBeforeHostDispatch: init.onBeforeHostDispatch,
     resolveEntry: init.resolveEntry,
@@ -528,6 +536,7 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
     ownsGateway,
     syntheticAuthSecret: opts.syntheticAuthSecret,
     demoSessionUser: opts.demoSessionUser,
+    verifySession: opts.verifySession,
     onBeforeHostDispatch: opts.onBeforeHostDispatch,
   });
   const server = http.createServer((req, res) => {
@@ -941,7 +950,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
 
       await state.onBeforeHostDispatch?.({ releaseId, hostKey, service });
 
-      const verifiedUser = extractVerifiedSessionUser(req, state.syntheticAuthSecret);
+      const verifiedUser = await extractVerifiedSessionUser(state, req);
       const callContext: HostCallContext = {
         user: verifiedUser,
         caller: null,
@@ -1022,17 +1031,47 @@ function parseCookieValue(cookieHeader: string | null, name: string): string | n
   return null;
 }
 
-function extractVerifiedSessionUser(req: IncomingMessage, secret: string): SyntheticUser | null {
+/**
+ * The single identity-resolution seam shared by BOTH host dispatch entries
+ * (direct `POST /host/<service>` and managed alias `POST /service/<alias>`).
+ *
+ * With a configured `verifySession` (trusted startup option, same trust tier
+ * as `resolveEntry`), it is authoritative and awaited: its returned user is
+ * the request's verified caller, and a `null` return means guest — there is
+ * deliberately NO fallback to the synthetic-token or demo paths, because an
+ * external verification mechanism that did not positively verify the caller
+ * (not verified / errored / revoked) grants no identity. A thrown error is
+ * "verification unavailable": handled exactly like `null`, never crashing the
+ * serving process, with error detail written to the server log only (never
+ * echoed to the browser).
+ *
+ * Without `verifySession`, behavior is byte-for-byte unchanged: HMAC-signed
+ * synthetic session tokens (`x-aiapp-session` header, else `aiapp_session`
+ * cookie) are verified against `syntheticAuthSecret`.
+ */
+async function extractVerifiedSessionUser(state: RuntimeState, req: IncomingMessage): Promise<SyntheticUser | null> {
+  if (state.verifySession !== undefined) {
+    try {
+      return await state.verifySession(req);
+    } catch (err) {
+      process.stderr.write(
+        `aiapp-core: verifySession rejected the request (verification unavailable): ${describeError(err)}\n`,
+      );
+      return null;
+    }
+  }
   const sessionToken =
     headerValue(req, 'x-aiapp-session') ?? parseCookieValue(headerValue(req, 'cookie'), 'aiapp_session');
-  return sessionToken === null ? null : verifySyntheticSessionToken(sessionToken, secret);
+  return sessionToken === null ? null : verifySyntheticSessionToken(sessionToken, state.syntheticAuthSecret);
 }
 
 /**
  * Handle `POST /service/<alias>`: controlled cross-app host dispatch.
  * Caller entry/release/static-deps have already been verified by `handleRequest`.
- * Identity is strictly derived from the HMAC-signed synthetic session token
- * (`x-aiapp-session` or `aiapp_session` cookie), never from Origin/Referer/x-aiapp-user.
+ * Identity comes from the SAME single seam as direct `/host/*` dispatch
+ * (`extractVerifiedSessionUser`): an injected `verifySession` when configured,
+ * otherwise the HMAC-signed synthetic session token (`x-aiapp-session` or
+ * `aiapp_session` cookie) — never from Origin/Referer/x-aiapp-user self-reports.
  */
 async function handleServiceDispatch(
   state: RuntimeState,
@@ -1075,7 +1114,7 @@ async function handleServiceDispatch(
     return;
   }
 
-  const user = extractVerifiedSessionUser(req, state.syntheticAuthSecret);
+  const user = await extractVerifiedSessionUser(state, req);
   if (user === null) {
     sendJsonError(res, 401, 'unauthorized: missing or invalid synthetic session');
     return;

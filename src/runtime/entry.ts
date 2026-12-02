@@ -2,6 +2,8 @@
 // `./server.js` (the `dev` CLI imports it from there); this module defines the
 // public runtime API surface and re-exports it. Type-only imports from
 // `server.js` back into this module are erased, so there is no runtime cycle.
+import type { IncomingMessage } from 'node:http';
+
 import type { HostCallContext, LoaderGateway } from './execute.js';
 import type { SyntheticUser } from './identity.js';
 
@@ -122,6 +124,21 @@ export interface DevServerOptions {
    * Must remain `undefined` in normal dev/production startup.
    */
   demoSessionUser?: SyntheticUser;
+  /**
+   * Optional pluggable session verifier (ZA01 seam). When provided, it is the
+   * AUTHORITATIVE identity resolution for every host dispatch — both direct
+   * `POST /host/<service>` and managed alias `POST /service/<alias>` share the
+   * single seam. Return the verified user mapped onto the Core `SyntheticUser`
+   * shape; return `null` for "no verified user" (guest). There is deliberately
+   * NO fallback: when a verifier is configured, a `null` verdict never falls
+   * back to synthetic-token or demo identities. A thrown error is treated as
+   * "verification unavailable" (same as `null`): the process keeps serving,
+   * the error detail goes to the server log only, never to the browser.
+   * When omitted, behavior is unchanged: HMAC synthetic session tokens
+   * (`x-aiapp-session` header / `aiapp_session` cookie) are verified against
+   * `syntheticAuthSecret` exactly as before.
+   */
+  verifySession?: (req: IncomingMessage) => SyntheticUser | null | Promise<SyntheticUser | null>;
   /**
    * Optional test hook invoked on `POST /host/<service>` right before
    * `executor.dispatch(...)`, after entry verification, per-request release
