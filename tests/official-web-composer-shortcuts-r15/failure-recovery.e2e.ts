@@ -361,9 +361,30 @@ test.describe.serial('R15 Failure Recovery & Single-Plugin Retry E2E', () => {
 
       await page.keyboard.press('ArrowUp');
       await page.keyboard.press('Home');
+      await page.waitForFunction(
+        () => {
+          const sel = (
+            globalThis as unknown as BrowserGlobal
+          ).__AIAPP_COMPOSER_STATE__?.getSelectionSnapshot();
+          return sel?.isCollapsed === true && sel.anchorOffset === 0;
+        },
+        undefined,
+        { timeout: 5_000 },
+      );
+
       for (let i = 0; i < line1Left.length; i += 1) {
         await page.keyboard.press('ArrowRight');
       }
+      await page.waitForFunction(
+        (expectedOffset: number) => {
+          const sel = (
+            globalThis as unknown as BrowserGlobal
+          ).__AIAPP_COMPOSER_STATE__?.getSelectionSnapshot();
+          return sel?.isCollapsed === true && sel.anchorOffset === expectedOffset;
+        },
+        line1Left.length,
+        { timeout: 5_000 },
+      );
 
       const whileDelayedState = await page.evaluate(() => {
         const bg = globalThis as unknown as BrowserGlobal;
