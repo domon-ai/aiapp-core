@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "parity-slice-official-shortcuts",
+  "version": "1.0.0",
+  "profile": "web",
+  "exports": {
+    "view": {
+      "kind": "view",
+      "entry": "./view.tsx"
+    },
+    "onDemandPanel": {
+      "kind": "view",
+      "entry": "./on-demand-panel.ts"
+    }
+  }
+}

@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en" data-handoff-phase="shell-ready">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DSH Official Web Parity Slice (Static Shell)</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: #f6f7f9;
+        color: #1c2430;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        line-height: 1.5;
+      }
+      #app-shell {
+        width: 100%;
+        max-width: 56rem;
+        margin: 2rem auto;
+        padding: 1.5rem;
+        border: 1px solid #d7dce3;
+        border-radius: 12px;
+        background: #ffffff;
+        box-sizing: border-box;
+      }
+      .shell-badge {
+        display: inline-block;
+        margin: 0 0 0.5rem;
+        padding: 0.15rem 0.55rem;
+        border-radius: 999px;
+        background: #e2e8f0;
+        color: #334155;
+        font-size: 0.78rem;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+      }
+      h1 {
+        margin: 0 0 0.5rem;
+        font-size: 1.35rem;
+      }
+      .shell-description {
+        margin: 0 0 0.75rem;
+        color: #4b5563;
+      }
+      .shell-pin {
+        margin: 0 0 0.75rem;
+        padding: 0.55rem 0.75rem;
+        border-left: 3px solid #94a3b8;
+        background: #f8fafc;
+        color: #334155;
+        font-size: 0.88rem;
+      }
+      .shell-noscript {
+        margin: 0.75rem 0;
+        padding: 0.65rem 0.8rem;
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        background: #f8fafc;
+        color: #1e293b;
+        font-size: 0.9rem;
+      }
+      #shell-status {
+        margin: 0;
+        font-size: 0.92rem;
+        color: #334155;
+      }
+      #shell-error {
+        margin: 0.75rem 0 0;
+        padding: 0.65rem 0.8rem;
+        border: 1px solid #fca5a5;
+        border-radius: 8px;
+        background: #fef2f2;
+        color: #991b1b;
+        font-size: 0.92rem;
+      }
+      #shell-retry-slot {
+        margin-top: 0.75rem;
+      }
+      #shell-retry-slot:empty {
+        display: none;
+      }
+      #shell-retry-btn {
+        font: inherit;
+        padding: 0.5rem 1rem;
+        border: 1px solid #2b6cb0;
+        border-radius: 8px;
+        background: #2b6cb0;
+        color: #ffffff;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      #shell-retry-btn:disabled {
+        opacity: 0.65;
+        cursor: not-allowed;
+      }
+      #view-mount {
+        margin-top: 1.25rem;
+      }
+      #view-mount:empty {
+        display: none;
+      }
+      #on-demand-mount {
+        margin-top: 1rem;
+      }
+      #on-demand-mount:empty {
+        display: none;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #0f172a;
+          color: #e2e8f0;
+        }
+        #app-shell {
+          background: #1e293b;
+          border-color: #334155;
+        }
+        .shell-badge {
+          background: #334155;
+          color: #cbd5e1;
+        }
+        .shell-pin,
+        .shell-noscript {
+          background: #0f172a;
+          border-color: #475569;
+          color: #cbd5e1;
+        }
+        .shell-description,
+        #shell-status {
+          color: #94a3b8;
+        }
+        #shell-error {
+          background: #450a0a;
+          border-color: #7f1d1d;
+          color: #fecaca;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main id="app-shell">
+      <section id="static-shell" data-testid="shell-ready">
+        <p class="shell-badge">aiapp-core Parity Slice · Static Shell</p>
+        <h1>DSH Official Web Parity Slice (Static Shell)</h1>
+        <p class="shell-description">
+          Declarative static first-screen shell with zero inline scripts, zero external URLs, and
+          zero host dispatches. When JavaScript is enabled, the same-page handoff mounts the
+          auto-started official shortcuts plugin into the view mount below after first paint.
+        </p>
+        <p class="shell-pin">
+          Pinned official browser plugin:
+          <code>@deepseek-ai/dsh-client-ui-shortcuts@0.2.2-rc.4</code> (with verbatim runtime
+          siblings <code>@deepseek-ai/dsh-client-shortcuts@0.2.2-rc.4</code> and
+          <code>@deepseek-ai/dsh-client-ui-renderer@0.2.2-rc.4</code>).
+        </p>
+        <noscript>
+          <p class="shell-noscript">
+            JavaScript is disabled. This static shell remains readable without client execution:
+            the interactive <code>@deepseek-ai/dsh-client-ui-shortcuts@0.2.2-rc.4</code> view and
+            its on-demand panel require JavaScript to mount dynamically.
+          </p>
+        </noscript>
+        <p id="shell-status" role="status">
+          Static shell ready. Awaiting post-paint same-page handoff for official shortcuts plugin.
+        </p>
+        <p id="shell-error" role="alert" hidden></p>
+        <div id="shell-retry-slot"></div>
+      </section>
+      <div id="view-mount"></div>
+      <div id="on-demand-mount"></div>
+    </main>
+  </body>
+</html>

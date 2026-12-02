@@ -1,0 +1,94 @@
+{
+  "specVersion": 1,
+  "dshKernel": {
+    "tag": "dsh-v0.2.2-rc.4",
+    "version": "0.2.2-rc.4",
+    "commit": "3f321d32bfe382212a8ed8785c1d47a5a300aa23"
+  },
+  "primaryPlugin": {
+    "name": "@deepseek-ai/dsh-client-ui-shortcuts",
+    "version": "0.2.2-rc.4",
+    "exportSubpath": "./client",
+    "bundlePath": "lib/client.js",
+    "bytes": 69356,
+    "sha256": "111cb97f7e01d366375b1342ed1ed365fa15cd4d9e85c72011c2d6de89f0f29f",
+    "exports": {
+      "inject": ["shortcuts", "locale", "slots"],
+      "apply": "apply(ctx)"
+    },
+    "requiresAccountOrModel": false,
+    "requiresExternalNetwork": false
+  },
+  "siblingPlugins": [
+    {
+      "name": "@deepseek-ai/dsh-client-shortcuts",
+      "version": "0.2.2-rc.4",
+      "exportSubpath": "./client",
+      "bundlePath": "lib/client.js",
+      "bytes": 66785,
+      "sha256": "9bebb512fb8c0eb784ed9b3eb7b4c041f40670988ba6e26bb10185769ed69d2d"
+    },
+    {
+      "name": "@deepseek-ai/dsh-client-ui-renderer",
+      "version": "0.2.2-rc.4",
+      "exportSubpath": "./client",
+      "bundlePath": "lib/client.js",
+      "bytes": 53746,
+      "sha256": "6facb89754f0d21af91491a32646be87ff1b4a25891e44cce1732b02b0fe123b"
+    }
+  ],
+  "trigger": {
+    "keyboardShortcut": "Control+/",
+    "secondaryButtonSlot": "settings.general.item (ShortcutsRow)"
+  },
+  "observedControlProbe": {
+    "coldOpen": {
+      "previewNoticeDismissButton": "继续",
+      "dialogCountAfterDismiss": 0,
+      "note": "ui-shortcuts auto-starts idle on cold-open without opening any shortcut reference [role=\"dialog\"]."
+    },
+    "dialog": {
+      "selector": "[role=\"dialog\"][data-shortcut-modal=\"shortcuts\"]",
+      "role": "dialog",
+      "ariaModal": "true",
+      "headingSelector": "h2",
+      "observedHeadingsZh": ["快捷键", "消息输入", "菜单与弹层", "审批区域"],
+      "searchInputSelector": "input[type=\"search\"]",
+      "searchInputAttributes": {
+        "type": "search",
+        "data-modal-autofocus": "true",
+        "aria-label": "搜索快捷键",
+        "placeholder": "搜索快捷键"
+      },
+      "initialKbdCount": 17,
+      "initialNonEmptyTextLines": 64,
+      "filterQueries": {
+        "shortcuts": {
+          "filteredNonEmptyTextLines": 5,
+          "expectedVisibleText": ["快捷键", "快捷键速查", "Ctrl", "/"]
+        },
+        "open": {
+          "filteredNonEmptyTextLines": 10,
+          "expectedVisibleText": ["快捷键", "添加工作区", "在本地打开"]
+        }
+      },
+      "closeTrigger": "Escape",
+      "dialogCountAfterEscape": 0
+    }
+  },
+  "autoStartVsOnDemand": {
+    "autoStart": {
+      "pluginIds": ["ui-renderer", "shortcuts", "ui-shortcuts"],
+      "userClicksRequired": 0,
+      "renderedSlots": ["settings.general.item", "shell.overlay"]
+    },
+    "onDemand": {
+      "viewId": "parity-slice-on-demand",
+      "exportName": "onDemandPanel",
+      "triggerSelector": "[data-on-demand-trigger]",
+      "coldOpenNetworkRequests": 0,
+      "loadedOnlyOnClick": true
+    }
+  },
+  "countingUnitsNote": "Official DSH Web bundles 73 Cordis client plugins inside the browser runtime, whereas the aiapp-core parity-slice app.json declares 3 App-level plugins (parity-slice-shell, parity-slice-official-shortcuts, dsh-official-composer-host). These are different counting units and must not be compared 1:1."
+}
