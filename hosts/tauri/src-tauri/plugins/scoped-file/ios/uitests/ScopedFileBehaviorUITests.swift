@@ -127,13 +127,19 @@ final class ScopedFileBehaviorUITests: XCTestCase {
         return nil
     }
 
+    private func activeRoots(_ candidates: [XCUIApplication]) -> [XCUIApplication] {
+        return candidates.filter { root in
+            root.state == .runningForeground || root.state == .runningBackground
+        }
+    }
+
     private func findPickerCancelButton(
         roots: [XCUIApplication],
         timeout: TimeInterval
     ) -> XCUIElement? {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            for root in roots {
+            for root in activeRoots(roots) {
                 let candidates = [
                     root.navigationBars.buttons["Cancel"].firstMatch,
                     root.buttons["Cancel"].firstMatch,
@@ -149,24 +155,33 @@ final class ScopedFileBehaviorUITests: XCTestCase {
 
     private func findAnyElement(named name: String, in roots: [XCUIApplication]) -> XCUIElement? {
         let exactPred = NSPredicate(format: "label == %@ OR value == %@", name, name)
-        for root in roots {
+        let running = activeRoots(roots)
+        for root in running {
             for query in [root.cells, root.buttons, root.staticTexts, root.otherElements] {
                 let el = query.matching(exactPred).firstMatch
-                if el.exists && el.isHittable {
+                if el.exists {
                     return el
                 }
             }
         }
         let containsPred = NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", name, name)
-        for root in roots {
+        for root in running {
             for query in [root.cells, root.staticTexts, root.buttons] {
                 let el = query.matching(containsPred).firstMatch
-                if el.exists && el.isHittable {
+                if el.exists {
                     return el
                 }
             }
         }
         return nil
+    }
+
+    private func tapElementSafely(_ el: XCUIElement) {
+        if el.isHittable {
+            el.tap()
+        } else {
+            el.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
     }
 
     private func findFileElement(candidates: [String], in roots: [XCUIApplication]) -> XCUIElement? {
@@ -179,6 +194,9 @@ final class ScopedFileBehaviorUITests: XCTestCase {
     }
 
     private func conciseHierarchySummary(name: String, root: XCUIApplication) -> String {
+        guard root.state == .runningForeground || root.state == .runningBackground else {
+            return "\(name){state=notRunning}"
+        }
         let navLabels = root.navigationBars.allElementsBoundByIndex.prefix(5).map { $0.identifier + ":" + $0.label }
         let btnLabels = root.buttons.allElementsBoundByIndex.prefix(15).map { $0.label }.filter { !$0.isEmpty }
         let cellLabels = root.cells.allElementsBoundByIndex.prefix(15).map { $0.label }.filter { !$0.isEmpty }
@@ -204,8 +222,9 @@ final class ScopedFileBehaviorUITests: XCTestCase {
         let fileStem = fileName.hasSuffix(".txt") ? String(fileName.dropLast(4)) : fileName
         let fileCandidates = fileStem == fileName ? [fileName] : [fileName, fileStem]
 
-        let deadline = Date().addingTimeInterval(timeout)
-        let searchFallbackAt = Date().addingTimeInterval(min(12.0, timeout * 0.4))
+        let effectiveTimeout = max(timeout, 45.0)
+        let deadline = Date().addingTimeInterval(effectiveTimeout)
+        let searchFallbackAt = Date().addingTimeInterval(15.0)
         var tappedBrowse = false
         var tappedOnMyPhone = false
         var tappedStagingFolder = false
@@ -213,7 +232,7 @@ final class ScopedFileBehaviorUITests: XCTestCase {
 
         while Date() < deadline {
             if let fileEl = findFileElement(candidates: fileCandidates, in: roots) {
-                fileEl.tap()
+                tapElementSafely(fileEl)
                 return true
             }
 
@@ -222,7 +241,7 @@ final class ScopedFileBehaviorUITests: XCTestCase {
                folder != "On My iPhone",
                !tappedStagingFolder {
                 if let folderEl = findAnyElement(named: folder, in: roots) {
-                    folderEl.tap()
+                    tapElementSafely(folderEl)
                     tappedStagingFolder = true
                     RunLoop.current.run(until: Date().addingTimeInterval(0.8))
                     continue
@@ -232,7 +251,7 @@ final class ScopedFileBehaviorUITests: XCTestCase {
             if !tappedOnMyPhone {
                 for locationName in ["On My iPhone", "On My iPad"] {
                     if let locEl = findAnyElement(named: locationName, in: roots) {
-                        locEl.tap()
+                        tapElementSafely(locEl)
                         tappedOnMyPhone = true
                         RunLoop.current.run(until: Date().addingTimeInterval(0.8))
                         break
@@ -242,13 +261,14 @@ final class ScopedFileBehaviorUITests: XCTestCase {
             }
 
             if !tappedBrowse {
-                for root in roots {
+                for root in activeRoots(roots) {
                     let browseTab = root.tabBars.buttons["Browse"].firstMatch
                     if browseTab.exists && browseTab.isHittable {
                         browseTab.tap()
-                        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-                        if browseTab.exists && browseTab.isHittable {
+                        RunLoop.current.run(until: Date().addingTimeInterval(0.8))
+                        if findAnyElement(named: "On My iPhone", in: roots) == nil && browseTab.exists && browseTab.isHittable {
                             browseTab.tap()
+                            RunLoop.current.run(until: Date().addingTimeInterval(0.8))
                         }
                         tappedBrowse = true
                         break
@@ -264,13 +284,13 @@ final class ScopedFileBehaviorUITests: XCTestCase {
             }
 
             if !triedSearch && Date() >= searchFallbackAt {
-                for root in roots {
+                for root in activeRoots(roots) {
                     let searchField = root.searchFields.firstMatch
                     if searchField.exists && searchField.isHittable {
                         searchField.tap()
                         searchField.typeText(fileStem)
                         triedSearch = true
-                        RunLoop.current.run(until: Date().addingTimeInterval(1.0))
+                        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
                         break
                     }
                 }
