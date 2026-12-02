@@ -362,6 +362,15 @@ set -e
 
 if [ "${XCODE_TEST_EXIT}" -eq 0 ]; then
   LAST_SUCCEEDED_ACTION="run_xcuitest"
+else
+  DIAG_LINE="$(grep -F '[AIAPP_IOS_DIAG] ' "${UITEST_LOG_PATH}" | tail -n 1 || true)"
+  DIAG_FAILED_ACTION="$(printf '%s\n' "${DIAG_LINE}" | sed -nE 's/.*firstFailedAction=([^[:space:]]+).*/\1/p')"
+  if [ -n "${DIAG_FAILED_ACTION}" ] && [ "${DIAG_FAILED_ACTION}" != "none" ] && [ "${DIAG_FAILED_ACTION}" != "null" ]; then
+    FIRST_FAILED_ACTION="${DIAG_FAILED_ACTION}"
+  else
+    FIRST_FAILED_ACTION="run_xcuitest"
+  fi
+  FIRST_ERROR_TEXT="xcodebuild test-without-building exited with ${XCODE_TEST_EXIT}${DIAG_LINE:+ (${DIAG_LINE})}"
 fi
 
 # 6. Collect Simulator logs

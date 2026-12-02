@@ -238,7 +238,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ios-simulator-report
-          bash hosts/tauri/src-tauri/plugins/scoped-file/ios/uitests/run-ios-picker-e2e.sh 2>&1 | tee ios-simulator-report/ios-uitest.log
+          bash hosts/tauri/src-tauri/plugins/scoped-file/ios/uitests/run-ios-picker-e2e.sh 2>&1 | tee ios-simulator-report/ios-e2e-driver.log
 
       - name: "Stage 2: Run scoped-file iOS Simulator probe and write summary"
         if: ${{ !cancelled() }}

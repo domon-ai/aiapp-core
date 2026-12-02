@@ -104,8 +104,16 @@ if [ -n "${IOS_XCRESULT_PATH}" ] && [ -e "${IOS_XCRESULT_PATH}" ]; then
 fi
 
 if [ -n "${IOS_E2E_SUMMARY_PATH}" ] && [ -f "${IOS_E2E_SUMMARY_PATH}" ] && command -v python3 >/dev/null 2>&1; then
-  eval "$(python3 - "${IOS_E2E_SUMMARY_PATH}" <<'PY'
-import json, shlex, sys
+  {
+    IFS= read -r -d '' EXECUTED_TEST_COUNT || true
+    IFS= read -r -d '' PASSED_TEST_COUNT || true
+    IFS= read -r -d '' FAILED_TEST_COUNT || true
+    IFS= read -r -d '' SKIPPED_TEST_COUNT || true
+    IFS= read -r -d '' LAST_SUCCEEDED_ACTION || true
+    IFS= read -r -d '' FIRST_FAILED_ACTION || true
+    IFS= read -r -d '' FIRST_ERROR_TEXT || true
+  } < <(python3 - "${IOS_E2E_SUMMARY_PATH}" <<'PY'
+import json, sys
 try:
     with open(sys.argv[1], "r", encoding="utf-8") as f:
         d = json.load(f)
@@ -118,15 +126,18 @@ def to_int(val):
     except Exception:
         return 0
 
-print(f"EXECUTED_TEST_COUNT={to_int(d.get('executedTestCount', 0))}")
-print(f"PASSED_TEST_COUNT={to_int(d.get('passedTestCount', 0))}")
-print(f"FAILED_TEST_COUNT={to_int(d.get('failedTestCount', 0))}")
-print(f"SKIPPED_TEST_COUNT={to_int(d.get('skippedTestCount', 0))}")
-print(f"LAST_SUCCEEDED_ACTION={shlex.quote(str(d.get('lastSucceededAction') or ''))}")
-print(f"FIRST_FAILED_ACTION={shlex.quote(str(d.get('firstFailedAction') or ''))}")
-print(f"FIRST_ERROR_TEXT={shlex.quote(str(d.get('firstErrorText') or ''))}")
+fields = [
+    str(to_int(d.get("executedTestCount", 0))),
+    str(to_int(d.get("passedTestCount", 0))),
+    str(to_int(d.get("failedTestCount", 0))),
+    str(to_int(d.get("skippedTestCount", 0))),
+    str(d.get("lastSucceededAction") or ""),
+    str(d.get("firstFailedAction") or ""),
+    str(d.get("firstErrorText") or ""),
+]
+sys.stdout.write("\0".join(fields) + "\0")
 PY
-)"
+)
 fi
 
 MANIFEST_APP_PATH=""
@@ -134,28 +145,40 @@ MANIFEST_BUNDLE_ID=""
 MANIFEST_APP_INSTALLED=false
 MANIFEST_APP_LAUNCHED=false
 if [ -n "${IOS_STAGE1_MANIFEST_PATH}" ] && [ -f "${IOS_STAGE1_MANIFEST_PATH}" ] && command -v python3 >/dev/null 2>&1; then
-  eval "$(python3 - "${IOS_STAGE1_MANIFEST_PATH}" <<'PY'
-import json, shlex, sys
+  {
+    IFS= read -r -d '' MANIFEST_APP_PATH || true
+    IFS= read -r -d '' MANIFEST_BUNDLE_ID || true
+    IFS= read -r -d '' MANIFEST_APP_INSTALLED || true
+    IFS= read -r -d '' MANIFEST_APP_LAUNCHED || true
+    IFS= read -r -d '' _MANIFEST_SIM_UDID || true
+    IFS= read -r -d '' _MANIFEST_SIM_DEVICE || true
+    IFS= read -r -d '' _MANIFEST_SIM_OS || true
+    IFS= read -r -d '' _MANIFEST_XCODE_VER || true
+  } < <(python3 - "${IOS_STAGE1_MANIFEST_PATH}" <<'PY'
+import json, sys
 try:
     with open(sys.argv[1], "r", encoding="utf-8") as f:
         d = json.load(f)
 except Exception:
     d = {}
 
-print(f"MANIFEST_APP_PATH={shlex.quote(str(d.get('appPath') or ''))}")
-print(f"MANIFEST_BUNDLE_ID={shlex.quote(str(d.get('bundleId') or ''))}")
-print(f"MANIFEST_APP_INSTALLED={'true' if d.get('appInstalled') is True else 'false'}")
-print(f"MANIFEST_APP_LAUNCHED={'true' if d.get('appLaunched') is True else 'false'}")
-if d.get("simulatorUdid"):
-    print(f"SIMULATOR_UDID={shlex.quote(str(d.get('simulatorUdid')))}")
-if d.get("simulatorDevice"):
-    print(f"SIMULATOR_DEVICE={shlex.quote(str(d.get('simulatorDevice')))}")
-if d.get("simulatorOsVersion"):
-    print(f"SIMULATOR_OS_VERSION={shlex.quote(str(d.get('simulatorOsVersion')))}")
-if d.get("xcodeVersion"):
-    print(f"XCODE_VERSION={shlex.quote(str(d.get('xcodeVersion')))}")
+fields = [
+    str(d.get("appPath") or ""),
+    str(d.get("bundleId") or ""),
+    "true" if d.get("appInstalled") is True else "false",
+    "true" if d.get("appLaunched") is True else "false",
+    str(d.get("simulatorUdid") or ""),
+    str(d.get("simulatorDevice") or ""),
+    str(d.get("simulatorOsVersion") or ""),
+    str(d.get("xcodeVersion") or ""),
+]
+sys.stdout.write("\0".join(fields) + "\0")
 PY
-)"
+)
+  if [ -n "${_MANIFEST_SIM_UDID}" ]; then SIMULATOR_UDID="${_MANIFEST_SIM_UDID}"; fi
+  if [ -n "${_MANIFEST_SIM_DEVICE}" ]; then SIMULATOR_DEVICE="${_MANIFEST_SIM_DEVICE}"; fi
+  if [ -n "${_MANIFEST_SIM_OS}" ]; then SIMULATOR_OS_VERSION="${_MANIFEST_SIM_OS}"; fi
+  if [ -n "${_MANIFEST_XCODE_VER}" ]; then XCODE_VERSION="${_MANIFEST_XCODE_VER}"; fi
 fi
 
 verify_behavior_receipt() {

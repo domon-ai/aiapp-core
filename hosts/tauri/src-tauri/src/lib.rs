@@ -258,13 +258,23 @@ fn validate_status_summary(summary: &str, platform: &str) -> Result<(), NativeFs
 
 /// Prompt the user via the OS native file picker and mint a window- and app-scoped handle.
 #[tauri::command]
-fn select_scoped_file(
+async fn select_scoped_file(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<SelectFileResponse, NativeFsError> {
     let adapter = active_adapter();
     let platform = adapter.platform_name().to_string();
-    match adapter.pick_file()? {
+    let platform_for_err = platform.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || adapter.pick_file())
+        .await
+        .map_err(|e| {
+            NativeFsError::new(
+                NativeFsErrorCode::IoError,
+                platform_for_err,
+                format!("select_scoped_file task join error: {e}"),
+            )
+        })??;
+    match picked {
         None => Ok(SelectFileResponse::Cancelled { platform }),
         Some(selection) => {
             let display_name = selection
@@ -291,7 +301,7 @@ fn select_scoped_file(
     }
 }
 
-fn read_scoped_file_inner(
+async fn read_scoped_file_inner(
     window: &WebviewWindow,
     state: &State<'_, AppState>,
     file_ref: &str,
@@ -301,7 +311,16 @@ fn read_scoped_file_inner(
     let target = state
         .registry
         .resolve(window.label(), DEFAULT_APP_SCOPE, file_ref)?;
-    let raw_bytes = adapter.read_authorized(&target)?;
+    let platform_for_err = platform.clone();
+    let raw_bytes = tauri::async_runtime::spawn_blocking(move || adapter.read_authorized(&target))
+        .await
+        .map_err(|e| {
+            NativeFsError::new(
+                NativeFsErrorCode::IoError,
+                platform_for_err,
+                format!("read_scoped_file task join error: {e}"),
+            )
+        })??;
     let utf8_bytes = raw_bytes.len();
     let content = String::from_utf8(raw_bytes).map_err(|_| {
         NativeFsError::new(
@@ -319,12 +338,12 @@ fn read_scoped_file_inner(
 
 /// Read an authorized file strictly via its opaque `aiapp-file-ref://<uuid>` handle.
 #[tauri::command]
-fn read_scoped_file(
+async fn read_scoped_file(
     window: WebviewWindow,
     state: State<'_, AppState>,
     file_ref: String,
 ) -> Result<ReadFileResponse, NativeFsError> {
-    let result = read_scoped_file_inner(&window, &state, &file_ref);
+    let result = read_scoped_file_inner(&window, &state, &file_ref).await;
     #[cfg(target_os = "ios")]
     if ios_bridge_obs_enabled() {
         match &result {
@@ -349,7 +368,7 @@ fn read_scoped_file(
 
 /// Release a previously minted handle and revoke any underlying platform authorization.
 #[tauri::command]
-fn release_scoped_file(
+async fn release_scoped_file(
     window: WebviewWindow,
     state: State<'_, AppState>,
     file_ref: String,
@@ -359,7 +378,16 @@ fn release_scoped_file(
     let target = state
         .registry
         .release(window.label(), DEFAULT_APP_SCOPE, &file_ref)?;
-    adapter.release_authorized(&target)?;
+    let platform_for_err = platform.clone();
+    tauri::async_runtime::spawn_blocking(move || adapter.release_authorized(&target))
+        .await
+        .map_err(|e| {
+            NativeFsError::new(
+                NativeFsErrorCode::IoError,
+                platform_for_err,
+                format!("release_scoped_file task join error: {e}"),
+            )
+        })??;
     #[cfg(target_os = "android")]
     eprintln!("[aiapp-bridge] release_ok handle={file_ref}");
     #[cfg(target_os = "ios")]
