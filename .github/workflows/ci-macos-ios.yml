@@ -141,26 +141,22 @@ jobs:
             SCHEME="$(xcodebuild -workspace "${WORKSPACE}" -list -json | python3 -c "import json,sys; d=json.load(sys.stdin); schemes=d.get('workspace',{}).get('schemes',[]); ios=[s for s in schemes if 'iOS' in s]; print(ios[0] if ios else (schemes[0] if schemes else 'tauri-desktop_iOS'))")"
             echo "Using workspace=${WORKSPACE} scheme=${SCHEME} destination=id=${SIMULATOR_UDID}"
 
-            echo "=== xcodebuild unsigned iphonesimulator build ==="
-            xcodebuild \
-              -workspace "${WORKSPACE}" \
-              -scheme "${SCHEME}" \
-              -sdk iphonesimulator \
-              -destination "id=${SIMULATOR_UDID}" \
-              CODE_SIGNING_ALLOWED=NO \
-              CODE_SIGNING_REQUIRED=NO \
-              build
+            echo "=== tauri ios build --debug --target aarch64-sim --ci ==="
+            (cd tauri-desktop && pnpm dlx @tauri-apps/cli@2 ios build --debug --target aarch64-sim --ci)
 
-            BUILD_SETTINGS="$(xcodebuild -workspace "${WORKSPACE}" -scheme "${SCHEME}" -sdk iphonesimulator -destination "id=${SIMULATOR_UDID}" -showBuildSettings)"
-            BUILT_PRODUCTS_DIR="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/BUILT_PRODUCTS_DIR =/{print $2; exit}' | tr -d '\r')"
-            FULL_PRODUCT_NAME="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/FULL_PRODUCT_NAME =/{print $2; exit}' | tr -d '\r')"
-            BUNDLE_ID="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/PRODUCT_BUNDLE_IDENTIFIER =/{print $2; exit}' | tr -d '\r')"
-            APP_PATH="${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}"
+            APP_PATH="$(find tauri-desktop/gen/apple -type d -name '*.app' 2>/dev/null | head -n 1 || true)"
+            if [ -z "${APP_PATH}" ]; then
+              BUILD_SETTINGS="$(xcodebuild -workspace "${WORKSPACE}" -scheme "${SCHEME}" -sdk iphonesimulator -destination "id=${SIMULATOR_UDID}" -showBuildSettings)"
+              BUILT_PRODUCTS_DIR="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/BUILT_PRODUCTS_DIR =/{print $2; exit}' | tr -d '\r')"
+              FULL_PRODUCT_NAME="$(printf '%s\n' "${BUILD_SETTINGS}" | awk -F ' = ' '/FULL_PRODUCT_NAME =/{print $2; exit}' | tr -d '\r')"
+              APP_PATH="${BUILT_PRODUCTS_DIR}/${FULL_PRODUCT_NAME}"
+            fi
+            BUNDLE_ID="com.aiapp.core.desktop"
 
             echo "APP_PATH=${APP_PATH}"
             echo "BUNDLE_ID=${BUNDLE_ID}"
-            if [ -z "${BUILT_PRODUCTS_DIR}" ] || [ -z "${FULL_PRODUCT_NAME}" ] || [ ! -d "${APP_PATH}" ] || [ -z "${BUNDLE_ID}" ]; then
-              echo "Built .app bundle or bundle ID not found." >&2
+            if [ -z "${APP_PATH}" ] || [ ! -d "${APP_PATH}" ]; then
+              echo "Built .app bundle not found." >&2
               exit 1
             fi
 

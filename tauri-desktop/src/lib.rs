@@ -64,6 +64,7 @@ tauri::ios_plugin_binding!(init_plugin_scoped_file);
 
 /// Returns a human-readable summary of the native bridge wiring registered at startup.
 pub fn native_bridge_registration_summary() -> &'static str {
+    let _ = tauri_plugin_scoped_file::plugin_crate_name();
     "scoped-file plugin registered at startup: android=com.aiapp.scopedfile.ScopedFilePlugin, ios=init_plugin_scoped_file, desktop=DesktopFsAdapter"
 }
 

@@ -28,6 +28,10 @@ function buildIsolatedEnv(): NodeJS.ProcessEnv {
     'DBUS_SESSION_BUS_ADDRESS',
     'GTK_THEME',
     'GDK_BACKEND',
+    'GDK_GL',
+    'WEBKIT_DISABLE_DMABUF_RENDERER',
+    'WEBKIT_DISABLE_COMPOSITING_MODE',
+    'LIBGL_ALWAYS_SOFTWARE',
   ];
   for (const key of allowKeys) {
     if (process.env[key] !== undefined) {
@@ -193,6 +197,11 @@ export async function runLinuxDesktopRealPickerTest(opts: {
 
     // 1. Wait for main window silent idle ready state
     const { winId: mainWinId, title: readyTitle } = await waitFor(() => {
+      if (child?.exitCode !== null && child?.exitCode !== undefined) {
+        throw new Error(
+          `tauri-desktop exited prematurely with code ${child.exitCode}.\nstdout:\n${stdoutLog}\nstderr:\n${stderrLog}`,
+        );
+      }
       const ids = findWindowIdsByName('aiapp-core Tauri Desktop', isolatedEnv);
       for (const id of ids) {
         const title = getWindowTitle(id, isolatedEnv);
@@ -206,7 +215,7 @@ export async function runLinuxDesktopRealPickerTest(opts: {
         }
       }
       return null;
-    }, 20_000, 'main window ready=1|mode=normal|ver=1.1.0');
+    }, 20_000, () => `main window ready=1|mode=normal|ver=1.1.0 (stderr=${stderrLog.slice(-400)})`);
 
     // Verify via xwininfo no file picker dialog popped up automatically at startup
     const rootTree = runXTool('xwininfo', ['-root', '-tree'], isolatedEnv);

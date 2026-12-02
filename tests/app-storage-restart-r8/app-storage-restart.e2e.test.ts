@@ -187,7 +187,10 @@ async function stopDevProcess(proc: SpawnedDevProcess): Promise<void> {
     proc.child.kill('SIGTERM');
   }
   const result = await proc.exited;
-  expect(result.code === 0 || result.signal === 'SIGTERM').toBe(true);
+  expect(
+    result.code === 0 || result.code === 143 || result.signal === 'SIGTERM',
+    `expected clean or SIGTERM exit, got code=${String(result.code)} signal=${String(result.signal)}`,
+  ).toBe(true);
 }
 
 async function typeMultilineChinese(page: Page, lines: string[]): Promise<void> {

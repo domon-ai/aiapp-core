@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 TAURI_DIR="${REPO_ROOT}/tauri-desktop"
 ANDROID_GEN_DIR="${TAURI_DIR}/gen/android"
-APP_PACKAGE_ID="com.aiapp.desktop"
+APP_PACKAGE_ID="com.aiapp.core.desktop"
 
 SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 SDK_PRESENT=false
