@@ -346,9 +346,25 @@ test.describe.serial('R14 Official Web Composer & Shortcuts Parity', () => {
       // Move cursor to exact middle (between Left and Right on line 1) via keyboard arrows
       await page.keyboard.press('ArrowUp');
       await page.keyboard.press('Home');
+      await page.waitForFunction(
+        () => {
+          const snap = (globalThis as unknown as BrowserGlobal).__AIAPP_COMPOSER_STATE__?.getSelectionSnapshot();
+          return snap?.isCollapsed === true && snap.anchorOffset === 0;
+        },
+        undefined,
+        { timeout: 5_000 },
+      );
       for (let i = 0; i < line1Left.length; i += 1) {
         await page.keyboard.press('ArrowRight');
       }
+      await page.waitForFunction(
+        (expectedOffset: number) => {
+          const snap = (globalThis as unknown as BrowserGlobal).__AIAPP_COMPOSER_STATE__?.getSelectionSnapshot();
+          return snap?.isCollapsed === true && snap.anchorOffset === expectedOffset;
+        },
+        line1Left.length,
+        { timeout: 5_000 },
+      );
 
       const beforeOpenState = await page.evaluate(() => {
         const bg = globalThis as unknown as BrowserGlobal;
