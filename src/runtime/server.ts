@@ -674,7 +674,24 @@ export async function startDevServer(opts: StartDevServerOptions): Promise<DevSe
       process.stderr.write(`aiapp-core: unhandled request error: ${describeError(err)}\n`);
     });
   });
-  server.on('clientError', (_err, socket) => {
+  // Parser-level errors never reach handleRequest, so this handler owns the
+  // answer. A header section beyond node:http's maxHeaderSize is classified
+  // by the parser as HPE_HEADER_OVERFLOW — the spec-correct verdict is 431
+  // with the runtime's no-store/nosniff posture (the default clientError
+  // behavior would leak nothing but also answer nothing; a bare hang-up
+  // leaves well-formed clients guessing). Every other client error stays a
+  // bare destroy: protocol garbage earns no answer.
+  server.on('clientError', (err, socket) => {
+    if (errCodeOf(err) === 'HPE_HEADER_OVERFLOW' && !socket.writableEnded) {
+      socket.write(
+        'HTTP/1.1 431 Request Header Fields Too Large\r\n' +
+          'connection: close\r\n' +
+          'cache-control: no-store\r\n' +
+          'x-content-type-options: nosniff\r\n' +
+          'content-length: 0\r\n' +
+          '\r\n',
+      );
+    }
     socket.destroy();
   });
   const sockets = new Set<Socket>();
@@ -811,6 +828,18 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
     pathname = new URL(req.url ?? '/', 'http://aiapp-core.invalid').pathname;
   } catch {
     sendEmpty(res, 404);
+    return;
+  }
+
+  // Proxy-header smuggling gate: an upstream proxy sets each X-Forwarded-*
+  // variant exactly once, so a repeated variant line is attacker input no
+  // matter which route it targets. Fail closed before any method/route
+  // semantics (the verdict runs over rawHeaders — node:http collapses
+  // repeated lines into one comma-joined req.headers value, which is exactly
+  // what a naive check would miss).
+  const smuggledForwarded = duplicatedForwardedHeaderName(req);
+  if (smuggledForwarded !== null) {
+    sendDuplicateHeader(res, smuggledForwarded);
     return;
   }
 
@@ -1007,6 +1036,10 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       if (pathname === '/_aiapp/demo-session') {
         if (state.demoSessionUser === undefined || !state.isLoopback) {
           sendEmpty(res, 404);
+          return;
+        }
+        if (hasDuplicateContentType(req)) {
+          sendDuplicateHeader(res, 'content-type');
           return;
         }
         const contentType = controlPlaneJsonContentType(req);
@@ -1874,6 +1907,48 @@ function parseJsonSafe(text: string, fallback: unknown): unknown {
 // JSON response helpers (internal GET /_aiapp/stats and POST routes)
 // ---------------------------------------------------------------------------
 
+/** String `code` property of an error-like value, or null (unknown boundary:
+ * `'code' in` narrowing, never a cast). */
+function errCodeOf(err: unknown): string | null {
+  if (typeof err !== 'object' || err === null || !('code' in err)) return null;
+  const code: unknown = err.code;
+  return typeof code === 'string' ? code : null;
+}
+
+/** Per-name occurrence counts of the RAW request header lines (req.headers
+ * collapses duplicates and keeps only the first of several singletons, so
+ * duplicate detection must read rawHeaders). */
+function rawHeaderNameCounts(req: IncomingMessage): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (let index = 0; index < req.rawHeaders.length; index += 2) {
+    const name = (req.rawHeaders[index] ?? '').toLowerCase();
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/** The first X-Forwarded-* variant declared more than once, or null. One
+ * value per distinct variant is the legitimate single-proxy shape. */
+function duplicatedForwardedHeaderName(req: IncomingMessage): string | null {
+  for (const [name, count] of rawHeaderNameCounts(req)) {
+    if (count > 1 && name.startsWith('x-forwarded-')) return name;
+  }
+  return null;
+}
+
+/** True when the request declares `content-type` more than once. */
+function hasDuplicateContentType(req: IncomingMessage): boolean {
+  return (rawHeaderNameCounts(req).get('content-type') ?? 0) > 1;
+}
+
+/** 400 for an ambiguous duplicated request header: the frame is malformed
+ * before any route semantics apply (the W1 415 face stays reserved for
+ * unsupported or missing types, not duplicated ones). */
+function sendDuplicateHeader(res: ServerResponse, name: string): void {
+  res.setHeader('cache-control', 'no-store');
+  sendJson(res, 400, { error: 'duplicate-header', message: `duplicate "${name}" request header` });
+}
+
 /** The single supported method of a named /_aiapp/<route>, or null for paths
  * that are not named control-plane routes (they keep their plain 404). */
 function aiappRouteAllowedMethod(pathname: string): 'GET' | 'POST' | null {
@@ -1916,6 +1991,10 @@ async function readJsonRequestBody(
   res: ServerResponse,
   maxBytes: number,
 ): Promise<{ ok: true; value: unknown } | { ok: false }> {
+  if (hasDuplicateContentType(req)) {
+    sendDuplicateHeader(res, 'content-type');
+    return { ok: false };
+  }
   try {
     const raw = await readBody(req, maxBytes);
     const value: unknown = raw.length === 0 ? null : JSON.parse(raw.toString('utf8'));
