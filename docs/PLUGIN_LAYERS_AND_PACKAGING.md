@@ -1,0 +1,220 @@
+# Plugin layers and packaging contract
+
+This document defines the authoritative plugin runtime contract, package naming rules, shared external dependency deduplication, composition lock digest rules, `ZA01` session verification seam, and `store-publish/1` admission workflow in `aiapp-core`. Five downstream applications consume this specification: `aiapp-store`, `aiapp-dsh`, `aiapp-domon`, `GitCell`, and `ComfyUI`.
+
+Authoritative code references in this repository:
+
+- Three-layer runtime contract and parsers: `src/contracts/plugin-layers.ts`
+- On-disk document contracts and lock hashing: `src/contracts/types.ts`, `src/contracts/parse.ts`, `src/contracts/hash.ts`, `src/contracts/kernel.ts`
+- Build bundling and static shell assembly: `src/build/bundle.ts`, `src/build/shell.ts`, `src/build/index.ts`
+- Read-only runtime and `ZA01` session seam: `src/runtime/entry.ts`, `src/runtime/server.ts`, `src/runtime/public-pages.ts`, `src/runtime/execute.ts`
+- Publish control plane (`store-publish/1`): `src/control/store-publish/types.ts`, `src/control/store-publish/operate.ts`, `src/control/store-publish/server.ts`, `scripts/pack-app-candidate.mjs`, `scripts/store-publish-serve.ts`
+
+## Three-layer plugin runtime contract
+
+`src/contracts/plugin-layers.ts` models all plugins as a discriminated union `PluginLayerContract` keyed by `kind`. Untrusted external inputs enter as `unknown` and are validated once at the boundary via `parsePluginLayerContract`, `safeParsePluginLayerContract`, or `parsePluginLayerRegistry`. Every switch over `PluginLayerContract`, runtime states, dispatch decisions, and revocation states enforces compile-time exhaustiveness with `const _exhaustive: never`.
+
+| Layer | `kind` literal | Export kinds | Execution boundary | Core invariant |
+| :--- | :--- | :--- | :--- | :--- |
+| Layer 1 | `layer1:static-first-screen` | `shell`, `public-detail` | Static HTML or SSR HTML delivery | Readable with JavaScript disabled; zero private data on first screen |
+| Layer 2 | `layer2:runtime-dynamic-feature` | `view`, `client` | Browser module loaded via `assembledExports` or manifest export | Lazy load, hot enable/disable, single-plugin fault isolation, independent retry |
+| Layer 3 | `layer3:host-capability` | `host` | Controlled host dispatch (`workerd` or Tauri device bridge) | `ZA01` session verification, `store-publish/1` CAS admission, revocation enforcement |
+
+### Layer 1: Static first-screen plugins
+
+Layer 1 plugins produce public first-screen HTML (`index-html`, `public-detail`, and `public-page:<path>`).
+
+- `delivery` is `'static-html'` or `'ssr-html'`.
+- `jsRequired` is fixed to `false`. Pages render readable content when browser JavaScript is disabled.
+- `publicity` is fixed to `'public-only'`. First-screen HTML must never include session cookies, bearer tokens, private workspace payloads, or publisher secrets.
+- `exportKind: 'shell'` binds only `'/'` (at most one `shell` per application, artifact role `'index-html'`).
+- `exportKind: 'public-detail'` binds `'/detail'` (artifact role `'public-detail'`) and/or up to `MAX_PUBLIC_PAGES = 4` canonical `publicPages` paths (artifact role `` `public-page:${path}` ``).
+- Canonical route rules reject trailing slashes, empty or dot segments, query strings, fragments, percent encoding, uppercase letters, `/sitemap.xml`, and reserved runtime prefixes (`/_aiapp/*`, `/assets/*`, `/host/*`, `/service/*`).
+- Only `'/'` may set `sitemapIncluded: true`. `/detail` and `publicPages` never enter `/sitemap.xml`.
+- `auditLayer1StaticFirstScreen({ html, contract })` rejects `<script>` tags, inline `on*=` attributes, `javascript:` URLs, and every marker listed in `contract.forbiddenPrivateMarkers` (defaulting to `x-aiapp-session`, `aiapp_session`, `STORE_PUBLISH_TOKEN`, `Authorization: Bearer`, `privateWorkspace`, and `sessionToken`).
+- Local static brand assets inside `shell` exports are inlined at build time by `src/build/shell.ts` (static CSS without `@import`/`url(...)`; validated PNGs up to 64 KiB each, 512x512 px max, 8 PNGs and 128 KiB raw total). Layer 1 requests never construct a `HostExecutor` or touch `workerd`.
+
+### Layer 2: Runtime dynamic feature plugins
+
+Layer 2 plugins deliver interactive browser features (`exportKind: 'view' | 'client'`) without blocking Layer 1 first paint.
+
+- Assembly binding (`assembly.via`) supports content-addressed `'assembledExports'` (preferred for cross-app closed-source reuse) and `'manifest-export'`. Each binding pins a `ContentDigest` (`artifactDigest`).
+- `asRole: 'view'` requires a unique `viewId` matching `/^[a-z0-9][a-z0-9_-]*$/` and a non-empty `viewLabel`. `asRole: 'client'` forbids `viewId` and `viewLabel`.
+- `loadStrategy` is `'lazy-on-demand'` (loaded only when user selects or enables the plugin) or `'after-first-paint'` (deferred handoff after initial paint and IME `compositionend`).
+- `hotToggle` is fixed to `true`. `faultIsolation` is fixed to `{ scope: 'single-plugin', preservesHostState: true, independentRetry: true }`.
+- Runtime lifecycle transitions are owned by `createDynamicPluginRuntimeSlot`, `transitionDynamicPluginSlot`, and `executeIsolatedDynamicPluginLoad`:
+  - States form a discriminated union `DynamicPluginRuntimeState`: `idle`, `loading`, `enabled`, `disabled`, and `error`.
+  - Every `enable`, `disable`, and `retry` increments a monotonic `epoch`. Stale `load-succeeded` or `load-failed` completions carrying an older `epoch` are ignored.
+  - On `load-succeeded`, the runtime compares the loaded `moduleDigest` against `contract.assembly.artifactDigest`. Any mismatch transitions the slot to `error` with `errorCode: 'digest-mismatch'`.
+  - When a plugin throws during fetch, import, or mount inside `executeIsolatedDynamicPluginLoad`, only that slot transitions to `error` (`hostStatePreserved: true`, `retryable: true`). The caller's `hostState` object reference and all sibling slots in the map remain unchanged.
+  - Calling `retry` re-attempts only the failed slot. Calling `disable` then `enable` toggles the plugin cleanly without reloading the page or discarding unsaved host state.
+
+### Layer 3: Host and Workers backend capability plugins
+
+Layer 3 plugins run privileged or compute-heavy backend logic (`exportKind: 'host'`) behind explicit runtime gates.
+
+- Each contract pins `artifactDigest`, `hostInterfaceVersion` (positive safe integer >= 1), and a non-empty `executionTargets` list (`'workerd'`, `'tauri-desktop'`, `'tauri-android'`, `'tauri-ios'`).
+- Controlled host dispatch (`dispatch`) binds one of three shapes:
+  - `direct-host`: `POST /host/<service>` for explicit declared `services`.
+  - `managed-service-alias`: `POST /service/<alias>` routing across apps to `{ providerAppId, providerExportName }` verified against catalog `serviceRefs`.
+  - `both`: supports both direct `/host/<service>` and managed `/service/<alias>`.
+- Legacy page compatibility: browsers send `x-aiapp-page-release` and `x-aiapp-host-interface`. If the page release does not belong to `(appId, environment)` or `x-aiapp-host-interface` disagrees with the active release's `hostInterfaceVersion`, `src/runtime/server.ts` and `evaluateLayer3Dispatch` return HTTP `409 {"error":"reload_required"}` before any worker dispatch.
+- Worker isolate identity (`computeHostKey` in `src/runtime/execute.ts`) hashes `(appId, environment, kernel, hostArtifactDigest, hostInterfaceVersion, executedKernelDigest, adapterGraphDigest, moduleGraphDigest, runConfig)`. Static-only releases reuse the same isolate; any change to host bytes, kernel bytes, adapter/shim bytes, interface version, or policy produces a distinct `hostKey`.
+- Unknown service operations return HTTP `404`, invoke zero business handlers, and increment `unregisteredRejects` rather than `businessDispatches`.
+
+## Scoped package naming specification
+
+`PluginPackageId` (`parsePluginPackageId`, `splitPluginPackageId` in `src/contracts/plugin-layers.ts`) enforces strict package naming with a 214-character maximum, no `..`, and no trailing period:
+
+1. **Scoped package ID (standard for all 5 apps):** matches `/^@[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9._-]*$/`.
+   - Use one scope per repository or organization: `@aiapp/store-*`, `@aiapp/dsh-*`, `@aiapp/domon-*`, `@aiapp/gitcell-*`, `@aiapp/comfyui-*`, or upstream `@deepseek-ai/*`.
+   - `splitPluginPackageId('@aiapp/dsh-shortcuts')` returns `{ scope: '@aiapp', name: 'dsh-shortcuts' }`.
+2. **Unscoped package ID (legacy local manifests):** matches `/^[a-z][a-z0-9-]*$/` (same rule as `ID_PATTERN` in `src/contracts/validate.ts`, for example `hello-plugin`).
+   - Note for `schemaVersion: 1` `plugin.json` and `app.json` files parsed by `src/contracts/parse.ts`: `parsePluginManifest` and `parseAppDeclaration` currently validate `id` against `ID_PATTERN`. Apps using scoped npm/workspace package names (`@scope/name`) must record the scoped `packageId` in `PluginLayerContract` documents and use the deterministic unscoped slug (`<scope>-<name>` with `@` removed and `/` replaced by `-`) where a legacy `ID_PATTERN` field requires an unscoped ID.
+3. **Exact version pinning:** `SemverVersion` matches `/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/`. Cross-document checks call `assertExactVersionMatch` and refuse any mismatch with no fallback to neighbor versions.
+
+## Shared external dependency deduplication
+
+Layer 2 dynamic plugins must not bundle duplicate singleton runtime copies (such as `react`, `react-dom`, or `lexical`) that corrupt shared context or inflate payloads.
+
+1. **Declaration:** Each Layer 2 plugin lists shared externals in `sharedExternals`:
+   ```json
+   {
+     "specifier": "react",
+     "versionRange": "^19.0.0",
+     "singleton": true,
+     "owner": "host-shell"
+   }
+   ```
+   - `specifier` must be a bare module specifier validated by `parseExternalModuleSpecifier` (relative `./`, `../`, and absolute `/` paths are rejected).
+   - `versionRange` must match a pinned semver or simple comparator range (`/^(?:\^|~|>=|<=|>|<|=)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/`).
+   - `owner` is `'host-shell'` (provided once by the host browser runtime) or `'shared-chunk'` (emitted once as a shared content-addressed chunk).
+2. **Deduplication and fail-closed conflict detection:**
+   - `deduplicateSharedExternals(layer2Plugins)` aggregates declarations across all Layer 2 plugins in an app, sorts specifiers lexicographically, and records the deduplicated consumer list per specifier.
+   - If two plugins declare different `versionRange` values for the same specifier, deduplication returns `{ kind: 'conflict' }` with `reason: 'version-range-mismatch'`.
+   - If two plugins disagree on `singleton` or `owner` for the same specifier, deduplication returns `{ kind: 'conflict' }` with `reason: 'singleton-owner-mismatch'`.
+   - `parsePluginLayerRegistry` runs `deduplicateSharedExternals` automatically and throws `ContractError` on any conflict before build or activation.
+3. **Host-side and cross-package build externals (`src/build/bundle.ts`):**
+   - Cross-package imports use `aiapp:dep/<packageId>/<exportName>`, declared explicitly in `plugin.json` `dependencies` and resolved from digest-verified `publishedExports`. Importing `shell` or `public-detail` exports as JS dependencies is refused.
+   - On `workerd` host builds, `@deepseek-ai/cordis` maps to `./cordis.js`, `node:fs/promises` maps to the capability-limited `./host-node-fs-promises.js` shim (returning structured HTTP 501 `host_unsupported` outside VFS paths), and `aiapp:device/fs` maps to `./aiapp-device-fs.js`. On `device` builds, `node:fs/promises` and `aiapp:device/fs` stay external for the native Tauri bridge.
+
+## Lock digest and release identity
+
+All content digests use `ContentDigest` format: `"sha256:"` followed by 64 lowercase hex characters (`digestOf` / `digestOfJson` in `src/contracts/hash.ts`).
+
+1. **Canonical JSON:** `canonicalJson(value)` sorts object keys recursively at every depth, emits no whitespace, and throws `ContractError` on non-JSON values (`undefined`, `NaN`, `Infinity`, functions, symbols, `BigInt`, or non-plain objects).
+2. **Release identity (`releaseId`):** `releaseId = digestOfJson(CompositionLock)`.
+   - `CompositionLock` records plugin sources strictly as `{ kind: 'local' }` without development machine paths. Identical source inputs built in different directories yield byte-identical `lock.json` and identical `releaseId`.
+   - `build-info.json` stores machine-local trace paths, `builtAt`, and `esbuildVersion`, and never enters `releaseId`.
+3. **Artifact integrity:** Every artifact listed in `lock.artifacts` is stored at `<workDir>/artifacts/<64-hex>` and verified by SHA-256 and `byteSize` at four boundaries: after `buildApp` writes files, during `db-init` / `store-publish/1` verification, at `startDevServer` startup, and inside `HostExecutor` before loading bytes into `workerd`.
+4. **`kernel-v1` separation (`src/contracts/kernel.ts`):**
+   - `lockScope` is fixed to `'composition-release'`. Development lockfiles (`pnpm-lock.yaml`, `Cargo.lock`, `package-lock.json`, `yarn.lock`) are rejected as execution modules.
+   - `kernelIdentity` separates `upstream` provenance, `executionTarget` (`moduleGraphDigest`), and `finalModules`. Metadata-only `sdk.digest` (`role: 'metadata-only'`) is rejected if supplied in any execution digest field.
+5. **Layer contract digest:** `computePluginLayerDigest(contract)` hashes any validated `PluginLayerContract` with `digestOfJson` for manifest pinning and sync handshakes.
+
+## ZA01 pluggable session verification
+
+`ZA01` (`DevServerOptions.verifySession` in `src/runtime/entry.ts`, enforced in `src/runtime/server.ts#extractVerifiedSessionUser` and modeled in `src/contracts/plugin-layers.ts#evaluateLayer3Session`) provides one authoritative session verification seam for both Layer 3 entry routes (`POST /host/<service>` and `POST /service/<alias>`).
+
+```ts
+verifySession?: (
+  req: IncomingMessage,
+) => SyntheticUser | null | Promise<SyntheticUser | null>;
+```
+
+Mandatory invariants:
+
+1. **Single seam across both dispatch routes:** Direct `POST /host/<service>` and managed cross-app `POST /service/<alias>` call the exact same `extractVerifiedSessionUser` path and observe identical `SyntheticUser | null` attribution.
+2. **Authoritative non-fallback:** When `verifySession` is configured (`SessionVerificationPolicy.kind === 'pluggable-verifier'`), its verdict is final. Returning `null` yields guest (`user: null`). The runtime never falls back to `x-aiapp-session`, `aiapp_session`, or `demoSessionUser`, even if a valid synthetic HMAC token is present on the request.
+3. **Fail-closed error isolation:** If `verifySession` throws or rejects, the runtime catches the error, logs diagnostics to server stderr only (`logErrorsServerOnly: true`), returns guest (`user: null`), keeps serving requests, and never leaks exception details to the HTTP response.
+4. **Route-level enforcement:**
+   - `POST /host/<service>` passes `HostCallContext.user` (`SyntheticUser | null`) to the host worker. Protected host services inspect `context.user` and refuse `null`.
+   - `POST /service/<alias>` refuses guest (`user === null`) with HTTP `401` before touching the provider worker, and refuses any `x-aiapp-user` header that disagrees with `user.id` with HTTP `403`.
+5. **Default local mode (no `verifySession`):** When `verifySession` is omitted (`SessionVerificationPolicy.kind === 'synthetic-hmac'`), `aiapp-core` verifies HMAC-SHA256 tokens from `x-aiapp-session` or cookie `aiapp_session` using timing-safe comparison against `syntheticAuthSecret`.
+6. **Layer 1 isolation:** Public static routes (`GET /`, `GET /detail`, `GET <publicPages>`, `GET /sitemap.xml`) never require session verification and remain readable for guests.
+
+## Store-publish/1 admission and revocation flow
+
+Publishing candidates into a live catalog follows a two-step separation: offline candidate packing (`scripts/pack-app-candidate.mjs`) followed by authenticated online admission through the loopback-only `store-publish/1` HTTP server (`scripts/store-publish-serve.ts`, calling `src/control/store-publish/server.ts` and `src/control/store-publish/operate.ts`).
+
+### Step 1: Pack a portable candidate (`app-candidate.v1`)
+
+```bash
+pnpm exec tsx scripts/pack-app-candidate.mjs \
+  --app-json <path/to/app.json> \
+  --plugin-dir <pluginId>=<dir> \
+  --out <staging-dir> \
+  --origin http://127.0.0.1:<port> \
+  --json
+```
+
+Packing produces `<staging-dir>/<appId>-candidate/` containing only `candidate.json`, `lock.json`, and `artifacts/<64-hex>` (no `build-info.json` or machine paths). App declarations never self-authorize origins; every origin must be passed explicitly via `--origin`. Packing does not publish or mutate any catalog database.
+
+### Step 2: Configure operator scope (`server-config.json`)
+
+The operator pins all authorization scope outside request payloads:
+
+```json
+{
+  "appId": "domon",
+  "environment": "local",
+  "allowedOrigins": ["http://127.0.0.1:19610"],
+  "workRoot": "/abs/path/to/store-candidates",
+  "candidates": [
+    {
+      "releaseId": "sha256:<64-lowercase-hex>",
+      "workDir": "/abs/path/to/store-candidates/domon-candidate",
+      "lockDigest": "sha256:<64-lowercase-hex>"
+    }
+  ],
+  "dbPath": "/abs/path/to/catalog.sqlite"
+}
+```
+
+`validateServerConfig` enforces exact digest format, rejects `lockDigest !== releaseId`, normalizes `allowedOrigins`, and enforces lexical plus `realpathSync` containment of every `workDir` inside `workRoot`.
+
+### Step 3: Authenticated loopback HTTP admission
+
+Start the server with non-empty `STORE_PUBLISH_IDENTITY` and `STORE_PUBLISH_TOKEN` environment variables. The server binds exclusively to `127.0.0.1`, verifies `X-Store-Identity` and `X-Store-Token` with constant-time SHA-256 `timingSafeEqual` (mismatch returns `401`), enforces a 64 KiB body cap (`413`), and strips host paths and SQL text from all error payloads.
+
+| Endpoint | Request | Outcomes |
+| :--- | :--- | :--- |
+| `POST /store-publish/1/publish` | JSON with exact 5 keys: `operationId`, `appId`, `environment`, `candidateReleaseId`, `expectedGeneration` | `200` published (`duplicate: false` or `true`), `400` invalid input, `401` unauthorized, `403` `scope-forbidden` or `candidate-revoked`, `404` `candidate-not-found`, `409` `operation-conflict` or `generation-conflict`, `413` payload too large, `422` `candidate-invalid` |
+| `GET /store-publish/1/operations/:operationId` | Path parameter `:operationId` | `200` recorded terminal publish result, `404` `unknown-operation` |
+| `GET /store-publish/1/status?appId=<id>&environment=<env>` | Query params `appId` and `environment` | `200` `{ appId, environment, activeReleaseId, releaseGeneration, generation, releases, entries }`, `403` `scope-forbidden` |
+
+### Atomic transaction, CAS generation, and idempotency
+
+`storePublishOperation` executes inside one SQLite `BEGIN IMMEDIATE` transaction:
+
+1. Compute `requestHash = digestOfJson({ appId, environment, candidateReleaseId, expectedGeneration })`.
+2. Check `store_publish_operations` for `(publisher, operationId)`:
+   - Same `requestHash` and `status = 'published'`: return recorded response with `duplicate: true` and perform zero writes.
+   - Different `requestHash`: throw `OperationConflict` (`409 operation-conflict`).
+3. Verify `scope` (`appId`, `environment`, `allowedOrigins`, `candidateReleaseId`, `workRoot` containment) and Phase 1 candidate artifacts (`lock.json` digest + every artifact SHA-256 and `byteSize`).
+4. Verify revocation gates: reject if `releases.revoked != 0` or any row in `lock.exportDeps` / `release_export_deps` is revoked (`403 candidate-revoked`), verify DSH kernel base, and require at least one live (`revoked = 0`) entry (`assertLiveEntry`, else `422 candidate-invalid`).
+5. Perform compare-and-swap activation:
+   - First publish (`active_release_id IS NULL` or row absent): requires `expectedGeneration === 0`, binds `scope.allowedOrigins` without resurrecting revoked entries, and advances generation from `0` to `1`.
+   - Subsequent updates: executes guarded `UPDATE app_environments SET active_release_id = ?, release_generation = release_generation + 1 WHERE app_id = ? AND environment = ? AND release_generation = ?`. Stale generation throws `ReleaseGenerationConflict` (`409 generation-conflict` with `currentGeneration` and `currentPointer`) and never auto-retries.
+6. Insert the `store_publish_operations` ledger row inside the same transaction and `COMMIT`.
+
+### Revocation enforcement semantics
+
+Revocation is monotonic and takes effect immediately without rebuilding releases:
+
+| Revocation scope | Control command / table | `store-publish/1` admission effect | Runtime serving effect |
+| :--- | :--- | :--- | :--- |
+| Entry origin | `entry-admin revoke <origin>` (`entries.revoked = 1`) | Never resurrected; fails with `422` if zero live entries remain | HTTP `410` on all requests to that origin |
+| Release | `release-admin revoke <releaseId>` (`releases.revoked = 1`) | Rejected with `403 candidate-revoked` | Active/candidate activation blocked; HTTP `410` |
+| Published export dependency | `export-admin revoke` (`published_exports.revoked = 1`) | Rejected with `403 candidate-revoked` | Static/host dependency revocation returns HTTP `410` |
+| App service | `revokeAppService` (`revoked_app_services`) | Independent of static pages | HTTP `410` on `/host/<service>` and `/service/<alias>` |
+
+## Consumption matrix for the five applications
+
+| Application | Recommended package scope | Layer 1 (`static-first-screen`) | Layer 2 (`runtime-dynamic-feature`) | Layer 3 (`host-capability`) | Session and publish integration |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `aiapp-store` | `@aiapp/store-*` | Public catalog shell (`/`), app detail (`/detail`), guide `publicPages` | Lazy marketplace cards, filter views, install drawers via `assembledExports` | Store backend host dispatch and publisher gateway | Consumes `store-publish/1` HTTP client; `ZA01` verifier for authenticated publisher actions |
+| `aiapp-dsh` | `@aiapp/dsh-*`, `@deepseek-ai/*` | Public landing shell (`/`) and static docs `publicPages` | Deferred Lexical composer (`after-first-paint`), hot-togglable shortcuts/panels sharing `react` and `lexical` externals | DSH minimal kernel (`kernel-v1`, `dsh-v0.2.2-rc.4`/`rc.5`) host capabilities | `ZA01` verifier for workspace sessions; `store-publish/1` candidate publication |
+| `aiapp-domon` | `@aiapp/domon-*` | Public status/overview shell (`/`, zero private monitor secrets) | Lazy dashboard widgets, telemetry panels with single-plugin fault isolation | Protected monitor/control host services (`/host/*` and `/service/*`) | Authoritative `ZA01` gateway session verifier (no synthetic fallback); `store-publish/1` release promotion |
+| `GitCell` | `@aiapp/gitcell-*` | Public repository summary shell (`/`) and README/guide `publicPages` | Lazy diff viewer, code browser, and PR review views sharing UI externals | Repository read/write backend services in controlled host dispatch | `ZA01` session attribution on repo mutations; `store-publish/1` admission for releases |
+| `ComfyUI` | `@aiapp/comfyui-*` | Public gallery/overview shell (`/`) and workflow docs `publicPages` | Lazy node graph canvas and node pack panels with independent retry on broken node plugins | Execution queue / worker proxy host services | `ZA01` session verification for job submission; `store-publish/1` candidate packaging and revocation |
