@@ -1,11 +1,13 @@
 import { expect, test } from '@playwright/test';
 
+import { resolveSharedExternals } from '../../src/build/packaging.js';
 import { ContractError, parsePluginManifest } from '../../src/contracts/index.js';
 import {
   parsePluginLayerContract,
   parsePluginLayerRegistry,
 } from '../../src/contracts/plugin-layers.js';
 import { evaluateHostInterfaceGate, parseHostInterfaceClaim } from '../../src/runtime/host-interface-gate.js';
+import { parseFrameEmbeddingPolicy } from '../../src/runtime/frame-policy.js';
 
 const VALID_DIGEST = `sha256:${'a'.repeat(64)}`;
 
@@ -137,5 +139,94 @@ test.describe('plugin manifest and capability boundary validation', () => {
     expect(() =>
       parsePluginLayerContract(validLayer3Contract({ artifactDigest: 'sha256:bad' })),
     ).toThrow(ContractError);
+  });
+
+  test('sharedExternals precedence/conflicts and frame policy CSP/origin injection fail closed', () => {
+    // Unpinned manifest/export external is narrowed by buildExternals pin; conflicting pins fail closed
+    const resolved = resolveSharedExternals({
+      where: 'test',
+      manifestExternals: ['react'],
+      exportExternals: ['react'],
+      buildExternals: [{ specifier: 'react', version: '19.2.0', provider: 'host' }],
+      hostProvidedExternals: { react: '19.2.0' },
+    });
+    expect(resolved).toEqual([{ provider: 'host', specifier: 'react', version: '19.2.0' }]);
+
+    expect(() =>
+      resolveSharedExternals({
+        where: 'test',
+        manifestExternals: ['react'],
+        buildExternals: [
+          { specifier: 'react', version: '19.0.0', provider: 'host' },
+          { specifier: 'react', version: '19.1.0', provider: 'host' },
+        ],
+      }),
+    ).toThrow(/conflicting version pins/);
+
+    // Missing or mismatched hostProvidedExternals fails closed
+    expect(() =>
+      resolveSharedExternals({
+        where: 'test',
+        buildExternals: [{ specifier: 'react', version: '19.2.0', provider: 'host' }],
+        hostProvidedExternals: { react: '19.1.0' },
+      }),
+    ).toThrow(ContractError);
+
+    // Layer 2 sharedExternals version-range conflict fails closed in parsePluginLayerRegistry
+    const l2Base = {
+      kind: 'layer2:runtime-dynamic-feature',
+      schemaVersion: 1,
+      layer: 2,
+      packageId: '@acme/feat-a',
+      version: '1.0.0',
+      exportName: 'viewA',
+      exportKind: 'view',
+      artifactDigest: VALID_DIGEST,
+      assembly: {
+        via: 'assembledExports',
+        asRole: 'view',
+        viewId: 'view-a',
+        viewLabel: 'View A',
+        artifactDigest: VALID_DIGEST,
+      },
+      loadStrategy: 'lazy-on-demand',
+      sharedExternals: [{ specifier: 'react', versionRange: '^19.0.0', singleton: true, owner: 'host-shell' }],
+      hotToggle: true,
+      faultIsolation: {
+        scope: 'single-plugin',
+        preservesHostState: true,
+        independentRetry: true,
+      },
+    };
+    const l2Conflict = {
+      ...l2Base,
+      packageId: '@acme/feat-b',
+      exportName: 'viewB',
+      assembly: {
+        via: 'assembledExports',
+        asRole: 'view',
+        viewId: 'view-b',
+        viewLabel: 'View B',
+        artifactDigest: VALID_DIGEST,
+      },
+      sharedExternals: [{ specifier: 'react', versionRange: '^18.0.0', singleton: true, owner: 'host-shell' }],
+    };
+    expect(() => parsePluginLayerRegistry([l2Base, l2Conflict])).toThrow(/shared external dependency conflict/);
+
+    // Frame policy rejects CSP injection / invalid schemes / /host paths
+    expect(() =>
+      parseFrameEmbeddingPolicy({
+        kind: 'allowlist',
+        allowedOrigins: ['http://127.0.0.1:19700; script-src *'],
+        allowedPaths: ['/detail'],
+      }),
+    ).toThrow();
+    expect(() =>
+      parseFrameEmbeddingPolicy({
+        kind: 'allowlist',
+        allowedOrigins: ['http://127.0.0.1:19700'],
+        allowedPaths: ['/host/greet'],
+      }),
+    ).toThrow();
   });
 });
