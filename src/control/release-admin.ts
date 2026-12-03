@@ -375,6 +375,9 @@ function validateTargetReleaseId(targetReleaseId: string, operation: string): vo
   if (typeof targetReleaseId !== 'string' || targetReleaseId.trim().length === 0) {
     throw new ContractError(`${operation}: targetReleaseId must be a non-empty string`);
   }
+  if (targetReleaseId.length > 256 || /[\x00-\x1f\x7f]/.test(targetReleaseId)) {
+    throw new ContractError(`${operation}: targetReleaseId exceeds bounds or contains control characters`);
+  }
 }
 
 export function prepareActivation(opts: {
