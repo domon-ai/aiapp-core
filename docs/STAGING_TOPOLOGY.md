@@ -108,6 +108,7 @@ import {
   parseJsonc,
   parseStagingTopology,
   parseStagingTopologyArtifact,
+  resolveWranglerEnvironmentConfig,
   safeLoadStagingTopologyArtifact,
   safeParseStagingTopology,
   safeParseStagingTopologyArtifact,
@@ -119,7 +120,8 @@ import {
 - `parseStagingTopologyArtifact(raw)` parses an `unknown` JSON object into `StagingTopologyArtifact` and fails closed when `topologyDigest` is missing, malformed, or mismatched.
 - `loadStagingTopologyArtifact(filePath)` reads a JSON artifact file from disk and validates both schema invariants and `topologyDigest` fail-closed. `safeLoadStagingTopologyArtifact(filePath)` and `safeParseStagingTopologyArtifact(raw)` return `{ ok: true, value }` or `{ ok: false, error }`.
 - `buildStagingTopologyArtifact()` produces the canonical six-repo contract plus its canonical SHA-256 `topologyDigest`.
-- `auditRepoConfigAgainstTopology({ repoId, configInput, mode, workerName, configPath, envInput })` checks a repository's parsed Wrangler config against the topology and returns one of three `StagingTopologyAuditVerdict` variants:
+- `resolveWranglerEnvironmentConfig(configInput, envName = 'staging')` parses an `unknown` Wrangler config once at the boundary and returns the effective configuration object for `envName`. When `env[envName]` exists, inheritable top-level fields (`main`, `compatibility_date`, `compatibility_flags`, `observability`, `migrations`, `account_id`, `routes`, `workers_dev`, `name`) carry over unless overridden by `env[envName]`, while Cloudflare Wrangler non-inheritable keys (`vars`, `d1_databases`, `r2_buckets`, `kv_namespaces`, `durable_objects`, `secrets`, and other service bindings) come only from `env[envName]`. When `env[envName]` is absent, top-level fields apply as-is (as in `config/wrangler-staging.jsonc`, `store`, and `dsh`). Malformed `configInput`, `env`, `env[envName]`, nested `env`, or invalid `envName` values throw `ContractError`.
+- `auditRepoConfigAgainstTopology({ repoId, configInput, mode, workerName, configPath, envInput, wranglerEnv })` resolves `configInput` through `resolveWranglerEnvironmentConfig(configInput, wranglerEnv ?? 'staging')` by default (pass `wranglerEnv: null` to audit top-level fields directly), checks the result against the topology, and returns one of three `StagingTopologyAuditVerdict` variants:
   - `aligned`: worker name, bindings (`database_name`, `bucket_name`, KV, Durable Objects), routes, OAuth client sources and callbacks, CORS origins, and non-placeholder IDs match the topology.
   - `template-only`: in `template` mode, every structural and routing rule matches the topology, and only Cloudflare resource IDs (`account_id`, D1 `database_id`, KV `id`) or optional `envInput` secrets hold recognized placeholder values listed in `pendingPlaceholders`.
   - `drifted`: one or more structural, binding, route, OAuth, origin, or plaintext-secret violations exist in `issues`. In `deploy` mode, placeholders also produce `drifted`.
