@@ -26,6 +26,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { ContractError, canonicalJson, digestOf, digestOfJson, parseCompositionLock } from '../contracts/index.js';
 import { assertArtifactTreeHygiene } from '../build/artifact-hygiene.js';
 import { requireVerifiedDshKernelBaseForLock } from './kernel-admin.js';
+import { findAffected } from './release-advisory.js';
+import type { AdvisoryMatch, AdvisoryStore, AdvisorySubject } from './release-advisory.js';
 import type { CompositionLock, Digest } from '../contracts/index.js';
 
 function errText(err: unknown): string {
@@ -542,3 +544,36 @@ export type {
   ReleaseAdvisory,
   RestoreDeactivationResult,
 } from './release-advisory.js';
+
+export interface AdvisoryObserverOptions {
+  /**
+   * The advisory store to judge against, or a getter returning the CURRENT
+   * store. `publishAdvisory`/`withdrawAdvisory`/`enforceDeactivation` each
+   * return a fresh store, so long-lived consumers (a dev server serving many
+   * requests) pass a getter reading their own latest binding.
+   */
+  readonly store: AdvisoryStore | (() => AdvisoryStore);
+  /** Wall clock for advisory effectiveness; defaults to UTC now. */
+  readonly now?: () => string;
+}
+
+/**
+ * The control-plane adapter for the runtime's advisory observability seam
+ * (W15): a pure function judging a subject (the runtime passes the resolved
+ * entry: appId, environment, serving releaseId, the request's page-release
+ * binding and the lock's export dependencies) through `findAffected` on every
+ * call. Purely functional — it never enforces anything and never touches the
+ * catalog; enforcement stays with `enforceDeactivation` and the existing
+ * revocation actions.
+ */
+export function advisoryObserverFromStore(
+  opts: AdvisoryObserverOptions,
+): (subject: AdvisorySubject) => AdvisoryMatch[] {
+  const now = opts.now ?? (() => new Date().toISOString());
+  if (typeof opts.store === 'function') {
+    const readStore = opts.store;
+    return (subject) => findAffected(readStore(), { subject, now: now() });
+  }
+  const store = opts.store;
+  return (subject) => findAffected(store, { subject, now: now() });
+}
