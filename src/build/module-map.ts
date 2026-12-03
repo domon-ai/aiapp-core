@@ -214,6 +214,20 @@ const WORKERD_LEGACY_WRAPPER_SOURCE = `export default {
     if (rawContext) {
       try {
         trustedContext = JSON.parse(rawContext);
+        if (trustedContext && typeof trustedContext === 'object') {
+          const check = (v) => {
+            if (!v || typeof v !== 'object') return false;
+            if (Array.isArray(v)) return v.some(check);
+            for (const k of Object.getOwnPropertyNames(v)) {
+              if (k === '__proto__' || k === 'constructor' || k === 'prototype') return true;
+              if (Object.prototype.propertyIsEnumerable.call(v, k) && check(v[k])) return true;
+            }
+            return false;
+          };
+          if (check(trustedContext)) {
+            return Response.json({ error: 'invalid internal context' }, { status: 400 });
+          }
+        }
       } catch {
         return Response.json({ error: 'invalid internal context' }, { status: 400 });
       }
@@ -258,6 +272,20 @@ export default {
     if (rawContext) {
       try {
         trustedContext = JSON.parse(rawContext);
+        if (trustedContext && typeof trustedContext === 'object') {
+          const check = (v) => {
+            if (!v || typeof v !== 'object') return false;
+            if (Array.isArray(v)) return v.some(check);
+            for (const k of Object.getOwnPropertyNames(v)) {
+              if (k === '__proto__' || k === 'constructor' || k === 'prototype') return true;
+              if (Object.prototype.propertyIsEnumerable.call(v, k) && check(v[k])) return true;
+            }
+            return false;
+          };
+          if (check(trustedContext)) {
+            return Response.json({ error: 'invalid internal context' }, { status: 400 });
+          }
+        }
       } catch {
         return Response.json({ error: 'invalid internal context' }, { status: 400 });
       }
