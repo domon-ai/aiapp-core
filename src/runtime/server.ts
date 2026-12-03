@@ -50,7 +50,7 @@ import { readFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import * as http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { Socket } from 'node:net';
+import { isIP, type Socket } from 'node:net';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -113,6 +113,7 @@ import {
   applyBaselineSecurityHeaders,
   applyFrameEmbeddingHeaders,
   buildPublicHtmlHeaders,
+  evaluateAcceptHeader,
   isHeadMethod,
   isPublicReadMethod,
   sendEmpty,
@@ -841,7 +842,12 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
   // what a naive check would miss).
   const smuggledForwarded = duplicatedForwardedHeaderName(req);
   if (smuggledForwarded !== null) {
-    sendDuplicateHeader(res, smuggledForwarded);
+    sendDuplicateHeader(res, smuggledForwarded, headOnly);
+    return;
+  }
+  const malformedForwarded = malformedForwardedHeaderName(req);
+  if (malformedForwarded !== null) {
+    sendMalformedHeader(res, malformedForwarded, headOnly);
     return;
   }
 
@@ -854,6 +860,12 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
   const aiappAllowedMethod = aiappRouteAllowedMethod(pathname);
   if (aiappAllowedMethod !== null && method !== 'HEAD' && method !== aiappAllowedMethod) {
     sendMethodNotAllowed(res, aiappAllowedMethod);
+    return;
+  }
+
+  const acceptHeader = rawHeaderValue(req, 'accept');
+  if (evaluateAcceptHeader(acceptHeader, '*/*') === 'malformed') {
+    sendMalformedHeader(res, 'accept', headOnly);
     return;
   }
 
@@ -870,6 +882,8 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
   );
   const hostInterfaceVersion = lockHostInterfaceVersion(lock);
   const ifNoneMatch = rawHeaderValue(req, 'if-none-match');
+  const ifMatch = rawHeaderValue(req, 'if-match');
+  const rangeHeader = rawHeaderValue(req, 'range');
 
   // Any /host/<service> response is per-dispatch and never cacheable, whatever
   // the method or outcome (including the method-miss 404s below): conditional
@@ -889,13 +903,14 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           sendEmpty(res, 404);
           return;
         }
+        if (rejectUnacceptable(res, acceptHeader, 'text/html', headOnly)) return;
         const body = await loadVerifiedArtifact(state, artifact.digest);
         const extra = buildPublicHtmlHeaders(
           canonicalLinkHeader(originsOf(resolution), '/'),
           serverTimingHeader(releaseId, hostInterfaceVersion),
         );
         applyFrameEmbeddingHeaders(res, frameAncestorsCsp(state.frameEmbeddingPolicy, '/'));
-        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch);
+        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch, ifMatch, rangeHeader);
         return;
       }
 
@@ -908,13 +923,14 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           sendEmpty(res, 404);
           return;
         }
+        if (rejectUnacceptable(res, acceptHeader, 'text/html', headOnly)) return;
         const body = await loadVerifiedArtifact(state, artifact.digest);
         const extra = buildPublicHtmlHeaders(
           canonicalLinkHeader(originsOf(resolution), '/detail'),
           serverTimingHeader(releaseId, hostInterfaceVersion),
         );
         applyFrameEmbeddingHeaders(res, frameAncestorsCsp(state.frameEmbeddingPolicy, '/detail'));
-        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch);
+        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch, ifMatch, rangeHeader);
         return;
       }
 
@@ -933,6 +949,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
               )
             : undefined;
         if (artifact !== undefined) {
+          if (rejectUnacceptable(res, acceptHeader, 'text/javascript', headOnly)) return;
           const body = await loadVerifiedArtifact(state, artifact.digest);
           const timing = serverTimingHeader(releaseId, hostInterfaceVersion);
           sendPublicBytes(
@@ -944,6 +961,8 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
             timing === null ? undefined : { 'server-timing': timing },
             headOnly,
             ifNoneMatch,
+            ifMatch,
+            rangeHeader,
           );
         } else {
           sendEmpty(res, 404);
@@ -955,6 +974,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       // origins (canonical origin first, else the first public origin); never
       // an artifact, so the immutable release bytes are untouched.
       if (pathname === '/sitemap.xml') {
+        if (rejectUnacceptable(res, acceptHeader, 'application/xml', headOnly)) return;
         const origins = originsOf(resolution);
         sendPublicXml(
           res,
@@ -973,6 +993,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       if (pathname === '/_aiapp/health') {
         if (method === 'GET') {
           res.setHeader('cache-control', 'no-store');
+          if (rejectUnacceptable(res, acceptHeader, 'application/json', headOnly)) return;
           if (advisoryResult.kind === 'invalid') {
             sendJson(
               res,
@@ -1002,6 +1023,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       if (pathname === '/_aiapp/stats') {
         if (method === 'GET') {
           res.setHeader('cache-control', 'no-store');
+          if (rejectUnacceptable(res, acceptHeader, 'application/json', headOnly)) return;
           sendJson(res, 200, aggregateStats(state), releaseId);
         } else {
           sendEmpty(res, 404);
@@ -1015,13 +1037,14 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       // lock.publicPages paired with a matching public-page:<path> HTML artifact).
       const publicPage = resolvePublicPage(lock, pathname, byRole);
       if (publicPage.status === 'matched') {
+        if (rejectUnacceptable(res, acceptHeader, 'text/html', headOnly)) return;
         const body = await loadVerifiedArtifact(state, publicPage.artifactDigest);
         const extra = buildPublicHtmlHeaders(
           canonicalLinkHeader(originsOf(resolution), publicPage.path),
           serverTimingHeader(releaseId, hostInterfaceVersion),
         );
         applyFrameEmbeddingHeaders(res, frameAncestorsCsp(state.frameEmbeddingPolicy, publicPage.path));
-        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch);
+        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch, ifMatch, rangeHeader);
         return;
       }
       if (publicPage.status === 'invalid-lock') {
@@ -1049,6 +1072,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           sendJson(res, 415, { error: 'unsupported-media-type', message: contentType.reason });
           return;
         }
+        if (rejectUnacceptable(res, acceptHeader, 'application/json', headOnly)) return;
         const token = mintSyntheticSessionToken(state.demoSessionUser, state.syntheticAuthSecret);
         sendJson(
           res,
@@ -1083,6 +1107,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           sendJsonError(res, 400, canaryKeyParsed.reason);
           return;
         }
+        if (rejectUnacceptable(res, acceptHeader, 'application/json', headOnly)) return;
         await handleServiceDispatch(state, req, res, resolution, alias, advisoryResult);
         return;
       }
@@ -1147,6 +1172,8 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         sendEmpty(res, 404);
         return;
       }
+
+      if (rejectUnacceptable(res, acceptHeader, 'application/json', headOnly)) return;
 
       const advisoryRefusal = advisoryDispatchRefusal(state, advisoryResult, releaseId);
       if (advisoryRefusal !== null) {
@@ -1929,11 +1956,84 @@ function rawHeaderNameCounts(req: IncomingMessage): Map<string, number> {
   return counts;
 }
 
-/** The first X-Forwarded-* variant declared more than once, or null. One
- * value per distinct variant is the legitimate single-proxy shape. */
+/** The first X-Forwarded-* or Forwarded variant declared more than once, or null. */
 function duplicatedForwardedHeaderName(req: IncomingMessage): string | null {
   for (const [name, count] of rawHeaderNameCounts(req)) {
-    if (count > 1 && name.startsWith('x-forwarded-')) return name;
+    if (count > 1 && (name.startsWith('x-forwarded-') || name === 'forwarded')) return name;
+  }
+  return null;
+}
+
+function isValidPortNumber(raw: string): boolean {
+  if (!/^\d+$/.test(raw)) return false;
+  const port = Number(raw);
+  return Number.isSafeInteger(port) && port >= 1 && port <= 65535;
+}
+
+function isValidForwardedHost(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || CONTROL_CHAR_RE.test(trimmed)) return false;
+  if (/[\s,@/?#\\]/.test(trimmed)) return false;
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx <= 1) return false;
+    const ipPart = trimmed.slice(1, closeIdx);
+    if (isIP(ipPart) !== 6) return false;
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest.length === 0) return true;
+    return rest.startsWith(':') && isValidPortNumber(rest.slice(1));
+  }
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx !== -1) {
+    if (trimmed.indexOf(':', colonIdx + 1) !== -1) return false;
+    const hostPart = trimmed.slice(0, colonIdx);
+    const portPart = trimmed.slice(colonIdx + 1);
+    return hostPart.length > 0 && isValidPortNumber(portPart);
+  }
+  return true;
+}
+
+function isValidForwardedIpToken(raw: string): boolean {
+  const token = raw.trim();
+  if (token.length === 0 || CONTROL_CHAR_RE.test(token)) return false;
+  if (isIP(token) !== 0) return true;
+  if (token.startsWith('[')) {
+    const closeIdx = token.indexOf(']');
+    if (closeIdx <= 1) return false;
+    if (isIP(token.slice(1, closeIdx)) !== 6) return false;
+    const rest = token.slice(closeIdx + 1);
+    return rest.length === 0 || (rest.startsWith(':') && isValidPortNumber(rest.slice(1)));
+  }
+  const colonIdx = token.indexOf(':');
+  if (colonIdx > 0 && token.indexOf(':', colonIdx + 1) === -1) {
+    return isIP(token.slice(0, colonIdx)) === 4 && isValidPortNumber(token.slice(colonIdx + 1));
+  }
+  return false;
+}
+
+/**
+ * First `X-Forwarded-*` header whose value is syntactically malformed, or null.
+ * Rejects empty values, control chars, non-http(s) proto, invalid ports,
+ * host smuggling characters, and non-IP entries in `x-forwarded-for`.
+ */
+function malformedForwardedHeaderName(req: IncomingMessage): string | null {
+  for (let index = 0; index < req.rawHeaders.length; index += 2) {
+    const name = (req.rawHeaders[index] ?? '').toLowerCase();
+    if (!name.startsWith('x-forwarded-')) continue;
+    const value = req.rawHeaders[index + 1] ?? '';
+    const trimmed = value.trim();
+    if (trimmed.length === 0 || CONTROL_CHAR_RE.test(value)) return name;
+    if (name === 'x-forwarded-proto') {
+      const lower = trimmed.toLowerCase();
+      if (lower !== 'http' && lower !== 'https') return name;
+    } else if (name === 'x-forwarded-port') {
+      if (!isValidPortNumber(trimmed)) return name;
+    } else if (name === 'x-forwarded-host') {
+      if (!isValidForwardedHost(trimmed)) return name;
+    } else if (name === 'x-forwarded-for') {
+      const parts = trimmed.split(',');
+      if (parts.some((part) => !isValidForwardedIpToken(part))) return name;
+    }
   }
   return null;
 }
@@ -1946,9 +2046,35 @@ function hasDuplicateContentType(req: IncomingMessage): boolean {
 /** 400 for an ambiguous duplicated request header: the frame is malformed
  * before any route semantics apply (the W1 415 face stays reserved for
  * unsupported or missing types, not duplicated ones). */
-function sendDuplicateHeader(res: ServerResponse, name: string): void {
+function sendDuplicateHeader(res: ServerResponse, name: string, headOnly = false): void {
   res.setHeader('cache-control', 'no-store');
-  sendJson(res, 400, { error: 'duplicate-header', message: `duplicate "${name}" request header` });
+  sendJson(res, 400, { error: 'duplicate-header', message: `duplicate "${name}" request header` }, undefined, undefined, headOnly);
+}
+
+/** 400 for a syntactically malformed request header. */
+function sendMalformedHeader(res: ServerResponse, name: string, headOnly = false): void {
+  res.setHeader('cache-control', 'no-store');
+  sendJson(res, 400, { error: 'malformed-header', message: `malformed "${name}" request header` }, undefined, undefined, headOnly);
+}
+
+/** 406 when the client's `Accept` header explicitly excludes `offeredMediaType`. */
+function rejectUnacceptable(
+  res: ServerResponse,
+  acceptHeader: string | null,
+  offeredMediaType: string,
+  headOnly: boolean,
+): boolean {
+  if (evaluateAcceptHeader(acceptHeader, offeredMediaType) !== 'not-acceptable') return false;
+  res.setHeader('cache-control', 'no-store');
+  sendJson(
+    res,
+    406,
+    { error: 'not-acceptable', message: `not acceptable: ${offeredMediaType}` },
+    undefined,
+    undefined,
+    headOnly,
+  );
+  return true;
 }
 
 /** The single supported method of a named /_aiapp/<route>, or null for paths
@@ -2019,6 +2145,7 @@ function sendJson(
   value: unknown,
   releaseId?: string,
   extra?: Record<string, string>,
+  headOnly = false,
 ): void {
   const body = JSON.stringify(value) ?? 'null';
   res.statusCode = code;
@@ -2031,7 +2158,11 @@ function sendJson(
   if (extra !== undefined) {
     for (const [name, headerVal] of Object.entries(extra)) res.setHeader(name, headerVal);
   }
-  res.end(body);
+  if (headOnly) {
+    res.end();
+  } else {
+    res.end(body);
+  }
 }
 
 function sendJsonError(res: ServerResponse, code: number, message: string): void {

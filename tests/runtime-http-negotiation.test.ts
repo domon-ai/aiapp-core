@@ -1,0 +1,289 @@
+import { expect, test } from '@playwright/test';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import * as http from 'node:http';
+import * as net from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { buildApp } from '../src/build/index.js';
+import { initHello, prepareDshKernel, runMigrations } from '../src/control/index.js';
+import type { DevServer } from '../src/runtime/entry.js';
+import {
+  evaluateAcceptHeader,
+  ifMatchSatisfies,
+  parseByteRange,
+} from '../src/runtime/public-response.js';
+import { startDevServer } from '../src/runtime/server.js';
+import { expectPortBindable } from './helpers/pickPort.js';
+
+const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+const HELLO_APP_JSON = join(REPO_ROOT, 'examples', 'hello', 'app.json');
+const HELLO_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'hello', 'plugin');
+
+const PORT_HTTP_BOUNDARY = 19715;
+const scratchDirs: string[] = [];
+
+function createScratchDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  scratchDirs.push(dir);
+  return dir;
+}
+
+test.afterEach(() => {
+  while (scratchDirs.length > 0) {
+    const dir = scratchDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function rawSocketRequest(port: number, rawRequest: string): Promise<{ statusLine: string; headers: string; body: string }> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port }, () => {
+      socket.write(rawRequest);
+    });
+    const chunks: Buffer[] = [];
+    socket.on('data', (chunk: string | Buffer) => {
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    });
+    socket.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8');
+      const sepIdx = text.indexOf('\r\n\r\n');
+      const head = sepIdx === -1 ? text : text.slice(0, sepIdx);
+      const body = sepIdx === -1 ? '' : text.slice(sepIdx + 4);
+      const firstCrLf = head.indexOf('\r\n');
+      const statusLine = firstCrLf === -1 ? head : head.slice(0, firstCrLf);
+      const headers = firstCrLf === -1 ? '' : head.slice(firstCrLf + 2).toLowerCase();
+      resolve({ statusLine, headers, body });
+    });
+    socket.on('error', reject);
+  });
+}
+
+function httpProbe(
+  origin: string,
+  path: string,
+  init?: { method?: string; headers?: Record<string, string>; body?: string },
+): Promise<{ status: number; headers: http.IncomingHttpHeaders; rawBody: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const url = new URL(path, origin);
+    const req = http.request(
+      url,
+      { method: init?.method ?? 'GET', headers: init?.headers },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            rawBody: Buffer.concat(chunks),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (init?.body !== undefined) req.write(init.body);
+    req.end();
+  });
+}
+
+test.describe('HTTP boundary negotiation, preconditions, and forwarded validation', () => {
+  test('pure helpers: ifMatchSatisfies, parseByteRange, evaluateAcceptHeader', () => {
+    const etag = '"abc123"';
+    expect(ifMatchSatisfies(etag, etag)).toBe(true);
+    expect(ifMatchSatisfies('*', etag)).toBe(true);
+    expect(ifMatchSatisfies('"x,y", "abc123"', etag)).toBe(true);
+    expect(ifMatchSatisfies(`W/${etag}`, etag)).toBe(false);
+    expect(ifMatchSatisfies('"other"', etag)).toBe(false);
+    expect(ifMatchSatisfies('', etag)).toBe(false);
+    expect(ifMatchSatisfies('"unclosed', etag)).toBe(false);
+
+    expect(parseByteRange(null, 100)).toEqual({ kind: 'none' });
+    expect(parseByteRange('items=0-5', 100)).toEqual({ kind: 'none' });
+    expect(parseByteRange('bytes=0-1, 2-3', 100)).toEqual({ kind: 'none' });
+    expect(parseByteRange('bytes=0-9', 100)).toEqual({ kind: 'range', start: 0, end: 9 });
+    expect(parseByteRange('bytes=90-999', 100)).toEqual({ kind: 'range', start: 90, end: 99 });
+    expect(parseByteRange('bytes=95-', 100)).toEqual({ kind: 'range', start: 95, end: 99 });
+    expect(parseByteRange('bytes=-10', 100)).toEqual({ kind: 'range', start: 90, end: 99 });
+    expect(parseByteRange('bytes=100-', 100)).toEqual({ kind: 'unsatisfiable' });
+    expect(parseByteRange('bytes=10-5', 100)).toEqual({ kind: 'unsatisfiable' });
+    expect(parseByteRange('bytes=-0', 100)).toEqual({ kind: 'unsatisfiable' });
+    expect(parseByteRange('bytes=abc', 100)).toEqual({ kind: 'unsatisfiable' });
+    expect(parseByteRange('bytes=-', 100)).toEqual({ kind: 'unsatisfiable' });
+
+    expect(evaluateAcceptHeader(null, 'text/html')).toBe('ok');
+    expect(evaluateAcceptHeader('*/*', 'text/html')).toBe('ok');
+    expect(evaluateAcceptHeader('text/*;q=0.8', 'text/html; charset=utf-8')).toBe('ok');
+    expect(evaluateAcceptHeader('application/json, text/html;q=0.9', 'text/html')).toBe('ok');
+    expect(evaluateAcceptHeader('application/json', 'text/html')).toBe('not-acceptable');
+    expect(evaluateAcceptHeader('text/html;q=0', 'text/html')).toBe('not-acceptable');
+    expect(evaluateAcceptHeader('', 'text/html')).toBe('malformed');
+    expect(evaluateAcceptHeader('invalid', 'text/html')).toBe('malformed');
+    expect(evaluateAcceptHeader('text/html;q=1.5', 'text/html')).toBe('malformed');
+    expect(evaluateAcceptHeader('text/html,', 'text/html')).toBe('malformed');
+  });
+
+  test('real workerd: OPTIONS 405 Allow, If-Match 412, Range 206/416, Accept 400/406, and X-Forwarded-* validation', async () => {
+    const scratch = createScratchDir('ep4-http-boundary-');
+    const workDir = join(scratch, 'work');
+    const dbPath = join(scratch, 'catalog.sqlite');
+    const origin = `http://127.0.0.1:${PORT_HTTP_BOUNDARY}`;
+
+    const appJson = join(scratch, 'hello.app.json');
+    const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
+    writeFileSync(appJson, `${JSON.stringify({ ...baseApp, domains: [origin] }, null, 2)}\n`, 'utf8');
+
+    await buildApp({
+      appJsonPath: appJson,
+      workDir,
+      pluginDirs: { 'hello-plugin': HELLO_PLUGIN_DIR },
+    });
+    runMigrations(dbPath);
+    prepareDshKernel({ dbPath, workDir, version: '0.2.2-rc.4' });
+    initHello({ dbPath, workDir, allowedOrigins: [origin] });
+
+    let server: DevServer | undefined;
+    try {
+      server = await startDevServer({
+        dbPath,
+        workDir,
+        port: PORT_HTTP_BOUNDARY,
+        demoSessionUser: { id: 'demo-user', scopes: ['greet'] },
+      });
+
+      // 1. OPTIONS 405 + Allow + no-store + nosniff on /_aiapp/*
+      for (const [route, allow] of [
+        ['/_aiapp/health', 'GET'],
+        ['/_aiapp/stats', 'GET'],
+        ['/_aiapp/demo-session', 'POST'],
+      ] as const) {
+        const res = await httpProbe(origin, route, { method: 'OPTIONS' });
+        expect(res.status, `OPTIONS ${route}`).toBe(405);
+        expect(res.headers['allow'], `OPTIONS ${route}`).toBe(allow);
+        expect(res.headers['cache-control'], `OPTIONS ${route}`).toBe('no-store');
+        expect(res.headers['x-content-type-options'], `OPTIONS ${route}`).toBe('nosniff');
+      }
+
+      // 2. If-Match 412 vs 200 on GET / HEAD /
+      const home = await httpProbe(origin, '/');
+      expect(home.status).toBe(200);
+      expect(home.headers['accept-ranges']).toBe('bytes');
+      const homeEtag = String(home.headers['etag'] ?? '');
+      expect(homeEtag.startsWith('"')).toBe(true);
+
+      const matchOk = await httpProbe(origin, '/', { headers: { 'if-match': homeEtag } });
+      expect(matchOk.status).toBe(200);
+
+      const weakFail = await httpProbe(origin, '/', { headers: { 'if-match': `W/${homeEtag}` } });
+      expect(weakFail.status).toBe(412);
+      expect(weakFail.headers['cache-control']).toBe('no-store');
+      expect(weakFail.headers['x-content-type-options']).toBe('nosniff');
+      expect(weakFail.rawBody.byteLength).toBe(0);
+
+      const mismatchHead = await httpProbe(origin, '/', {
+        method: 'HEAD',
+        headers: { 'if-match': '"deadbeef"' },
+      });
+      expect(mismatchHead.status).toBe(412);
+      expect(mismatchHead.rawBody.byteLength).toBe(0);
+
+      // 3. Range 206 + 416 on GET / HEAD /
+      const total = home.rawBody.byteLength;
+      const partialGet = await httpProbe(origin, '/', { headers: { range: 'bytes=0-15' } });
+      expect(partialGet.status).toBe(206);
+      expect(partialGet.headers['content-range']).toBe(`bytes 0-15/${total}`);
+      expect(partialGet.headers['content-length']).toBe('16');
+      expect(partialGet.rawBody.equals(home.rawBody.subarray(0, 16))).toBe(true);
+
+      const partialHead = await httpProbe(origin, '/', {
+        method: 'HEAD',
+        headers: { range: 'bytes=0-15' },
+      });
+      expect(partialHead.status).toBe(206);
+      expect(partialHead.headers['content-range']).toBe(`bytes 0-15/${total}`);
+      expect(partialHead.headers['content-length']).toBe('16');
+      expect(partialHead.rawBody.byteLength).toBe(0);
+
+      for (const badRange of [`bytes=${total}-`, 'bytes=10-5', 'bytes=-0', 'bytes=abc']) {
+        const res416 = await httpProbe(origin, '/', { headers: { range: badRange } });
+        expect(res416.status, badRange).toBe(416);
+        expect(res416.headers['content-range'], badRange).toBe(`bytes */${total}`);
+        expect(res416.headers['cache-control'], badRange).toBe('no-store');
+        expect(res416.headers['x-content-type-options'], badRange).toBe('nosniff');
+      }
+
+      // 4. Accept 400 (malformed) & 406 (not-acceptable) with zero hostDispatches
+      const malformedAccept = await httpProbe(origin, '/', { headers: { accept: 'not-a-media-type' } });
+      expect(malformedAccept.status).toBe(400);
+      expect(malformedAccept.headers['cache-control']).toBe('no-store');
+      expect(malformedAccept.headers['x-content-type-options']).toBe('nosniff');
+
+      const malformedAcceptHead = await httpProbe(origin, '/', {
+        method: 'HEAD',
+        headers: { accept: 'text/html;q=2' },
+      });
+      expect(malformedAcceptHead.status).toBe(400);
+      expect(malformedAcceptHead.rawBody.byteLength).toBe(0);
+
+      const notAcceptablePage = await httpProbe(origin, '/', { headers: { accept: 'application/json' } });
+      expect(notAcceptablePage.status).toBe(406);
+      expect(notAcceptablePage.headers['cache-control']).toBe('no-store');
+      expect(notAcceptablePage.headers['x-content-type-options']).toBe('nosniff');
+
+      const notAcceptableHost = await httpProbe(origin, '/host/greet', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'text/html' },
+        body: JSON.stringify({ name: 'nope' }),
+      });
+      expect(notAcceptableHost.status).toBe(406);
+      expect(notAcceptableHost.headers['cache-control']).toBe('no-store');
+      expect(notAcceptableHost.headers['x-content-type-options']).toBe('nosniff');
+
+      // 5. X-Forwarded-* malformed rejection + HEAD parity on duplicate X-Forwarded-*
+      for (const badHeader of [
+        ['x-forwarded-proto', 'javascript'],
+        ['x-forwarded-port', '99999'],
+        ['x-forwarded-host', 'evil.com/path'],
+        ['x-forwarded-for', 'not-an-ip'],
+      ] as const) {
+        const res = await httpProbe(origin, '/host/greet', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', [badHeader[0]]: badHeader[1] },
+          body: JSON.stringify({ name: 'smuggle' }),
+        });
+        expect(res.status, `${badHeader[0]}: ${badHeader[1]}`).toBe(400);
+        expect(res.headers['cache-control'], badHeader[0]).toBe('no-store');
+        expect(res.headers['x-content-type-options'], badHeader[0]).toBe('nosniff');
+        expect(JSON.parse(res.rawBody.toString('utf8'))).toMatchObject({ error: 'malformed-header' });
+      }
+
+      const validForwarded = await httpProbe(origin, '/_aiapp/health', {
+        headers: {
+          'x-forwarded-for': '203.0.113.7, 198.51.100.9',
+          'x-forwarded-proto': 'https',
+          'x-forwarded-host': 'app.example.invalid:8443',
+          'x-forwarded-port': '443',
+        },
+      });
+      expect(validForwarded.status).toBe(200);
+
+      const headDupForwarded = await rawSocketRequest(
+        PORT_HTTP_BOUNDARY,
+        `HEAD / HTTP/1.1\r\nHost: 127.0.0.1:${PORT_HTTP_BOUNDARY}\r\nX-Forwarded-For: 203.0.113.7\r\nX-Forwarded-For: 198.51.100.9\r\nConnection: close\r\n\r\n`,
+      );
+      expect(headDupForwarded.statusLine).toContain(' 400 ');
+      expect(headDupForwarded.headers).toContain('cache-control: no-store');
+      expect(headDupForwarded.headers).toContain('x-content-type-options: nosniff');
+      expect(headDupForwarded.body).toBe('');
+
+      // Verify zero dispatches occurred during all rejected requests
+      const statsRes = await httpProbe(origin, '/_aiapp/stats');
+      expect(statsRes.status).toBe(200);
+      expect(JSON.parse(statsRes.rawBody.toString('utf8'))).toMatchObject({ hostDispatches: 0 });
+    } finally {
+      if (server) await server.close();
+      await expectPortBindable(PORT_HTTP_BOUNDARY);
+    }
+  });
+});
