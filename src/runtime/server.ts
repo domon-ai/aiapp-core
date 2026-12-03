@@ -741,6 +741,9 @@ export async function disposeExecutors(state: RuntimeState): Promise<void> {
   }
 }
 
+const MAX_TRACKED_ACTIVE_SESSIONS = 4096;
+const MAX_TRACKED_BLOCKED_RELEASES = 256;
+
 async function closeServer(server: http.Server, sockets: Set<Socket>, state: RuntimeState): Promise<void> {
   for (const socket of sockets) socket.destroy();
   await new Promise<void>((resolve) => {
@@ -749,6 +752,9 @@ async function closeServer(server: http.Server, sockets: Set<Socket>, state: Run
     });
   });
   await disposeExecutors(state);
+  state.activeSessionIds.clear();
+  state.activeSessionsByReleaseId.clear();
+  state.advisoryBlockedByReleaseId.clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -1286,6 +1292,10 @@ function forgetActiveSession(state: RuntimeState, userId: string): void {
 
 function recordActiveSession(state: RuntimeState, userId: string, releaseId: string): void {
   forgetActiveSession(state, userId);
+  if (state.activeSessionIds.size >= MAX_TRACKED_ACTIVE_SESSIONS) {
+    const oldest = state.activeSessionIds.values().next().value;
+    if (oldest !== undefined) forgetActiveSession(state, oldest);
+  }
   state.activeSessionIds.add(userId);
   let users = state.activeSessionsByReleaseId.get(releaseId);
   if (users === undefined) {
@@ -1293,6 +1303,15 @@ function recordActiveSession(state: RuntimeState, userId: string, releaseId: str
     state.activeSessionsByReleaseId.set(releaseId, users);
   }
   users.add(userId);
+}
+
+function recordBlockedRelease(state: RuntimeState, releaseId: string): void {
+  const current = state.advisoryBlockedByReleaseId.get(releaseId);
+  if (current === undefined && state.advisoryBlockedByReleaseId.size >= MAX_TRACKED_BLOCKED_RELEASES) {
+    const oldest = state.advisoryBlockedByReleaseId.keys().next().value;
+    if (oldest !== undefined) state.advisoryBlockedByReleaseId.delete(oldest);
+  }
+  state.advisoryBlockedByReleaseId.set(releaseId, (current ?? 0) + 1);
 }
 
 function drainTelemetryOf(state: RuntimeState, observations: readonly AdvisoryObservation[]) {
@@ -1317,13 +1336,13 @@ function advisoryDispatchRefusal(
   if (result.kind === 'invalid') {
     state.advisoryDrainCounts.total += 1;
     state.advisoryDrainCounts.invalidPayload += 1;
-    state.advisoryBlockedByReleaseId.set(releaseId, (state.advisoryBlockedByReleaseId.get(releaseId) ?? 0) + 1);
+    recordBlockedRelease(state, releaseId);
     return { status: 503, reason: `advisory gate unavailable: ${result.reason}` };
   }
   const verdict = evaluateAdvisoryGate(result.observations);
   if (verdict.gate === 'block') {
     state.advisoryDrainCounts.total += 1;
-    state.advisoryBlockedByReleaseId.set(releaseId, (state.advisoryBlockedByReleaseId.get(releaseId) ?? 0) + 1);
+    recordBlockedRelease(state, releaseId);
     if (verdict.status === 503) {
       state.advisoryDrainCounts.invalidPayload += 1;
     } else {
@@ -1407,7 +1426,7 @@ function parseCookieValue(cookieHeader: string | null, name: string): string | n
     try {
       return decodeURIComponent(rawVal);
     } catch {
-      return rawVal;
+      return null;
     }
   }
   return null;
