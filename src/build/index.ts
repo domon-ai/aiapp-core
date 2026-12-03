@@ -252,6 +252,10 @@ const PUBLIC_PAGE_SEGMENT_RE = /^[a-z0-9-]+$/;
 const RESERVED_PUBLIC_PAGE_EXACT = new Set(['/detail', '/sitemap.xml']);
 const RESERVED_PUBLIC_PAGE_PREFIX_SEGMENTS = new Set(['assets', '_aiapp', 'host', 'service']);
 
+function ownProp<T>(record: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 function isPublicDetailKind(kind: ExportKind | string): boolean {
   return kind === PUBLIC_DETAIL_KIND;
 }
@@ -473,7 +477,7 @@ export async function buildLockedPackageExport(
   const manifest = parsePluginManifest(
     parseJsonText(manifestText, manifestPath, 'plugin manifest'),
   );
-  const decl = manifest.exports[opts.exportName];
+  const decl = ownProp(manifest.exports, opts.exportName);
   if (decl === undefined) {
     const declared = Object.keys(manifest.exports)
       .map((k) => `"${k}"`)
@@ -1349,7 +1353,7 @@ async function resolvePlugins(
 ): Promise<ResolvedPlugin[]> {
   const resolved: ResolvedPlugin[] = [];
   for (const ref of app.plugins) {
-    const dirSpec = pluginDirs[ref.id];
+    const dirSpec = ownProp(pluginDirs, ref.id);
     if (typeof dirSpec !== 'string' || dirSpec.length === 0) {
       throw new ContractError(
         `plugin "${ref.id}" (version ${ref.version}): no source directory mapping in pluginDirs ` +
@@ -1380,7 +1384,7 @@ async function resolvePlugins(
 
     const exports: SelectedExport[] = [];
     for (const name of ref.exports) {
-      const decl = manifest.exports[name];
+      const decl = ownProp(manifest.exports, name);
       if (decl === undefined) {
         const declared = Object.keys(manifest.exports)
           .map((key) => `"${key}"`)
@@ -2048,7 +2052,7 @@ function enforceSlotConstraints(
       }
 
       if (plugin !== undefined) {
-        const decl = plugin.manifest.exports[item.export];
+        const decl = ownProp(plugin.manifest.exports, item.export);
         if (decl !== undefined) {
           throw new ContractError(
             `app "${app.id}" view "${item.id}": plugin "${plugin.ref.id}" (version ${plugin.ref.version}) ` +
