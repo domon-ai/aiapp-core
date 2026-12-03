@@ -5,6 +5,7 @@ This document defines the authoritative plugin runtime contract, package naming 
 Authoritative code references in this repository:
 
 - Three-layer runtime contract and parsers: `src/contracts/plugin-layers.ts`
+- Scoped package identity, shared externals, and package dependency locks: `src/contracts/plugin-manifest.ts`
 - On-disk document contracts and lock hashing: `src/contracts/types.ts`, `src/contracts/parse.ts`, `src/contracts/hash.ts`, `src/contracts/kernel.ts`
 - Build bundling and static shell assembly: `src/build/bundle.ts`, `src/build/shell.ts`, `src/build/index.ts`
 - Read-only runtime and `ZA01` session seam: `src/runtime/entry.ts`, `src/runtime/server.ts`, `src/runtime/public-pages.ts`, `src/runtime/execute.ts`
@@ -64,38 +65,37 @@ Layer 3 plugins run privileged or compute-heavy backend logic (`exportKind: 'hos
 
 ## Scoped package naming specification
 
-`PluginPackageId` (`parsePluginPackageId`, `splitPluginPackageId` in `src/contracts/plugin-layers.ts`) enforces strict package naming with a 214-character maximum, no `..`, and no trailing period:
+`aiapp-core` supports both unscoped and scoped package identifiers up to 214 characters (`PLUGIN_ID_PATTERN = /^(?:@[a-z0-9][a-z0-9-]*\/)?[a-z][a-z0-9-]*$/` via `parseManifestPackageId` in `src/contracts/plugin-manifest.ts`, and `PluginPackageId` via `parsePluginPackageId` / `splitPluginPackageId` in `src/contracts/plugin-layers.ts`):
 
-1. **Scoped package ID (standard for all 5 apps):** matches `/^@[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9._-]*$/`.
-   - Use one scope per repository or organization: `@aiapp/store-*`, `@aiapp/dsh-*`, `@aiapp/domon-*`, `@aiapp/gitcell-*`, `@aiapp/comfyui-*`, or upstream `@deepseek-ai/*`.
+1. **Scoped package ID (standard for all 5 apps):** `@<scope>/<name>` matching `PLUGIN_ID_PATTERN` (for example `@aiapp/store-shell`, `@aiapp/dsh-shortcuts`, `@aiapp/domon-host`, `@aiapp/gitcell-repo`, `@aiapp/comfyui-workflow`, `@deepseek-ai/dsh-storage`).
+   - Supported natively across `plugin.json` `id`, `app.json` `plugins[].id`, `views.items[].plugin`, `assembledExports[].packageId`, `dependencies[].packageId`, `CompositionLock` records, catalog keys (`<packageId>@<version>#<exportName>` via `formatCatalogExportKey` / `parseCatalogExportKey`), and cross-package import specifiers (`aiapp:dep/@scope/pkg/exportName` via `formatDepImportSpecifier` / `parseDepImportSpecifier`).
    - `splitPluginPackageId('@aiapp/dsh-shortcuts')` returns `{ scope: '@aiapp', name: 'dsh-shortcuts' }`.
-2. **Unscoped package ID (legacy local manifests):** matches `/^[a-z][a-z0-9-]*$/` (same rule as `ID_PATTERN` in `src/contracts/validate.ts`, for example `hello-plugin`).
-   - Note for `schemaVersion: 1` `plugin.json` and `app.json` files parsed by `src/contracts/parse.ts`: `parsePluginManifest` and `parseAppDeclaration` currently validate `id` against `ID_PATTERN`. Apps using scoped npm/workspace package names (`@scope/name`) must record the scoped `packageId` in `PluginLayerContract` documents and use the deterministic unscoped slug (`<scope>-<name>` with `@` removed and `/` replaced by `-`) where a legacy `ID_PATTERN` field requires an unscoped ID.
+2. **Unscoped package ID (legacy local manifests):** matches `/^[a-z][a-z0-9-]*$/` (for example `hello-plugin`).
 3. **Exact version pinning:** `SemverVersion` matches `/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/`. Cross-document checks call `assertExactVersionMatch` and refuse any mismatch with no fallback to neighbor versions.
 
 ## Shared external dependency deduplication
 
 Layer 2 dynamic plugins must not bundle duplicate singleton runtime copies (such as `react`, `react-dom`, or `lexical`) that corrupt shared context or inflate payloads.
 
-1. **Declaration:** Each Layer 2 plugin lists shared externals in `sharedExternals`:
-   ```json
-   {
-     "specifier": "react",
-     "versionRange": "^19.0.0",
-     "singleton": true,
-     "owner": "host-shell"
-   }
-   ```
-   - `specifier` must be a bare module specifier validated by `parseExternalModuleSpecifier` (relative `./`, `../`, and absolute `/` paths are rejected).
-   - `versionRange` must match a pinned semver or simple comparator range (`/^(?:\^|~|>=|<=|>|<|=)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/`).
-   - `owner` is `'host-shell'` (provided once by the host browser runtime) or `'shared-chunk'` (emitted once as a shared content-addressed chunk).
-2. **Deduplication and fail-closed conflict detection:**
+1. **Manifest and build-time externalization (`src/contracts/plugin-manifest.ts`, `src/contracts/parse.ts`):**
+   - `plugin.json` accepts manifest-wide `sharedExternals?: string[]` and per-export `sharedExternals?: string[]` on non-static JavaScript exports (`client`, `view`, `host`, `library`). Static HTML exports (`shell`, `public-detail`) cannot declare `sharedExternals`.
+   - `DEFAULT_HOST_SHARED_EXTERNALS` registers the default host-provided singletons: `@deepseek-ai/cordis`, `@deepseek-ai/dsh-client-*`, `react`, `react-dom`, `react-dom/client`, `react/jsx-runtime`, and `react/jsx-dev-runtime`.
+   - Specifiers are normalized via `normalizeSharedExternalSpecifier`; exact bare specifiers and approved wildcard suffixes (such as `@deepseek-ai/dsh-client-*`) are externalized while relative and absolute paths are rejected.
+2. **Cross-plugin contract deduplication (`src/contracts/plugin-layers.ts`):**
+   - Each Layer 2 `DynamicFeaturePluginContract` declares `sharedExternals: SharedExternalDep[]`:
+     ```json
+     {
+       "specifier": "react",
+       "versionRange": "^19.0.0",
+       "singleton": true,
+       "owner": "host-shell"
+     }
+     ```
+   - `specifier` must be a bare module specifier validated by `parseExternalModuleSpecifier`. `owner` is `'host-shell'` (provided once by the host browser runtime) or `'shared-chunk'` (emitted once as a shared content-addressed chunk).
    - `deduplicateSharedExternals(layer2Plugins)` aggregates declarations across all Layer 2 plugins in an app, sorts specifiers lexicographically, and records the deduplicated consumer list per specifier.
-   - If two plugins declare different `versionRange` values for the same specifier, deduplication returns `{ kind: 'conflict' }` with `reason: 'version-range-mismatch'`.
-   - If two plugins disagree on `singleton` or `owner` for the same specifier, deduplication returns `{ kind: 'conflict' }` with `reason: 'singleton-owner-mismatch'`.
-   - `parsePluginLayerRegistry` runs `deduplicateSharedExternals` automatically and throws `ContractError` on any conflict before build or activation.
+   - Any disagreement on `versionRange` (`version-range-mismatch`) or on `singleton` / `owner` (`singleton-owner-mismatch`) fails closed. `parsePluginLayerRegistry` runs `deduplicateSharedExternals` automatically and throws `ContractError` on conflict before build or activation.
 3. **Host-side and cross-package build externals (`src/build/bundle.ts`):**
-   - Cross-package imports use `aiapp:dep/<packageId>/<exportName>`, declared explicitly in `plugin.json` `dependencies` and resolved from digest-verified `publishedExports`. Importing `shell` or `public-detail` exports as JS dependencies is refused.
+   - Cross-package imports use `aiapp:dep/<packageId>/<exportName>` (supporting both unscoped and `@scope/name`), declared explicitly in `plugin.json` `dependencies` with optional pinned `artifactDigest`, and resolved from digest-verified `publishedExports`. Importing `shell` or `public-detail` exports as JS dependencies is refused.
    - On `workerd` host builds, `@deepseek-ai/cordis` maps to `./cordis.js`, `node:fs/promises` maps to the capability-limited `./host-node-fs-promises.js` shim (returning structured HTTP 501 `host_unsupported` outside VFS paths), and `aiapp:device/fs` maps to `./aiapp-device-fs.js`. On `device` builds, `node:fs/promises` and `aiapp:device/fs` stay external for the native Tauri bridge.
 
 ## Lock digest and release identity
@@ -106,11 +106,12 @@ All content digests use `ContentDigest` format: `"sha256:"` followed by 64 lower
 2. **Release identity (`releaseId`):** `releaseId = digestOfJson(CompositionLock)`.
    - `CompositionLock` records plugin sources strictly as `{ kind: 'local' }` without development machine paths. Identical source inputs built in different directories yield byte-identical `lock.json` and identical `releaseId`.
    - `build-info.json` stores machine-local trace paths, `builtAt`, and `esbuildVersion`, and never enters `releaseId`.
-3. **Artifact integrity:** Every artifact listed in `lock.artifacts` is stored at `<workDir>/artifacts/<64-hex>` and verified by SHA-256 and `byteSize` at four boundaries: after `buildApp` writes files, during `db-init` / `store-publish/1` verification, at `startDevServer` startup, and inside `HostExecutor` before loading bytes into `workerd`.
-4. **`kernel-v1` separation (`src/contracts/kernel.ts`):**
+3. **Package dependency lock digest (`PackageDependencyLock.lockDigest`):** `src/contracts/plugin-manifest.ts` hashes the canonical package export lock body (`schemaVersion`, `packageId`, `version`, `exportName`, `exportKind`, `artifactDigest`, `byteSize`, `sharedExternals`, and transitive `dependencies`) into `lockDigest` so individual packaged exports carry verifiable dependency provenance independent of machine paths.
+4. **Artifact integrity:** Every artifact listed in `lock.artifacts` is stored at `<workDir>/artifacts/<64-hex>` and verified by SHA-256 and `byteSize` at four boundaries: after `buildApp` writes files, during `db-init` / `store-publish/1` verification, at `startDevServer` startup, and inside `HostExecutor` before loading bytes into `workerd`.
+5. **`kernel-v1` separation (`src/contracts/kernel.ts`):**
    - `lockScope` is fixed to `'composition-release'`. Development lockfiles (`pnpm-lock.yaml`, `Cargo.lock`, `package-lock.json`, `yarn.lock`) are rejected as execution modules.
    - `kernelIdentity` separates `upstream` provenance, `executionTarget` (`moduleGraphDigest`), and `finalModules`. Metadata-only `sdk.digest` (`role: 'metadata-only'`) is rejected if supplied in any execution digest field.
-5. **Layer contract digest:** `computePluginLayerDigest(contract)` hashes any validated `PluginLayerContract` with `digestOfJson` for manifest pinning and sync handshakes.
+6. **Layer contract digest:** `computePluginLayerDigest(contract)` hashes any validated `PluginLayerContract` with `digestOfJson` for manifest pinning and sync handshakes.
 
 ## ZA01 pluggable session verification
 
