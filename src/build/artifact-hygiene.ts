@@ -150,7 +150,8 @@ export function assertArtifactTreeHygiene(args: AuditArtifactTreeArgs): Artifact
     const lines = report.violations.map(formatArtifactHygieneViolation);
     throw new ContractError(
       `artifact hygiene gate: ${String(report.violations.length)} violation(s) in artifact tree at ` +
-        `${report.rootDir}; packaging and verification are blocked:\n  - ${lines.join('\n  - ')}`,
+        `${report.rootDir}: unapproved or tainted artifact tree entries; packaging and verification are blocked:\n` +
+        `  - ${lines.join('\n  - ')}`,
     );
   }
   return report;
