@@ -71,6 +71,8 @@ function createStubServer(t, preferredPort, options = {}) {
     entryHeaders: { ...SECURE_HEADERS },
     discovery: null,
     hangHealth: false,
+    healthDelayMs: 0,
+    flight: null,
     requests: [],
   };
   const server = http.createServer((req, res) => {
@@ -80,8 +82,22 @@ function createStubServer(t, preferredPort, options = {}) {
       if (state.hangHealth) {
         return;
       }
-      res.writeHead(state.healthStatus);
-      res.end();
+      const respond = () => {
+        if (state.flight !== null) {
+          state.flight.inFlight -= 1;
+        }
+        res.writeHead(state.healthStatus);
+        res.end();
+      };
+      if (state.healthDelayMs > 0) {
+        if (state.flight !== null) {
+          state.flight.inFlight += 1;
+          state.flight.maxInFlight = Math.max(state.flight.maxInFlight, state.flight.inFlight);
+        }
+        setTimeout(respond, state.healthDelayMs);
+        return;
+      }
+      respond();
       return;
     }
     if (req.url === DISCOVERY_PATH && state.discovery !== null) {
@@ -492,6 +508,142 @@ test('unreachable worker origin and probe timeout fail closed', async (t) => {
   const gitcell = timedOut.report.workers.find((worker) => worker.repoId === 'gitcell');
   assert.equal(gitcell.health.ok, false);
   assert.ok(gitcell.health.attempts.every((attempt) => /timed out|abort/i.test(attempt.error)));
+});
+
+test('--concurrency rejects invalid values and defaults to 4', async (t) => {
+  const rootDir = makeTempRoot(t, 'smoke-conc-arg-');
+  for (const bad of ['0', '-1', 'abc', '3.5']) {
+    const result = await runCli([
+      '--json',
+      '--concurrency',
+      bad,
+      '--topology',
+      writeFixtureTopology(rootDir),
+    ]);
+    assert.equal(result.exitCode, 1, `--concurrency ${JSON.stringify(bad)} must fail closed`);
+    assert.match(result.stderr, /--concurrency requires a positive integer/);
+    assert.equal(result.stdout, '');
+  }
+
+  await startWorkerStubs(t);
+  const originMapPath = writeOriginMap(rootDir);
+  const green = await runJsonCli([
+    '--timeout-ms',
+    '2000',
+    '--use-default-topology',
+    '--origin-map',
+    originMapPath,
+  ]);
+  assert.equal(green.exitCode, 0);
+  assert.equal(green.report.concurrency, 4);
+  assert.equal(green.report.summary.workersPassed, 7);
+});
+
+test('json report carries latencyMs per worker, per probe, and summary timing', async (t) => {
+  const rootDir = makeTempRoot(t, 'smoke-latency-');
+  await startWorkerStubs(t);
+  const originMapPath = writeOriginMap(rootDir);
+
+  const { exitCode, report } = await runJsonCli([
+    '--timeout-ms',
+    '2000',
+    '--use-default-topology',
+    '--origin-map',
+    originMapPath,
+  ]);
+  assert.equal(exitCode, 0);
+  assert.ok(Number.isFinite(report.summary.totalDurationMs), 'summary.totalDurationMs must be a number');
+  assert.ok(report.summary.totalDurationMs >= 0);
+  assert.ok(Number.isFinite(report.summary.maxWorkerLatencyMs), 'summary.maxWorkerLatencyMs must be a number');
+  for (const worker of report.workers) {
+    assert.ok(Number.isFinite(worker.latencyMs), `${worker.workerName} needs a numeric latencyMs`);
+    assert.ok(worker.latencyMs >= 0);
+    assert.ok(Number.isFinite(worker.health.latencyMs), `${worker.workerName} health needs latencyMs`);
+    assert.ok(Number.isFinite(worker.entry.latencyMs), `${worker.workerName} entry needs latencyMs`);
+    assert.ok(worker.latencyMs >= worker.health.latencyMs + worker.entry.latencyMs - 1);
+  }
+  assert.ok(Number.isFinite(report.discovery.latencyMs), 'discovery needs latencyMs');
+  assert.equal(report.workers.at(-1).repoId, 'comfyui');
+});
+
+test('bounded concurrency never exceeds the cap and a wide pool overlaps probes', async (t) => {
+  const rootDir = makeTempRoot(t, 'smoke-conc-cap-');
+  const flight = { inFlight: 0, maxInFlight: 0 };
+  for (const [domain, port] of WORKER_DOMAIN_PORTS) {
+    await createStubServer(t, port, {
+      discovery: domain === 'staging-auth.aiapp.run' ? {} : null,
+      healthDelayMs: 60,
+      flight,
+    });
+  }
+  const originMapPath = writeOriginMap(rootDir);
+  const capped = await runJsonCli([
+    '--timeout-ms',
+    '2000',
+    '--use-default-topology',
+    '--origin-map',
+    originMapPath,
+    '--concurrency',
+    '2',
+  ]);
+  assert.equal(capped.exitCode, 0);
+  assert.equal(capped.report.concurrency, 2);
+  assert.equal(capped.report.ok, true);
+  assert.ok(
+    flight.maxInFlight <= 2,
+    `max in-flight ${String(flight.maxInFlight)} must not exceed the concurrency cap 2`,
+  );
+  for (const worker of capped.report.workers) {
+    assert.ok(worker.health.latencyMs >= 55, 'delayed health probes must record the stub latency');
+  }
+  assert.ok(capped.report.summary.totalDurationMs >= 60);
+
+  flight.inFlight = 0;
+  flight.maxInFlight = 0;
+  const wide = await runJsonCli([
+    '--timeout-ms',
+    '2000',
+    '--use-default-topology',
+    '--origin-map',
+    originMapPath,
+    '--concurrency',
+    '8',
+  ]);
+  assert.equal(wide.exitCode, 0);
+  assert.equal(wide.report.concurrency, 8);
+  assert.ok(
+    flight.maxInFlight >= 3,
+    `a wide pool must overlap probes (max in-flight ${String(flight.maxInFlight)})`,
+  );
+  assert.ok(flight.maxInFlight <= 7, 'in-flight probes can never exceed the seven worker stubs');
+});
+
+test('probe timeout fails closed under concurrency without hanging the run', async (t) => {
+  const rootDir = makeTempRoot(t, 'smoke-conc-timeout-');
+  const stubs = await startWorkerStubs(t);
+  stubs['staging-git.aiapp.run'].state.hangHealth = true;
+  const originMapPath = writeOriginMap(rootDir);
+
+  const startedAt = Date.now();
+  const timedOut = await runJsonCli([
+    '--timeout-ms',
+    '300',
+    '--use-default-topology',
+    '--origin-map',
+    originMapPath,
+    '--concurrency',
+    '4',
+  ]);
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(timedOut.exitCode, 1);
+  assert.equal(timedOut.report.ok, false);
+  const gitcell = timedOut.report.workers.find((worker) => worker.repoId === 'gitcell');
+  assert.equal(gitcell.health.ok, false);
+  assert.ok(gitcell.health.attempts.every((attempt) => /timed out|abort/i.test(attempt.error)));
+  assert.equal(gitcell.entry.ok, true, 'entry probe still passes while health endpoints hang');
+  assert.equal(timedOut.report.summary.workersFailed, 1);
+  assert.equal(timedOut.report.summary.workersPassed, 6);
+  assert.ok(elapsedMs < 15000, `concurrent run must finish, took ${String(elapsedMs)}ms`);
 });
 
 test('CLI process exits 0 on the green path and 1 on input errors', async (t) => {

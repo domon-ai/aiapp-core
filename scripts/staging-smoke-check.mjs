@@ -19,6 +19,7 @@ const { STAGING_REPO_IDS } = await import(pathToFileURL(STAGING_CONFIG_DIST).hre
 
 const HEALTH_ENDPOINTS = ['/health', '/healthz', '/_aiapp/health'];
 const DEFAULT_TIMEOUT_MS = 10000;
+const DEFAULT_CONCURRENCY = 4;
 const DISCOVERY_WELL_KNOWN_PATH = '/.well-known/oauth-authorization-server';
 
 const SECURITY_HEADER_CHECKS = [
@@ -297,35 +298,78 @@ async function probeDiscovery(target, originByDomain, timeoutMs) {
   };
 }
 
+async function probeWorkerTarget(repoId, repo, worker, originByDomain, timeoutMs) {
+  const probedOrigin = mapOriginToOrigin(worker.origin, originByDomain);
+  const healthStartedAt = Date.now();
+  const health = await probeWorkerHealth(probedOrigin, timeoutMs);
+  health.latencyMs = Date.now() - healthStartedAt;
+  const entryStartedAt = Date.now();
+  const entry = await probeWorkerEntry(probedOrigin, timeoutMs);
+  entry.latencyMs = Date.now() - entryStartedAt;
+  return {
+    repoId,
+    repoName: repo.repoName,
+    workerName: worker.name,
+    role: worker.role,
+    domain: worker.domain,
+    topologyOrigin: worker.origin,
+    probedOrigin,
+    health,
+    entry,
+    latencyMs: health.latencyMs + entry.latencyMs,
+  };
+}
+
 export async function runSmokeProbes({
   topology,
   topologySource,
   topologyPath,
   originByDomain = new Map(),
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  concurrency = DEFAULT_CONCURRENCY,
 }) {
+  const startedAt = Date.now();
   const discoveryTarget = deriveDiscoveryTarget(topology);
-  const workers = [];
+  const workerTargets = [];
   for (const repoId of STAGING_REPO_IDS) {
     const repo = topology.repos[repoId];
     for (const worker of repo.workers) {
-      const probedOrigin = mapOriginToOrigin(worker.origin, originByDomain);
-      const health = await probeWorkerHealth(probedOrigin, timeoutMs);
-      const entry = await probeWorkerEntry(probedOrigin, timeoutMs);
-      workers.push({
-        repoId,
-        repoName: repo.repoName,
-        workerName: worker.name,
-        role: worker.role,
-        domain: worker.domain,
-        topologyOrigin: worker.origin,
-        probedOrigin,
-        health,
-        entry,
-      });
+      workerTargets.push({ repoId, repo, worker });
     }
   }
-  const discovery = await probeDiscovery(discoveryTarget, originByDomain, timeoutMs);
+  const totalTasks = workerTargets.length + 1;
+  const taskLimit = Math.max(1, Math.min(concurrency, totalTasks));
+  const results = new Array(totalTasks);
+  let nextTaskIndex = 0;
+  const runNextTask = async () => {
+    while (nextTaskIndex < totalTasks) {
+      const taskIndex = nextTaskIndex;
+      nextTaskIndex += 1;
+      if (taskIndex < workerTargets.length) {
+        const target = workerTargets[taskIndex];
+        results[taskIndex] = {
+          kind: 'worker',
+          value: await probeWorkerTarget(target.repoId, target.repo, target.worker, originByDomain, timeoutMs),
+        };
+      } else {
+        const discoveryStartedAt = Date.now();
+        const discovery = await probeDiscovery(discoveryTarget, originByDomain, timeoutMs);
+        discovery.latencyMs = Date.now() - discoveryStartedAt;
+        results[taskIndex] = { kind: 'discovery', value: discovery };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: taskLimit }, () => runNextTask()));
+
+  const workers = [];
+  let discovery = null;
+  for (const result of results) {
+    if (result.kind === 'worker') {
+      workers.push(result.value);
+    } else {
+      discovery = result.value;
+    }
+  }
   const workersFailed = workers.filter((worker) => !worker.health.ok || !worker.entry.ok).length;
   return {
     schemaVersion: 1,
@@ -335,6 +379,7 @@ export async function runSmokeProbes({
     topologyPath,
     topologyDigest: topology.topologyDigest,
     timeoutMs,
+    concurrency,
     originMap: Object.fromEntries(originByDomain),
     workers,
     discovery,
@@ -343,6 +388,8 @@ export async function runSmokeProbes({
       workersPassed: workers.length - workersFailed,
       workersFailed,
       discoveryOk: discovery.ok,
+      totalDurationMs: Date.now() - startedAt,
+      maxWorkerLatencyMs: workers.reduce((max, worker) => Math.max(max, worker.latencyMs), 0),
     },
   };
 }
@@ -354,6 +401,7 @@ export function parseSmokeCliArgs(argv) {
     useDefaultTopology: false,
     originMapRaw: null,
     timeoutMs: DEFAULT_TIMEOUT_MS,
+    concurrency: DEFAULT_CONCURRENCY,
     help: false,
   };
   const readValue = (arg, index, label) => {
@@ -385,6 +433,14 @@ export function parseSmokeCliArgs(argv) {
       }
       opts.timeoutMs = parsed;
       i += 1;
+    } else if (arg === '--concurrency') {
+      const value = readValue(arg, i, '--concurrency');
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed <= 0) {
+        throw new Error(`--concurrency requires a positive integer, got ${JSON.stringify(value)}`);
+      }
+      opts.concurrency = parsed;
+      i += 1;
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
@@ -399,6 +455,7 @@ const USAGE_TEXT = [
   '  --use-default-topology    Use the built-in DEFAULT_STAGING_TOPOLOGY without reading the sync file',
   '  --origin-map <json|file>  Map topology domains to probe origins, as inline JSON or a JSON file path',
   '  --timeout-ms <n>          Per-request timeout in milliseconds (default: 10000)',
+  '  --concurrency <n>         Max workers probed in parallel (default: 4)',
   '  --help, -h                Show this help text',
   '',
   'Probes every staging worker health endpoint (HEAD /health, /healthz, /_aiapp/health),',
@@ -431,7 +488,7 @@ function describeWorkerVerdict(worker) {
 
 function formatTextReport(report) {
   const lines = [
-    `staging smoke check (workers=${String(report.summary.workersTotal)}, source=${report.topologySource}, timeoutMs=${String(report.timeoutMs)})`,
+    `staging smoke check (workers=${String(report.summary.workersTotal)}, source=${report.topologySource}, timeoutMs=${String(report.timeoutMs)}, concurrency=${String(report.concurrency)}, durationMs=${String(report.summary.totalDurationMs)})`,
     `topologyDigest=${report.topologyDigest}`,
   ];
   for (const worker of report.workers) {
@@ -476,6 +533,7 @@ export async function runSmokeCheckCli(argv, streamOptions = {}) {
       topologyPath,
       originByDomain,
       timeoutMs: cli.timeoutMs,
+      concurrency: cli.concurrency,
     });
     stdout.write(cli.json ? `${JSON.stringify(report, null, 2)}\n` : formatTextReport(report));
     return report.ok ? 0 : 1;
