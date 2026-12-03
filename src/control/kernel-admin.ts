@@ -1362,11 +1362,11 @@ function verifyTargetRowWithDb(
 
   let params: Record<string, unknown>;
   try {
-    const parsed = JSON.parse(paramsJson) as unknown;
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const parsed: unknown = JSON.parse(paramsJson);
+    if (!isPlainRecord(parsed)) {
       throw new Error('params_json is not an object');
     }
-    params = parsed as Record<string, unknown>;
+    params = parsed;
   } catch (err) {
     throw new ContractError(`${operation}: corrupt params_json on target ${targetId}: ${errText(err)}`);
   }

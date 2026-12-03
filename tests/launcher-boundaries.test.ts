@@ -10,7 +10,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { ContractError } from '../src/contracts/index.js';
-import { buildPackageExport } from '../src/build/index.js';
+import { buildApp, buildPackageExport } from '../src/build/index.js';
 import { resolveSharedExternals } from '../src/build/packaging.js';
 import { bindEntry, runMigrations } from '../src/control/index.js';
 import { readVendorKernelManifest } from '../src/control/kernel-admin.js';
@@ -278,5 +278,50 @@ test('readVendorKernelManifest fails closed on non-object or malformed MANIFEST.
     () => readVendorKernelManifest(undefined, vendorDir),
     (err: unknown) =>
       err instanceof ContractError && err.message.includes('does not match VendorKernelManifest shape'),
+  );
+});
+
+test('buildApp rejects array pluginDirs and ignores inherited prototype pluginDirs entries', async (t) => {
+  const dir = makeTempDir(t, 'build-plugindirs-');
+  const appJsonPath = path.join(dir, 'app.json');
+  const workDir = path.join(dir, 'work');
+  const pluginDir = path.join(dir, 'plugin');
+  writeFileSync(
+    appJsonPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      id: 'demo',
+      environment: 'local',
+      domains: ['http://127.0.0.1:19703'],
+      name: 'Demo',
+      plugins: [{ id: '@acme/p', version: '1.0.0', exports: ['shell'] }],
+    }),
+  );
+
+  const arrayAsRecord: Record<string, string> = JSON.parse('[]');
+  await assert.rejects(
+    () =>
+      buildApp({
+        appJsonPath,
+        pluginDirs: arrayAsRecord,
+        workDir,
+      }),
+    (err: unknown) =>
+      err instanceof ContractError && err.message.includes('options.pluginDirs must be an object'),
+  );
+
+  const inheritedPluginDirs: Record<string, string> = Object.assign(
+    Object.create({ '@acme/p': pluginDir }),
+    {},
+  );
+  await assert.rejects(
+    () =>
+      buildApp({
+        appJsonPath,
+        pluginDirs: inheritedPluginDirs,
+        workDir,
+      }),
+    (err: unknown) =>
+      err instanceof ContractError && err.message.includes('no source directory mapping in pluginDirs'),
   );
 });
