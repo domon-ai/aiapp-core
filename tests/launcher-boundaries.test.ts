@@ -1,7 +1,10 @@
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { IncomingMessage, ServerResponse } from 'node:http';
+import { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,7 +15,9 @@ import { resolveSharedExternals } from '../src/build/packaging.js';
 import { bindEntry, runMigrations } from '../src/control/index.js';
 import { parseAdvisory } from '../src/control/release-advisory.js';
 import { LaunchError, launchDev, listEntries, portOfOrigin } from '../src/launcher/index.js';
+import { mintSyntheticSessionToken, verifySyntheticSessionToken } from '../src/runtime/identity.js';
 import { materializeWorkerdModuleGraph } from '../src/runtime/loader/module-graph.js';
+import { sendPublicBytes } from '../src/runtime/public-response.js';
 
 const ACTIVE_RELEASE_ID = `sha256:${'a'.repeat(64)}`;
 
@@ -197,4 +202,63 @@ test('materializeWorkerdModuleGraph and parseAdvisory ignore inherited prototype
     {},
   );
   assert.throws(() => parseAdvisory(inheritedAdvisory), ContractError);
+});
+
+test('verifySyntheticSessionToken rejects malformed, tampered, and invalid-binding payloads', () => {
+  const secret = 'wave26-test-secret';
+  const token = mintSyntheticSessionToken(
+    { id: 'alice', scopes: ['read'], releaseId: 'rel-1', generation: 2 },
+    secret,
+  );
+  assert.deepEqual(verifySyntheticSessionToken(token, secret), {
+    id: 'alice',
+    scopes: ['read'],
+    releaseId: 'rel-1',
+    generation: 2,
+  });
+
+  assert.equal(verifySyntheticSessionToken('', secret), null);
+  assert.equal(verifySyntheticSessionToken('not-a-token', secret), null);
+  assert.equal(verifySyntheticSessionToken(`${token}x`, secret), null);
+  assert.equal(verifySyntheticSessionToken(token, 'wrong-secret'), null);
+
+  const sign = (rawJson: string): string => {
+    const b64 = Buffer.from(rawJson, 'utf8').toString('base64url');
+    const sig = createHmac('sha256', secret).update(b64, 'utf8').digest('base64url');
+    return `${b64}.${sig}`;
+  };
+  assert.equal(verifySyntheticSessionToken(sign('not-json'), secret), null);
+  assert.equal(verifySyntheticSessionToken(sign('[]'), secret), null);
+  assert.equal(verifySyntheticSessionToken(sign('{"id":"","scopes":[]}'), secret), null);
+  assert.equal(verifySyntheticSessionToken(sign('{"id":"alice","scopes":[1]}'), secret), null);
+  assert.equal(verifySyntheticSessionToken(sign('{"id":"alice","scopes":[],"generation":-1}'), secret), null);
+});
+
+test('sendPublicBytes recognizes mixed-case Content-Security-Policy in extra headers', () => {
+  const makeMockRes = (): ServerResponse =>
+    new ServerResponse(new IncomingMessage(new Socket()));
+
+  const withMixedCase = makeMockRes();
+  sendPublicBytes(
+    withMixedCase,
+    200,
+    Buffer.from('<h1>hi</h1>'),
+    'text/html; charset=utf-8',
+    'rel-1',
+    { 'Content-Security-Policy': "frame-ancestors 'self'" },
+  );
+  assert.equal(withMixedCase.getHeader('content-security-policy'), "frame-ancestors 'self'");
+
+  const withoutCsp = makeMockRes();
+  sendPublicBytes(
+    withoutCsp,
+    200,
+    Buffer.from('<h1>hi</h1>'),
+    'text/html; charset=utf-8',
+    'rel-1',
+  );
+  assert.equal(
+    withoutCsp.getHeader('content-security-policy'),
+    "frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+  );
 });

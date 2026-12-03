@@ -157,9 +157,12 @@ export function sendPublicBytes(
 ): void {
   const etag = publicEtag(releaseId, body);
   const isHtml = contentType.startsWith('text/html');
+  const hasExtraCsp =
+    extra !== undefined &&
+    Object.keys(extra).some((k) => k.toLowerCase() === 'content-security-policy');
   const needsCspFallback =
     isHtml &&
-    extra?.['content-security-policy'] === undefined &&
+    !hasExtraCsp &&
     res.getHeader('content-security-policy') === undefined;
   if (code === 200 && ifNoneMatchSatisfies(ifNoneMatch, etag)) {
     res.statusCode = 304;
