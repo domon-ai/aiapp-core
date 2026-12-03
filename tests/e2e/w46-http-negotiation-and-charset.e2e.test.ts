@@ -387,6 +387,42 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
       expect(demo200.headers.get('x-content-type-options')).toBe('nosniff');
       expect(demo200.headers.get('set-cookie')?.startsWith('aiapp_session=')).toBe(true);
 
+      // 2f. OPTIONS /service/greet (404 no-store/nosniff), /service/greet ignores conditional headers, and /host/greet 415/400
+      const optService = await fetch(`${peerOrigin}/service/greet`, { method: 'OPTIONS' });
+      expect(optService.status).toBe(404);
+      expect(optService.headers.get('cache-control')).toBe('no-store');
+      expect(optService.headers.get('x-content-type-options')).toBe('nosniff');
+
+      const hostStatsBefore = parseJsonRecord(
+        await (await fetch(`${providerOrigin}/_aiapp/stats`)).text(),
+        'provider stats before',
+      );
+      const hostDispatchesBefore = Number(hostStatsBefore['hostDispatches'] ?? 0);
+
+      const host415 = await fetch(`${providerOrigin}/host/greet`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json; charset=latin1' },
+        body: JSON.stringify({ name: 'w46-host' }),
+      });
+      expect(host415.status).toBe(415);
+      expect(host415.headers.get('cache-control')).toBe('no-store');
+      expect(host415.headers.get('x-content-type-options')).toBe('nosniff');
+
+      const host400 = await fetch(`${providerOrigin}/host/greet`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{"__proto__":{"polluted":true}}',
+      });
+      expect(host400.status).toBe(400);
+      expect(host400.headers.get('cache-control')).toBe('no-store');
+      expect(host400.headers.get('x-content-type-options')).toBe('nosniff');
+
+      const hostStatsAfter = parseJsonRecord(
+        await (await fetch(`${providerOrigin}/_aiapp/stats`)).text(),
+        'provider stats after',
+      );
+      expect(hostStatsAfter['hostDispatches']).toBe(hostDispatchesBefore);
+
       const statsMid = parseJsonRecord(await (await fetch(`${peerOrigin}/_aiapp/stats`)).text(), 'stats mid');
       expect(statsMid['serviceDispatches']).toBe(dispatchesBefore);
 
