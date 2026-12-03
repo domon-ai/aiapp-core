@@ -155,14 +155,14 @@ test('deployment order follows the documented dependency contract', () => {
 test('candidate handshake scan flags /tmp/ paths and passes clean paths', () => {
   const dirty = readiness.findCandidateTmpPathViolations({
     candidatePath: '/tmp/zw-fake/candidate',
-    artifacts: [{ path: '/home/whc/pnpm_repos/aiapp-gitcell/dist/candidate' }],
+    artifacts: [{ path: '/workspace/aiapp-gitcell/dist/candidate' }],
   });
   assert.equal(dirty.violations.length, 1);
   assert.equal(dirty.violations[0].jsonPath, 'candidatePath');
 
   const clean = readiness.findCandidateTmpPathViolations({
-    repoPath: '/home/whc/pnpm_repos/aiapp-comfyui',
-    candidatePath: '/home/whc/pnpm_repos/aiapp-comfyui/dist/candidate/comfyui-candidate',
+    repoPath: '/workspace/aiapp-comfyui',
+    candidatePath: '/workspace/aiapp-comfyui/dist/candidate/comfyui-candidate',
   });
   assert.equal(clean.violations.length, 0);
   assert.ok(clean.scannedStrings >= 2);
@@ -274,7 +274,7 @@ test('candidate handshake containing a /tmp/ path fails readiness', async (t) =>
   const topologyPath = writeFixtureTopology(rootDir);
   const syncDir = makeSyncDir(t, {
     'gitcell-candidate-ready.json': JSON.stringify({
-      repoPath: '/home/whc/pnpm_repos/aiapp-gitcell',
+      repoPath: '/workspace/aiapp-gitcell',
       candidatePath: '/tmp/zw-fake/candidate/gitcell-candidate',
     }),
   });
@@ -308,8 +308,8 @@ test('clean fixtures produce a ready report with the ordered deployment plan', a
   const topologyPath = writeFixtureTopology(rootDir);
   const syncDir = makeSyncDir(t, {
     'gitcell-candidate-ready.json': JSON.stringify({
-      repoPath: '/home/whc/pnpm_repos/aiapp-gitcell',
-      candidatePath: '/home/whc/pnpm_repos/aiapp-gitcell/dist/candidate/gitcell-candidate',
+      repoPath: '/workspace/aiapp-gitcell',
+      candidatePath: '/workspace/aiapp-gitcell/dist/candidate/gitcell-candidate',
     }),
   });
 
