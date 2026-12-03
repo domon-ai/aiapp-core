@@ -86,6 +86,7 @@ Always run cleanup after both passing and failing runs:
 ## Helpers
 
 - `.agents/skills/verify-core/scripts/verify-core.mjs`: executable Node ESM script exposing `launch`, `doctor`, `drive <feature>`, `check`, and `cleanup`. All flags (`--run-dir`, `--evidence-dir`, `--ports`) are shown in the commands above.
+- `node scripts/staging-release-readiness.mjs [--json] [--repos <comma-list>] [--workspace-dir <dir>]`: read-only six-repo staging release readiness gate. It verifies the `/tmp/aiapp-6repo-sync/staging-topology.json` digest fail-closed, runs the template-mode drift audit from `scripts/audit-6repo-staging.mjs`, lists repositories without `docs/STAGING_RUNBOOK.md` under `missingRunbooks`, scans `gitcell-candidate-ready.json` and `comfyui-candidate-ready.json` for `/tmp/` paths, and emits the D1/KV/Account placeholder plus `wrangler secret put` checklist. The checklist order is `domon-auth-worker-staging` first, then `aiapp-core-staging`, then `aiapp-store-worker-staging`, and finally the parallel stage of `domon-site-staging`, `aiapp-dsh-staging`, `aiapp-gitcell-staging`, and `aiapp-comfyui-worker-staging`. Exit code 0 means ready; exit code 1 means `blockers` is non-empty. `AIAPP_6REPO_SYNC_DIR` overrides the sync directory. See `docs/STAGING_RUNBOOK.md` for the full procedure.
 
 ## Maintaining this skill
 

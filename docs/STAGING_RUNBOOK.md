@@ -146,3 +146,46 @@ Adding `--require-aligned` exits 1 whenever any selected repo or Worker verdict 
 ```bash
 node scripts/check-all.mjs --build
 ```
+
+## Release readiness gate with `staging-release-readiness.mjs`
+
+`scripts/staging-release-readiness.mjs` combines the template-mode drift audit, `docs/STAGING_RUNBOOK.md` presence, candidate handshake path checks, and the dependency-ordered Cloudflare placeholder and secrets checklist into one read-only report across the six repositories. It never writes to the repositories or to `/tmp/aiapp-6repo-sync/`.
+
+### Usage
+
+```bash
+pnpm run build
+
+# Full six-repo readiness report
+node scripts/staging-release-readiness.mjs --workspace-dir /home/<you>/pnpm_repos
+
+# Machine-readable report with the deployment order checklist
+node scripts/staging-release-readiness.mjs --json --workspace-dir /home/<you>/pnpm_repos
+
+# Scope to a subset of repositories
+node scripts/staging-release-readiness.mjs --repos core,gitcell,comfyui --json
+```
+
+`pnpm run readiness:staging` runs the script without extra flags. The `--topology`, `--use-default-topology`, `--workspace-dir`, and `--repo-dir` flags behave like `audit-6repo-staging.mjs`. Set `AIAPP_6REPO_SYNC_DIR` to override the sync directory, which defaults to `/tmp/aiapp-6repo-sync`.
+
+### Checks
+
+The report sets `ready: true` only when every check passes:
+
+1. The staging topology artifact matches its `topologyDigest`. A tampered body or an unknown schema fails closed before the report is built.
+2. The template-mode drift audit reports `drifted=0` for the selected repositories and all 7 staging Workers.
+3. Every selected repository has `docs/STAGING_RUNBOOK.md`. Missing repositories are listed under `missingRunbooks` instead of aborting the run.
+4. `gitcell-candidate-ready.json` and `comfyui-candidate-ready.json`, when present, contain no `/tmp/` paths. Violations appear under `candidateHandshakes[].tmpPathViolations`.
+
+Exit code 0 means `ready: true`. Exit code 1 means `ready: false` with `blockers` populated, or an input validation failure.
+
+### Deployment order output
+
+`deploymentOrder` lists each Worker with its pending Cloudflare IDs and secrets in dependency order:
+
+1. `domon-auth-worker-staging` (D1 `domon-auth-db-staging`, KV `domon-auth-kv-staging`, `BETTER_AUTH_SECRET`)
+2. `aiapp-core-staging` (D1 `aiapp-core-catalog-staging`)
+3. `aiapp-store-worker-staging` (D1 `aiapp-store-db-staging`)
+4. `domon-site-staging`, `aiapp-dsh-staging`, `aiapp-gitcell-staging`, `aiapp-comfyui-worker-staging` (parallel)
+
+Each Worker entry carries `accountIdPlaceholder` (`REPLACE_WITH_STAGING_ACCOUNT_ID`), per-binding D1 and KV `idPlaceholder` values, and the `wrangler secret put` commands. The commands include `--env staging` for `gitcell` and `comfyui`. Fill the placeholders in each repository's staging config following the per-stage steps above, then re-run the gate until it reports `READY`.
