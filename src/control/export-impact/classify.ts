@@ -514,7 +514,7 @@ function parseNormalizedLock(raw: ReleaseFactInput): NormalizedLock {
       };
     }
     if (isPlainRecord(raw.lock)) {
-      obj = raw.lock as Record<string, unknown>;
+      obj = Object.fromEntries(Object.entries(raw.lock));
     } else {
       return {
         state: 'invalid',

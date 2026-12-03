@@ -462,14 +462,18 @@ function parseLockPluginsField(
   const plugins: ParsedLockPlugin[] = [];
   for (let i = 0; i < raw.length; i += 1) {
     const item = raw[i];
+    if (!isPlainObject(item)) {
+      unprovable.push(`release ${releaseId}: lock_json.plugins[${i}] is malformed`);
+      return null;
+    }
+    const rawSelected = item['selectedExports'];
     if (
-      !isPlainObject(item) ||
       typeof item['id'] !== 'string' ||
       item['id'].length === 0 ||
       typeof item['version'] !== 'string' ||
       item['version'].length === 0 ||
-      !Array.isArray(item['selectedExports']) ||
-      !item['selectedExports'].every((entry) => typeof entry === 'string')
+      !Array.isArray(rawSelected) ||
+      !rawSelected.every((entry): entry is string => typeof entry === 'string')
     ) {
       unprovable.push(`release ${releaseId}: lock_json.plugins[${i}] is malformed`);
       return null;
@@ -477,7 +481,7 @@ function parseLockPluginsField(
     plugins.push({
       id: item['id'],
       version: item['version'],
-      selectedExports: [...(item['selectedExports'] as string[])],
+      selectedExports: [...rawSelected],
     });
   }
   return plugins;
