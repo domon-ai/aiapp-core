@@ -187,6 +187,22 @@ function validateEnvironment(input: unknown, operation: string): string {
   return environment;
 }
 
+function parseOptionalRow(row: unknown): Row | undefined {
+  if (row === undefined) return undefined;
+  if (row === null || typeof row !== 'object' || Array.isArray(row)) {
+    throw new ContractError('entry-admin: expected SQLite row object (corrupt catalog row)');
+  }
+  return Object.fromEntries(Object.entries(row));
+}
+
+function parseRow(row: unknown): Row {
+  const parsed = parseOptionalRow(row);
+  if (parsed === undefined) {
+    throw new ContractError('entry-admin: expected SQLite row object, got undefined');
+  }
+  return parsed;
+}
+
 /** Read an integer column, tolerating the number|bigint union of node:sqlite. */
 function readInt(row: Row, column: string): number {
   const value = row[column];
@@ -253,9 +269,9 @@ export function bindEntry(opts: BindEntryOptions): BindEntryResult {
   try {
     begin(db);
     try {
-      const existingRow = db
-        .prepare('SELECT revoked, binding_generation, is_canonical FROM entries WHERE origin = ?')
-        .get(origin) as Row | undefined;
+      const existingRow = parseOptionalRow(
+        db.prepare('SELECT revoked, binding_generation, is_canonical FROM entries WHERE origin = ?').get(origin),
+      );
       if (existingRow !== undefined) {
         if (readFlag(existingRow, 'revoked') !== 0) {
           throw new ContractError(
@@ -273,9 +289,9 @@ export function bindEntry(opts: BindEntryOptions): BindEntryResult {
         return result;
       }
 
-      const envRow = db
-        .prepare('SELECT active_release_id FROM app_environments WHERE app_id = ? AND environment = ?')
-        .get(appId, environment) as Row | undefined;
+      const envRow = parseOptionalRow(
+        db.prepare('SELECT active_release_id FROM app_environments WHERE app_id = ? AND environment = ?').get(appId, environment),
+      );
       if (envRow === undefined) {
         throw new ContractError(
           `bindEntry: app "${appId}" has no "${environment}" environment in the catalog ` +
@@ -328,9 +344,9 @@ export function revokeEntry(opts: RevokeEntryOptions): RevokeEntryResult {
   try {
     begin(db);
     try {
-      const row = db
-        .prepare('SELECT revoked, binding_generation FROM entries WHERE origin = ?')
-        .get(origin) as Row | undefined;
+      const row = parseOptionalRow(
+        db.prepare('SELECT revoked, binding_generation FROM entries WHERE origin = ?').get(origin),
+      );
       if (row === undefined) {
         throw new ContractError(`revokeEntry: no catalog entry for origin ${origin}`);
       }
@@ -376,7 +392,7 @@ export function listEntries(dbPath: string): EntryRecord[] {
       )
       .all();
     return rows.map((row) => {
-      const record = row as Row;
+      const record = parseRow(row);
       const origin = record['origin'];
       const appId = record['appId'];
       const environment = record['environment'];
