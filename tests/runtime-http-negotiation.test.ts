@@ -10,13 +10,14 @@ import { buildApp } from '../src/build/index.js';
 import { initHello, prepareDshKernel, runMigrations } from '../src/control/index.js';
 import type { DevServer } from '../src/runtime/entry.js';
 import { DEFAULT_LOCAL_SYNTHETIC_SECRET, mintSyntheticSessionToken } from '../src/runtime/identity.js';
+import { lockHostInterfaceVersion, parseHostInterfaceClaim } from '../src/runtime/host-interface-gate.js';
 import {
   evaluateAcceptHeader,
   ifMatchSatisfies,
   ifNoneMatchSatisfies,
   parseByteRange,
 } from '../src/runtime/public-response.js';
-import { parseCookieValue, startDevServer } from '../src/runtime/server.js';
+import { parseContentLengthHeader, parseCookieValue, startDevServer } from '../src/runtime/server.js';
 import { expectPortBindable } from './helpers/pickPort.js';
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -625,5 +626,29 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       if (server) await server.close();
       await expectPortBindable(PORT_WAVE5);
     }
+  });
+
+  test('Wave 6: MAX_SAFE_INTEGER bounds on host-interface, Content-Length, Range, and stats snapshot isolation', () => {
+    expect(parseHostInterfaceClaim('1')).toEqual({ kind: 'version', version: 1 });
+    expect(parseHostInterfaceClaim('0')).toEqual({ kind: 'unreadable' });
+    expect(parseHostInterfaceClaim('9007199254740992')).toEqual({ kind: 'unreadable' });
+    expect(parseHostInterfaceClaim('-1')).toEqual({ kind: 'unreadable' });
+
+    const fakeLock: Parameters<typeof lockHostInterfaceVersion>[0] = {
+      schemaVersion: 1,
+      kernel: { name: 'aiapp-core', version: '0.1.0' },
+      app: { id: 'a', environment: 'local', domains: [] },
+      plugins: [],
+      hostInterfaceVersion: 1.5,
+      artifacts: [],
+    };
+    expect(lockHostInterfaceVersion(fakeLock)).toBeNull();
+
+    expect(() => parseContentLengthHeader('9007199254740992')).toThrow();
+    expect(() => parseContentLengthHeader('-1')).toThrow();
+    expect(parseContentLengthHeader('0')).toBe(0);
+
+    expect(parseByteRange('bytes=9007199254740992-', 100)).toEqual({ kind: 'unsatisfiable' });
+    expect(parseByteRange('bytes=-9007199254740992', 100)).toEqual({ kind: 'unsatisfiable' });
   });
 });

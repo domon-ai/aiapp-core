@@ -55,7 +55,7 @@ export interface HostInterfaceGateInput {
  */
 export function lockHostInterfaceVersion(lock: CompositionLock): number | null {
   const raw: unknown = lock.hostInterfaceVersion;
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1) return raw;
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1) return raw;
   const hasHostExport = lock.artifacts.some((artifact) => artifact.role === 'host-module');
   return hasHostExport ? 1 : null;
 }
@@ -65,7 +65,12 @@ export function parseHostInterfaceClaim(raw: string | null): HostInterfaceClaim 
   if (raw === null) return { kind: 'absent' };
   const value = raw.trim();
   if (value === 'null') return { kind: 'no-host' };
-  if (/^\d+$/.test(value)) return { kind: 'version', version: Number(value) };
+  if (/^\d+$/.test(value)) {
+    const version = Number(value);
+    if (Number.isSafeInteger(version) && version >= 1) {
+      return { kind: 'version', version };
+    }
+  }
   return { kind: 'unreadable' };
 }
 
