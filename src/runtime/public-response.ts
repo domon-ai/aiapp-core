@@ -12,7 +12,10 @@
 //   (`x-content-type-options: nosniff`, `x-frame-options: DENY`,
 //   `referrer-policy: no-referrer`), applied once per request before any send
 //   helper runs; HTML responses additionally carry the fallback
-//   `content-security-policy` unless the response already names one.
+//   `content-security-policy` unless the response already names one. The only
+//   relaxation is `applyFrameEmbeddingHeaders` on a public HTML route the
+//   frame-embedding policy allows: it drops `x-frame-options` and pins
+//   `frame-ancestors <origins>` before any send helper runs.
 // - Locked public bytes (`sendPublicBytes`) carry a deterministic strong ETag
 //   over (release id, body). A `GET`/`HEAD` whose `If-None-Match` matches the
 //   current ETag (weak comparison, list form, or `*`) is answered `304` with an
@@ -32,6 +35,20 @@ export function applyBaselineSecurityHeaders(res: ServerResponse): void {
   for (const [name, value] of Object.entries(BASELINE_SECURITY_HEADERS)) {
     res.setHeader(name, value);
   }
+}
+
+/**
+ * Relax the framing headers for a public HTML route the frame-embedding
+ * policy allows (`frameAncestorsCsp` returned a value): drop the baseline
+ * `x-frame-options: DENY` and pin the policy's `frame-ancestors <origins>`
+ * CSP before any send helper runs, so `sendPublicBytes` keeps it on both the
+ * 200 and the 304 path. A null CSP is a no-op: the response keeps the exact
+ * deny posture.
+ */
+export function applyFrameEmbeddingHeaders(res: ServerResponse, frameCsp: string | null): void {
+  if (frameCsp === null) return;
+  res.removeHeader('x-frame-options');
+  res.setHeader('content-security-policy', frameCsp);
 }
 
 const FALLBACK_HTML_CONTENT_SECURITY_POLICY =

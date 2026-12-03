@@ -33,7 +33,10 @@
 // starts from the baseline security headers (see public-response.ts); HTML
 // responses add the fallback CSP unless one is already set; `/host/*`
 // responses are never cached and cap request bodies at `maxHostBodyBytes`
-// (default 1 MiB), answering 413 `payload_too_large` before any dispatch.
+// (default 1 MiB), answering 413 `payload_too_large` before any dispatch. An
+// optional `frameEmbeddingPolicy` (see frame-policy.ts) can relax
+// `frame-ancestors` to an explicit origin allowlist on listed public HTML
+// routes; the default keeps every response in the deny posture.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
@@ -62,6 +65,12 @@ import {
   HostServiceNotFound,
 } from './execute.js';
 import type { HostCallContext, LoaderGateway } from './execute.js';
+import {
+  FRAME_EMBEDDING_DENY_POLICY,
+  frameAncestorsCsp,
+  parseFrameEmbeddingPolicy,
+} from './frame-policy.js';
+import type { FrameEmbeddingPolicy } from './frame-policy.js';
 import type { DevServer, DevServerOptions, HostLastDispatch, RuntimeStats, ServiceLastDispatch } from './entry.js';
 import {
   DEFAULT_LOCAL_SYNTHETIC_SECRET,
@@ -72,6 +81,7 @@ import type { SyntheticUser } from './identity.js';
 import { resolvePublicPage, validateLockPublicPages } from './public-pages.js';
 import {
   applyBaselineSecurityHeaders,
+  applyFrameEmbeddingHeaders,
   buildPublicHtmlHeaders,
   isHeadMethod,
   isPublicReadMethod,
@@ -390,6 +400,8 @@ export interface RuntimeState {
   isLoopback: boolean;
   /** Maximum accepted `POST /host/<service>` request body size in bytes. */
   readonly maxHostBodyBytes: number;
+  /** Validated frame-embedding policy; deny keeps the exact W9 posture. */
+  readonly frameEmbeddingPolicy: FrameEmbeddingPolicy;
   /** Optional test hook invoked right before `executor.dispatch(...)`. */
   readonly onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
   /** Optional entry resolver override for isolated unit/fixture tests; production always uses `resolveActiveEntry`. */
@@ -409,6 +421,7 @@ export function createRuntimeState(init: {
   isLoopback?: boolean;
   onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
   resolveEntry?: typeof resolveActiveEntry;
+  frameEmbeddingPolicy?: FrameEmbeddingPolicy;
 }): RuntimeState {
   return {
     dbPath: init.dbPath,
@@ -428,6 +441,7 @@ export function createRuntimeState(init: {
     verifySession: init.verifySession,
     isLoopback: init.isLoopback ?? false,
     maxHostBodyBytes: init.maxHostBodyBytes ?? DEFAULT_MAX_HOST_BODY_BYTES,
+    frameEmbeddingPolicy: init.frameEmbeddingPolicy ?? FRAME_EMBEDDING_DENY_POLICY,
     onBeforeHostDispatch: init.onBeforeHostDispatch,
     resolveEntry: init.resolveEntry,
   };
@@ -494,6 +508,21 @@ export type StartDevServerOptions = DevServerOptions & {
    * before any dispatch.
    */
   maxHostBodyBytes?: number;
+  /**
+   * Optional frame-embedding policy for public HTML routes. Absent (or
+   * `{ kind: 'deny' }`) keeps the exact W9 posture: the
+   * `frame-ancestors 'none'` fallback CSP plus `x-frame-options: DENY` on
+   * every response. An `{ kind: 'allowlist' }` policy relaxes those two
+   * headers ONLY on its listed routes when they are served as public HTML
+   * (`/`, `/detail`, a lock public page): such responses carry
+   * `content-security-policy: frame-ancestors <origins>; base-uri 'self';
+   * object-src 'none'` and no `x-frame-options`; everything else (unlisted
+   * routes, non-HTML routes, host dispatch, 404s) keeps the deny posture and
+   * the strong ETag / 304 behavior. Parsed fail-closed at startup before the
+   * server binds: any non-canonical origin or path — above all anything under
+   * the `/host` namespace — aborts startup.
+   */
+  frameEmbeddingPolicy?: FrameEmbeddingPolicy;
 };
 
 export async function startDevServer(opts: StartDevServerOptions): Promise<DevServer> {
@@ -505,6 +534,7 @@ export async function startDevServer(opts: StartDevServerOptions): Promise<DevSe
       `aiapp-core: maxHostBodyBytes must be a positive integer, got ${String(opts.maxHostBodyBytes)}`,
     );
   }
+  const frameEmbeddingPolicy = parseFrameEmbeddingPolicy(opts.frameEmbeddingPolicy);
 
   // 0. Prime the native host loader and obtain the gateway (reuse an injected
   //    shared gateway with ownsGateway=false, or create one owned by this server).
@@ -583,6 +613,7 @@ export async function startDevServer(opts: StartDevServerOptions): Promise<DevSe
     demoSessionUser: opts.demoSessionUser,
     verifySession: opts.verifySession,
     onBeforeHostDispatch: opts.onBeforeHostDispatch,
+    frameEmbeddingPolicy,
   });
   const server = http.createServer((req, res) => {
     void handleRequest(state, req, res).catch((err: unknown) => {
@@ -756,6 +787,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           canonicalLinkHeader(originsOf(resolution), '/'),
           serverTimingHeader(releaseId, hostInterfaceVersion),
         );
+        applyFrameEmbeddingHeaders(res, frameAncestorsCsp(state.frameEmbeddingPolicy, '/'));
         sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch);
         return;
       }
@@ -774,6 +806,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           canonicalLinkHeader(originsOf(resolution), '/detail'),
           serverTimingHeader(releaseId, hostInterfaceVersion),
         );
+        applyFrameEmbeddingHeaders(res, frameAncestorsCsp(state.frameEmbeddingPolicy, '/detail'));
         sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch);
         return;
       }
@@ -847,6 +880,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           canonicalLinkHeader(originsOf(resolution), publicPage.path),
           serverTimingHeader(releaseId, hostInterfaceVersion),
         );
+        applyFrameEmbeddingHeaders(res, frameAncestorsCsp(state.frameEmbeddingPolicy, publicPage.path));
         sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch);
         return;
       }
