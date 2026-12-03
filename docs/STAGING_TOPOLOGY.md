@@ -6,6 +6,7 @@ Authoritative implementation and machine-readable outputs:
 
 - TypeScript contract and validators: `src/control/staging-config.ts`
 - Core Wrangler staging template: `config/wrangler-staging.jsonc`
+- Six-repo read-only audit script: `scripts/audit-6repo-staging.mjs`
 - Contract unit tests: `tests/staging-config/staging-config.test.ts`
 - Machine-readable artifact: `/tmp/aiapp-6repo-sync/staging-topology.json`
 
@@ -98,23 +99,50 @@ Import the topology contract from `aiapp-core/control/staging-config`:
 ```ts
 import {
   DEFAULT_STAGING_TOPOLOGY,
+  DEFAULT_STAGING_TOPOLOGY_ARTIFACT_PATH,
+  aggregateRepoAuditVerdict,
   auditRepoConfigAgainstTopology,
   buildStagingTopologyArtifact,
+  formatStagingTopologyAuditIssue,
+  loadStagingTopologyArtifact,
   parseJsonc,
   parseStagingTopology,
+  parseStagingTopologyArtifact,
+  safeLoadStagingTopologyArtifact,
   safeParseStagingTopology,
+  safeParseStagingTopologyArtifact,
+  summarizeStagingAuditVerdicts,
 } from 'aiapp-core/control/staging-config';
 ```
 
 - `parseStagingTopology(raw)` parses an `unknown` JSON object once at the boundary into `StagingTopologyContract` and checks `topologyDigest` when present.
-- `safeParseStagingTopology(raw)` returns `{ ok: true, value }` or `{ ok: false, error }`.
+- `parseStagingTopologyArtifact(raw)` parses an `unknown` JSON object into `StagingTopologyArtifact` and fails closed when `topologyDigest` is missing, malformed, or mismatched.
+- `loadStagingTopologyArtifact(filePath)` reads a JSON artifact file from disk and validates both schema invariants and `topologyDigest` fail-closed. `safeLoadStagingTopologyArtifact(filePath)` and `safeParseStagingTopologyArtifact(raw)` return `{ ok: true, value }` or `{ ok: false, error }`.
 - `buildStagingTopologyArtifact()` produces the canonical six-repo contract plus its canonical SHA-256 `topologyDigest`.
-- `auditRepoConfigAgainstTopology({ repoId, configInput, mode })` checks a repository's parsed Wrangler config against the topology and returns `{ kind: 'aligned', ... }` or `{ kind: 'drifted', issues }`.
+- `auditRepoConfigAgainstTopology({ repoId, configInput, mode, workerName, configPath, envInput })` checks a repository's parsed Wrangler config against the topology and returns one of three `StagingTopologyAuditVerdict` variants:
+  - `aligned`: worker name, bindings (`database_name`, `bucket_name`, KV, Durable Objects), routes, OAuth client sources and callbacks, CORS origins, and non-placeholder IDs match the topology.
+  - `template-only`: in `template` mode, every structural and routing rule matches the topology, and only Cloudflare resource IDs (`account_id`, D1 `database_id`, KV `id`) or optional `envInput` secrets hold recognized placeholder values listed in `pendingPlaceholders`.
+  - `drifted`: one or more structural, binding, route, OAuth, origin, or plaintext-secret violations exist in `issues`. In `deploy` mode, placeholders also produce `drifted`.
+- For multi-worker repositories such as `domon` (`domon-auth-worker-staging` and `domon-site-staging`), pass `workerName` or `configPath` so each Worker checks only its own bindings and variables, then combine per-worker results with `aggregateRepoAuditVerdict`.
 
-Verify the contract and committed core staging template with:
+## Six-repo read-only audit script
+
+Run `scripts/audit-6repo-staging.mjs` after building `aiapp-core` to inspect all six repositories without modifying any file on disk:
 
 ```bash
-pnpm run typecheck
 pnpm run build
+node scripts/audit-6repo-staging.mjs
+node scripts/audit-6repo-staging.mjs --json
+node scripts/audit-6repo-staging.mjs --mode deploy --fail-on-drift
+```
+
+The script reads `/tmp/aiapp-6repo-sync/staging-topology.json` through `loadStagingTopologyArtifact` when that file exists and fails closed if its schema or `topologyDigest` is invalid. Pass `--use-default-topology` to audit against `DEFAULT_STAGING_TOPOLOGY`, `--topology <path>` to validate a specific artifact file, or `--workspace-dir <dir>` and `--repo-dir <repoId>=<dir>` to target alternate checkout directories.
+
+Verify the contract, package exports, and committed core staging template with:
+
+```bash
+pnpm run build
+pnpm run typecheck
+pnpm run test:exports
 pnpm exec playwright test tests/staging-config/
 ```
