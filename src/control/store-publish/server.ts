@@ -1248,35 +1248,72 @@ export async function startStorePublishServer(
       return;
     }
 
+function isStrictJsonContentType(rawHeader: string | string[] | undefined): boolean {
+  if (typeof rawHeader !== 'string' || rawHeader.includes(',')) return false;
+  const parts = rawHeader.split(';').map((part) => part.trim());
+  if (parts[0]?.toLowerCase() !== 'application/json') return false;
+  for (let i = 1; i < parts.length; i += 1) {
+    const param = parts[i]!;
+    if (param.length === 0) return false;
+    const eqIdx = param.indexOf('=');
+    if (eqIdx <= 0) return false;
+    const key = param.slice(0, eqIdx).trim().toLowerCase();
+    let val = param.slice(eqIdx + 1).trim();
+    if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+      val = val.slice(1, -1);
+    }
+    if (key === 'charset' && val.toLowerCase() !== 'utf-8') return false;
+  }
+  return true;
+}
+
+async function readJsonRequestBody(
+  req: IncomingMessage,
+  res: ServerResponse,
+  maxBytes: number,
+): Promise<unknown> {
+  if (!isStrictJsonContentType(req.headers['content-type'])) {
+    sendJson(res, 415, {
+      error: 'unsupported-media-type',
+      message: 'Content-Type must be application/json (utf-8)',
+    });
+    return undefined;
+  }
+  let bodyText: string;
+  try {
+    bodyText = await readRequestBody(req, maxBytes);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      sendJson(
+        res,
+        413,
+        {
+          error: 'payload-too-large',
+          message: `request body exceeds ${maxBytes} bytes limit`,
+        },
+        { connection: 'close' },
+      );
+      return undefined;
+    }
+    sendJson(res, 400, { error: 'invalid-request', message: 'failed to read request body' });
+    return undefined;
+  }
+  if (bodyText.trim().length === 0) {
+    sendJson(res, 400, { error: 'invalid-json', message: 'request body must be valid JSON' });
+    return undefined;
+  }
+  try {
+    return JSON.parse(bodyText);
+  } catch {
+    sendJson(res, 400, { error: 'invalid-json', message: 'request body must be valid JSON' });
+    return undefined;
+  }
+}
+
     // --- POST /store-publish/1/publish ---
     if (isPublishRoute) {
-      let bodyText: string;
-      try {
-        bodyText = await readRequestBody(req, STORE_PUBLISH_MAX_BODY_BYTES);
-      } catch (err) {
-        if (err instanceof PayloadTooLargeError) {
-          sendJson(
-            res,
-            413,
-            {
-              error: 'payload-too-large',
-              message: `request body exceeds ${STORE_PUBLISH_MAX_BODY_BYTES} bytes limit`,
-            },
-            { connection: 'close' },
-          );
-          return;
-        }
-        sendJson(res, 400, { error: 'invalid-request', message: 'failed to read request body' });
-        return;
-      }
-
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(bodyText);
-      } catch {
-        sendJson(res, 400, { error: 'invalid-json', message: 'request body must be valid JSON' });
-        return;
-      }
+      const parsed = await readJsonRequestBody(req, res, STORE_PUBLISH_MAX_BODY_BYTES);
+      if (parsed === undefined) return;
 
       const validated = validatePublishBody(parsed);
       if (!validated.ok) {
@@ -1480,33 +1517,8 @@ export async function startStorePublishServer(
         return;
       }
 
-      let bodyText: string;
-      try {
-        bodyText = await readRequestBody(req, STORE_PUBLISH_MAX_BODY_BYTES);
-      } catch (err) {
-        if (err instanceof PayloadTooLargeError) {
-          sendJson(
-            res,
-            413,
-            {
-              error: 'payload-too-large',
-              message: `request body exceeds ${STORE_PUBLISH_MAX_BODY_BYTES} bytes limit`,
-            },
-            { connection: 'close' },
-          );
-          return;
-        }
-        sendJson(res, 400, { error: 'invalid-request', message: 'failed to read request body' });
-        return;
-      }
-
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(bodyText);
-      } catch {
-        sendJson(res, 400, { error: 'invalid-json', message: 'request body must be valid JSON' });
-        return;
-      }
+      const parsed = await readJsonRequestBody(req, res, STORE_PUBLISH_MAX_BODY_BYTES);
+      if (parsed === undefined) return;
 
       const validated = validateRollbackBody(parsed);
       if (!validated.ok) {
