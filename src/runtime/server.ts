@@ -814,6 +814,18 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
     return;
   }
 
+  // Control-plane method gate: each named /_aiapp/<route> serves exactly one
+  // method and answers every other non-HEAD method with 405 + `Allow` + the
+  // no-store/nosniff posture (never the old silent 404). `HEAD` keeps the
+  // pinned never-HEAD 404 posture the HEAD-parity suites depend on, and
+  // unnamed /_aiapp/* paths stay 404 (a method answer would name a route
+  // that does not exist).
+  const aiappAllowedMethod = aiappRouteAllowedMethod(pathname);
+  if (aiappAllowedMethod !== null && method !== 'HEAD' && method !== aiappAllowedMethod) {
+    sendMethodNotAllowed(res, aiappAllowedMethod);
+    return;
+  }
+
   const rawCanaryKey = pathname === '/_aiapp/health' ? null : rawHeaderValue(req, 'x-aiapp-canary-key');
   const canaryKeyParsed = parseCanaryKey(rawCanaryKey);
   const canaryKey = canaryKeyParsed.kind === 'ok' ? canaryKeyParsed.value : null;
@@ -995,6 +1007,11 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       if (pathname === '/_aiapp/demo-session') {
         if (state.demoSessionUser === undefined || !state.isLoopback) {
           sendEmpty(res, 404);
+          return;
+        }
+        const contentType = controlPlaneJsonContentType(req);
+        if (!contentType.ok) {
+          sendJson(res, 415, { error: 'unsupported-media-type', message: contentType.reason });
           return;
         }
         const token = mintSyntheticSessionToken(state.demoSessionUser, state.syntheticAuthSecret);
@@ -1856,6 +1873,43 @@ function parseJsonSafe(text: string, fallback: unknown): unknown {
 // ---------------------------------------------------------------------------
 // JSON response helpers (internal GET /_aiapp/stats and POST routes)
 // ---------------------------------------------------------------------------
+
+/** The single supported method of a named /_aiapp/<route>, or null for paths
+ * that are not named control-plane routes (they keep their plain 404). */
+function aiappRouteAllowedMethod(pathname: string): 'GET' | 'POST' | null {
+  if (pathname === '/_aiapp/health' || pathname === '/_aiapp/stats') return 'GET';
+  if (pathname === '/_aiapp/demo-session') return 'POST';
+  return null;
+}
+
+/** 405 with the `Allow` answer and the no-store/nosniff posture: the
+ * control-plane routes name their one supported method instead of hiding
+ * behind a 404 when the method is wrong. */
+function sendMethodNotAllowed(res: ServerResponse, allow: string): void {
+  res.setHeader('allow', allow);
+  res.setHeader('cache-control', 'no-store');
+  sendJson(res, 405, { error: 'method-not-allowed', message: `${allow} required` });
+}
+
+/** Unknown-boundary read of a request's declared body presence and media
+ * type: a `/_aiapp/*` POST must declare `application/json` (parameters
+ * allowed) and must declare it at all whenever a body rides along. A
+ * zero-length body carries no data and keeps the header-less acceptance. */
+function controlPlaneJsonContentType(req: IncomingMessage): { ok: true } | { ok: false; reason: string } {
+  const declared = rawHeaderValue(req, 'content-type');
+  const contentLength = rawHeaderValue(req, 'content-length');
+  const length = contentLength === null ? Number.NaN : Number(contentLength);
+  const bodyPresent =
+    rawHeaderValue(req, 'transfer-encoding') !== null ||
+    (contentLength !== null && !(Number.isInteger(length) && length === 0));
+  if (declared === null) {
+    if (!bodyPresent) return { ok: true };
+    return { ok: false, reason: 'a request body requires a Content-Type of application/json' };
+  }
+  const mediaType = (declared.split(';', 1)[0] ?? '').trim().toLowerCase();
+  if (mediaType === 'application/json') return { ok: true };
+  return { ok: false, reason: `unsupported Content-Type "${declared}"; control-plane requests accept application/json` };
+}
 
 async function readJsonRequestBody(
   req: IncomingMessage,

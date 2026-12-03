@@ -1,0 +1,97 @@
+// Fail-closed JSON boundaries for the build pipeline.
+//
+// - `parseJsonText` is the single parse choke point for every external build
+//   input (app.json, plugin.json manifests, the kernel package.json). Beyond
+//   the malformed-JSON ContractError it rejects prototype-pollution keys
+//   (`__proto__` / `constructor` / `prototype`) at ANY depth: a document
+//   carrying them is attacker-shaped input, not a contract document, and the
+//   build fails before any value is consumed.
+// - `stableJsonStringify` is the byte-stable writer form for lock.json and
+//   build-info.json: object keys are recursively sorted in code-unit order
+//   (arrays keep their semantic order), indentation is two spaces, and the
+//   same pollution keys are rejected on the write side. Identical content
+//   serializes to identical bytes no matter how the caller's objects were
+//   assembled, which is what makes the committed lock reproducible.
+import { ContractError } from '../contracts/index.js';
+
+const POLLUTION_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** True for a plain object whose prototype chain is not trusted input. */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function assertNoPollutionKeys(value: unknown, where: string, file: string, what: string): void {
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      assertNoPollutionKeys(item, `${where}[${String(index)}]`, file, what);
+    }
+    return;
+  }
+  if (!isPlainRecord(value)) return;
+  for (const key of Object.keys(value)) {
+    if (POLLUTION_KEYS.has(key)) {
+      throw new ContractError(
+        `${what} (${file}) carries the prototype-pollution key "${key}" at ${where}; refusing to parse`,
+      );
+    }
+    assertNoPollutionKeys(value[key], `${where}.${key}`, file, what);
+  }
+}
+
+/** Parse one external build JSON document, rejecting pollution keys anywhere. */
+export function parseJsonText(text: string, file: string, what: string): unknown {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text) as unknown;
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new ContractError(`cannot parse ${what} (${file}) as JSON: ${reason}`);
+  }
+  assertNoPollutionKeys(parsed, 'root', file, what);
+  return parsed;
+}
+
+function stableStringify(value: unknown, indent: string, where: string): string {
+  if (value === null) return 'null';
+  switch (typeof value) {
+    case 'boolean':
+      return value ? 'true' : 'false';
+    case 'number':
+      if (!Number.isFinite(value)) {
+        throw new ContractError(`stableJsonStringify: non-finite number (NaN/Infinity) at ${where}`);
+      }
+      return JSON.stringify(value);
+    case 'string':
+      return JSON.stringify(value);
+    case 'undefined':
+    case 'function':
+    case 'symbol':
+    case 'bigint':
+      throw new ContractError(`stableJsonStringify: ${typeof value} is not JSON-serializable at ${where}`);
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return '[]';
+    const items = value.map((item, index) => `${indent}  ${stableStringify(item, `${indent}  `, `${where}[${index}]`)}`);
+    return `[\n${items.join(',\n')}\n${indent}]`;
+  }
+  if (!isPlainRecord(value)) {
+    throw new ContractError(`stableJsonStringify: only plain objects are serializable at ${where}`);
+  }
+  const keys = Object.keys(value);
+  for (const key of keys) {
+    if (POLLUTION_KEYS.has(key)) {
+      throw new ContractError(`stableJsonStringify: prototype-pollution key "${key}" at ${where}`);
+    }
+  }
+  if (keys.length === 0) return '{}';
+  const parts = keys
+    .sort()
+    .map((key) => `${indent}  ${JSON.stringify(key)}: ${stableStringify(value[key], `${indent}  `, `${where}.${key}`)}`);
+  return `{\n${parts.join(',\n')}\n${indent}}`;
+}
+
+/** Byte-stable two-space serialization with recursively sorted object keys. */
+export function stableJsonStringify(value: unknown): string {
+  return stableStringify(value, '', 'root');
+}

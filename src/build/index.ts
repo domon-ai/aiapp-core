@@ -40,6 +40,7 @@ import {
   parsePluginManifest,
   verifyPackageDependencyLockIntegrity,
 } from '../contracts/index.js';
+import { parseJsonText, stableJsonStringify } from './repro-json.js';
 import type {
   AppAssembledExportRef,
   AppDeclaration,
@@ -1221,11 +1222,11 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   }
   await writeFile(
     path.join(workDir, 'build-info.json'),
-    `${JSON.stringify(buildInfo, null, 2)}\n`,
+    `${stableJsonStringify(buildInfo)}\n`,
     'utf8',
   );
   await verifyWrittenArtifacts(artifactsDir, lock.artifacts);
-  await writeFile(path.join(workDir, 'lock.json'), `${JSON.stringify(lock, null, 2)}\n`, 'utf8');
+  await writeFile(path.join(workDir, 'lock.json'), `${stableJsonStringify(lock)}\n`, 'utf8');
 
   const moduleMap =
     target === 'workerd' && hostBytes !== undefined
@@ -2216,15 +2217,6 @@ function verifyDshKernelBase(
 async function readJsonFile(file: string, what: string): Promise<unknown> {
   const text = await readFileOrContractError(file, `cannot read ${what}`);
   return parseJsonText(text, file, what);
-}
-
-function parseJsonText(text: string, file: string, what: string): unknown {
-  try {
-    return JSON.parse(text) as unknown;
-  } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new ContractError(`cannot parse ${what} (${file}) as JSON: ${reason}`);
-  }
 }
 
 async function readFileOrContractError(file: string, intro: string): Promise<string> {
