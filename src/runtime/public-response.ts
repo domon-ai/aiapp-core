@@ -220,7 +220,17 @@ export function parseByteRange(
   if (!/^bytes=/i.test(trimmed)) return { kind: 'none' };
   const spec = trimmed.slice('bytes='.length).trim();
   if (spec.length === 0) return { kind: 'unsatisfiable' };
-  if (spec.includes(',')) return { kind: 'none' };
+  if (spec.includes(',')) {
+    const items = spec.split(',');
+    for (const item of items) {
+      const part = item.trim();
+      const multiMatch = /^(\d*)-(\d*)$/.exec(part);
+      if (multiMatch === null || ((multiMatch[1] ?? '').length === 0 && (multiMatch[2] ?? '').length === 0)) {
+        return { kind: 'unsatisfiable' };
+      }
+    }
+    return { kind: 'none' };
+  }
 
   const match = /^(\d*)-(\d*)$/.exec(spec);
   if (match === null) return { kind: 'unsatisfiable' };
