@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 
 import { ContractError } from './errors.js';
 import type { Digest } from './types.js';
+import { isRecord } from './validate.js';
 
 /** SHA-256 of `data` as 64 lowercase hex characters. Strings are UTF-8 encoded. */
 export function sha256Hex(data: string | Uint8Array): string {
@@ -48,15 +49,19 @@ function canonicalize(value: unknown, where: string): string {
     const items = value.map((item, index) => canonicalize(item, `${where}[${index}]`));
     return `[${items.join(',')}]`;
   }
+  if (!isRecord(value)) {
+    throw new ContractError(
+      `canonicalJson: only plain objects are serializable, got ${fmtInline(value)} at ${where}`,
+    );
+  }
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) {
     throw new ContractError(
       `canonicalJson: only plain objects are serializable, got ${fmtInline(value)} at ${where}`,
     );
   }
-  const record = value as Record<string, unknown>;
-  const keys = Object.keys(record).sort();
-  const parts = keys.map((key) => `${JSON.stringify(key)}:${canonicalize(record[key], `${where}.${key}`)}`);
+  const keys = Object.keys(value).sort();
+  const parts = keys.map((key) => `${JSON.stringify(key)}:${canonicalize(value[key], `${where}.${key}`)}`);
   return `{${parts.join(',')}}`;
 }
 

@@ -403,7 +403,6 @@ export function parseKernelIdentity(
     root.sdk === undefined ? undefined : parseKernelSdkMetadata(root.sdk, `${where}.sdk`);
   const forbiddenDigests = collectForbiddenExecutionDigests(sdk, options, where);
 
-  // Layer 1: upstream distilled provenance
   const upstreamWhere = `${where}.upstream`;
   const upstreamRaw = expectObject(root.upstream, upstreamWhere);
   const source = expectPortableUpstreamSource(upstreamRaw.source, `${upstreamWhere}.source`);
@@ -467,7 +466,6 @@ export function parseKernelIdentity(
     sourceFiles,
   };
 
-  // Layer 2: host execution target
   const targetWhere = `${where}.executionTarget`;
   const targetRaw = expectObject(root.executionTarget, targetWhere);
   if ('releaseId' in targetRaw && targetRaw.releaseId !== undefined) {
@@ -531,7 +529,6 @@ export function parseKernelIdentity(
     }
   }
 
-  // Layer 3: final executable modules
   const modulesWhere = `${where}.finalModules`;
   const modulesRaw = expectArray(root.finalModules, modulesWhere);
   if (modulesRaw.length === 0) {
@@ -610,7 +607,6 @@ export function parseKernelIdentity(
     ...(targetTransforms !== undefined ? { targetTransforms } : {}),
   };
 
-  // ABI
   const abi = parseKernelAbi(root.abi, platform, `${where}.abi`);
 
   return {
@@ -974,12 +970,13 @@ export function requireKernelV1Lock(
   where = 'composition-lock',
 ): KernelV1CompositionLock {
   const classification = classifyCompositionLock(lock);
-  if (classification.historicalOnly || lock.kernelIdentity === undefined) {
+  const kernelIdentity = lock.kernelIdentity;
+  if (classification.historicalOnly || kernelIdentity === undefined) {
     throw new ContractError(
       `${where}: requires a "kernel-v1" composition lock, got historical-only tier "${classification.tier}" (${classification.summary})`,
     );
   }
-  return lock as KernelV1CompositionLock;
+  return { ...lock, kernelIdentity };
 }
 
 /** Type-assertion form of {@link requireKernelV1Lock}. */

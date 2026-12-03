@@ -524,7 +524,7 @@ export function resolvePublicPages(
     }
     return {
       path: page.path,
-      role: `${PUBLIC_PAGE_ROLE_PREFIX}${page.path}` as `public-page:${string}`,
+      role: `${PUBLIC_PAGE_ROLE_PREFIX}${page.path}`,
       pluginId: ref.id,
       pluginVersion: ref.version,
       exportName: page.exportName,
@@ -965,7 +965,7 @@ function parseDshKernelPin(
     `${where}.runtimeArtifactSha256`,
     DIGEST_PATTERN,
     DIGEST_DESCRIPTION,
-  ) as Digest;
+  );
 
   let sdkSha256: Digest | undefined;
   if (obj.sdkSha256 !== undefined) {
@@ -974,7 +974,7 @@ function parseDshKernelPin(
       `${where}.sdkSha256`,
       DIGEST_PATTERN,
       DIGEST_DESCRIPTION,
-    ) as Digest;
+    );
     if (sdkSha256 === runtimeArtifactSha256) {
       throw new ContractError(
         `${where}.sdkSha256: SDK digest must not equal runtimeArtifactSha256 (SDK digest cannot substitute for the runtime artifact)`,
@@ -1189,7 +1189,7 @@ function parseLockViews(
       VERSION_DESCRIPTION,
     );
     const exportName = expectNonEmptyString(obj.exportName, `${itemWhere}.exportName`);
-    const expectedRole = `${VIEW_ROLE_PREFIX}${id}` as `view-module:${string}`;
+    const expectedRole: `view-module:${string}` = `${VIEW_ROLE_PREFIX}${id}`;
     const role = expectNonEmptyString(obj.role, `${itemWhere}.role`);
     if (role !== expectedRole) {
       throw new ContractError(
@@ -1242,7 +1242,7 @@ function parseLockPublicPages(
       `${where}: at most ${MAX_PUBLIC_PAGES} publicPages may be locked per app (got ${arr.length})`,
     );
   }
-  const artifactsByRole = new Map(artifacts.map((a) => [a.role as string, a]));
+  const artifactsByRole = new Map<string, ArtifactRecord>(artifacts.map((a) => [a.role, a]));
   const seenPaths = new Set<string>();
   const matchedRoles = new Set<string>();
   const items: CompositionLockPublicPage[] = arr.map((itemRaw, index) => {
@@ -1260,8 +1260,8 @@ function parseLockPublicPages(
       `${itemWhere}.artifactDigest`,
       DIGEST_PATTERN,
       DIGEST_DESCRIPTION,
-    ) as Digest;
-    const expectedRole = `${PUBLIC_PAGE_ROLE_PREFIX}${pagePath}` as `public-page:${string}`;
+    );
+    const expectedRole: `public-page:${string}` = `${PUBLIC_PAGE_ROLE_PREFIX}${pagePath}`;
     let explicitRole: `public-page:${string}` | undefined;
     if (obj.role !== undefined) {
       const roleStr = expectNonEmptyString(obj.role, `${itemWhere}.role`);

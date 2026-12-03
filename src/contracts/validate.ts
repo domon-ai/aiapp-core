@@ -189,8 +189,6 @@ export function expectSafePluginEntry(value: unknown, where: string): string {
   }
   const normalized = posix.normalize(entry);
   if (posix.isAbsolute(normalized) || normalized === '..' || normalized.startsWith('../')) {
-    // Defense in depth: the segment checks above already reject every input
-    // that could land here, but keep the containment verdict explicit.
     throw new ContractError(
       `${where}: entry must stay inside the plugin directory (got ${JSON.stringify(entry)}, normalizes to ${JSON.stringify(normalized)})`,
     );
@@ -224,7 +222,7 @@ export function expectLocalOrigin(value: unknown, where: string): string {
 }
 
 export function expectDigest(value: unknown, where: string): Digest {
-  return expectPattern(value, where, DIGEST_PATTERN, DIGEST_DESCRIPTION) as Digest;
+  return expectPattern(value, where, DIGEST_PATTERN, DIGEST_DESCRIPTION);
 }
 
 /**
