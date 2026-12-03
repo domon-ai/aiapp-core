@@ -21,7 +21,7 @@ Preconditions:
 - No live `verify-core` server is required.
 
 - **Run staging config checks.** Run `.agents/skills/verify-core/scripts/verify-core.mjs check --evidence-dir /tmp/aiapp-core-verify-evidence` (or run `pnpm exec playwright test tests/staging-config/` directly). Exit code is `0`.
-- **Inspect proof.** Read `/tmp/aiapp-core-verify-evidence/core-checks.json` and confirm `tests/staging-config/staging-config.test.ts` is included in `playwright.command` with `exitCode: 0`.
+- **Inspect proof.** Read `/tmp/aiapp-core-verify-evidence/core-checks.json` and confirm `checkAll.exitCode` is `0` and the `core-regression-suites` entry (which executes `tests/staging-config/staging-config.test.ts`) reports `"ok": true`.
 
 ## Gotchas
 

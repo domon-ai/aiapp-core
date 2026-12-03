@@ -53,7 +53,7 @@ Read [`features/README.md`](./features/README.md) first, then drive the mapped f
   --evidence-dir /tmp/aiapp-core-verify-evidence
 ```
 
-Each `drive` subcommand runs `doctor` before exercising the real HTTP or CLI path (`GET /`, `GET /sitemap.xml`, `POST /host/greet`, `POST /host/unregistered-probe`, `scripts/entry-admin.ts revoke`, `scripts/entry-admin.ts list`). `check` runs `pnpm run typecheck` and the core Playwright suites (`tests/plugin-layers/`, `tests/plugin-packaging/`, `tests/downstream-contracts/`, `tests/staging-config/`, `tests/guide-decl-r9/`, `tests/session-verifier-za01/`, `tests/store-publish-z19/`, `tests/hello.e2e.test.ts`).
+Each `drive` subcommand runs `doctor` before exercising the real HTTP or CLI path (`GET /`, `GET /sitemap.xml`, `POST /host/greet`, `POST /host/unregistered-probe`, `scripts/entry-admin.ts revoke`, `scripts/entry-admin.ts list`). `check` runs the unified `node scripts/check-all.mjs --json` gate (`tsc --noEmit`, stale `dist/` and `package.json` `exports` parity plus `tests/package-exports/package-exports.test.mjs`, canonical scoped ID policy plus `tests/pack-candidate-scoped/pack-candidate-scoped.test.mjs`, shared externals deduplication, and the 8 core Playwright suites covering `tests/plugin-layers/`, `tests/plugin-packaging/`, `tests/downstream-contracts/`, `tests/staging-config/`, `tests/guide-decl-r9/`, `tests/session-verifier-za01/`, `tests/store-publish-z19/`, and `tests/hello.e2e.test.ts`).
 
 ## Evidence
 
@@ -62,7 +62,7 @@ Every run writes structured JSON receipts to `--evidence-dir` (default `/tmp/aia
 - `static-first-screen.json`: dual-origin status codes, byte equality verdict, `Link` and `Server-Timing` headers, `/sitemap.xml` check, `404` check, and `loaderGets === 0` before any host call.
 - `host-dispatch.json`: `POST /host/greet` response (`pid: "workerd"`, `hostMode: "dsh-plugin"`), `POST /host/unregistered-probe` `404` body, and before/after `/_aiapp/stats` counters.
 - `entry-revocation.json`: `entry-admin revoke` exit status, secondary origin HTTP `410` response, primary origin HTTP `200` response, and read-only `entry-admin list` verification.
-- `core-checks.json`: exact commands, exit codes, durations, and output tails for `pnpm run typecheck` and the core Playwright suites.
+- `core-checks.json`: exact `node scripts/check-all.mjs --json` command, exit code, duration, and per-gate results (`typecheck`, `dist-exports-parity`, `scoped-id-policy`, `shared-externals-dedup`, `core-regression-suites`).
 
 Proof standards:
 

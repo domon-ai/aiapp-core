@@ -20,17 +20,6 @@ const DEFAULT_RUN_DIR = '/tmp/aiapp-core-verify-run';
 const DEFAULT_EVIDENCE_DIR = '/tmp/aiapp-core-verify-evidence';
 const DEFAULT_PORTS = [19610, 19611];
 
-const CORE_TEST_TARGETS = [
-  'tests/plugin-layers/plugin-layers.contract.test.ts',
-  'tests/plugin-packaging/plugin-packaging.test.ts',
-  'tests/downstream-contracts/downstream-contracts.test.ts',
-  'tests/staging-config/staging-config.test.ts',
-  'tests/guide-decl-r9/public-pages-contract.test.ts',
-  'tests/session-verifier-za01/session-verifier.e2e.test.ts',
-  'tests/store-publish-z19/store-publish.blackbox.test.ts',
-  'tests/hello.e2e.test.ts',
-];
-
 function fail(message, code = 1) {
   process.stderr.write(`verify-core: ${message}\n`);
   process.exit(code);
@@ -500,32 +489,31 @@ async function cmdDrive({ target, runDir, evidenceDir }) {
 }
 
 async function cmdCheck({ evidenceDir }) {
-  const typecheck = runCommand('pnpm', ['run', 'typecheck'], 'pnpm run typecheck');
-  const playwright = runCommand(
-    'pnpm',
-    ['exec', 'playwright', 'test', ...CORE_TEST_TARGETS],
-    'core playwright suite',
+  const checkAll = runCommand(
+    process.execPath,
+    ['scripts/check-all.mjs', '--json'],
+    'node scripts/check-all.mjs --json',
   );
-  const passed = typecheck.exitCode === 0 && playwright.exitCode === 0;
+  let checkAllReport = null;
+  try {
+    checkAllReport = JSON.parse(checkAll.stdout);
+  } catch {
+    checkAllReport = null;
+  }
+  const passed = checkAll.exitCode === 0 && checkAllReport?.ok === true;
   const receipt = {
     featureId: 'plugin-contracts-and-store-publish',
-    entryPoint: 'cli-typecheck-and-core-tests',
+    entryPoint: 'cli-check-all-gate',
     passed,
     timestamp: new Date().toISOString(),
     gitHead: gitHeadSha(),
-    typecheck: {
-      command: typecheck.command,
-      exitCode: typecheck.exitCode,
-      durationMs: typecheck.durationMs,
-      stdoutTail: typecheck.stdout.trim().split('\n').slice(-20).join('\n'),
-      stderrTail: typecheck.stderr.trim().split('\n').slice(-10).join('\n'),
-    },
-    playwright: {
-      command: playwright.command,
-      exitCode: playwright.exitCode,
-      durationMs: playwright.durationMs,
-      summaryTail: playwright.stdout.trim().split('\n').slice(-20).join('\n'),
-      stderrTail: playwright.stderr.trim().split('\n').slice(-10).join('\n'),
+    checkAll: {
+      command: checkAll.command,
+      exitCode: checkAll.exitCode,
+      durationMs: checkAll.durationMs,
+      results: checkAllReport?.results ?? null,
+      stdoutTail: checkAll.stdout.trim().split('\n').slice(-20).join('\n'),
+      stderrTail: checkAll.stderr.trim().split('\n').slice(-10).join('\n'),
     },
   };
   const artifactPath = writeEvidence(evidenceDir, 'core-checks.json', receipt);
