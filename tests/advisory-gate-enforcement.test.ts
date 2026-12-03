@@ -29,6 +29,10 @@ import {
   parseAdvisoryDrainTelemetry,
   parseAdvisoryObservations,
 } from '../src/runtime/advisory-observability.js';
+import {
+  evaluateHostInterfaceGate,
+  parseHostInterfaceClaim,
+} from '../src/runtime/host-interface-gate.js';
 import { startDevServer, type DevServer } from '../src/runtime/entry.js';
 import { DEFAULT_LOCAL_SYNTHETIC_SECRET, mintSyntheticSessionToken } from '../src/runtime/identity.js';
 import type { LoaderDispatchRequest, LoaderGateway } from '../src/runtime/loader/index.js';
@@ -607,6 +611,92 @@ test.describe('advisory phased enforcement gate', () => {
           canaryPercent: 50,
         },
       ]);
+    } finally {
+      if (server !== undefined) await server.close().catch(() => {});
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('malformed host-interface headers and prototype-pollution keys fail closed under concurrent load', async () => {
+    // Pure host-interface-gate malformed claims
+    for (const raw of ['', '   ', '-1', '1.5', '1e2', 'NaN', 'Infinity', '0', '__proto__', 'constructor', '1;bad']) {
+      const claim = parseHostInterfaceClaim(raw);
+      const verdict = evaluateHostInterfaceGate({
+        pageReleaseId: null,
+        pageReleaseVerified: null,
+        claim,
+        currentHostInterfaceVersion: 1,
+      });
+      expect(verdict).toEqual({ gate: 'reload-required' });
+    }
+
+    // Prototype-pollution keys in release-advisory & drain telemetry
+    const pollutedJson: unknown = JSON.parse(
+      '{"__proto__":{"polluted":true},"advisoryId":"constructor","declaredBy":"sec","source":"audit","impact":"high","kind":"routine-fix","affects":{"selector":"release-ids","releaseIds":["r1"]},"effectiveAt":"2026-05-01T00:00:00.000Z","fixReleaseId":null,"workaround":null}',
+    );
+    const parsedAdv = parseAdvisory(pollutedJson);
+    expect(parsedAdv.advisoryId).toBe('constructor');
+    expect(Object.prototype).not.toHaveProperty('polluted');
+
+    expect(() =>
+      parseAdvisoryDrainTelemetry({
+        activeSessions: 0,
+        blockedRequests: { total: 0, forcedExit: 0, stopNewReferences: 0, stopRunning: 0, invalidPayload: 0 },
+        activeEnforcement: [],
+        canaryAveragePercent: 0,
+        blockedByReleaseId: JSON.parse('{"__proto__": 1}'),
+      }),
+    ).toThrow();
+    expect(() =>
+      parseAdvisoryDrainTelemetry({
+        activeSessions: 0,
+        blockedRequests: { total: 0, forcedExit: 0, stopNewReferences: 0, stopRunning: 0, invalidPayload: 0 },
+        activeEnforcement: [],
+        canaryAveragePercent: 0,
+        activeSessionsByReleaseId: JSON.parse('{"constructor": 1}'),
+      }),
+    ).toThrow();
+
+    // Concurrent requests with malformed headers & prototype-pollution canary keys
+    const root = mkdtempSync(join(tmpdir(), 'aiapp-ep2-concurrent-gate-'));
+    const workDir = join(root, 'work');
+    const dbPath = join(root, 'catalog.sqlite');
+    runMigrations(dbPath);
+    const storeBox: { current: AdvisoryStore } = { current: createAdvisoryStore() };
+    const dispatchCalls: string[] = [];
+    let server: DevServer | undefined;
+
+    try {
+      server = await startDevServer({
+        dbPath,
+        workDir,
+        port: GATE_PORT,
+        gateway: makeEchoGateway(dispatchCalls),
+        findAdvisories: advisoryObserverFromStore({
+          store: () => storeBox.current,
+          now: () => T_STOP_NEW,
+        }),
+      });
+      registerRelease({ name: 'r1', domains: [server.origin], hostInterfaceVersion: 1 }, dbPath, workDir);
+
+      const origin = server.origin;
+      const badHeaders = ['__proto__', 'constructor', '-1', '1.5', 'invalid'];
+      const results = await Promise.all([
+        ...badHeaders.map((hostInterface) =>
+          probe(origin, '/host/greet', { method: 'POST', hostInterface, canaryKey: '__proto__' }),
+        ),
+        probe(origin, '/host/greet', { method: 'POST', hostInterface: '1', canaryKey: '__proto__' }),
+        probe(origin, '/host/greet', { method: 'POST', hostInterface: '1', canaryKey: 'constructor' }),
+      ]);
+
+      for (let i = 0; i < badHeaders.length; i += 1) {
+        expect(results[i]?.status).toBe(409);
+        expect(parseJsonObject(results[i]?.body ?? '{}')).toEqual({ error: 'reload_required' });
+      }
+      expect(results[badHeaders.length]?.status).toBe(200);
+      expect(results[badHeaders.length + 1]?.status).toBe(200);
+      expect(dispatchCalls).toHaveLength(2);
+      expect(Object.prototype).not.toHaveProperty('polluted');
     } finally {
       if (server !== undefined) await server.close().catch(() => {});
       rmSync(root, { recursive: true, force: true });
