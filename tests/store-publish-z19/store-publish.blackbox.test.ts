@@ -1052,6 +1052,43 @@ test.describe('store-publish/1 black-box acceptance (S195)', () => {
     expectSecurityHeaders('400 prototype-pollution', protoRes.headers);
     await protoRes.text();
 
+    const optionsPublish = await fetch(`${fixture.baseUrl}/store-publish/1/publish`, {
+      method: 'OPTIONS',
+      headers: { origin: 'https://evil.example.test' },
+    });
+    expect(optionsPublish.status).toBe(405);
+    expect(optionsPublish.headers.get('allow')).toBe('POST');
+    expect(optionsPublish.headers.get('access-control-allow-origin')).toBeNull();
+    expectSecurityHeaders('405 OPTIONS publish', optionsPublish.headers);
+    await optionsPublish.text();
+
+    const optionsStatus = await fetch(`${fixture.baseUrl}/store-publish/1/status`, {
+      method: 'OPTIONS',
+      headers: { origin: 'https://evil.example.test' },
+    });
+    expect(optionsStatus.status).toBe(405);
+    expect(optionsStatus.headers.get('allow')).toBe('GET');
+    expect(optionsStatus.headers.get('access-control-allow-origin')).toBeNull();
+    expectSecurityHeaders('405 OPTIONS status', optionsStatus.headers);
+    await optionsStatus.text();
+
+    const headStatus = await fetch(`${fixture.baseUrl}/store-publish/1/status`, {
+      method: 'HEAD',
+    });
+    expect(headStatus.status).toBe(405);
+    expect(headStatus.headers.get('allow')).toBe('GET');
+    expectSecurityHeaders('405 HEAD status', headStatus.headers);
+    expect(await headStatus.text()).toBe('');
+
+    const oversizedRes = await fetch(`${fixture.baseUrl}/store-publish/1/status`, {
+      method: 'GET',
+      headers: { 'x-oversized': 'a'.repeat(9000) },
+    });
+    expect(oversizedRes.status).toBe(431);
+    expect(oversizedRes.headers.get('access-control-allow-origin')).toBeNull();
+    expectSecurityHeaders('431 oversized header', oversizedRes.headers);
+    await oversizedRes.text();
+
     await assertUnchangedAfterRejection({
       fixture,
       expectedActiveReleaseId: candidates.v1.releaseId,
