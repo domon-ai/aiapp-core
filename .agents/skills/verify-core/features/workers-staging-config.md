@@ -8,22 +8,24 @@ Workers staging config verifies the committed Cloudflare Workers staging manifes
 - `staging-deploy-fail-closed` rejects unprovisioned placeholder IDs (`REPLACE_WITH_*` or zero UUID) in default `deploy` mode, rejects missing D1 or R2 bindings, rejects loopback or HTTP origins in `AIAPP_ALLOWED_ORIGINS`, and rejects secret-like keys inside plaintext `vars`.
 - `staging-runtime-env` parses deployment environment variables from `unknown` input and rejects missing, placeholder, short, or account-mismatched credentials.
 - `staging-topology-contract` validates the 6-repo staging topology built by `buildStagingTopologyArtifact()` (`src/control/staging-config.ts`), verifies `computeStagingTopologyDigest()` parity, and checks `/tmp/aiapp-6repo-sync/staging-topology.json` when present.
+- `staging-audit-z-repos` runs `node scripts/audit-6repo-staging.mjs --repos <comma-list> --fail-on-drift --json` read-only across selected repositories (for example `core,gitcell,comfyui`), separates `aligned`, `template-only`, and `drifted` verdicts, and exits `1` when any selected repository or worker is `drifted`.
 - `workers-dry-run` bundles an `aiapp-core` Worker entrypoint offline via `scripts/verify-workers-dry-run.mjs` (using local `wrangler deploy --dry-run --outdir` when installed or `esbuild` targeting `workerd` with `nodejs_compat`), executes `GET /_aiapp/worker-health` inside `Miniflare`, and removes its temporary output directory.
 
 ## How to get to it (user POV)
 
 - Inspect `config/wrangler-staging.jsonc` and `src/control/staging-config.ts`.
 - Run `pnpm exec playwright test tests/staging-config/`.
+- Run `node scripts/audit-6repo-staging.mjs --repos core,gitcell,comfyui --fail-on-drift --json` after `pnpm run build`.
 
 ## Driving it with verify-core
 
 Preconditions:
 
-- Dependencies are installed (`node_modules` present in repository root).
+- Dependencies are installed (`node_modules` present in repository root) and `dist/` is built via `pnpm run build`.
 - No live `verify-core` server is required.
 
-- **Run staging config checks.** Run `.agents/skills/verify-core/scripts/verify-core.mjs check --evidence-dir /tmp/aiapp-core-verify-evidence` (or run `pnpm exec playwright test tests/staging-config/` directly). Exit code is `0`.
-- **Inspect proof.** Read `/tmp/aiapp-core-verify-evidence/core-checks.json` and confirm `checkAll.exitCode` is `0` and the `core-regression-suites` entry (which executes `tests/staging-config/staging-config.test.ts`) reports `"ok": true`.
+- **Run staging config checks.** Run `.agents/skills/verify-core/scripts/verify-core.mjs check --evidence-dir /tmp/aiapp-core-verify-evidence` (or run `pnpm exec playwright test tests/staging-config/` and `node scripts/audit-6repo-staging.mjs --repos core,gitcell,comfyui --fail-on-drift --json` directly). Exit code is `0`.
+- **Inspect proof.** Read `/tmp/aiapp-core-verify-evidence/core-checks.json` and confirm `checkAll.exitCode` is `0` and the `staging-topology-contract`, `staging-audit-z-repos`, `workers-dry-run`, and `core-regression-suites` entries report `"ok": true`.
 
 ## Gotchas
 
