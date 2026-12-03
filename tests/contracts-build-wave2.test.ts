@@ -1,0 +1,91 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { ContractError } from '../src/contracts/index.js';
+import { expectNonNegativeInt, expectObject } from '../src/contracts/validate.js';
+import { parseJsonText, stableJsonStringify } from '../src/build/repro-json.js';
+import { injectViewsManifest } from '../src/build/shell.js';
+import { parseAdvisory } from '../src/control/release-advisory.js';
+
+test('expectObject rejects non-enumerable prototype-pollution keys', () => {
+  const obj: Record<string, unknown> = { ok: true };
+  Object.defineProperty(obj, 'constructor', { value: { evil: true }, enumerable: false });
+  assert.throws(() => expectObject(obj, 'payload'), ContractError);
+
+  const protoObj: Record<string, unknown> = {};
+  Object.defineProperty(protoObj, 'prototype', { value: {}, enumerable: false });
+  assert.throws(() => expectObject(protoObj, 'payload'), ContractError);
+});
+
+test('expectNonNegativeInt enforces Number.isSafeInteger bounds', () => {
+  assert.equal(expectNonNegativeInt(0, 'size'), 0);
+  assert.equal(expectNonNegativeInt(Number.MAX_SAFE_INTEGER, 'size'), Number.MAX_SAFE_INTEGER);
+  assert.throws(() => expectNonNegativeInt(Number.MAX_SAFE_INTEGER + 1, 'size'), ContractError);
+  assert.throws(() => expectNonNegativeInt(1e20, 'size'), ContractError);
+  assert.throws(() => expectNonNegativeInt(-1, 'size'), ContractError);
+  assert.throws(() => expectNonNegativeInt(1.5, 'size'), ContractError);
+  assert.throws(() => expectNonNegativeInt(Number.NaN, 'size'), ContractError);
+});
+
+test('repro-json parseJsonText and stableJsonStringify reject non-enumerable pollution keys and sort deterministically', () => {
+  assert.throws(
+    () => parseJsonText('{"nested":{"__proto__":{"polluted":true}}}', 'test.json', 'manifest'),
+    ContractError,
+  );
+
+  const polluted: Record<string, unknown> = { a: 1 };
+  Object.defineProperty(polluted, 'prototype', { value: {}, enumerable: false });
+  assert.throws(() => stableJsonStringify(polluted), ContractError);
+
+  const left = { b: 2, a: { y: 1, x: 2 } };
+  const right = { a: { x: 2, y: 1 }, b: 2 };
+  assert.equal(stableJsonStringify(left), stableJsonStringify(right));
+});
+
+test('injectViewsManifest serializes embedded JSON deterministically', () => {
+  const ctx = {
+    pluginId: 'demo/shell',
+    pluginVersion: '1.0.0',
+    exportName: 'shell',
+    sourcePath: 'shell.html',
+  };
+  const html = '<html><body><main>hi</main></body></html>';
+  const manifestA = {
+    default: 'main',
+    items: [{ id: 'main', label: 'Main', url: '/views/main.js', plugin: 'demo/view', export: 'view' }],
+  };
+  const manifestB = {
+    items: [{ export: 'view', plugin: 'demo/view', url: '/views/main.js', label: 'Main', id: 'main' }],
+    default: 'main',
+  };
+  assert.equal(
+    injectViewsManifest(html, manifestA, ctx),
+    injectViewsManifest(html, manifestB, ctx),
+  );
+});
+
+test('parseAdvisory rejects non-positive, float, or unsafe-integer interfaceVersions', () => {
+  const baseAdvisory = (interfaceVersions: unknown) => ({
+    advisoryId: 'adv-wave2-1',
+    kind: 'deprecation-retirement',
+    declaredBy: 'acme-publisher',
+    source: 'acme lifecycle page',
+    impact: 'medium',
+    affects: {
+      selector: 'export-interface-versions',
+      items: [{ packageId: 'acme/search', exportName: 'search', interfaceVersions }],
+    },
+    effectiveAt: '2026-12-04T00:00:00.000Z',
+    stopNewReferencesAt: '2026-12-05T00:00:00.000Z',
+    stopRunningAt: '2026-12-06T00:00:00.000Z',
+  });
+
+  assert.throws(() => parseAdvisory(baseAdvisory([0])), ContractError);
+  assert.throws(() => parseAdvisory(baseAdvisory([-1])), ContractError);
+  assert.throws(() => parseAdvisory(baseAdvisory([1.5])), ContractError);
+  assert.throws(() => parseAdvisory(baseAdvisory([Number.MAX_SAFE_INTEGER + 1])), ContractError);
+
+  const valid = parseAdvisory(baseAdvisory([1, 2]));
+  assert.equal(valid.advisoryId, 'adv-wave2-1');
+  assert.equal(valid.kind, 'deprecation-retirement');
+});

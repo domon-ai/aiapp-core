@@ -73,7 +73,7 @@ export function expectObject(value: unknown, where: string): Record<string, unkn
   if (!isRecord(value)) {
     throw new ContractError(`${where}: expected an object, got ${fmt(value)}`);
   }
-  for (const key of Object.keys(value)) {
+  for (const key of Object.getOwnPropertyNames(value)) {
     if (FORBIDDEN_OBJECT_KEYS.has(key)) {
       throw new ContractError(`${where}: forbidden object key "${key}" (prototype pollution)`);
     }
@@ -144,8 +144,8 @@ export function expectUniqueStringList(value: unknown, where: string): string[] 
 }
 
 export function expectNonNegativeInt(value: unknown, where: string): number {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-    throw new ContractError(`${where}: expected a non-negative integer, got ${fmt(value)}`);
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new ContractError(`${where}: expected a non-negative safe integer, got ${fmt(value)}`);
   }
   return value;
 }
