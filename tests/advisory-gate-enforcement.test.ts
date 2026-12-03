@@ -25,6 +25,7 @@ import {
   type AdvisoryStore,
 } from '../src/control/index.js';
 import {
+  advisoryHeaderValues,
   evaluateAdvisoryGate,
   parseAdvisoryDrainTelemetry,
   parseAdvisoryObservations,
@@ -841,6 +842,29 @@ test.describe('advisory phased enforcement gate', () => {
       });
       expect(emptyPageRelease.status).toBe(409);
       expect(parseJsonObject(emptyPageRelease.body)).toEqual({ error: 'reload_required' });
+
+      const commaPageRelease = await probe(server.origin, '/host/greet', {
+        method: 'POST',
+        pageRelease: `sha256:${'a'.repeat(64)}, sha256:${'b'.repeat(64)}`,
+        hostInterface: '1',
+      });
+      expect(commaPageRelease.status).toBe(409);
+      expect(parseJsonObject(commaPageRelease.body)).toEqual({ error: 'reload_required' });
+
+      const commaCanary = await probe(server.origin, '/host/greet', {
+        method: 'POST',
+        canaryKey: 'user-a, user-b',
+      });
+      expect(commaCanary.status).toBe(400);
+
+      expect(
+        advisoryHeaderValues([
+          { advisoryId: 'a1', kind: 'routine-fix', impact: 'low', action: 'notify' },
+          { advisoryId: 'a1', kind: 'routine-fix', impact: 'low', action: 'notify' },
+          { advisoryId: 'a2', kind: 'security-fix', impact: 'medium', action: 'notify' },
+        ]),
+      ).toEqual(['a1;routine-fix;notify', 'a2;security-fix;notify']);
+
       expect(dispatchCalls).toHaveLength(0);
     } finally {
       if (server !== undefined) await server.close().catch(() => {});
