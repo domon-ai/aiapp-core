@@ -413,6 +413,8 @@ export interface RuntimeState {
   readonly findAdvisories?: AdvisoryObserver;
   /** Verified session ids observed on live releases for drain telemetry. */
   readonly activeSessionIds: Set<string>;
+  /** Verified session ids grouped by bound releaseId (or serving releaseId when unbound). */
+  readonly activeSessionsByReleaseId: Map<string, Set<string>>;
   /** Number of currently executing host/service dispatches. */
   inFlightDispatches: number;
   /** Cumulative advisory gate block counters for /_aiapp/health drain telemetry. */
@@ -423,6 +425,8 @@ export interface RuntimeState {
     stopRunning: number;
     invalidPayload: number;
   };
+  /** Cumulative advisory gate block counters grouped by serving releaseId. */
+  readonly advisoryBlockedByReleaseId: Map<string, number>;
 }
 
 export function createRuntimeState(init: {
@@ -464,6 +468,7 @@ export function createRuntimeState(init: {
     resolveEntry: init.resolveEntry,
     findAdvisories: init.findAdvisories,
     activeSessionIds: new Set<string>(),
+    activeSessionsByReleaseId: new Map<string, Set<string>>(),
     inFlightDispatches: 0,
     advisoryDrainCounts: {
       total: 0,
@@ -472,6 +477,7 @@ export function createRuntimeState(init: {
       stopRunning: 0,
       invalidPayload: 0,
     },
+    advisoryBlockedByReleaseId: new Map<string, number>(),
   };
 }
 
@@ -927,11 +933,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
                 releaseId: resolution.releaseId,
                 error: advisoryResult.reason,
                 advisories: [],
-                advisoryDrainTelemetry: buildAdvisoryDrainTelemetry({
-                  activeSessions: Math.max(state.activeSessionIds.size, state.inFlightDispatches),
-                  blockedRequests: state.advisoryDrainCounts,
-                  observations: [],
-                }),
+                advisoryDrainTelemetry: drainTelemetryOf(state, []),
               },
               releaseId,
             );
@@ -1041,11 +1043,11 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           resolution.environment,
         );
         if (bindingRefusal !== null) {
-          state.activeSessionIds.delete(verifiedUser.id);
+          forgetActiveSession(state, verifiedUser.id);
           sendJsonError(res, 401, bindingRefusal);
           return;
         }
-        state.activeSessionIds.add(verifiedUser.id);
+        recordActiveSession(state, verifiedUser.id, verifiedUser.releaseId ?? releaseId);
       }
 
       // Legacy-page compatibility (fail closed, BEFORE any dispatch, never
@@ -1077,7 +1079,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         return;
       }
 
-      const advisoryRefusal = advisoryDispatchRefusal(state, advisoryResult);
+      const advisoryRefusal = advisoryDispatchRefusal(state, advisoryResult, releaseId);
       if (advisoryRefusal !== null) {
         sendJsonError(res, advisoryRefusal.status, advisoryRefusal.reason);
         return;
@@ -1258,18 +1260,54 @@ function observeAdvisories(
   }
 }
 
+function forgetActiveSession(state: RuntimeState, userId: string): void {
+  state.activeSessionIds.delete(userId);
+  for (const [relId, users] of state.activeSessionsByReleaseId) {
+    users.delete(userId);
+    if (users.size === 0) state.activeSessionsByReleaseId.delete(relId);
+  }
+}
+
+function recordActiveSession(state: RuntimeState, userId: string, releaseId: string): void {
+  forgetActiveSession(state, userId);
+  state.activeSessionIds.add(userId);
+  let users = state.activeSessionsByReleaseId.get(releaseId);
+  if (users === undefined) {
+    users = new Set<string>();
+    state.activeSessionsByReleaseId.set(releaseId, users);
+  }
+  users.add(userId);
+}
+
+function drainTelemetryOf(state: RuntimeState, observations: readonly AdvisoryObservation[]) {
+  const activeSessionsByReleaseId: Record<string, number> = {};
+  for (const [relId, users] of state.activeSessionsByReleaseId) {
+    if (users.size > 0) activeSessionsByReleaseId[relId] = users.size;
+  }
+  return buildAdvisoryDrainTelemetry({
+    activeSessions: Math.max(state.activeSessionIds.size, state.inFlightDispatches),
+    blockedRequests: state.advisoryDrainCounts,
+    observations,
+    blockedByReleaseId: Object.fromEntries(state.advisoryBlockedByReleaseId),
+    activeSessionsByReleaseId,
+  });
+}
+
 function advisoryDispatchRefusal(
   state: RuntimeState,
   result: AdvisoryObservationResult,
+  releaseId: string,
 ): { readonly status: 410 | 503; readonly reason: string } | null {
   if (result.kind === 'invalid') {
     state.advisoryDrainCounts.total += 1;
     state.advisoryDrainCounts.invalidPayload += 1;
+    state.advisoryBlockedByReleaseId.set(releaseId, (state.advisoryBlockedByReleaseId.get(releaseId) ?? 0) + 1);
     return { status: 503, reason: `advisory gate unavailable: ${result.reason}` };
   }
   const verdict = evaluateAdvisoryGate(result.observations);
   if (verdict.gate === 'block') {
     state.advisoryDrainCounts.total += 1;
+    state.advisoryBlockedByReleaseId.set(releaseId, (state.advisoryBlockedByReleaseId.get(releaseId) ?? 0) + 1);
     if (verdict.status === 503) {
       state.advisoryDrainCounts.invalidPayload += 1;
     } else {
@@ -1313,11 +1351,7 @@ function healthPayload(
       action: match.action,
       ...(match.canaryPercent === undefined ? {} : { canaryPercent: match.canaryPercent }),
     })),
-    advisoryDrainTelemetry: buildAdvisoryDrainTelemetry({
-      activeSessions: Math.max(state.activeSessionIds.size, state.inFlightDispatches),
-      blockedRequests: state.advisoryDrainCounts,
-      observations: advisories,
-    }),
+    advisoryDrainTelemetry: drainTelemetryOf(state, advisories),
   };
 }
 
@@ -1457,11 +1491,11 @@ async function handleServiceDispatch(
   if (user !== null) {
     const bindingRefusal = sessionReleaseRefusal(state, user, releaseId, resolution.appId, resolution.environment);
     if (bindingRefusal !== null) {
-      state.activeSessionIds.delete(user.id);
+      forgetActiveSession(state, user.id);
       sendJsonError(res, 401, bindingRefusal);
       return;
     }
-    state.activeSessionIds.add(user.id);
+    recordActiveSession(state, user.id, user.releaseId ?? releaseId);
   }
 
   // Legacy-page compatibility (fail closed, BEFORE any dispatch): the claimed
@@ -1518,7 +1552,7 @@ async function handleServiceDispatch(
     return;
   }
 
-  const advisoryRefusal = advisoryDispatchRefusal(state, advisoryResult);
+  const advisoryRefusal = advisoryDispatchRefusal(state, advisoryResult, releaseId);
   if (advisoryRefusal !== null) {
     sendJsonError(res, advisoryRefusal.status, advisoryRefusal.reason);
     return;

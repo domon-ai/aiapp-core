@@ -501,6 +501,24 @@ test.describe('advisory phased enforcement gate', () => {
   test('parseAdvisoryDrainTelemetry validates unknown telemetry payloads and health exposes canary + drain telemetry', async () => {
     expect(() => parseAdvisoryDrainTelemetry(null)).toThrow();
     expect(() => parseAdvisoryDrainTelemetry({ activeSessions: -1 })).toThrow();
+    expect(() =>
+      parseAdvisoryDrainTelemetry({
+        activeSessions: 0,
+        blockedRequests: { total: 0, forcedExit: 0, stopNewReferences: 0, stopRunning: 0, invalidPayload: 0 },
+        activeEnforcement: [],
+        canaryAveragePercent: 0,
+        blockedByReleaseId: { 'rel-1': -1 },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseAdvisoryDrainTelemetry({
+        activeSessions: 0,
+        blockedRequests: { total: 0, forcedExit: 0, stopNewReferences: 0, stopRunning: 0, invalidPayload: 0 },
+        activeEnforcement: [],
+        canaryAveragePercent: 0,
+        activeSessionsByReleaseId: 'bad',
+      }),
+    ).toThrow();
 
     const root = mkdtempSync(join(tmpdir(), 'aiapp-ep2-drain-telemetry-'));
     const workDir = join(root, 'work');
@@ -579,6 +597,8 @@ test.describe('advisory phased enforcement gate', () => {
       expect(telemetry.blockedRequests.forcedExit).toBe(1);
       expect(telemetry.blockedRequests.stopNewReferences).toBe(0);
       expect(telemetry.canaryAveragePercent).toBe(50);
+      expect(telemetry.blockedByReleaseId).toEqual({ [r1]: 1 });
+      expect(telemetry.activeSessionsByReleaseId).toEqual({ [r1]: 1 });
       expect(telemetry.activeEnforcement).toEqual([
         {
           advisoryId: 'adv-canary-exit',
