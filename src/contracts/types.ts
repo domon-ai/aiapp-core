@@ -47,6 +47,8 @@ export interface ExportDependencyDecl {
   packageId: string;
   version: string;
   exportName: string;
+  /** Optional pinned SHA-256 artifact digest verified before bundling. */
+  artifactDigest?: Digest;
 }
 
 /**
@@ -71,6 +73,13 @@ export interface PluginExportDecl {
   interfaceVersion?: number;
   /** Optional cross-package export dependencies (`aiapp:dep/<packageId>/<exportName>`). */
   dependencies?: ExportDependencyDecl[];
+  /**
+   * Optional host-provided shared external module specifiers (e.g. `react`,
+   * `react-dom`, `@deepseek-ai/dsh-client-*`) externalized during bundling so
+   * plugin artifacts never duplicate host runtime libraries. Not allowed on
+   * static HTML exports (`shell`, `public-detail`).
+   */
+  sharedExternals?: string[];
 }
 
 /** Parsed and validated shape of a `plugin.json` file. */
@@ -79,6 +88,8 @@ export interface PluginManifest {
   id: string;
   version: string;
   exports: Record<string, PluginExportDecl>;
+  /** Optional manifest-wide host-provided shared external specifiers inherited by JS exports. */
+  sharedExternals?: string[];
 }
 
 /** A plugin referenced by an app declaration. */

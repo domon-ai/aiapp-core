@@ -12,6 +12,10 @@ import {
   parseAppKernelTargetDecl,
   parseKernelIdentity,
 } from './kernel.js';
+import {
+  normalizeSharedExternalSpecifier,
+  parseManifestPackageId,
+} from './plugin-manifest.js';
 import { assertExactVersionMatch } from './versioning.js';
 import {
   COMMIT_SHA1_DESCRIPTION,
@@ -143,12 +147,33 @@ function expectSchemaVersion(value: unknown, where: string): void {
   }
 }
 
+function parseManifestSharedExternals(input: unknown, where: string): string[] {
+  const arr = expectArray(input, where);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const [index, raw] of arr.entries()) {
+    const spec = normalizeSharedExternalSpecifier(raw, `${where}[${index}]`);
+    if (seen.has(spec)) {
+      throw new ContractError(
+        `${where}[${index}]: duplicate sharedExternal specifier ${JSON.stringify(spec)} (entries must be unique)`,
+      );
+    }
+    seen.add(spec);
+    out.push(spec);
+  }
+  return out;
+}
+
 /** Parse and validate a `plugin.json` document. */
 export function parsePluginManifest(input: unknown): PluginManifest {
   const root = expectObject(input, 'plugin.json');
   expectSchemaVersion(root.schemaVersion, 'plugin.json');
-  const id = expectPattern(root.id, 'plugin.json.id', ID_PATTERN, ID_DESCRIPTION);
+  const id = parseManifestPackageId(root.id, 'plugin.json.id');
   const version = expectPattern(root.version, 'plugin.json.version', VERSION_PATTERN, VERSION_DESCRIPTION);
+  const manifestSharedExternals =
+    root.sharedExternals === undefined
+      ? undefined
+      : parseManifestSharedExternals(root.sharedExternals, 'plugin.json.sharedExternals');
 
   const exportsRaw = expectObject(root.exports, 'plugin.json.exports');
   const names = Object.keys(exportsRaw);
@@ -181,14 +206,33 @@ export function parsePluginManifest(input: unknown): PluginManifest {
       declRaw.dependencies === undefined
         ? undefined
         : parseExportDependencies(declRaw.dependencies, `${where}.dependencies`);
+    let sharedExternals: string[] | undefined;
+    if (declRaw.sharedExternals !== undefined) {
+      if (declRaw.kind === 'shell' || declRaw.kind === 'public-detail') {
+        throw new ContractError(
+          `${where}.sharedExternals: static HTML export kind ${fmt(declRaw.kind)} cannot declare sharedExternals`,
+        );
+      }
+      sharedExternals = parseManifestSharedExternals(
+        declRaw.sharedExternals,
+        `${where}.sharedExternals`,
+      );
+    }
     exports[name] = {
       kind: declRaw.kind,
       entry,
       ...(interfaceVersion !== undefined ? { interfaceVersion } : {}),
       ...(dependencies !== undefined ? { dependencies } : {}),
+      ...(sharedExternals !== undefined ? { sharedExternals } : {}),
     };
   }
-  return { schemaVersion: 1, id, version, exports };
+  return {
+    schemaVersion: 1,
+    id,
+    version,
+    exports,
+    ...(manifestSharedExternals !== undefined ? { sharedExternals: manifestSharedExternals } : {}),
+  };
 }
 
 /** Parse and validate an `app.json` document. */
@@ -225,7 +269,7 @@ export function parseAppDeclaration(
   const plugins: AppPluginRef[] = pluginsRaw.map((raw, index) => {
     const where = `app.json.plugins[${index}]`;
     const refRaw = expectObject(raw, where);
-    const refId = expectPattern(refRaw.id, `${where}.id`, ID_PATTERN, ID_DESCRIPTION);
+    const refId = parseManifestPackageId(refRaw.id, `${where}.id`);
     if (seenIds.has(refId)) {
       throw new ContractError(
         `${where}.id: duplicate plugin id ${JSON.stringify(refId)} (plugin ids must be unique)`,
@@ -535,7 +579,7 @@ function parseAppViews(input: unknown, where: string): AppViewsDecl {
     }
     seenIds.add(id);
     const label = expectNonEmptyString(obj.label, `${itemWhere}.label`);
-    const plugin = expectPattern(obj.plugin, `${itemWhere}.plugin`, ID_PATTERN, ID_DESCRIPTION);
+    const plugin = parseManifestPackageId(obj.plugin, `${itemWhere}.plugin`);
     const exp = expectNonEmptyString(obj.export, `${itemWhere}.export`);
     return { id, label, plugin, export: exp };
   });
@@ -592,7 +636,7 @@ export function parseCompositionLock(
   const plugins = pluginsRaw.map((raw, index) => {
     const where = `composition-lock.plugins[${index}]`;
     const pluginRaw = expectObject(raw, where);
-    const pluginId = expectPattern(pluginRaw.id, `${where}.id`, ID_PATTERN, ID_DESCRIPTION);
+    const pluginId = parseManifestPackageId(pluginRaw.id, `${where}.id`);
     if (seenPluginIds.has(pluginId)) {
       throw new ContractError(
         `${where}.id: duplicate plugin id ${JSON.stringify(pluginId)} (plugin ids must be unique)`,
@@ -969,9 +1013,18 @@ function parseExportDependencies(input: unknown, where: string): ExportDependenc
   return arr.map((raw, index) => {
     const itemWhere = `${where}[${index}]`;
     const obj = expectObject(raw, itemWhere);
-    const packageId = expectPattern(obj.packageId, `${itemWhere}.packageId`, ID_PATTERN, ID_DESCRIPTION);
+    const packageId = parseManifestPackageId(obj.packageId, `${itemWhere}.packageId`);
     const version = expectPattern(obj.version, `${itemWhere}.version`, VERSION_PATTERN, VERSION_DESCRIPTION);
     const exportName = expectNonEmptyString(obj.exportName, `${itemWhere}.exportName`);
+    const artifactDigest =
+      obj.artifactDigest === undefined
+        ? undefined
+        : expectPattern(
+            obj.artifactDigest,
+            `${itemWhere}.artifactDigest`,
+            DIGEST_PATTERN,
+            DIGEST_DESCRIPTION,
+          );
     const key = `${packageId}\0${exportName}`;
     if (seen.has(key)) {
       throw new ContractError(
@@ -979,7 +1032,12 @@ function parseExportDependencies(input: unknown, where: string): ExportDependenc
       );
     }
     seen.add(key);
-    return { packageId, version, exportName };
+    return {
+      packageId,
+      version,
+      exportName,
+      ...(artifactDigest !== undefined ? { artifactDigest } : {}),
+    };
   });
 }
 
@@ -988,7 +1046,7 @@ function parseAssembledExports(input: unknown, where: string): AppAssembledExpor
   return arr.map((raw, index) => {
     const itemWhere = `${where}[${index}]`;
     const obj = expectObject(raw, itemWhere);
-    const packageId = expectPattern(obj.packageId, `${itemWhere}.packageId`, ID_PATTERN, ID_DESCRIPTION);
+    const packageId = parseManifestPackageId(obj.packageId, `${itemWhere}.packageId`);
     const version = expectPattern(obj.version, `${itemWhere}.version`, VERSION_PATTERN, VERSION_DESCRIPTION);
     const exportName = expectNonEmptyString(obj.exportName, `${itemWhere}.exportName`);
     if (
@@ -1071,7 +1129,7 @@ function parseLockExportDeps(input: unknown, where: string): CompositionLockExpo
     if (obj.sourceKind !== 'local') {
       throw new ContractError(`${itemWhere}.sourceKind: expected "local", got ${fmt(obj.sourceKind)}`);
     }
-    const packageId = expectPattern(obj.packageId, `${itemWhere}.packageId`, ID_PATTERN, ID_DESCRIPTION);
+    const packageId = parseManifestPackageId(obj.packageId, `${itemWhere}.packageId`);
     const version = expectPattern(obj.version, `${itemWhere}.version`, VERSION_PATTERN, VERSION_DESCRIPTION);
     const exportName = expectNonEmptyString(obj.exportName, `${itemWhere}.exportName`);
     if (!isExportKind(obj.exportKind)) {
@@ -1123,7 +1181,7 @@ function parseLockViews(
     }
     seenIds.add(id);
     const label = expectNonEmptyString(obj.label, `${itemWhere}.label`);
-    const pluginId = expectPattern(obj.pluginId, `${itemWhere}.pluginId`, ID_PATTERN, ID_DESCRIPTION);
+    const pluginId = parseManifestPackageId(obj.pluginId, `${itemWhere}.pluginId`);
     const pluginVersion = expectPattern(
       obj.pluginVersion,
       `${itemWhere}.pluginVersion`,

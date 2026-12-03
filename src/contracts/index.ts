@@ -34,5 +34,6 @@ export * from './hash.js';
 export * from './kernel.js';
 export * from './on-disk.js';
 export * from './parse.js';
+export * from './plugin-manifest.js';
 export * from './types.js';
 export * from './versioning.js';
