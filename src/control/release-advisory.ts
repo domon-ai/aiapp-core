@@ -577,7 +577,7 @@ function parseCanaryPercent(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 100) {
     throw new ContractError(`canaryPercent must be a finite number in [0, 100], got ${describeValue(value)}`);
   }
-  return value;
+  return value === 0 ? 0 : value;
 }
 
 function parseImpact(value: unknown): AdvisoryImpact {

@@ -650,4 +650,52 @@ test.describe('W11 rollbackRelease', () => {
       cleanupFixture(fx);
     }
   });
+
+  test('revokeRelease is idempotent, rejects empty releaseId, and already-at-target rollback checks generation', () => {
+    const emptyErr = catchContractError(() =>
+      revokeRelease({ dbPath: '/nonexistent/db.sqlite', appId: APP_ID, environment: ENVIRONMENT, releaseId: '  ' }),
+    );
+    expect(emptyErr.message).toContain('targetReleaseId must be a non-empty string');
+
+    const fx = makeFixture();
+    try {
+      const r1 = registerRelease(fx, APP_ID, ORIGINS, 'r1');
+      const r2 = registerRelease(fx, APP_ID, ORIGINS, 'r2');
+      activate(fx, APP_ID, r2);
+
+      // Idempotent revoke on non-active r1
+      expect(revokeRelease({ dbPath: fx.dbPath, appId: APP_ID, environment: ENVIRONMENT, releaseId: r1 })).toEqual({
+        releaseId: r1,
+        revoked: true,
+      });
+      expect(revokeRelease({ dbPath: fx.dbPath, appId: APP_ID, environment: ENVIRONMENT, releaseId: r1 })).toEqual({
+        releaseId: r1,
+        revoked: false,
+      });
+
+      // Rolling back to currently active r2 with matching generation is idempotent
+      expect(
+        rollbackRelease({
+          dbPath: fx.dbPath,
+          appId: APP_ID,
+          environment: ENVIRONMENT,
+          targetReleaseId: r2,
+          expectedGeneration: 1,
+        }),
+      ).toEqual({ status: 'already-at-target', releaseId: r2, releaseGeneration: 1 });
+
+      // Rolling back to currently active r2 with stale generation throws ReleaseGenerationConflict
+      expect(() =>
+        rollbackRelease({
+          dbPath: fx.dbPath,
+          appId: APP_ID,
+          environment: ENVIRONMENT,
+          targetReleaseId: r2,
+          expectedGeneration: 0,
+        }),
+      ).toThrow(ReleaseGenerationConflict);
+    } finally {
+      cleanupFixture(fx);
+    }
+  });
 });

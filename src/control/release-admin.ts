@@ -505,6 +505,7 @@ export function revokeRelease(opts: {
   busyTimeoutMs?: number;
 }): { releaseId: string; revoked: boolean } {
   const { dbPath, appId, environment, releaseId } = opts;
+  validateTargetReleaseId(releaseId, 'revokeRelease');
   const busyTimeoutMs = validateBusyTimeoutMs(opts.busyTimeoutMs, 'revokeRelease');
   if (!existsSync(dbPath)) {
     throw new ContractError(`revokeRelease: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`);
