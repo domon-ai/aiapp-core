@@ -1765,21 +1765,52 @@ async function loadVerifiedArtifact(state: RuntimeState, digest: Digest): Promis
 }
 
 /** Thrown by `readBody` when the request body exceeds the configured byte cap. */
-class RequestBodyTooLargeError extends Error {
+export class RequestBodyTooLargeError extends Error {
   constructor(readonly maxBytes: number) {
     super(`request body exceeds the ${String(maxBytes)} byte limit`);
     this.name = 'RequestBodyTooLargeError';
   }
 }
 
-function readBody(req: IncomingMessage, maxBytes?: number): Promise<Buffer> {
+/** Thrown by `readBody` when `content-length` is negative, non-numeric, or duplicated. */
+export class InvalidContentLengthError extends Error {
+  constructor(raw: unknown) {
+    super(`invalid content-length header: ${JSON.stringify(raw)}`);
+    this.name = 'InvalidContentLengthError';
+  }
+}
+
+/** Parse an optional `content-length` header fail-closed as a non-negative safe integer. */
+export function parseContentLengthHeader(raw: string | string[] | undefined): number | null {
+  if (raw === undefined) return null;
+  if (typeof raw !== 'string') {
+    throw new InvalidContentLengthError(raw);
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new InvalidContentLengthError(raw);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new InvalidContentLengthError(raw);
+  }
+  return parsed;
+}
+
+export function readBody(req: IncomingMessage, maxBytes?: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    if (maxBytes !== undefined) {
-      const declared = Number(req.headers['content-length']);
-      if (Number.isFinite(declared) && declared > maxBytes) {
-        reject(new RequestBodyTooLargeError(maxBytes));
-        return;
-      }
+    let declared: number | null;
+    try {
+      declared = parseContentLengthHeader(
+        Object.hasOwn(req.headers, 'content-length') ? req.headers['content-length'] : undefined,
+      );
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    if (maxBytes !== undefined && declared !== null && declared > maxBytes) {
+      reject(new RequestBodyTooLargeError(maxBytes));
+      return;
     }
     const chunks: Buffer[] = [];
     let total = 0;

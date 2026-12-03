@@ -26,6 +26,12 @@ import {
   sendPublicBytes,
   sendText,
 } from '../src/runtime/public-response.js';
+import {
+  InvalidContentLengthError,
+  parseContentLengthHeader,
+  readBody,
+  RequestBodyTooLargeError,
+} from '../src/runtime/server.js';
 
 const ACTIVE_RELEASE_ID = `sha256:${'a'.repeat(64)}`;
 
@@ -381,4 +387,27 @@ test('sendEmpty and sendText set cache-control no-store on >=400 error responses
   assert.equal(res503.getHeader('x-content-type-options'), 'nosniff');
   assert.equal(res503.getHeader('cache-control'), 'no-store');
   assert.equal(res503.getHeader('retry-after'), '1');
+});
+
+test('parseContentLengthHeader and readBody reject malformed/negative content-length and oversized bodies', async () => {
+  assert.equal(parseContentLengthHeader(undefined), null);
+  assert.equal(parseContentLengthHeader('0'), 0);
+  assert.equal(parseContentLengthHeader(' 128 '), 128);
+
+  for (const bad of ['-1', '1.5', '0x10', 'abc', '', ['10', '10']]) {
+    assert.throws(() => parseContentLengthHeader(bad), InvalidContentLengthError);
+  }
+
+  const reqInvalid = new IncomingMessage(new Socket());
+  reqInvalid.headers['content-length'] = '-5';
+  await assert.rejects(() => readBody(reqInvalid, 1024), InvalidContentLengthError);
+
+  const reqDeclaredTooLarge = new IncomingMessage(new Socket());
+  reqDeclaredTooLarge.headers['content-length'] = '2048';
+  await assert.rejects(() => readBody(reqDeclaredTooLarge, 1024), RequestBodyTooLargeError);
+
+  const reqStreamTooLarge = new IncomingMessage(new Socket());
+  const streamPromise = readBody(reqStreamTooLarge, 8);
+  reqStreamTooLarge.emit('data', Buffer.from('0123456789'));
+  await assert.rejects(() => streamPromise, RequestBodyTooLargeError);
 });
