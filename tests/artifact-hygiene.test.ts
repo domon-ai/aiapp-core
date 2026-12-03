@@ -108,12 +108,14 @@ test.describe('W13 artifact hygiene gate: auditArtifactTree unit', () => {
     writeTree(root, {
       'assets/about.html': '<p>built at /home/whc/demo</p>\n',
       'assets/notes.md': 'synced from /Users/whc/work\n',
+      'assets/tmp-ref.js': 'export const path = "/tmp/aiapp-scratch";\n',
       'assets/clean.txt': 'no host paths here\n',
     });
     const report = auditArtifactTree({ rootDir: root });
     expect(report.violations).toEqual([
       { kind: 'host_path_leak', path: 'assets/about.html', leakedPrefix: '/home/' },
       { kind: 'host_path_leak', path: 'assets/notes.md', leakedPrefix: '/Users/' },
+      { kind: 'host_path_leak', path: 'assets/tmp-ref.js', leakedPrefix: '/tmp/' },
     ]);
   });
 
@@ -145,6 +147,15 @@ test.describe('W13 artifact hygiene gate: auditArtifactTree unit', () => {
     symlinkSync(join(root, 'real.js'), join(root, 'evil.map'));
     const report = auditArtifactTree({ rootDir: root });
     expect(report.violations).toEqual([{ kind: 'sourcemap', path: 'evil.map' }]);
+  });
+
+  test('directory symlink loops terminate cleanly without infinite recursion', () => {
+    const root = createTempDir('w13-hygiene-symlink-loop-');
+    writeTree(root, { 'sub/ok.js': 'export const ok = true;\n' });
+    symlinkSync(root, join(root, 'sub', 'loop-to-root'));
+    symlinkSync(join(root, 'sub'), join(root, 'loop.map'));
+    const report = auditArtifactTree({ rootDir: root });
+    expect(report.violations).toEqual([{ kind: 'sourcemap', path: 'loop.map' }]);
   });
 });
 
