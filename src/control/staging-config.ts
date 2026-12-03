@@ -868,6 +868,8 @@ export function evaluateStagingDeployPreflight(args: {
 
 export const STAGING_TOPOLOGY_SCHEMA_VERSION = 1 as const;
 export const STAGING_BASE_DOMAIN = 'aiapp.run' as const;
+export const DEFAULT_STAGING_TOPOLOGY_ARTIFACT_PATH =
+  '/tmp/aiapp-6repo-sync/staging-topology.json' as const;
 export const STAGING_REPO_IDS = [
   'core',
   'store',
@@ -1018,27 +1020,32 @@ export type StagingTopologyAuditIssue =
   | {
       readonly kind: 'missing-binding';
       readonly repoId: StagingRepoId;
+      readonly workerName?: WorkerName;
       readonly resourceType: 'd1' | 'r2' | 'kv' | 'durable-object' | 'secret';
       readonly key: string;
     }
   | {
       readonly kind: 'origin-mismatch';
       readonly repoId: StagingRepoId;
+      readonly workerName?: WorkerName;
       readonly detail: string;
     }
   | {
       readonly kind: 'oauth-mismatch';
       readonly repoId: StagingRepoId;
+      readonly workerName?: WorkerName;
       readonly detail: string;
     }
   | {
       readonly kind: 'forbidden-plaintext-var';
       readonly repoId: StagingRepoId;
+      readonly workerName?: WorkerName;
       readonly key: string;
     }
   | {
       readonly kind: 'invalid-config';
       readonly repoId: StagingRepoId;
+      readonly workerName?: WorkerName;
       readonly detail: string;
     };
 
@@ -1050,10 +1057,55 @@ export type StagingTopologyAuditVerdict =
       readonly origin: HttpsOrigin;
     }
   | {
+      readonly kind: 'template-only';
+      readonly repoId: StagingRepoId;
+      readonly workerName: WorkerName;
+      readonly origin: HttpsOrigin;
+      readonly pendingPlaceholders: NonEmpty<string>;
+    }
+  | {
       readonly kind: 'drifted';
       readonly repoId: StagingRepoId;
+      readonly workerName?: WorkerName;
       readonly issues: NonEmpty<StagingTopologyAuditIssue>;
     };
+
+export interface StagingWorkerAuditResult {
+  readonly repoId: StagingRepoId;
+  readonly repoName: string;
+  readonly workerName: WorkerName;
+  readonly role: string;
+  readonly configPath: string;
+  readonly verdict: StagingTopologyAuditVerdict;
+}
+
+export interface StagingRepoAuditSummary {
+  readonly repoId: StagingRepoId;
+  readonly repoName: string;
+  readonly verdict: StagingTopologyAuditVerdict;
+  readonly workers: NonEmpty<StagingWorkerAuditResult>;
+}
+
+export interface StagingTopologyAuditCounts {
+  readonly total: number;
+  readonly aligned: number;
+  readonly templateOnly: number;
+  readonly drifted: number;
+}
+
+export interface StagingTopologyAuditReport {
+  readonly schemaVersion: typeof STAGING_TOPOLOGY_SCHEMA_VERSION;
+  readonly mode: StagingValidationMode;
+  readonly topologySource: 'artifact-file' | 'default-builtin';
+  readonly topologyPath: string | null;
+  readonly topologyDigest: Digest;
+  readonly repos: Readonly<Record<StagingRepoId, StagingRepoAuditSummary>>;
+  readonly workers: readonly StagingWorkerAuditResult[];
+  readonly summary: {
+    readonly repos: StagingTopologyAuditCounts;
+    readonly workers: StagingTopologyAuditCounts;
+  };
+}
 
 export function isStagingRepoId(input: unknown): input is StagingRepoId {
   return (
@@ -2020,6 +2072,64 @@ export function buildStagingTopologyArtifact(
   };
 }
 
+export function parseStagingTopologyArtifact(
+  input: unknown,
+  where = 'stagingTopologyArtifact',
+): StagingTopologyArtifact {
+  const root = expectObject(input, where);
+  const declaredDigest = expectDigest(root['topologyDigest'], `${where}.topologyDigest`);
+  const contract = parseStagingTopology(root, where);
+  return {
+    ...contract,
+    topologyDigest: declaredDigest,
+  };
+}
+
+export function safeParseStagingTopologyArtifact(
+  input: unknown,
+  where = 'stagingTopologyArtifact',
+): StagingParseResult<StagingTopologyArtifact> {
+  try {
+    return { ok: true, value: parseStagingTopologyArtifact(input, where) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof ContractError ? err : new ContractError(String(err)),
+    };
+  }
+}
+
+export function loadStagingTopologyArtifact(filePath: string): StagingTopologyArtifact {
+  let rawText: string;
+  try {
+    rawText = readFileSync(filePath, 'utf8');
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new ContractError(`stagingTopologyArtifact: cannot read ${filePath}: ${detail}`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new ContractError(`${filePath}: invalid JSON syntax: ${detail}`);
+  }
+  return parseStagingTopologyArtifact(parsed, filePath);
+}
+
+export function safeLoadStagingTopologyArtifact(
+  filePath: string,
+): StagingParseResult<StagingTopologyArtifact> {
+  try {
+    return { ok: true, value: loadStagingTopologyArtifact(filePath) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof ContractError ? err : new ContractError(String(err)),
+    };
+  }
+}
+
 export const DEFAULT_STAGING_TOPOLOGY: StagingTopologyContract = parseStagingTopology(
   {
     schemaVersion: 1,
@@ -2558,39 +2668,314 @@ function collectBindingNames(
   return result;
 }
 
+const POSITIVE_INT_STRING_RE = /^[1-9]\d*$/;
+
+function parseCsvItems(raw: unknown): readonly string[] | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  return raw
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+}
+
+function resolveExpectedWorker(args: {
+  readonly repo: StagingRepoTopology;
+  readonly rawName: unknown;
+  readonly explicitWorkerName?: WorkerName;
+  readonly configPath?: string;
+}): StagingWorkerSpec | undefined {
+  const { repo, rawName, explicitWorkerName, configPath } = args;
+  if (explicitWorkerName !== undefined) {
+    return repo.workers.find((worker) => worker.name === explicitWorkerName);
+  }
+  if (configPath !== undefined) {
+    return repo.workers.find((worker) => worker.configPath === configPath);
+  }
+  if (isWorkerName(rawName)) {
+    const exact = repo.workers.find((worker) => worker.name === rawName);
+    if (exact !== undefined) {
+      return exact;
+    }
+    const stagingSuffixed = repo.workers.find((worker) => worker.name === `${rawName}-staging`);
+    if (stagingSuffixed !== undefined) {
+      return stagingSuffixed;
+    }
+  }
+  if (repo.workers.length === 1) {
+    return repo.workers[0];
+  }
+  return undefined;
+}
+
+export function formatStagingTopologyAuditIssue(issue: StagingTopologyAuditIssue): string {
+  const scope = issue.workerName !== undefined ? `${issue.repoId}/${issue.workerName}` : issue.repoId;
+  switch (issue.kind) {
+    case 'missing-binding':
+      return `[${scope}] missing-binding (${issue.resourceType}): ${issue.key}`;
+    case 'origin-mismatch':
+      return `[${scope}] origin-mismatch: ${issue.detail}`;
+    case 'oauth-mismatch':
+      return `[${scope}] oauth-mismatch: ${issue.detail}`;
+    case 'forbidden-plaintext-var':
+      return `[${scope}] forbidden-plaintext-var: ${issue.key}`;
+    case 'invalid-config':
+      return `[${scope}] invalid-config: ${issue.detail}`;
+    default: {
+      const _exhaustive: never = issue;
+      return _exhaustive;
+    }
+  }
+}
+
+export function aggregateRepoAuditVerdict(args: {
+  readonly repo: StagingRepoTopology;
+  readonly workerResults: NonEmpty<StagingWorkerAuditResult>;
+}): StagingTopologyAuditVerdict {
+  const { repo, workerResults } = args;
+  if (workerResults.length === 1) {
+    return workerResults[0].verdict;
+  }
+
+  const allIssues: StagingTopologyAuditIssue[] = [];
+  const allPlaceholders: string[] = [];
+
+  for (const entry of workerResults) {
+    const verdict = entry.verdict;
+    switch (verdict.kind) {
+      case 'aligned':
+        break;
+      case 'template-only':
+        for (const item of verdict.pendingPlaceholders) {
+          allPlaceholders.push(`${entry.workerName}:${item}`);
+        }
+        break;
+      case 'drifted':
+        allIssues.push(...verdict.issues);
+        break;
+      default: {
+        const _exhaustive: never = verdict;
+        return _exhaustive;
+      }
+    }
+  }
+
+  if (isNonEmpty(allIssues)) {
+    return {
+      kind: 'drifted',
+      repoId: repo.repoId,
+      issues: allIssues,
+    };
+  }
+  if (isNonEmpty(allPlaceholders)) {
+    return {
+      kind: 'template-only',
+      repoId: repo.repoId,
+      workerName: repo.workers[0].name,
+      origin: repo.primaryOrigin,
+      pendingPlaceholders: allPlaceholders,
+    };
+  }
+  return {
+    kind: 'aligned',
+    repoId: repo.repoId,
+    workerName: repo.workers[0].name,
+    origin: repo.primaryOrigin,
+  };
+}
+
+export function summarizeStagingAuditVerdicts(
+  verdicts: readonly StagingTopologyAuditVerdict[],
+): StagingTopologyAuditCounts {
+  let aligned = 0;
+  let templateOnly = 0;
+  let drifted = 0;
+
+  for (const verdict of verdicts) {
+    switch (verdict.kind) {
+      case 'aligned':
+        aligned += 1;
+        break;
+      case 'template-only':
+        templateOnly += 1;
+        break;
+      case 'drifted':
+        drifted += 1;
+        break;
+      default: {
+        const _exhaustive: never = verdict;
+        return _exhaustive;
+      }
+    }
+  }
+
+  return {
+    total: verdicts.length,
+    aligned,
+    templateOnly,
+    drifted,
+  };
+}
+
 export function auditRepoConfigAgainstTopology(args: {
   readonly repoId: StagingRepoId;
   readonly configInput: unknown;
   readonly topology?: StagingTopologyContract;
   readonly mode?: StagingValidationMode;
+  readonly workerName?: WorkerName;
+  readonly configPath?: string;
+  readonly envInput?: unknown;
 }): StagingTopologyAuditVerdict {
   const topology = args.topology ?? DEFAULT_STAGING_TOPOLOGY;
   const mode: StagingValidationMode = args.mode ?? 'deploy';
   const repo = topology.repos[args.repoId];
   const issues: StagingTopologyAuditIssue[] = [];
+  const pendingPlaceholders: string[] = [];
 
   if (typeof args.configInput !== 'object' || args.configInput === null || Array.isArray(args.configInput)) {
     return {
       kind: 'drifted',
       repoId: args.repoId,
-      issues: [{ kind: 'invalid-config', repoId: args.repoId, detail: 'config must be an object' }],
+      ...(args.workerName !== undefined ? { workerName: args.workerName } : {}),
+      issues: [
+        {
+          kind: 'invalid-config',
+          repoId: args.repoId,
+          ...(args.workerName !== undefined ? { workerName: args.workerName } : {}),
+          detail: 'config must be an object',
+        },
+      ],
     };
   }
   const root = expectObject(args.configInput, `${args.repoId}.wrangler`);
   const rawName = root['name'];
-  const matchedWorker = isWorkerName(rawName)
-    ? repo.workers.find((worker) => worker.name === rawName)
-    : undefined;
-  if (matchedWorker === undefined) {
-    issues.push({
+  const expectedWorker = resolveExpectedWorker({
+    repo,
+    rawName,
+    explicitWorkerName: args.workerName,
+    configPath: args.configPath,
+  });
+
+  const attachWorker = <T extends StagingTopologyAuditIssue>(issue: T): T =>
+    expectedWorker !== undefined ? { ...issue, workerName: expectedWorker.name } : issue;
+
+  const pushIssue = (issue: StagingTopologyAuditIssue): void => {
+    issues.push(attachWorker(issue));
+  };
+
+  const handlePlaceholder = (placeholderLabel: string, deployDetail: string): void => {
+    switch (mode) {
+      case 'template':
+        pendingPlaceholders.push(placeholderLabel);
+        break;
+      case 'deploy':
+        pushIssue({
+          kind: 'invalid-config',
+          repoId: args.repoId,
+          detail: deployDetail,
+        });
+        break;
+      default: {
+        const _exhaustive: never = mode;
+        return _exhaustive;
+      }
+    }
+  };
+
+  if (expectedWorker === undefined) {
+    const targetDetail =
+      args.workerName !== undefined
+        ? `requested workerName ${fmt(args.workerName)} is not in [${repo.workers.map((w) => w.name).join(', ')}]`
+        : `worker name ${fmt(rawName)} is not in [${repo.workers.map((w) => w.name).join(', ')}]`;
+    pushIssue({
       kind: 'invalid-config',
       repoId: args.repoId,
-      detail: `worker name ${fmt(rawName)} is not in [${repo.workers.map((w) => w.name).join(', ')}]`,
+      detail: targetDetail,
+    });
+  } else if (rawName !== expectedWorker.name) {
+    pushIssue({
+      kind: 'invalid-config',
+      repoId: args.repoId,
+      detail: `worker name must equal ${fmt(expectedWorker.name)}, got ${fmt(rawName)}`,
     });
   }
 
+  const rawAccountId = root['account_id'];
+  if (rawAccountId !== undefined) {
+    if (typeof rawAccountId !== 'string') {
+      pushIssue({
+        kind: 'invalid-config',
+        repoId: args.repoId,
+        detail: `account_id must be a string, got ${fmt(rawAccountId)}`,
+      });
+    } else if (isPlaceholderValue(rawAccountId)) {
+      handlePlaceholder(
+        `account_id=${rawAccountId.trim()}`,
+        'account_id requires a non-placeholder 32-char hex Cloudflare account ID in deploy mode',
+      );
+    } else if (!isCloudflareAccountId(rawAccountId)) {
+      pushIssue({
+        kind: 'invalid-config',
+        repoId: args.repoId,
+        detail: `account_id must be a 32-char hex Cloudflare account ID, got ${fmt(rawAccountId)}`,
+      });
+    }
+  }
+
+  if (root['workers_dev'] === true) {
+    pushIssue({
+      kind: 'invalid-config',
+      repoId: args.repoId,
+      detail: 'workers_dev must not be true in staging',
+    });
+  }
+
+  const rawRoutes = root['routes'];
+  if (rawRoutes !== undefined) {
+    if (!Array.isArray(rawRoutes) || rawRoutes.length === 0) {
+      pushIssue({
+        kind: 'invalid-config',
+        repoId: args.repoId,
+        detail: 'routes must be a non-empty array when declared',
+      });
+    } else if (expectedWorker !== undefined) {
+      for (const [idx, item] of rawRoutes.entries()) {
+        if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+          pushIssue({
+            kind: 'invalid-config',
+            repoId: args.repoId,
+            detail: `routes[${String(idx)}] must be an object`,
+          });
+          continue;
+        }
+        const routeObj = expectObject(item, `routes[${String(idx)}]`);
+        const pattern = routeObj['pattern'];
+        if (typeof pattern !== 'string' || pattern.trim().length === 0) {
+          pushIssue({
+            kind: 'invalid-config',
+            repoId: args.repoId,
+            detail: `routes[${String(idx)}].pattern must be a non-empty string`,
+          });
+          continue;
+        }
+        const normalizedPattern = pattern.trim();
+        const matchesWorkerDomain =
+          normalizedPattern === expectedWorker.domain ||
+          normalizedPattern.startsWith(`${expectedWorker.domain}/`);
+        if (!matchesWorkerDomain) {
+          pushIssue({
+            kind: 'origin-mismatch',
+            repoId: args.repoId,
+            detail: `routes[${String(idx)}].pattern ${fmt(normalizedPattern)} does not match expected staging domain ${fmt(expectedWorker.domain)}`,
+          });
+        }
+      }
+    }
+  }
+
   const appliesToWorker = (ownerWorker: WorkerName | undefined): boolean =>
-    ownerWorker === undefined || matchedWorker === undefined || ownerWorker === matchedWorker.name;
+    ownerWorker === undefined || expectedWorker === undefined || ownerWorker === expectedWorker.name;
 
   const d1Map = collectBindingNames(root['d1_databases'], 'binding');
   for (const requiredD1 of repo.bindings.d1) {
@@ -2599,21 +2984,39 @@ export function auditRepoConfigAgainstTopology(args: {
     }
     const found = d1Map.get(requiredD1.binding);
     if (found === undefined) {
-      issues.push({
+      pushIssue({
         kind: 'missing-binding',
         repoId: args.repoId,
         resourceType: 'd1',
         key: requiredD1.binding,
       });
-    } else if (mode === 'deploy') {
-      const dbId = found['database_id'];
-      if (typeof dbId !== 'string' || isPlaceholderValue(dbId) || !isCloudflareUuid(dbId)) {
-        issues.push({
-          kind: 'invalid-config',
-          repoId: args.repoId,
-          detail: `D1 binding ${requiredD1.binding} requires a non-placeholder Cloudflare UUID in deploy mode`,
-        });
-      }
+      continue;
+    }
+    if (found['database_name'] !== requiredD1.databaseName) {
+      pushIssue({
+        kind: 'invalid-config',
+        repoId: args.repoId,
+        detail: `D1 binding ${requiredD1.binding} database_name must equal ${requiredD1.databaseName}, got ${fmt(found['database_name'])}`,
+      });
+    }
+    const dbId = found['database_id'];
+    if (typeof dbId !== 'string') {
+      pushIssue({
+        kind: 'invalid-config',
+        repoId: args.repoId,
+        detail: `D1 binding ${requiredD1.binding} database_id must be a string`,
+      });
+    } else if (isPlaceholderValue(dbId)) {
+      handlePlaceholder(
+        `d1_databases[${requiredD1.binding}].database_id=${dbId.trim()}`,
+        `D1 binding ${requiredD1.binding} requires a non-placeholder Cloudflare UUID in deploy mode`,
+      );
+    } else if (!isCloudflareUuid(dbId)) {
+      pushIssue({
+        kind: 'invalid-config',
+        repoId: args.repoId,
+        detail: `D1 binding ${requiredD1.binding} database_id must be a non-zero Cloudflare UUID, got ${fmt(dbId)}`,
+      });
     }
   }
 
@@ -2622,12 +3025,21 @@ export function auditRepoConfigAgainstTopology(args: {
     if (!appliesToWorker(requiredR2.workerName)) {
       continue;
     }
-    if (!r2Map.has(requiredR2.binding)) {
-      issues.push({
+    const found = r2Map.get(requiredR2.binding);
+    if (found === undefined) {
+      pushIssue({
         kind: 'missing-binding',
         repoId: args.repoId,
         resourceType: 'r2',
         key: requiredR2.binding,
+      });
+      continue;
+    }
+    if (found['bucket_name'] !== requiredR2.bucketName) {
+      pushIssue({
+        kind: 'invalid-config',
+        repoId: args.repoId,
+        detail: `R2 binding ${requiredR2.binding} bucket_name must equal ${requiredR2.bucketName}, got ${fmt(found['bucket_name'])}`,
       });
     }
   }
@@ -2639,21 +3051,32 @@ export function auditRepoConfigAgainstTopology(args: {
     }
     const found = kvMap.get(requiredKv.binding);
     if (found === undefined) {
-      issues.push({
+      pushIssue({
         kind: 'missing-binding',
         repoId: args.repoId,
         resourceType: 'kv',
         key: requiredKv.binding,
       });
-    } else if (mode === 'deploy') {
-      const kvId = found['id'];
-      if (typeof kvId !== 'string' || isPlaceholderValue(kvId) || !isCloudflareAccountId(kvId)) {
-        issues.push({
-          kind: 'invalid-config',
-          repoId: args.repoId,
-          detail: `KV binding ${requiredKv.binding} requires a non-placeholder 32-char hex id in deploy mode`,
-        });
-      }
+      continue;
+    }
+    const kvId = found['id'];
+    if (typeof kvId !== 'string') {
+      pushIssue({
+        kind: 'invalid-config',
+        repoId: args.repoId,
+        detail: `KV binding ${requiredKv.binding} id must be a string`,
+      });
+    } else if (isPlaceholderValue(kvId)) {
+      handlePlaceholder(
+        `kv_namespaces[${requiredKv.binding}].id=${kvId.trim()}`,
+        `KV binding ${requiredKv.binding} requires a non-placeholder 32-char hex id in deploy mode`,
+      );
+    } else if (!isCloudflareAccountId(kvId)) {
+      pushIssue({
+        kind: 'invalid-config',
+        repoId: args.repoId,
+        detail: `KV binding ${requiredKv.binding} id must be a 32-char hex id, got ${fmt(kvId)}`,
+      });
     }
   }
 
@@ -2668,7 +3091,7 @@ export function auditRepoConfigAgainstTopology(args: {
     }
     const found = doBindings.get(requiredDo.binding);
     if (found === undefined || found['class_name'] !== requiredDo.className) {
-      issues.push({
+      pushIssue({
         kind: 'missing-binding',
         repoId: args.repoId,
         resourceType: 'durable-object',
@@ -2687,7 +3110,7 @@ export function auditRepoConfigAgainstTopology(args: {
   ]);
   for (const key of Object.keys(varsObj)) {
     if (forbiddenSet.has(key) || FORBIDDEN_PLAINTEXT_VAR_KEY_RE.test(key)) {
-      issues.push({
+      pushIssue({
         kind: 'forbidden-plaintext-var',
         repoId: args.repoId,
         key,
@@ -2695,10 +3118,16 @@ export function auditRepoConfigAgainstTopology(args: {
     }
   }
 
-  const checkAllowedOriginsVar = (varKey: string): void => {
+  const checkAllowedOriginsVar = (
+    varKey: string,
+    opts?: { readonly optional?: boolean; readonly requiredOrigin?: HttpsOrigin },
+  ): void => {
     const rawVal = varsObj[varKey];
+    if (rawVal === undefined && opts?.optional === true) {
+      return;
+    }
     if (typeof rawVal !== 'string' || rawVal.trim().length === 0) {
-      issues.push({
+      pushIssue({
         kind: 'origin-mismatch',
         repoId: args.repoId,
         detail: `${varKey} is missing`,
@@ -2709,22 +3138,58 @@ export function auditRepoConfigAgainstTopology(args: {
       .split(',')
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
+    if (items.length === 0) {
+      pushIssue({
+        kind: 'origin-mismatch',
+        repoId: args.repoId,
+        detail: `${varKey} must declare at least one staging origin`,
+      });
+      return;
+    }
     for (const item of items) {
       if (!isHttpsOrigin(item) || !repo.cors.allowedOrigins.includes(item)) {
-        issues.push({
+        pushIssue({
           kind: 'origin-mismatch',
           repoId: args.repoId,
           detail: `${varKey} contains unlisted or invalid staging origin ${fmt(item)}`,
         });
       }
     }
+    if (opts?.requiredOrigin !== undefined && !items.includes(opts.requiredOrigin)) {
+      pushIssue({
+        kind: 'origin-mismatch',
+        repoId: args.repoId,
+        detail: `${varKey} must include ${opts.requiredOrigin}`,
+      });
+    }
   };
 
   switch (args.repoId) {
     case 'core': {
-      checkAllowedOriginsVar('AIAPP_ALLOWED_ORIGINS');
+      if (root['workers_dev'] !== false) {
+        pushIssue({
+          kind: 'invalid-config',
+          repoId: args.repoId,
+          detail: `workers_dev must be false for core staging, got ${fmt(root['workers_dev'])}`,
+        });
+      }
+      if (varsObj['AIAPP_ENV'] !== 'staging') {
+        pushIssue({
+          kind: 'invalid-config',
+          repoId: args.repoId,
+          detail: `AIAPP_ENV must be "staging", got ${fmt(varsObj['AIAPP_ENV'])}`,
+        });
+      }
+      if (varsObj['AIAPP_RELEASE_CATALOG_MODE'] !== 'read-only') {
+        pushIssue({
+          kind: 'invalid-config',
+          repoId: args.repoId,
+          detail: `AIAPP_RELEASE_CATALOG_MODE must be "read-only", got ${fmt(varsObj['AIAPP_RELEASE_CATALOG_MODE'])}`,
+        });
+      }
+      checkAllowedOriginsVar('AIAPP_ALLOWED_ORIGINS', { requiredOrigin: repo.primaryOrigin });
       if (varsObj['AIAPP_SSO_ISSUER'] !== topology.ssoIssuerUrl) {
-        issues.push({
+        pushIssue({
           kind: 'oauth-mismatch',
           repoId: args.repoId,
           detail: `AIAPP_SSO_ISSUER must equal ${topology.ssoIssuerUrl}, got ${fmt(varsObj['AIAPP_SSO_ISSUER'])}`,
@@ -2743,7 +3208,7 @@ export function auditRepoConfigAgainstTopology(args: {
           : new Set<string>();
       for (const secret of repo.bindings.secrets) {
         if (secret.required && !declaredSecrets.has(secret.key)) {
-          issues.push({
+          pushIssue({
             kind: 'missing-binding',
             repoId: args.repoId,
             resourceType: 'secret',
@@ -2755,25 +3220,50 @@ export function auditRepoConfigAgainstTopology(args: {
     }
     case 'store': {
       if (varsObj['SSO_ISSUER'] !== topology.ssoIssuerUrl) {
-        issues.push({
+        pushIssue({
           kind: 'oauth-mismatch',
           repoId: args.repoId,
           detail: `SSO_ISSUER must equal ${topology.ssoIssuerUrl}, got ${fmt(varsObj['SSO_ISSUER'])}`,
         });
       }
       if (repo.oauth.kind === 'client' && varsObj['STORE_SSO_CLIENT_ID'] !== repo.oauth.clientId) {
-        issues.push({
+        pushIssue({
           kind: 'oauth-mismatch',
           repoId: args.repoId,
           detail: `STORE_SSO_CLIENT_ID must equal ${repo.oauth.clientId}, got ${fmt(varsObj['STORE_SSO_CLIENT_ID'])}`,
         });
       }
+      const rawTtl = varsObj['STORE_SESSION_TTL_SECONDS'];
+      if (
+        rawTtl !== undefined &&
+        (typeof rawTtl !== 'string' || !POSITIVE_INT_STRING_RE.test(rawTtl.trim()))
+      ) {
+        pushIssue({
+          kind: 'invalid-config',
+          repoId: args.repoId,
+          detail: `STORE_SESSION_TTL_SECONDS must be a positive integer string, got ${fmt(rawTtl)}`,
+        });
+      }
       break;
     }
     case 'dsh': {
-      checkAllowedOriginsVar('DSH_ALLOWED_ORIGINS');
+      if (varsObj['DSH_ENVIRONMENT'] !== 'staging') {
+        pushIssue({
+          kind: 'invalid-config',
+          repoId: args.repoId,
+          detail: `DSH_ENVIRONMENT must be "staging", got ${fmt(varsObj['DSH_ENVIRONMENT'])}`,
+        });
+      }
+      if (varsObj['DSH_APP_ID'] !== 'aiapp-dsh') {
+        pushIssue({
+          kind: 'invalid-config',
+          repoId: args.repoId,
+          detail: `DSH_APP_ID must be "aiapp-dsh", got ${fmt(varsObj['DSH_APP_ID'])}`,
+        });
+      }
+      checkAllowedOriginsVar('DSH_ALLOWED_ORIGINS', { requiredOrigin: repo.primaryOrigin });
       if (repo.oauth.kind === 'client' && varsObj['DSH_SSO_VERIFY_URL'] !== repo.oauth.verifyUrl) {
-        issues.push({
+        pushIssue({
           kind: 'oauth-mismatch',
           repoId: args.repoId,
           detail: `DSH_SSO_VERIFY_URL must equal ${String(repo.oauth.verifyUrl)}, got ${fmt(varsObj['DSH_SSO_VERIFY_URL'])}`,
@@ -2782,17 +3272,19 @@ export function auditRepoConfigAgainstTopology(args: {
       break;
     }
     case 'domon': {
-      const expectedBase = matchedWorker?.origin ?? repo.primaryOrigin;
+      const expectedBase = expectedWorker?.origin ?? repo.primaryOrigin;
       if (varsObj['PUBLIC_BASE_URL'] !== expectedBase) {
-        issues.push({
+        pushIssue({
           kind: 'origin-mismatch',
           repoId: args.repoId,
           detail: `PUBLIC_BASE_URL must equal ${expectedBase}, got ${fmt(varsObj['PUBLIC_BASE_URL'])}`,
         });
       }
-      if (matchedWorker?.role === 'oauth2-pkce-sso-issuer' && repo.oauth.kind === 'issuer') {
+      checkAllowedOriginsVar('ALLOWED_ORIGINS', { optional: true });
+      checkAllowedOriginsVar('CORS_ALLOWED_ORIGINS', { optional: true });
+      if (expectedWorker?.role === 'oauth2-pkce-sso-issuer' && repo.oauth.kind === 'issuer') {
         if (varsObj['APP_SSO_ENABLED'] !== '1') {
-          issues.push({
+          pushIssue({
             kind: 'oauth-mismatch',
             repoId: args.repoId,
             detail: `APP_SSO_ENABLED must be "1", got ${fmt(varsObj['APP_SSO_ENABLED'])}`,
@@ -2800,88 +3292,133 @@ export function auditRepoConfigAgainstTopology(args: {
         }
         for (const family of MANAGED_OAUTH_FAMILIES) {
           const reg = repo.oauth.registeredFamilies[family];
-          const rawCallbacks = varsObj[reg.callbacksEnvKey];
-          const expectedCallbacks = reg.redirectUris.join(',');
-          if (rawCallbacks !== expectedCallbacks) {
-            issues.push({
+          const actualSources = parseCsvItems(varsObj[reg.sourcesEnvKey]);
+          const expectedSources = reg.sourceIds.join(',');
+          if (actualSources === undefined || actualSources.join(',') !== expectedSources) {
+            pushIssue({
               kind: 'oauth-mismatch',
               repoId: args.repoId,
-              detail: `${reg.callbacksEnvKey} must equal ${expectedCallbacks}, got ${fmt(rawCallbacks)}`,
+              detail: `${reg.sourcesEnvKey} must equal ${expectedSources}, got ${fmt(varsObj[reg.sourcesEnvKey])}`,
+            });
+          }
+          const actualCallbacks = parseCsvItems(varsObj[reg.callbacksEnvKey]);
+          const expectedCallbacks = reg.redirectUris.join(',');
+          if (actualCallbacks === undefined || actualCallbacks.join(',') !== expectedCallbacks) {
+            pushIssue({
+              kind: 'oauth-mismatch',
+              repoId: args.repoId,
+              detail: `${reg.callbacksEnvKey} must equal ${expectedCallbacks}, got ${fmt(varsObj[reg.callbacksEnvKey])}`,
             });
           }
         }
-      } else if (matchedWorker?.role === 'domon-brand-workspace-site') {
+      } else if (expectedWorker?.role === 'domon-brand-workspace-site') {
+        if (varsObj['APP_ID'] !== 'domon-site') {
+          pushIssue({
+            kind: 'invalid-config',
+            repoId: args.repoId,
+            detail: `APP_ID must be "domon-site", got ${fmt(varsObj['APP_ID'])}`,
+          });
+        }
         if (varsObj['ENVIRONMENT'] !== 'staging') {
-          issues.push({
+          pushIssue({
             kind: 'invalid-config',
             repoId: args.repoId,
             detail: `ENVIRONMENT must be "staging", got ${fmt(varsObj['ENVIRONMENT'])}`,
           });
         }
         if (varsObj['DOMON_AUTH_ISSUER'] !== topology.ssoIssuerOrigin) {
-          issues.push({
+          pushIssue({
             kind: 'oauth-mismatch',
             repoId: args.repoId,
             detail: `DOMON_AUTH_ISSUER must equal ${topology.ssoIssuerOrigin}, got ${fmt(varsObj['DOMON_AUTH_ISSUER'])}`,
           });
         }
+      } else if (expectedWorker !== undefined) {
+        pushIssue({
+          kind: 'invalid-config',
+          repoId: args.repoId,
+          detail: `unsupported domon worker role ${fmt(expectedWorker.role)}`,
+        });
       }
       break;
     }
     case 'gitcell': {
       if (varsObj['GITCELL_APP_URL'] !== repo.primaryOrigin) {
-        issues.push({
+        pushIssue({
           kind: 'origin-mismatch',
           repoId: args.repoId,
           detail: `GITCELL_APP_URL must equal ${repo.primaryOrigin}, got ${fmt(varsObj['GITCELL_APP_URL'])}`,
         });
       }
       if (varsObj['DOMON_ISSUER_ORIGIN'] !== topology.ssoIssuerOrigin) {
-        issues.push({
+        pushIssue({
           kind: 'oauth-mismatch',
           repoId: args.repoId,
           detail: `DOMON_ISSUER_ORIGIN must equal ${topology.ssoIssuerOrigin}, got ${fmt(varsObj['DOMON_ISSUER_ORIGIN'])}`,
         });
       }
-      if (
-        repo.oauth.kind === 'client' &&
-        varsObj['GITCELL_OAUTH_CALLBACKS'] !== repo.oauth.redirectUris.join(',')
-      ) {
-        issues.push({
-          kind: 'oauth-mismatch',
-          repoId: args.repoId,
-          detail: `GITCELL_OAUTH_CALLBACKS must equal ${repo.oauth.redirectUris.join(',')}, got ${fmt(varsObj['GITCELL_OAUTH_CALLBACKS'])}`,
-        });
+      if (repo.oauth.kind === 'client') {
+        const actualSources = parseCsvItems(varsObj['GITCELL_OAUTH_CLIENT_SOURCES']);
+        if (actualSources === undefined || !actualSources.includes(repo.oauth.sourceId)) {
+          pushIssue({
+            kind: 'oauth-mismatch',
+            repoId: args.repoId,
+            detail: `GITCELL_OAUTH_CLIENT_SOURCES must include ${repo.oauth.sourceId}, got ${fmt(varsObj['GITCELL_OAUTH_CLIENT_SOURCES'])}`,
+          });
+        }
+        const actualCallbacks = parseCsvItems(varsObj['GITCELL_OAUTH_CALLBACKS']);
+        const expectedCallbacks = repo.oauth.redirectUris.join(',');
+        if (actualCallbacks === undefined || actualCallbacks.join(',') !== expectedCallbacks) {
+          pushIssue({
+            kind: 'oauth-mismatch',
+            repoId: args.repoId,
+            detail: `GITCELL_OAUTH_CALLBACKS must equal ${expectedCallbacks}, got ${fmt(varsObj['GITCELL_OAUTH_CALLBACKS'])}`,
+          });
+        }
       }
       if (varsObj['GITCELL_LOCAL_DEV'] !== 'false') {
-        issues.push({
+        pushIssue({
           kind: 'invalid-config',
           repoId: args.repoId,
           detail: `GITCELL_LOCAL_DEV must be "false" in staging, got ${fmt(varsObj['GITCELL_LOCAL_DEV'])}`,
+        });
+      }
+      if (varsObj['OAUTH2_ENABLED'] !== 'true') {
+        pushIssue({
+          kind: 'oauth-mismatch',
+          repoId: args.repoId,
+          detail: `OAUTH2_ENABLED must be "true" in staging, got ${fmt(varsObj['OAUTH2_ENABLED'])}`,
         });
       }
       break;
     }
     case 'comfyui': {
       if (varsObj['DOMON_SSO_ISSUER'] !== topology.ssoIssuerOrigin) {
-        issues.push({
+        pushIssue({
           kind: 'oauth-mismatch',
           repoId: args.repoId,
           detail: `DOMON_SSO_ISSUER must equal ${topology.ssoIssuerOrigin}, got ${fmt(varsObj['DOMON_SSO_ISSUER'])}`,
         });
       }
       if (repo.oauth.kind === 'client' && varsObj['COMFYUI_SSO_CLIENT_ID'] !== repo.oauth.clientId) {
-        issues.push({
+        pushIssue({
           kind: 'oauth-mismatch',
           repoId: args.repoId,
           detail: `COMFYUI_SSO_CLIENT_ID must equal ${repo.oauth.clientId}, got ${fmt(varsObj['COMFYUI_SSO_CLIENT_ID'])}`,
         });
       }
       if (varsObj['COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER'] !== '0') {
-        issues.push({
+        pushIssue({
           kind: 'oauth-mismatch',
           repoId: args.repoId,
           detail: `COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER must be "0" in staging`,
+        });
+      }
+      if (varsObj['COMFY_QUEUE_ALLOW_INSECURE_HTTP'] !== '0') {
+        pushIssue({
+          kind: 'invalid-config',
+          repoId: args.repoId,
+          detail: `COMFY_QUEUE_ALLOW_INSECURE_HTTP must be "0" in staging, got ${fmt(varsObj['COMFY_QUEUE_ALLOW_INSECURE_HTTP'])}`,
         });
       }
       break;
@@ -2892,20 +3429,81 @@ export function auditRepoConfigAgainstTopology(args: {
     }
   }
 
-  if (isNonEmpty(issues)) {
-    return { kind: 'drifted', repoId: args.repoId, issues };
+  if (args.envInput !== undefined) {
+    if (typeof args.envInput !== 'object' || args.envInput === null || Array.isArray(args.envInput)) {
+      pushIssue({
+        kind: 'invalid-config',
+        repoId: args.repoId,
+        detail: 'envInput must be an object',
+      });
+    } else {
+      const envObj = expectObject(args.envInput, `${args.repoId}.env`);
+      const requiresWorkerSecrets =
+        args.repoId !== 'domon' || expectedWorker?.role !== 'domon-brand-workspace-site';
+      if (requiresWorkerSecrets) {
+        for (const secret of repo.bindings.secrets) {
+          if (!secret.required) {
+            continue;
+          }
+          const rawSecret = envObj[secret.key];
+          if (typeof rawSecret !== 'string' || isPlaceholderValue(rawSecret)) {
+            switch (mode) {
+              case 'template':
+                pendingPlaceholders.push(`secret:${secret.key}`);
+                break;
+              case 'deploy':
+                pushIssue({
+                  kind: 'missing-binding',
+                  repoId: args.repoId,
+                  resourceType: 'secret',
+                  key: secret.key,
+                });
+                break;
+              default: {
+                const _exhaustive: never = mode;
+                return _exhaustive;
+              }
+            }
+          } else if (rawSecret.trim().length < secret.minLength) {
+            pushIssue({
+              kind: 'invalid-config',
+              repoId: args.repoId,
+              detail: `secret ${secret.key} must be at least ${String(secret.minLength)} characters`,
+            });
+          }
+        }
+      }
+    }
   }
-  if (matchedWorker === undefined) {
+
+  if (isNonEmpty(issues)) {
+    return {
+      kind: 'drifted',
+      repoId: args.repoId,
+      ...(expectedWorker !== undefined ? { workerName: expectedWorker.name } : {}),
+      issues,
+    };
+  }
+  if (expectedWorker === undefined) {
     return {
       kind: 'drifted',
       repoId: args.repoId,
       issues: [{ kind: 'invalid-config', repoId: args.repoId, detail: 'missing matched worker' }],
     };
   }
+  if (isNonEmpty(pendingPlaceholders)) {
+    return {
+      kind: 'template-only',
+      repoId: args.repoId,
+      workerName: expectedWorker.name,
+      origin: expectedWorker.origin,
+      pendingPlaceholders,
+    };
+  }
   return {
     kind: 'aligned',
     repoId: args.repoId,
-    workerName: matchedWorker.name,
-    origin: matchedWorker.origin,
+    workerName: expectedWorker.name,
+    origin: expectedWorker.origin,
   };
 }

@@ -1,4 +1,14 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -7,25 +17,33 @@ import { expect, test } from '@playwright/test';
 import { ContractError } from '../../src/contracts/errors.js';
 import {
   DEFAULT_STAGING_TOPOLOGY,
+  DEFAULT_STAGING_TOPOLOGY_ARTIFACT_PATH,
   MANAGED_OAUTH_FAMILIES,
   REQUIRED_STAGING_D1_BINDINGS,
   REQUIRED_STAGING_R2_BINDINGS,
   REQUIRED_STAGING_SECRET_ENV_KEYS,
   STAGING_REPO_IDS,
+  aggregateRepoAuditVerdict,
   auditRepoConfigAgainstTopology,
   buildStagingTopologyArtifact,
   computeStagingTopologyDigest,
   evaluateStagingDeployPreflight,
+  formatStagingTopologyAuditIssue,
   isOAuthClientId,
   isStagingDomain,
+  loadStagingTopologyArtifact,
   loadWranglerStagingConfigFile,
   parseJsonc,
   parseStagingRuntimeEnv,
   parseStagingTopology,
+  parseStagingTopologyArtifact,
   parseWranglerStagingConfig,
+  safeLoadStagingTopologyArtifact,
   safeParseStagingTopology,
+  safeParseStagingTopologyArtifact,
   safeParseWranglerStagingConfig,
   stripJsoncCommentsAndTrailingCommas,
+  summarizeStagingAuditVerdicts,
 } from '../../src/control/staging-config.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -405,21 +423,28 @@ test.describe('staging-config: 6-repo unified staging topology contract', () => 
         mode: 'template',
       }),
     ).toEqual({
-      kind: 'aligned',
+      kind: 'template-only',
       repoId: 'core',
       workerName: 'aiapp-core-staging',
       origin: 'https://staging.aiapp.run',
+      pendingPlaceholders: [
+        'account_id=REPLACE_WITH_STAGING_ACCOUNT_ID',
+        'd1_databases[CATALOG_DB].database_id=REPLACE_WITH_STAGING_D1_DATABASE_ID',
+      ],
     });
+    expect(
+      auditRepoConfigAgainstTopology({
+        repoId: 'core',
+        configInput: coreRaw,
+        mode: 'deploy',
+      }).kind,
+    ).toBe('drifted');
 
     expect(existsSync(path.join(REPO_ROOT, 'docs', 'STAGING_TOPOLOGY.md'))).toBe(true);
 
-    const syncArtifactPath = '/tmp/aiapp-6repo-sync/staging-topology.json';
-    if (existsSync(syncArtifactPath)) {
-      const parsedArtifact = parseStagingTopology(
-        JSON.parse(readFileSync(syncArtifactPath, 'utf8')),
-        syncArtifactPath,
-      );
-      expect(computeStagingTopologyDigest(parsedArtifact)).toBe(artifact.topologyDigest);
+    if (existsSync(DEFAULT_STAGING_TOPOLOGY_ARTIFACT_PATH)) {
+      const loadedArtifact = loadStagingTopologyArtifact(DEFAULT_STAGING_TOPOLOGY_ARTIFACT_PATH);
+      expect(loadedArtifact.topologyDigest).toBe(artifact.topologyDigest);
     }
   });
 
@@ -647,10 +672,14 @@ test.describe('staging-config: 6-repo unified staging topology contract', () => 
           vars: {
             PUBLIC_BASE_URL: 'https://staging-auth.aiapp.run',
             APP_SSO_ENABLED: '1',
+            STORE_OAUTH_CLIENT_SOURCES: 'domon-store',
             STORE_OAUTH_CALLBACKS: 'https://staging-store.aiapp.run/auth/callback',
+            DSH_OAUTH_CLIENT_SOURCES: 'domon-dsh',
             DSH_OAUTH_CALLBACKS:
               'https://staging-dsh.aiapp.run/auth/callback,https://staging-domon.aiapp.run/auth/callback',
+            GITCELL_OAUTH_CLIENT_SOURCES: 'domon-git',
             GITCELL_OAUTH_CALLBACKS: 'https://staging-git.aiapp.run/user/oauth2/domon-git/callback',
+            COMFYUI_OAUTH_CLIENT_SOURCES: 'domon-comfyui',
             COMFYUI_OAUTH_CALLBACKS: 'https://staging-comfyui.aiapp.run/auth/callback',
           },
         },
@@ -688,8 +717,10 @@ test.describe('staging-config: 6-repo unified staging topology contract', () => 
           vars: {
             GITCELL_APP_URL: 'https://staging-git.aiapp.run',
             DOMON_ISSUER_ORIGIN: 'https://staging-auth.aiapp.run',
+            GITCELL_OAUTH_CLIENT_SOURCES: 'domon-git',
             GITCELL_OAUTH_CALLBACKS: 'https://staging-git.aiapp.run/user/oauth2/domon-git/callback',
             GITCELL_LOCAL_DEV: 'false',
+            OAUTH2_ENABLED: 'true',
           },
         },
         expectedWorker: 'aiapp-gitcell-staging',
@@ -707,6 +738,7 @@ test.describe('staging-config: 6-repo unified staging topology contract', () => 
             DOMON_SSO_ISSUER: 'https://staging-auth.aiapp.run',
             COMFYUI_SSO_CLIENT_ID: 'comfyui_domon-comfyui',
             COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER: '0',
+            COMFY_QUEUE_ALLOW_INSECURE_HTTP: '0',
           },
         },
         expectedWorker: 'aiapp-comfyui-worker-staging',
@@ -814,6 +846,7 @@ test.describe('staging-config: 6-repo unified staging topology contract', () => 
           DOMON_SSO_ISSUER: 'https://staging-auth.aiapp.run',
           COMFYUI_SSO_CLIENT_ID: 'comfyui_domon-comfyui',
           COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER: '1',
+          COMFY_QUEUE_ALLOW_INSECURE_HTTP: '1',
           SYNTHETIC_AUTH_SECRET: 'forbidden-in-staging',
         },
       },
@@ -824,6 +857,540 @@ test.describe('staging-config: 6-repo unified staging topology contract', () => 
       const kinds = driftedComfy.issues.map((issue) => issue.kind);
       expect(kinds).toContain('forbidden-plaintext-var');
       expect(kinds).toContain('oauth-mismatch');
+      expect(kinds).toContain('invalid-config');
+    }
+  });
+
+  test('loadStagingTopologyArtifact and parseStagingTopologyArtifact verify required topologyDigest and schema fail-closed', () => {
+    const tmpDir = mkdtempSync(path.join(tmpdir(), 'aiapp-topology-artifact-'));
+    try {
+      const validArtifact = buildStagingTopologyArtifact(DEFAULT_STAGING_TOPOLOGY);
+      const validPath = path.join(tmpDir, 'staging-topology.json');
+      writeFileSync(validPath, JSON.stringify(validArtifact, null, 2), 'utf8');
+
+      const loaded = loadStagingTopologyArtifact(validPath);
+      expect(loaded.topologyDigest).toBe(validArtifact.topologyDigest);
+      expect(loaded.ssoIssuerUrl).toBe('https://staging-auth.aiapp.run/api/auth');
+      expect(safeLoadStagingTopologyArtifact(validPath).ok).toBe(true);
+
+      const parsed = parseStagingTopologyArtifact(JSON.parse(JSON.stringify(validArtifact)));
+      expect(parsed.topologyDigest).toBe(validArtifact.topologyDigest);
+      expect(safeParseStagingTopologyArtifact(validArtifact).ok).toBe(true);
+
+      const missingDigestPath = path.join(tmpDir, 'missing-digest.json');
+      writeFileSync(missingDigestPath, JSON.stringify(DEFAULT_STAGING_TOPOLOGY), 'utf8');
+      expect(() => loadStagingTopologyArtifact(missingDigestPath)).toThrow(/topologyDigest/i);
+      expect(safeParseStagingTopologyArtifact(DEFAULT_STAGING_TOPOLOGY).ok).toBe(false);
+
+      const tamperedPath = path.join(tmpDir, 'tampered.json');
+      writeFileSync(
+        tamperedPath,
+        JSON.stringify({
+          ...validArtifact,
+          topologyDigest: `sha256:${'f'.repeat(64)}`,
+        }),
+        'utf8',
+      );
+      expect(() => loadStagingTopologyArtifact(tamperedPath)).toThrow(/topologyDigest/i);
+      expect(safeLoadStagingTopologyArtifact(tamperedPath).ok).toBe(false);
+
+      const mutatedPayloadPath = path.join(tmpDir, 'mutated-payload.json');
+      writeFileSync(
+        mutatedPayloadPath,
+        JSON.stringify({
+          ...validArtifact,
+          repos: {
+            ...validArtifact.repos,
+            dsh: {
+              ...validArtifact.repos.dsh,
+              repoName: 'mutated-dsh-name',
+            },
+          },
+        }),
+        'utf8',
+      );
+      expect(() => loadStagingTopologyArtifact(mutatedPayloadPath)).toThrow(/topologyDigest/i);
+
+      const invalidJsonPath = path.join(tmpDir, 'bad.json');
+      writeFileSync(invalidJsonPath, '{ not json', 'utf8');
+      expect(() => loadStagingTopologyArtifact(invalidJsonPath)).toThrow(ContractError);
+
+      expect(() => loadStagingTopologyArtifact(path.join(tmpDir, 'does-not-exist.json'))).toThrow(
+        ContractError,
+      );
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('distinguishes template-only from aligned and drifted across real 6-repo wrangler shapes including domon dual workers', () => {
+    const domonAuthWorkerName = DEFAULT_STAGING_TOPOLOGY.repos.domon.workers[0].name;
+    const domonSiteWorkerName = DEFAULT_STAGING_TOPOLOGY.repos.domon.workers[1]?.name;
+    expect(domonSiteWorkerName).toBe('domon-site-staging');
+
+    const dshTemplateVerdict = auditRepoConfigAgainstTopology({
+      repoId: 'dsh',
+      configInput: {
+        name: 'aiapp-dsh-staging',
+        kv_namespaces: [
+          {
+            binding: 'DSH_DRAFTS_KV',
+            id: '00000000000000000000000000000000',
+            preview_id: '00000000000000000000000000000000',
+          },
+        ],
+        vars: {
+          DSH_ENVIRONMENT: 'staging',
+          DSH_APP_ID: 'aiapp-dsh',
+          DSH_SSO_VERIFY_URL: 'https://staging-auth.aiapp.run/api/auth/get-session',
+          DSH_ALLOWED_ORIGINS: 'https://staging-dsh.aiapp.run',
+        },
+      },
+      mode: 'template',
+    });
+    expect(dshTemplateVerdict).toEqual({
+      kind: 'template-only',
+      repoId: 'dsh',
+      workerName: 'aiapp-dsh-staging',
+      origin: 'https://staging-dsh.aiapp.run',
+      pendingPlaceholders: ['kv_namespaces[DSH_DRAFTS_KV].id=00000000000000000000000000000000'],
+    });
+
+    const malformedIdInTemplate = auditRepoConfigAgainstTopology({
+      repoId: 'dsh',
+      configInput: {
+        name: 'aiapp-dsh-staging',
+        kv_namespaces: [{ binding: 'DSH_DRAFTS_KV', id: 'not-a-valid-kv-id' }],
+        vars: {
+          DSH_ENVIRONMENT: 'staging',
+          DSH_APP_ID: 'aiapp-dsh',
+          DSH_SSO_VERIFY_URL: 'https://staging-auth.aiapp.run/api/auth/get-session',
+          DSH_ALLOWED_ORIGINS: 'https://staging-dsh.aiapp.run',
+        },
+      },
+      mode: 'template',
+    });
+    expect(malformedIdInTemplate.kind).toBe('drifted');
+
+    const storeWithEnvMissingSecrets = auditRepoConfigAgainstTopology({
+      repoId: 'store',
+      configInput: {
+        name: 'aiapp-store-worker-staging',
+        account_id: VALID_ACCOUNT_ID,
+        routes: [{ pattern: 'staging-store.aiapp.run', custom_domain: true }],
+        d1_databases: [
+          {
+            binding: 'DATABASE',
+            database_name: 'aiapp-store-db-staging',
+            database_id: VALID_D1_UUID,
+          },
+        ],
+        vars: {
+          SSO_ISSUER: 'https://staging-auth.aiapp.run/api/auth',
+          STORE_SSO_CLIENT_ID: 'store_domon-store',
+          STORE_SESSION_TTL_SECONDS: '604800',
+        },
+      },
+      envInput: {},
+      mode: 'template',
+    });
+    expect(storeWithEnvMissingSecrets.kind).toBe('template-only');
+    if (storeWithEnvMissingSecrets.kind === 'template-only') {
+      expect(storeWithEnvMissingSecrets.pendingPlaceholders).toEqual([
+        'secret:STORE_SSO_CLIENT_SECRET',
+        'secret:STORE_REPORT_IP_SALT',
+      ]);
+    }
+
+    const storeWithProdRoute = auditRepoConfigAgainstTopology({
+      repoId: 'store',
+      configInput: {
+        name: 'aiapp-store-worker-staging',
+        account_id: VALID_ACCOUNT_ID,
+        routes: [
+          { pattern: 'store.aiapp.run', custom_domain: true },
+          { pattern: 'aiapp.run', custom_domain: true },
+        ],
+        d1_databases: [
+          {
+            binding: 'DATABASE',
+            database_name: 'aiapp-store-db',
+            database_id: VALID_D1_UUID,
+          },
+        ],
+        vars: {
+          SSO_ISSUER: 'https://staging-auth.aiapp.run/api/auth',
+          STORE_SSO_CLIENT_ID: 'store_domon-store',
+        },
+      },
+      mode: 'template',
+    });
+    expect(storeWithProdRoute.kind).toBe('drifted');
+    if (storeWithProdRoute.kind === 'drifted') {
+      const details = storeWithProdRoute.issues.map(formatStagingTopologyAuditIssue);
+      expect(details.some((d) => d.includes('store.aiapp.run'))).toBe(true);
+      expect(details.some((d) => d.includes('aiapp-store-db-staging'))).toBe(true);
+    }
+
+    const domonAuthRealLocalDrift = auditRepoConfigAgainstTopology({
+      repoId: 'domon',
+      workerName: domonAuthWorkerName,
+      configInput: {
+        name: 'domon-auth-worker',
+        d1_databases: [
+          {
+            binding: 'DATABASE',
+            database_name: 'domon-auth-db',
+            database_id: '00000000-0000-0000-0000-000000000000',
+          },
+        ],
+        kv_namespaces: [{ binding: 'KV', id: '00000000000000000000000000000000' }],
+        vars: {
+          PUBLIC_BASE_URL: 'http://127.0.0.1:19740',
+          APP_SSO_ENABLED: '1',
+          STORE_OAUTH_CLIENT_SOURCES: 'domon-store',
+          DSH_OAUTH_CLIENT_SOURCES: 'domon-dsh',
+          GITCELL_OAUTH_CLIENT_SOURCES: '',
+          COMFYUI_OAUTH_CLIENT_SOURCES: '',
+        },
+      },
+      mode: 'template',
+    });
+    expect(domonAuthRealLocalDrift.kind).toBe('drifted');
+    if (domonAuthRealLocalDrift.kind === 'drifted') {
+      const formatted = domonAuthRealLocalDrift.issues.map(formatStagingTopologyAuditIssue);
+      expect(formatted.some((d) => d.includes('domon-auth-worker-staging'))).toBe(true);
+      expect(formatted.some((d) => d.includes('domon-auth-db-staging'))).toBe(true);
+      expect(formatted.some((d) => d.includes('PUBLIC_BASE_URL'))).toBe(true);
+      expect(formatted.some((d) => d.includes('GITCELL_OAUTH_CLIENT_SOURCES'))).toBe(true);
+      expect(formatted.some((d) => d.includes('COMFYUI_OAUTH_CLIENT_SOURCES'))).toBe(true);
+      expect(formatted.some((d) => d.includes('STORE_OAUTH_CALLBACKS'))).toBe(true);
+    }
+
+    const domonSiteRealLocalDrift = auditRepoConfigAgainstTopology({
+      repoId: 'domon',
+      workerName: domonSiteWorkerName,
+      configInput: {
+        name: 'domon-site',
+        vars: {
+          APP_ID: 'domon-site',
+          ENVIRONMENT: 'local',
+          PUBLIC_BASE_URL: 'http://127.0.0.1:19750',
+          DOMON_AUTH_ISSUER: 'http://127.0.0.1:19740',
+        },
+      },
+      mode: 'template',
+    });
+    expect(domonSiteRealLocalDrift.kind).toBe('drifted');
+    if (domonSiteRealLocalDrift.kind === 'drifted') {
+      expect(
+        domonSiteRealLocalDrift.issues.some((issue) => issue.kind === 'missing-binding'),
+      ).toBe(false);
+      const formatted = domonSiteRealLocalDrift.issues.map(formatStagingTopologyAuditIssue);
+      expect(formatted.some((d) => d.includes('domon-site-staging'))).toBe(true);
+      expect(formatted.some((d) => d.includes('https://staging-domon.aiapp.run'))).toBe(true);
+      expect(formatted.some((d) => d.includes('ENVIRONMENT'))).toBe(true);
+      expect(formatted.some((d) => d.includes('DOMON_AUTH_ISSUER'))).toBe(true);
+    }
+
+    const domonSiteInferredWithoutWorkerName = auditRepoConfigAgainstTopology({
+      repoId: 'domon',
+      configInput: {
+        name: 'domon-site',
+        vars: {
+          APP_ID: 'domon-site',
+          ENVIRONMENT: 'local',
+          PUBLIC_BASE_URL: 'http://127.0.0.1:19750',
+          DOMON_AUTH_ISSUER: 'http://127.0.0.1:19740',
+        },
+      },
+      mode: 'template',
+    });
+    expect(domonSiteInferredWithoutWorkerName.kind).toBe('drifted');
+    if (domonSiteInferredWithoutWorkerName.kind === 'drifted') {
+      expect(
+        domonSiteInferredWithoutWorkerName.issues.some((issue) => issue.kind === 'missing-binding'),
+      ).toBe(false);
+    }
+
+    const gitcellBindingNameDrift = auditRepoConfigAgainstTopology({
+      repoId: 'gitcell',
+      configInput: {
+        name: 'aiapp-gitcell-staging',
+        d1_databases: [
+          {
+            binding: 'DB',
+            database_name: 'gitcell-db',
+            database_id: '00000000-0000-0000-0000-000000000000',
+          },
+        ],
+        r2_buckets: [{ binding: 'REPO_PACKS', bucket_name: 'gitcell-packs' }],
+        durable_objects: {
+          bindings: [
+            { name: 'REPO', class_name: 'RepoCell' },
+            { name: 'REGISTRY', class_name: 'Registry' },
+          ],
+        },
+        vars: {
+          GITCELL_APP_URL: 'https://staging-git.aiapp.run',
+          DOMON_ISSUER_ORIGIN: 'https://staging-auth.aiapp.run',
+          GITCELL_OAUTH_CLIENT_SOURCES: 'wrong-source',
+          GITCELL_OAUTH_CALLBACKS: 'https://staging-git.aiapp.run/user/oauth2/domon-git/callback',
+          GITCELL_LOCAL_DEV: 'false',
+          OAUTH2_ENABLED: 'false',
+        },
+      },
+      mode: 'template',
+    });
+    expect(gitcellBindingNameDrift.kind).toBe('drifted');
+    if (gitcellBindingNameDrift.kind === 'drifted') {
+      const formatted = gitcellBindingNameDrift.issues.map(formatStagingTopologyAuditIssue);
+      expect(formatted.some((d) => d.includes('gitcell-db-staging'))).toBe(true);
+      expect(formatted.some((d) => d.includes('gitcell-packs-staging'))).toBe(true);
+      expect(formatted.some((d) => d.includes('GITCELL_OAUTH_CLIENT_SOURCES'))).toBe(true);
+      expect(formatted.some((d) => d.includes('OAUTH2_ENABLED'))).toBe(true);
+    }
+
+    const domonAuthWorker = DEFAULT_STAGING_TOPOLOGY.repos.domon.workers[0];
+    const domonSiteWorker = DEFAULT_STAGING_TOPOLOGY.repos.domon.workers[1];
+    expect(domonSiteWorker).toBeDefined();
+    if (domonSiteWorker === undefined) {
+      throw new Error('expected domon-site-staging worker spec');
+    }
+    const aggregated = aggregateRepoAuditVerdict({
+      repo: DEFAULT_STAGING_TOPOLOGY.repos.domon,
+      workerResults: [
+        {
+          repoId: 'domon',
+          repoName: 'aiapp-domon',
+          workerName: domonAuthWorker.name,
+          role: domonAuthWorker.role,
+          configPath: domonAuthWorker.configPath,
+          verdict: {
+            kind: 'template-only',
+            repoId: 'domon',
+            workerName: domonAuthWorker.name,
+            origin: domonAuthWorker.origin,
+            pendingPlaceholders: ['d1_databases[DATABASE].database_id=00000000-0000-0000-0000-000000000000'],
+          },
+        },
+        {
+          repoId: 'domon',
+          repoName: 'aiapp-domon',
+          workerName: domonSiteWorker.name,
+          role: domonSiteWorker.role,
+          configPath: domonSiteWorker.configPath,
+          verdict: {
+            kind: 'aligned',
+            repoId: 'domon',
+            workerName: domonSiteWorker.name,
+            origin: domonSiteWorker.origin,
+          },
+        },
+      ],
+    });
+    expect(aggregated.kind).toBe('template-only');
+    expect(summarizeStagingAuditVerdicts([aggregated, dshTemplateVerdict, domonSiteRealLocalDrift])).toEqual({
+      total: 3,
+      aligned: 0,
+      templateOnly: 2,
+      drifted: 1,
+    });
+  });
+
+  test('scripts/audit-6repo-staging.mjs audits all 6 repos read-only and separates aligned, template-only, and drifted', () => {
+    const scriptPath = path.join(REPO_ROOT, 'scripts', 'audit-6repo-staging.mjs');
+    expect(existsSync(scriptPath)).toBe(true);
+
+    const tmpRoot = mkdtempSync(path.join(tmpdir(), 'aiapp-6repo-audit-cli-'));
+    try {
+      const workspaceDir = path.join(tmpRoot, 'repos');
+      const writeRepoFile = (repoName: string, relPath: string, content: unknown): void => {
+        const fullPath = path.join(workspaceDir, repoName, relPath);
+        mkdirSync(path.dirname(fullPath), { recursive: true });
+        writeFileSync(fullPath, `${JSON.stringify(content, null, 2)}\n`, 'utf8');
+      };
+
+      writeRepoFile('aiapp-core', 'config/wrangler-staging.jsonc', parseJsonc(readFileSync(STAGING_CONFIG_PATH, 'utf8'), STAGING_CONFIG_PATH));
+      writeRepoFile('aiapp-store', 'packages/store-worker/wrangler.jsonc', {
+        name: 'aiapp-store-worker-staging',
+        account_id: VALID_ACCOUNT_ID,
+        routes: [{ pattern: 'staging-store.aiapp.run', custom_domain: true }],
+        d1_databases: [
+          {
+            binding: 'DATABASE',
+            database_name: 'aiapp-store-db-staging',
+            database_id: VALID_D1_UUID,
+          },
+        ],
+        vars: {
+          SSO_ISSUER: 'https://staging-auth.aiapp.run/api/auth',
+          STORE_SSO_CLIENT_ID: 'store_domon-store',
+          STORE_SESSION_TTL_SECONDS: '604800',
+        },
+      });
+      writeRepoFile('aiapp-dsh', 'apps/dsh-site/wrangler.jsonc', {
+        name: 'aiapp-dsh-staging',
+        kv_namespaces: [{ binding: 'DSH_DRAFTS_KV', id: '00000000000000000000000000000000' }],
+        vars: {
+          DSH_ENVIRONMENT: 'staging',
+          DSH_APP_ID: 'aiapp-dsh',
+          DSH_SSO_VERIFY_URL: 'https://staging-auth.aiapp.run/api/auth/get-session',
+          DSH_ALLOWED_ORIGINS: 'https://staging-dsh.aiapp.run',
+        },
+      });
+      writeRepoFile('aiapp-domon', 'packages/domon-auth-worker/wrangler.jsonc', {
+        name: 'domon-auth-worker',
+        d1_databases: [
+          { binding: 'DATABASE', database_name: 'domon-auth-db', database_id: '00000000-0000-0000-0000-000000000000' },
+        ],
+        kv_namespaces: [{ binding: 'KV', id: '00000000000000000000000000000000' }],
+        vars: { PUBLIC_BASE_URL: 'http://127.0.0.1:19740', APP_SSO_ENABLED: '1' },
+      });
+      writeRepoFile('aiapp-domon', 'apps/domon-site/wrangler.jsonc', {
+        name: 'domon-site',
+        vars: {
+          APP_ID: 'domon-site',
+          ENVIRONMENT: 'local',
+          PUBLIC_BASE_URL: 'http://127.0.0.1:19750',
+          DOMON_AUTH_ISSUER: 'http://127.0.0.1:19740',
+        },
+      });
+      writeRepoFile('aiapp-gitcell', 'wrangler.jsonc', {
+        name: 'aiapp-gitcell',
+        d1_databases: [
+          { binding: 'DB', database_name: 'gitcell-db', database_id: '00000000-0000-0000-0000-000000000000' },
+        ],
+        r2_buckets: [{ binding: 'REPO_PACKS', bucket_name: 'gitcell-packs' }],
+        durable_objects: {
+          bindings: [
+            { name: 'REPO', class_name: 'RepoCell' },
+            { name: 'REGISTRY', class_name: 'Registry' },
+          ],
+        },
+        vars: {
+          GITCELL_APP_URL: 'http://127.0.0.1:19620',
+          DOMON_ISSUER_ORIGIN: 'http://127.0.0.1:19740',
+          GITCELL_OAUTH_CLIENT_SOURCES: 'domon-git',
+          GITCELL_OAUTH_CALLBACKS: 'http://127.0.0.1:19620/user/oauth2/domon-git/callback',
+          GITCELL_LOCAL_DEV: 'false',
+          OAUTH2_ENABLED: 'true',
+        },
+      });
+      writeRepoFile('aiapp-comfyui', 'wrangler.jsonc', {
+        name: 'aiapp-comfyui-worker',
+        d1_databases: [
+          { binding: 'DATABASE', database_name: 'aiapp-comfyui-db', database_id: '00000000-0000-0000-0000-000000000000' },
+        ],
+        r2_buckets: [{ binding: 'STORAGE', bucket_name: 'aiapp-comfyui-storage' }],
+        vars: {
+          DOMON_SSO_ISSUER: '',
+          COMFYUI_SSO_CLIENT_ID: 'comfyui_domon-comfyui',
+          COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER: '0',
+          COMFY_QUEUE_ALLOW_INSECURE_HTTP: '0',
+        },
+      });
+
+      const snapshotTree = (dir: string): string => {
+        const entries: string[] = [];
+        const walk = (cur: string): void => {
+          for (const entry of readdirSync(cur, { withFileTypes: true }).sort((a, b) =>
+            a.name.localeCompare(b.name),
+          )) {
+            const abs = path.join(cur, entry.name);
+            const rel = path.relative(dir, abs);
+            if (entry.isDirectory()) {
+              entries.push(`D:${rel}`);
+              walk(abs);
+            } else {
+              entries.push(`F:${rel}:${readFileSync(abs, 'utf8')}`);
+            }
+          }
+        };
+        walk(dir);
+        return entries.join('\n');
+      };
+      const beforeSnapshot = snapshotTree(workspaceDir);
+
+      const artifactPath = path.join(tmpRoot, 'staging-topology.json');
+      writeFileSync(
+        artifactPath,
+        JSON.stringify(buildStagingTopologyArtifact(DEFAULT_STAGING_TOPOLOGY), null, 2),
+        'utf8',
+      );
+
+      const run = spawnSync(
+        process.execPath,
+        [scriptPath, '--json', '--workspace-dir', workspaceDir, '--topology', artifactPath],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+      expect(run.status).toBe(0);
+      const report = JSON.parse(run.stdout);
+      expect(report.mode).toBe('template');
+      expect(report.topologySource).toBe('artifact-file');
+      expect(report.repos.core.verdict.kind).toBe('template-only');
+      expect(report.repos.store.verdict.kind).toBe('aligned');
+      expect(report.repos.dsh.verdict.kind).toBe('template-only');
+      expect(report.repos.domon.verdict.kind).toBe('drifted');
+      expect(report.repos.domon.workers).toHaveLength(2);
+      expect(report.repos.gitcell.verdict.kind).toBe('drifted');
+      expect(report.repos.comfyui.verdict.kind).toBe('drifted');
+      expect(report.summary.repos).toEqual({
+        total: 6,
+        aligned: 1,
+        templateOnly: 2,
+        drifted: 3,
+      });
+      expect(report.summary.workers).toEqual({
+        total: 7,
+        aligned: 1,
+        templateOnly: 2,
+        drifted: 4,
+      });
+
+      const strictRun = spawnSync(
+        process.execPath,
+        [
+          scriptPath,
+          '--json',
+          '--fail-on-drift',
+          '--workspace-dir',
+          workspaceDir,
+          '--topology',
+          artifactPath,
+        ],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+      expect(strictRun.status).toBe(1);
+
+      const defaultTopoRun = spawnSync(
+        process.execPath,
+        [scriptPath, '--json', '--use-default-topology', '--workspace-dir', workspaceDir],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+      expect(defaultTopoRun.status).toBe(0);
+      expect(JSON.parse(defaultTopoRun.stdout).topologySource).toBe('default-builtin');
+
+      const tamperedArtifactPath = path.join(tmpRoot, 'tampered.json');
+      writeFileSync(
+        tamperedArtifactPath,
+        JSON.stringify({
+          ...buildStagingTopologyArtifact(DEFAULT_STAGING_TOPOLOGY),
+          topologyDigest: `sha256:${'0'.repeat(64)}`,
+        }),
+        'utf8',
+      );
+      const tamperedRun = spawnSync(
+        process.execPath,
+        [scriptPath, '--json', '--workspace-dir', workspaceDir, '--topology', tamperedArtifactPath],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      );
+      expect(tamperedRun.status).not.toBe(0);
+      expect(tamperedRun.stderr).toMatch(/topologyDigest/i);
+
+      expect(snapshotTree(workspaceDir)).toBe(beforeSnapshot);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });
