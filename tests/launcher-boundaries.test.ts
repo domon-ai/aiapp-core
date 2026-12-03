@@ -1,12 +1,13 @@
 import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 import { ContractError } from '../src/contracts/index.js';
+import { buildPackageExport } from '../src/build/index.js';
 import { resolveSharedExternals } from '../src/build/packaging.js';
 import { bindEntry, runMigrations } from '../src/control/index.js';
 import { LaunchError, launchDev, listEntries, portOfOrigin } from '../src/launcher/index.js';
@@ -131,4 +132,44 @@ test('resolveSharedExternals validates hostProvidedExternals semver and uses own
   });
   assert.equal(resolved.length, 1);
   assert.equal(resolved[0]?.specifier, 'react');
+
+  const protoWildcardHost: Record<string, string> = Object.assign(
+    Object.create({ 'react-*': '19.0.0' }),
+    {},
+  );
+  assert.throws(
+    () =>
+      resolveSharedExternals({
+        manifestExternals: ['react-*'],
+        hostProvidedExternals: protoWildcardHost,
+        where: 'test',
+      }),
+    ContractError,
+  );
+});
+
+test('buildPackageExport rejects prototype-chain export names with ContractError', async (t) => {
+  const pluginDir = makeTempDir(t, 'build-ownprop-');
+  writeFileSync(
+    path.join(pluginDir, 'plugin.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      id: '@acme/proto-guard',
+      version: '1.0.0',
+      exports: {
+        main: { kind: 'library', entry: './index.js' },
+      },
+    }),
+  );
+  writeFileSync(path.join(pluginDir, 'index.js'), 'export const ok = true;\n');
+
+  await assert.rejects(
+    () =>
+      buildPackageExport({
+        pluginDir,
+        exportName: 'toString',
+      }),
+    (err: unknown) =>
+      err instanceof ContractError && err.message.includes('is not declared in plugin.json'),
+  );
 });

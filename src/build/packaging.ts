@@ -209,7 +209,9 @@ export function resolveSharedExternals(
   for (const entry of deduped) {
     if (entry.specifier.endsWith('*')) {
       const prefix = entry.specifier.slice(0, -1);
-      const exactWildcard = args.hostProvidedExternals[entry.specifier];
+      const exactWildcard = Object.hasOwn(args.hostProvidedExternals, entry.specifier)
+        ? args.hostProvidedExternals[entry.specifier]
+        : undefined;
       const matchedKeys = Object.keys(args.hostProvidedExternals).filter(
         (key) => key.startsWith(prefix) && key.length > prefix.length,
       );
