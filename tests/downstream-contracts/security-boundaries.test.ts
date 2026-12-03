@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -170,5 +170,52 @@ test.describe('build path traversal, symlink escape, and downstream contract bou
     const parsedLock = parseCompositionLock(lockWithProto);
     expect(parsedLock.app.id).toBe('w8-app');
     expect(Object.prototype).not.toHaveProperty('pollutedLock');
+  });
+
+  test('buildApp repeated execution in the same workDir is idempotent with zero .tmp- leftovers', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'aiapp-ep2-w14-idempotent-'));
+    try {
+      const appDir = join(root, 'app');
+      const pluginDir = join(root, 'plugin');
+      const workDir = join(root, 'out');
+      mkdirSync(appDir, { recursive: true });
+      mkdirSync(pluginDir, { recursive: true });
+      writeFileSync(join(pluginDir, 'index.html'), '<!doctype html><html><body>idempotent</body></html>\n', 'utf8');
+      writeFileSync(
+        join(pluginDir, 'plugin.json'),
+        JSON.stringify({
+          schemaVersion: 1,
+          id: 'w14-idem-plugin',
+          version: '1.0.0',
+          exports: { shell: { kind: 'shell', entry: './index.html' } },
+        }),
+        'utf8',
+      );
+      const appJsonPath = join(appDir, 'app.json');
+      writeFileSync(
+        appJsonPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          id: 'w14-idem-app',
+          name: 'w14-idem-app',
+          environment: 'local',
+          domains: ['http://127.0.0.1:19709'],
+          plugins: [{ id: 'w14-idem-plugin', version: '1.0.0', exports: ['shell'] }],
+        }),
+        'utf8',
+      );
+
+      const first = await buildApp({ appJsonPath, workDir, pluginDirs: { 'w14-idem-plugin': pluginDir } });
+      const lockFirst = readFileSync(join(workDir, 'lock.json'), 'utf8');
+      const second = await buildApp({ appJsonPath, workDir, pluginDirs: { 'w14-idem-plugin': pluginDir } });
+      const lockSecond = readFileSync(join(workDir, 'lock.json'), 'utf8');
+
+      expect(second.releaseId).toBe(first.releaseId);
+      expect(lockSecond).toBe(lockFirst);
+      expect(readdirSync(workDir).some((name) => name.includes('.tmp'))).toBe(false);
+      expect(readdirSync(join(workDir, 'artifacts')).some((name) => name.includes('.tmp'))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
