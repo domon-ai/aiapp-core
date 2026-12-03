@@ -6,6 +6,7 @@ import { ContractError } from '../contracts/index.js';
 const HOST_PATH_PREFIXES: readonly string[] = [
   ['/', 'home', '/'].join(''),
   ['/', 'Users', '/'].join(''),
+  ['/', 'tmp', '/'].join(''),
 ];
 const RAW_BUILD_REPORT_NAMES: ReadonlySet<string> = new Set(['frontend-build.json', 'build-manifest.json']);
 
