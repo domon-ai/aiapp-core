@@ -292,4 +292,104 @@ test.describe('A10 multi-version diagnostics and APP_STORAGE scoped boundaries',
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('publicDetail and publicPages HEAD/GET parity (200, 304, headers, CSP frame-ancestors, empty HEAD body)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'aiapp-ep2-w22-head-get-parity-'));
+    const workDir = join(root, 'work');
+    const dbPath = join(root, 'catalog.sqlite');
+    let server: DevServer | undefined;
+
+    try {
+      runMigrations(dbPath);
+      const port = 19703;
+      const origin = `http://127.0.0.1:${port}`;
+      const shell = sha256('<!doctype html><html><body>shell</body></html>\n');
+      const detail = sha256('<!doctype html><html><body>detail</body></html>\n');
+      const guide = sha256('<!doctype html><html><body>guide</body></html>\n');
+      mkdirSync(join(workDir, 'artifacts'), { recursive: true });
+      for (const art of [shell, detail, guide]) {
+        writeFileSync(join(workDir, 'artifacts', art.digest.slice('sha256:'.length)), art.bytes);
+      }
+
+      const lock = parseCompositionLock({
+        schemaVersion: 1,
+        kernel: { name: 'aiapp-core', version: '0.1.0' },
+        app: { id: 'w22-app', environment: 'local', domains: [origin] },
+        plugins: [{ id: 'w22-plugin', version: '1.0.0', source: { kind: 'local' }, selectedExports: ['shell'] }],
+        hostInterfaceVersion: null,
+        publicPages: [{ path: '/guide', exportName: 'guide', artifactDigest: guide.digest }],
+        artifacts: [
+          { role: 'index-html', digest: shell.digest, mediaType: 'text/html', byteSize: shell.bytes.byteLength },
+          { role: 'public-detail', digest: detail.digest, mediaType: 'text/html', byteSize: detail.bytes.byteLength },
+          { role: 'public-page:/guide', digest: guide.digest, mediaType: 'text/html', byteSize: guide.bytes.byteLength },
+        ],
+      });
+      writeFileSync(join(workDir, 'lock.json'), `${canonicalJson(lock)}\n`, 'utf8');
+      initHello({ dbPath, workDir, allowedOrigins: [origin] });
+
+      const gateway = await createLoaderGateway();
+      server = await startDevServer({
+        dbPath,
+        workDir,
+        port,
+        gateway,
+        frameEmbeddingPolicy: {
+          kind: 'allowlist',
+          allowedOrigins: ['http://127.0.0.1:19709'],
+          allowedPaths: ['/detail', '/guide'],
+        },
+      });
+
+      for (const route of ['/detail', '/guide']) {
+        const getRes = await fetch(`${server.origin}${route}`);
+        const getBody = await getRes.text();
+        const headRes = await fetch(`${server.origin}${route}`, { method: 'HEAD' });
+        const headBody = await headRes.text();
+
+        expect(getRes.status).toBe(200);
+        expect(headRes.status).toBe(200);
+        expect(headBody).toBe('');
+        expect(getBody.length).toBeGreaterThan(0);
+
+        for (const h of [
+          'etag',
+          'content-length',
+          'content-type',
+          'link',
+          'server-timing',
+          'x-content-type-options',
+          'content-security-policy',
+        ]) {
+          expect(headRes.headers.get(h)).toBe(getRes.headers.get(h));
+        }
+        expect(getRes.headers.get('content-security-policy')).toContain('frame-ancestors http://127.0.0.1:19709');
+        expect(getRes.headers.get('x-frame-options')).toBeNull();
+        expect(headRes.headers.get('x-frame-options')).toBeNull();
+
+        const etag = getRes.headers.get('etag')!;
+        const get304 = await fetch(`${server.origin}${route}`, { headers: { 'if-none-match': etag } });
+        const head304 = await fetch(`${server.origin}${route}`, {
+          method: 'HEAD',
+          headers: { 'if-none-match': etag },
+        });
+        expect(get304.status).toBe(304);
+        expect(head304.status).toBe(304);
+        expect(await get304.text()).toBe('');
+        expect(await head304.text()).toBe('');
+        expect(head304.headers.get('etag')).toBe(etag);
+        expect(head304.headers.get('content-security-policy')).toBe(getRes.headers.get('content-security-policy'));
+        expect(head304.headers.get('x-frame-options')).toBeNull();
+      }
+
+      // Unlisted / keeps deny posture on both GET and HEAD
+      const rootHead = await fetch(`${server.origin}/`, { method: 'HEAD' });
+      expect(rootHead.status).toBe(200);
+      expect(await rootHead.text()).toBe('');
+      expect(rootHead.headers.get('x-frame-options')).toBe('DENY');
+      expect(rootHead.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    } finally {
+      if (server !== undefined) await server.close().catch(() => {});
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
