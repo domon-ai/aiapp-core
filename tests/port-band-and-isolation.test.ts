@@ -13,6 +13,7 @@ import {
   allocateLoopbackPort,
   resolveRunnerLoopbackEndpoint,
 } from '../examples/official-web-profile/reference/runner.js';
+import { startOfficialWebProfileAdapterServer } from '../examples/official-web-profile/adapter/dev.js';
 
 test('parseConfiguredPortBand parses AIAPP_TEST_PORT_BAND and MIN/MAX, and rejects invalid bands', () => {
   assert.equal(parseConfiguredPortBand({}), null);
@@ -84,4 +85,21 @@ test('resolveWranglerEnvironmentConfig returns structuredClone-isolated nested o
   assert.ok(typeof vars === 'object' && vars !== null && !Array.isArray(vars));
   Reflect.set(vars, 'ORIGIN', 'https://mutated.example.test');
   assert.equal(input.env.staging.vars.ORIGIN, 'https://staging.example.test');
+});
+
+test('startOfficialWebProfileAdapterServer respects AIAPP_TEST_PORT_BAND when port is 0', async () => {
+  const prevBand = process.env.AIAPP_TEST_PORT_BAND;
+  let handle: Awaited<ReturnType<typeof startOfficialWebProfileAdapterServer>> | undefined;
+  try {
+    process.env.AIAPP_TEST_PORT_BAND = '19700-19709';
+    handle = await startOfficialWebProfileAdapterServer({ port: 0 });
+    assert.ok(
+      handle.port >= 19700 && handle.port <= 19709,
+      `expected adapter port in 19700..19709, got ${handle.port}`,
+    );
+  } finally {
+    await handle?.close();
+    if (prevBand === undefined) delete process.env.AIAPP_TEST_PORT_BAND;
+    else process.env.AIAPP_TEST_PORT_BAND = prevBand;
+  }
 });
