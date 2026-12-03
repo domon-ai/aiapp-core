@@ -189,3 +189,35 @@ Exit code 0 means `ready: true`. Exit code 1 means `ready: false` with `blockers
 4. `domon-site-staging`, `aiapp-dsh-staging`, `aiapp-gitcell-staging`, `aiapp-comfyui-worker-staging` (parallel)
 
 Each Worker entry carries `accountIdPlaceholder` (`REPLACE_WITH_STAGING_ACCOUNT_ID`), per-binding D1 and KV `idPlaceholder` values, and the `wrangler secret put` commands. The commands include `--env staging` for `gitcell` and `comfyui`. Fill the placeholders in each repository's staging config following the per-stage steps above, then re-run the gate until it reports `READY`.
+
+## Post-deploy smoke check with `staging-smoke-check.mjs`
+
+`scripts/staging-smoke-check.mjs` probes the seven deployed staging Workers over HTTP. It sends only HEAD and GET requests, so it never mutates staging state.
+
+Per Worker it checks:
+
+1. One health endpoint answers 2xx: `HEAD /health`, then `HEAD /healthz`, then `HEAD /_aiapp/health`.
+2. The HTML entry at `/` answers 2xx and carries `x-content-type-options: nosniff`, `x-frame-options: DENY`, `referrer-policy: no-referrer`, and a CSP that contains `frame-ancestors 'none'`.
+
+It also fetches the Domon OAuth discovery document (`/.well-known/oauth-authorization-server/api/auth`), parses it as JSON, and compares its `issuer` against the topology `ssoIssuerUrl` (`https://staging-auth.aiapp.run/api/auth`).
+
+### Usage
+
+```bash
+pnpm run build
+
+# Probe the live staging origins
+pnpm run smoke:staging
+
+# Machine-readable report
+node scripts/staging-smoke-check.mjs --json
+
+# Map staging domains to loopback stubs for a local drill
+node scripts/staging-smoke-check.mjs --json --origin-map '{"staging.aiapp.run":"http://127.0.0.1:19610"}'
+```
+
+The topology comes from `--topology <path>` when given, from `/tmp/aiapp-6repo-sync/staging-topology.json` when that file exists, or from the built-in `DEFAULT_STAGING_TOPOLOGY` with `--use-default-topology`. The loader verifies the artifact `topologyDigest` and exits 1 on a mismatch.
+
+`--origin-map` accepts inline JSON or a JSON file path. Every key must be a topology domain and every value must be a bare `http://127.0.0.1:<port>` or `https://` origin, so drills can point probes at loopback stubs without touching DNS.
+
+`--timeout-ms` bounds each request (default 10000). Exit code 0 means every Worker and the discovery document passed. Exit code 1 means at least one probe failed, the topology artifact failed validation, or the CLI arguments were invalid. `scripts/staging-smoke-check.test.mjs` covers the pass path and the failure paths (missing security header, bad status code, unreachable origin, probe timeout, discovery drift) against loopback stub servers on ports 19610 through 19616.
