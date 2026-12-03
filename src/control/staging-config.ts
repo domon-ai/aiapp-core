@@ -1,12 +1,17 @@
 import { readFileSync } from 'node:fs';
 
 import { ContractError } from '../contracts/errors.js';
+import { digestOfJson } from '../contracts/hash.js';
+import type { Digest } from '../contracts/types.js';
 import {
   expectArray,
   expectBoolean,
   expectCanonicalRelativePath,
+  expectDigest,
   expectNonEmptyString,
   expectObject,
+  expectPositiveSafeInt,
+  expectString,
   fmt,
 } from '../contracts/validate.js';
 
@@ -16,6 +21,9 @@ export type WorkerName = string & { readonly __brand: 'WorkerName' };
 export type CompatibilityDate = string & { readonly __brand: 'CompatibilityDate' };
 export type BindingIdentifier = string & { readonly __brand: 'BindingIdentifier' };
 export type HttpsOrigin = string & { readonly __brand: 'HttpsOrigin' };
+export type HttpsUrl = string & { readonly __brand: 'HttpsUrl' };
+export type StagingDomain = string & { readonly __brand: 'StagingDomain' };
+export type OAuthClientId = string & { readonly __brand: 'OAuthClientId' };
 export type CloudflareUuid = string & { readonly __brand: 'CloudflareUuid' };
 export type CloudflareAccountId = string & { readonly __brand: 'CloudflareAccountId' };
 export type R2BucketName = string & { readonly __brand: 'R2BucketName' };
@@ -47,6 +55,7 @@ const BINDING_IDENTIFIER_RE = /^[A-Z][A-Z0-9_]*$/;
 const CLOUDFLARE_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
+const ZERO_HEX_32 = '00000000000000000000000000000000';
 const CLOUDFLARE_ACCOUNT_ID_RE = /^[0-9a-f]{32}$/i;
 const R2_BUCKET_NAME_RE = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 const ROUTE_PATTERN_RE = /^[a-z0-9][a-z0-9.-]*[a-z0-9](?:\/[^\s]*)?$/i;
@@ -140,7 +149,8 @@ export function isPlaceholderValue(input: string): boolean {
   return (
     trimmed.length === 0 ||
     PLACEHOLDER_RE.test(trimmed) ||
-    trimmed.toLowerCase() === ZERO_UUID
+    trimmed.toLowerCase() === ZERO_UUID ||
+    trimmed === ZERO_HEX_32
   );
 }
 
@@ -180,11 +190,28 @@ export function isCloudflareUuid(input: unknown): input is CloudflareUuid {
 }
 
 export function isCloudflareAccountId(input: unknown): input is CloudflareAccountId {
-  return typeof input === 'string' && CLOUDFLARE_ACCOUNT_ID_RE.test(input);
+  return (
+    typeof input === 'string' &&
+    CLOUDFLARE_ACCOUNT_ID_RE.test(input) &&
+    input !== ZERO_HEX_32
+  );
 }
 
 export function isR2BucketName(input: unknown): input is R2BucketName {
   return typeof input === 'string' && R2_BUCKET_NAME_RE.test(input);
+}
+
+function isForbiddenStagingHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '[::1]' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.invalid')
+  );
 }
 
 export function isHttpsOrigin(input: unknown): input is HttpsOrigin {
@@ -206,15 +233,14 @@ export function isHttpsOrigin(input: unknown): input is HttpsOrigin {
   if (parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') {
     return false;
   }
-  const host = parsed.hostname.toLowerCase();
-  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') {
+  if (isForbiddenStagingHost(parsed.hostname)) {
     return false;
   }
   return parsed.origin === input;
 }
 
-function isHttpsUrl(input: string): boolean {
-  if (input.length === 0 || /\s/.test(input)) {
+export function isHttpsUrl(input: unknown): input is HttpsUrl {
+  if (typeof input !== 'string' || input.length === 0 || /\s/.test(input)) {
     return false;
   }
   let parsed: URL;
@@ -229,8 +255,7 @@ function isHttpsUrl(input: string): boolean {
   if (parsed.username !== '' || parsed.password !== '' || parsed.hash !== '') {
     return false;
   }
-  const host = parsed.hostname.toLowerCase();
-  return host !== 'localhost' && host !== '127.0.0.1' && host !== '::1';
+  return !isForbiddenStagingHost(parsed.hostname);
 }
 
 export function stripJsoncCommentsAndTrailingCommas(raw: string): string {
@@ -839,4 +864,2048 @@ export function evaluateStagingDeployPreflight(args: {
     const message = err instanceof Error ? err.message : String(err);
     return { kind: 'blocked', errors: [message] };
   }
+}
+
+export const STAGING_TOPOLOGY_SCHEMA_VERSION = 1 as const;
+export const STAGING_BASE_DOMAIN = 'aiapp.run' as const;
+export const STAGING_REPO_IDS = [
+  'core',
+  'store',
+  'dsh',
+  'domon',
+  'gitcell',
+  'comfyui',
+] as const;
+export const MANAGED_OAUTH_FAMILIES = ['store', 'dsh', 'gitcell', 'comfyui'] as const;
+
+export type StagingRepoId = (typeof STAGING_REPO_IDS)[number];
+export type ManagedOAuthFamily = (typeof MANAGED_OAUTH_FAMILIES)[number];
+
+const APEX_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const STAGING_DOMAIN_RE = /^staging(?:-[a-z0-9]+)*\.[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
+const OAUTH_SOURCE_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const OAUTH_CLIENT_ID_RE = /^(?:store|dsh|gitcell|comfyui)_[a-z0-9][a-z0-9-]{0,63}$/;
+const CLASS_NAME_RE = /^[A-Z][A-Za-z0-9_]*$/;
+
+export interface StagingWorkerSpec {
+  readonly name: WorkerName;
+  readonly configPath: string;
+  readonly domain: StagingDomain;
+  readonly origin: HttpsOrigin;
+  readonly role: string;
+}
+
+export interface StagingIssuerFamilyRegistration {
+  readonly sourcesEnvKey: BindingIdentifier;
+  readonly callbacksEnvKey: BindingIdentifier;
+  readonly sourceIds: NonEmpty<string>;
+  readonly redirectUris: NonEmpty<HttpsUrl>;
+}
+
+export type StagingOAuthConfig =
+  | {
+      readonly kind: 'issuer';
+      readonly issuerUrl: HttpsUrl;
+      readonly discoveryUrl: HttpsUrl;
+      readonly introspectUrl: HttpsUrl;
+      readonly sessionUrl: HttpsUrl;
+      readonly registeredFamilies: Readonly<Record<ManagedOAuthFamily, StagingIssuerFamilyRegistration>>;
+    }
+  | {
+      readonly kind: 'client';
+      readonly family: ManagedOAuthFamily;
+      readonly clientId: OAuthClientId;
+      readonly sourceId: string;
+      readonly issuerUrl: HttpsUrl;
+      readonly scope: 'app:identity';
+      readonly pkceMethod: 'S256';
+      readonly redirectUris: NonEmpty<HttpsUrl>;
+      readonly verifyUrl?: HttpsUrl;
+    }
+  | {
+      readonly kind: 'session-consumer';
+      readonly issuerUrl: HttpsUrl;
+      readonly verifierSeam: 'ZA01';
+    };
+
+export type StagingCorsPolicy =
+  | {
+      readonly kind: 'strict-allowlist';
+      readonly allowedOrigins: NonEmpty<HttpsOrigin>;
+      readonly allowCredentials: boolean;
+    }
+  | {
+      readonly kind: 'same-site-and-public-read';
+      readonly sameSiteApex: string;
+      readonly allowedOrigins: NonEmpty<HttpsOrigin>;
+      readonly publicReadWildcard: true;
+      readonly allowCredentials: true;
+    };
+
+export interface StagingD1ChecklistEntry {
+  readonly binding: BindingIdentifier;
+  readonly databaseName: string;
+  readonly migrationsDir?: string;
+  readonly workerName?: WorkerName;
+  readonly required: true;
+}
+
+export interface StagingR2ChecklistEntry {
+  readonly binding: BindingIdentifier;
+  readonly bucketName: R2BucketName;
+  readonly workerName?: WorkerName;
+  readonly required: true;
+}
+
+export interface StagingKvChecklistEntry {
+  readonly binding: BindingIdentifier;
+  readonly namespaceName: string;
+  readonly workerName?: WorkerName;
+  readonly required: true;
+}
+
+export interface StagingDurableObjectChecklistEntry {
+  readonly binding: BindingIdentifier;
+  readonly className: string;
+  readonly workerName?: WorkerName;
+  readonly required: true;
+}
+
+export interface StagingSecretChecklistEntry {
+  readonly key: BindingIdentifier;
+  readonly minLength: number;
+  readonly required: boolean;
+  readonly purpose: string;
+}
+
+export interface StagingResourceBindings {
+  readonly d1: readonly StagingD1ChecklistEntry[];
+  readonly r2: readonly StagingR2ChecklistEntry[];
+  readonly kv: readonly StagingKvChecklistEntry[];
+  readonly durableObjects: readonly StagingDurableObjectChecklistEntry[];
+  readonly secrets: readonly StagingSecretChecklistEntry[];
+  readonly forbiddenPlaintextVars: readonly string[];
+}
+
+export interface StagingRepoTopology {
+  readonly repoId: StagingRepoId;
+  readonly repoName: string;
+  readonly primaryDomain: StagingDomain;
+  readonly primaryOrigin: HttpsOrigin;
+  readonly domains: NonEmpty<StagingDomain>;
+  readonly origins: NonEmpty<HttpsOrigin>;
+  readonly workers: NonEmpty<StagingWorkerSpec>;
+  readonly oauth: StagingOAuthConfig;
+  readonly cors: StagingCorsPolicy;
+  readonly bindings: StagingResourceBindings;
+  readonly requiredVars: Readonly<Record<string, string>>;
+}
+
+export interface StagingTopologyContract {
+  readonly schemaVersion: typeof STAGING_TOPOLOGY_SCHEMA_VERSION;
+  readonly environment: 'staging';
+  readonly baseDomain: string;
+  readonly ssoIssuerOrigin: HttpsOrigin;
+  readonly ssoIssuerUrl: HttpsUrl;
+  readonly repos: Readonly<Record<StagingRepoId, StagingRepoTopology>>;
+}
+
+export interface StagingTopologyArtifact extends StagingTopologyContract {
+  readonly topologyDigest: Digest;
+}
+
+export type StagingTopologyAuditIssue =
+  | {
+      readonly kind: 'missing-binding';
+      readonly repoId: StagingRepoId;
+      readonly resourceType: 'd1' | 'r2' | 'kv' | 'durable-object' | 'secret';
+      readonly key: string;
+    }
+  | {
+      readonly kind: 'origin-mismatch';
+      readonly repoId: StagingRepoId;
+      readonly detail: string;
+    }
+  | {
+      readonly kind: 'oauth-mismatch';
+      readonly repoId: StagingRepoId;
+      readonly detail: string;
+    }
+  | {
+      readonly kind: 'forbidden-plaintext-var';
+      readonly repoId: StagingRepoId;
+      readonly key: string;
+    }
+  | {
+      readonly kind: 'invalid-config';
+      readonly repoId: StagingRepoId;
+      readonly detail: string;
+    };
+
+export type StagingTopologyAuditVerdict =
+  | {
+      readonly kind: 'aligned';
+      readonly repoId: StagingRepoId;
+      readonly workerName: WorkerName;
+      readonly origin: HttpsOrigin;
+    }
+  | {
+      readonly kind: 'drifted';
+      readonly repoId: StagingRepoId;
+      readonly issues: NonEmpty<StagingTopologyAuditIssue>;
+    };
+
+export function isStagingRepoId(input: unknown): input is StagingRepoId {
+  return (
+    input === 'core' ||
+    input === 'store' ||
+    input === 'dsh' ||
+    input === 'domon' ||
+    input === 'gitcell' ||
+    input === 'comfyui'
+  );
+}
+
+export function isManagedOAuthFamily(input: unknown): input is ManagedOAuthFamily {
+  return input === 'store' || input === 'dsh' || input === 'gitcell' || input === 'comfyui';
+}
+
+export function isStagingDomain(input: unknown): input is StagingDomain {
+  return (
+    typeof input === 'string' &&
+    STAGING_DOMAIN_RE.test(input) &&
+    !isForbiddenStagingHost(input)
+  );
+}
+
+export function isOAuthClientId(input: unknown): input is OAuthClientId {
+  return typeof input === 'string' && OAUTH_CLIENT_ID_RE.test(input);
+}
+
+function isDomainUnderApex(domain: string, baseDomain: string): boolean {
+  return domain.endsWith(`.${baseDomain}`);
+}
+
+function parseUniqueNonEmptyHttpsOrigins(raw: unknown, where: string): NonEmpty<HttpsOrigin> {
+  const arr = expectArray(raw, where);
+  const seen = new Set<string>();
+  const out: HttpsOrigin[] = [];
+  for (const [idx, item] of arr.entries()) {
+    if (!isHttpsOrigin(item)) {
+      throw new ContractError(
+        `${where}[${idx}]: expected non-loopback https origin without path/query, got ${fmt(item)}`,
+      );
+    }
+    if (seen.has(item)) {
+      throw new ContractError(`${where}[${idx}]: duplicate origin ${fmt(item)}`);
+    }
+    seen.add(item);
+    out.push(item);
+  }
+  if (!isNonEmpty(out)) {
+    throw new ContractError(`${where}: must declare at least one origin`);
+  }
+  return out;
+}
+
+function parseUniqueNonEmptyHttpsUrls(raw: unknown, where: string): NonEmpty<HttpsUrl> {
+  const arr = expectArray(raw, where);
+  const seen = new Set<string>();
+  const out: HttpsUrl[] = [];
+  for (const [idx, item] of arr.entries()) {
+    if (!isHttpsUrl(item)) {
+      throw new ContractError(`${where}[${idx}]: expected non-loopback https URL, got ${fmt(item)}`);
+    }
+    if (seen.has(item)) {
+      throw new ContractError(`${where}[${idx}]: duplicate URL ${fmt(item)}`);
+    }
+    seen.add(item);
+    out.push(item);
+  }
+  if (!isNonEmpty(out)) {
+    throw new ContractError(`${where}: must declare at least one URL`);
+  }
+  return out;
+}
+
+function parseIssuerFamilyRegistration(
+  raw: unknown,
+  where: string,
+): StagingIssuerFamilyRegistration {
+  const obj = expectObject(raw, where);
+  const sourcesEnvKey = obj['sourcesEnvKey'];
+  if (!isBindingIdentifier(sourcesEnvKey)) {
+    throw new ContractError(
+      `${where}.sourcesEnvKey: expected UPPER_SNAKE_CASE identifier, got ${fmt(sourcesEnvKey)}`,
+    );
+  }
+  const callbacksEnvKey = obj['callbacksEnvKey'];
+  if (!isBindingIdentifier(callbacksEnvKey)) {
+    throw new ContractError(
+      `${where}.callbacksEnvKey: expected UPPER_SNAKE_CASE identifier, got ${fmt(callbacksEnvKey)}`,
+    );
+  }
+  const rawSources = expectArray(obj['sourceIds'], `${where}.sourceIds`);
+  const seenSources = new Set<string>();
+  const sourceIds: string[] = [];
+  for (const [idx, item] of rawSources.entries()) {
+    const id = expectNonEmptyString(item, `${where}.sourceIds[${idx}]`);
+    if (!OAUTH_SOURCE_ID_RE.test(id)) {
+      throw new ContractError(
+        `${where}.sourceIds[${idx}]: invalid OAuth sourceId ${fmt(id)}`,
+      );
+    }
+    if (seenSources.has(id)) {
+      throw new ContractError(`${where}.sourceIds[${idx}]: duplicate sourceId ${fmt(id)}`);
+    }
+    seenSources.add(id);
+    sourceIds.push(id);
+  }
+  if (!isNonEmpty(sourceIds)) {
+    throw new ContractError(`${where}.sourceIds: must list at least one sourceId`);
+  }
+  const redirectUris = parseUniqueNonEmptyHttpsUrls(obj['redirectUris'], `${where}.redirectUris`);
+  return {
+    sourcesEnvKey,
+    callbacksEnvKey,
+    sourceIds,
+    redirectUris,
+  };
+}
+
+function parseStagingOAuthConfig(args: {
+  readonly raw: unknown;
+  readonly repoId: StagingRepoId;
+  readonly repoOrigins: NonEmpty<HttpsOrigin>;
+  readonly rootIssuerOrigin: HttpsOrigin;
+  readonly rootIssuerUrl: HttpsUrl;
+  readonly where: string;
+}): StagingOAuthConfig {
+  const { raw, repoId, repoOrigins, rootIssuerOrigin, rootIssuerUrl, where } = args;
+  const obj = expectObject(raw, where);
+  const kind = obj['kind'];
+
+  if (kind === 'issuer') {
+    if (repoId !== 'domon') {
+      throw new ContractError(`${where}.kind: only "domon" may declare kind "issuer"`);
+    }
+    const issuerUrl = obj['issuerUrl'];
+    if (!isHttpsUrl(issuerUrl) || issuerUrl !== rootIssuerUrl) {
+      throw new ContractError(
+        `${where}.issuerUrl: must equal topology ssoIssuerUrl (${rootIssuerUrl}), got ${fmt(issuerUrl)}`,
+      );
+    }
+    const discoveryUrl = obj['discoveryUrl'];
+    if (!isHttpsUrl(discoveryUrl) || new URL(discoveryUrl).origin !== rootIssuerOrigin) {
+      throw new ContractError(
+        `${where}.discoveryUrl: expected https URL on ${rootIssuerOrigin}, got ${fmt(discoveryUrl)}`,
+      );
+    }
+    const introspectUrl = obj['introspectUrl'];
+    if (!isHttpsUrl(introspectUrl) || new URL(introspectUrl).origin !== rootIssuerOrigin) {
+      throw new ContractError(
+        `${where}.introspectUrl: expected https URL on ${rootIssuerOrigin}, got ${fmt(introspectUrl)}`,
+      );
+    }
+    const sessionUrl = obj['sessionUrl'];
+    if (!isHttpsUrl(sessionUrl) || new URL(sessionUrl).origin !== rootIssuerOrigin) {
+      throw new ContractError(
+        `${where}.sessionUrl: expected https URL on ${rootIssuerOrigin}, got ${fmt(sessionUrl)}`,
+      );
+    }
+    const familiesObj = expectObject(obj['registeredFamilies'], `${where}.registeredFamilies`);
+    for (const key of Object.keys(familiesObj)) {
+      if (!isManagedOAuthFamily(key)) {
+        throw new ContractError(
+          `${where}.registeredFamilies: unknown managed OAuth family ${fmt(key)}`,
+        );
+      }
+    }
+    const registeredFamilies: Record<ManagedOAuthFamily, StagingIssuerFamilyRegistration> = {
+      store: parseIssuerFamilyRegistration(
+        familiesObj['store'],
+        `${where}.registeredFamilies.store`,
+      ),
+      dsh: parseIssuerFamilyRegistration(
+        familiesObj['dsh'],
+        `${where}.registeredFamilies.dsh`,
+      ),
+      gitcell: parseIssuerFamilyRegistration(
+        familiesObj['gitcell'],
+        `${where}.registeredFamilies.gitcell`,
+      ),
+      comfyui: parseIssuerFamilyRegistration(
+        familiesObj['comfyui'],
+        `${where}.registeredFamilies.comfyui`,
+      ),
+    };
+    return {
+      kind: 'issuer',
+      issuerUrl,
+      discoveryUrl,
+      introspectUrl,
+      sessionUrl,
+      registeredFamilies,
+    };
+  }
+
+  if (kind === 'client') {
+    const family = obj['family'];
+    if (!isManagedOAuthFamily(family)) {
+      throw new ContractError(`${where}.family: expected managed OAuth family, got ${fmt(family)}`);
+    }
+    if (family !== repoId) {
+      throw new ContractError(
+        `${where}.family: client family ${fmt(family)} must match repoId ${fmt(repoId)}`,
+      );
+    }
+    const sourceId = expectNonEmptyString(obj['sourceId'], `${where}.sourceId`);
+    if (!OAUTH_SOURCE_ID_RE.test(sourceId)) {
+      throw new ContractError(`${where}.sourceId: invalid OAuth sourceId ${fmt(sourceId)}`);
+    }
+    const clientId = obj['clientId'];
+    if (!isOAuthClientId(clientId) || clientId !== `${family}_${sourceId}`) {
+      throw new ContractError(
+        `${where}.clientId: expected "${family}_${sourceId}", got ${fmt(clientId)}`,
+      );
+    }
+    const issuerUrl = obj['issuerUrl'];
+    if (!isHttpsUrl(issuerUrl) || issuerUrl !== rootIssuerUrl) {
+      throw new ContractError(
+        `${where}.issuerUrl: must equal topology ssoIssuerUrl (${rootIssuerUrl}), got ${fmt(issuerUrl)}`,
+      );
+    }
+    if (obj['scope'] !== 'app:identity') {
+      throw new ContractError(`${where}.scope: expected "app:identity", got ${fmt(obj['scope'])}`);
+    }
+    if (obj['pkceMethod'] !== 'S256') {
+      throw new ContractError(
+        `${where}.pkceMethod: expected "S256", got ${fmt(obj['pkceMethod'])}`,
+      );
+    }
+    const redirectUris = parseUniqueNonEmptyHttpsUrls(obj['redirectUris'], `${where}.redirectUris`);
+    for (const [idx, uri] of redirectUris.entries()) {
+      const uriOrigin = new URL(uri).origin;
+      if (!repoOrigins.some((origin) => origin === uriOrigin)) {
+        throw new ContractError(
+          `${where}.redirectUris[${idx}]: origin ${fmt(uriOrigin)} is not owned by repo ${fmt(repoId)}`,
+        );
+      }
+    }
+    const rawVerifyUrl = obj['verifyUrl'];
+    if (rawVerifyUrl !== undefined) {
+      if (!isHttpsUrl(rawVerifyUrl) || new URL(rawVerifyUrl).origin !== rootIssuerOrigin) {
+        throw new ContractError(
+          `${where}.verifyUrl: expected https URL on ${rootIssuerOrigin}, got ${fmt(rawVerifyUrl)}`,
+        );
+      }
+      return {
+        kind: 'client',
+        family,
+        clientId,
+        sourceId,
+        issuerUrl,
+        scope: 'app:identity',
+        pkceMethod: 'S256',
+        redirectUris,
+        verifyUrl: rawVerifyUrl,
+      };
+    }
+    return {
+      kind: 'client',
+      family,
+      clientId,
+      sourceId,
+      issuerUrl,
+      scope: 'app:identity',
+      pkceMethod: 'S256',
+      redirectUris,
+    };
+  }
+
+  if (kind === 'session-consumer') {
+    const issuerUrl = obj['issuerUrl'];
+    if (!isHttpsUrl(issuerUrl) || issuerUrl !== rootIssuerUrl) {
+      throw new ContractError(
+        `${where}.issuerUrl: must equal topology ssoIssuerUrl (${rootIssuerUrl}), got ${fmt(issuerUrl)}`,
+      );
+    }
+    if (obj['verifierSeam'] !== 'ZA01') {
+      throw new ContractError(
+        `${where}.verifierSeam: expected "ZA01", got ${fmt(obj['verifierSeam'])}`,
+      );
+    }
+    return {
+      kind: 'session-consumer',
+      issuerUrl,
+      verifierSeam: 'ZA01',
+    };
+  }
+
+  throw new ContractError(
+    `${where}.kind: expected "issuer", "client", or "session-consumer", got ${fmt(kind)}`,
+  );
+}
+
+function parseStagingCorsPolicy(args: {
+  readonly raw: unknown;
+  readonly primaryOrigin: HttpsOrigin;
+  readonly baseDomain: string;
+  readonly where: string;
+}): StagingCorsPolicy {
+  const { raw, primaryOrigin, baseDomain, where } = args;
+  const obj = expectObject(raw, where);
+  const kind = obj['kind'];
+  const allowedOrigins = parseUniqueNonEmptyHttpsOrigins(
+    obj['allowedOrigins'],
+    `${where}.allowedOrigins`,
+  );
+  if (!allowedOrigins.includes(primaryOrigin)) {
+    throw new ContractError(
+      `${where}.allowedOrigins: must include repo primaryOrigin ${fmt(primaryOrigin)}`,
+    );
+  }
+
+  if (kind === 'strict-allowlist') {
+    const allowCredentials = expectBoolean(obj['allowCredentials'], `${where}.allowCredentials`);
+    return {
+      kind: 'strict-allowlist',
+      allowedOrigins,
+      allowCredentials,
+    };
+  }
+
+  if (kind === 'same-site-and-public-read') {
+    const sameSiteApex = expectNonEmptyString(obj['sameSiteApex'], `${where}.sameSiteApex`);
+    if (sameSiteApex !== baseDomain) {
+      throw new ContractError(
+        `${where}.sameSiteApex: expected ${fmt(baseDomain)}, got ${fmt(sameSiteApex)}`,
+      );
+    }
+    if (obj['publicReadWildcard'] !== true) {
+      throw new ContractError(
+        `${where}.publicReadWildcard: expected true, got ${fmt(obj['publicReadWildcard'])}`,
+      );
+    }
+    if (obj['allowCredentials'] !== true) {
+      throw new ContractError(
+        `${where}.allowCredentials: expected true, got ${fmt(obj['allowCredentials'])}`,
+      );
+    }
+    for (const [idx, origin] of allowedOrigins.entries()) {
+      const host = new URL(origin).hostname;
+      if (host !== sameSiteApex && !isDomainUnderApex(host, sameSiteApex)) {
+        throw new ContractError(
+          `${where}.allowedOrigins[${idx}]: origin ${fmt(origin)} is outside sameSiteApex ${fmt(sameSiteApex)}`,
+        );
+      }
+    }
+    return {
+      kind: 'same-site-and-public-read',
+      sameSiteApex,
+      allowedOrigins,
+      publicReadWildcard: true,
+      allowCredentials: true,
+    };
+  }
+
+  throw new ContractError(
+    `${where}.kind: expected "strict-allowlist" or "same-site-and-public-read", got ${fmt(kind)}`,
+  );
+}
+
+function parseOptionalOwnerWorker(
+  raw: unknown,
+  knownWorkerNames: ReadonlySet<string>,
+  where: string,
+): WorkerName | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (!isWorkerName(raw) || !knownWorkerNames.has(raw)) {
+    throw new ContractError(
+      `${where}.workerName: expected one of [${[...knownWorkerNames].join(', ')}], got ${fmt(raw)}`,
+    );
+  }
+  return raw;
+}
+
+function parseStagingResourceBindings(
+  raw: unknown,
+  knownWorkerNames: ReadonlySet<string>,
+  where: string,
+): StagingResourceBindings {
+  const obj = expectObject(raw, where);
+  const usedBindings = new Set<string>();
+
+  const d1: StagingD1ChecklistEntry[] = [];
+  for (const [idx, item] of expectArray(obj['d1'], `${where}.d1`).entries()) {
+    const entryWhere = `${where}.d1[${idx}]`;
+    const entry = expectObject(item, entryWhere);
+    const binding = entry['binding'];
+    if (!isBindingIdentifier(binding)) {
+      throw new ContractError(
+        `${entryWhere}.binding: expected UPPER_SNAKE_CASE identifier, got ${fmt(binding)}`,
+      );
+    }
+    if (usedBindings.has(binding)) {
+      throw new ContractError(`${entryWhere}.binding: duplicate binding ${fmt(binding)}`);
+    }
+    usedBindings.add(binding);
+    const databaseName = expectNonEmptyString(entry['databaseName'], `${entryWhere}.databaseName`);
+    if (!WORKER_NAME_RE.test(databaseName) || !databaseName.includes('staging')) {
+      throw new ContractError(
+        `${entryWhere}.databaseName: expected staging lowercase slug, got ${fmt(databaseName)}`,
+      );
+    }
+    if (entry['required'] !== true) {
+      throw new ContractError(`${entryWhere}.required: expected true`);
+    }
+    const workerName = parseOptionalOwnerWorker(entry['workerName'], knownWorkerNames, entryWhere);
+    const rawMigrationsDir = entry['migrationsDir'];
+    const migrationsDir =
+      rawMigrationsDir !== undefined
+        ? expectCanonicalRelativePath(rawMigrationsDir, `${entryWhere}.migrationsDir`, {
+            forbidDevLocks: true,
+          })
+        : undefined;
+    d1.push({
+      binding,
+      databaseName,
+      ...(migrationsDir !== undefined ? { migrationsDir } : {}),
+      ...(workerName !== undefined ? { workerName } : {}),
+      required: true,
+    });
+  }
+
+  const r2: StagingR2ChecklistEntry[] = [];
+  for (const [idx, item] of expectArray(obj['r2'], `${where}.r2`).entries()) {
+    const entryWhere = `${where}.r2[${idx}]`;
+    const entry = expectObject(item, entryWhere);
+    const binding = entry['binding'];
+    if (!isBindingIdentifier(binding)) {
+      throw new ContractError(
+        `${entryWhere}.binding: expected UPPER_SNAKE_CASE identifier, got ${fmt(binding)}`,
+      );
+    }
+    if (usedBindings.has(binding)) {
+      throw new ContractError(`${entryWhere}.binding: duplicate binding ${fmt(binding)}`);
+    }
+    usedBindings.add(binding);
+    const bucketName = entry['bucketName'];
+    if (!isR2BucketName(bucketName) || !bucketName.includes('staging')) {
+      throw new ContractError(
+        `${entryWhere}.bucketName: expected staging R2 bucket name, got ${fmt(bucketName)}`,
+      );
+    }
+    if (entry['required'] !== true) {
+      throw new ContractError(`${entryWhere}.required: expected true`);
+    }
+    const workerName = parseOptionalOwnerWorker(entry['workerName'], knownWorkerNames, entryWhere);
+    r2.push({
+      binding,
+      bucketName,
+      ...(workerName !== undefined ? { workerName } : {}),
+      required: true,
+    });
+  }
+
+  const kv: StagingKvChecklistEntry[] = [];
+  for (const [idx, item] of expectArray(obj['kv'], `${where}.kv`).entries()) {
+    const entryWhere = `${where}.kv[${idx}]`;
+    const entry = expectObject(item, entryWhere);
+    const binding = entry['binding'];
+    if (!isBindingIdentifier(binding)) {
+      throw new ContractError(
+        `${entryWhere}.binding: expected UPPER_SNAKE_CASE identifier, got ${fmt(binding)}`,
+      );
+    }
+    if (usedBindings.has(binding)) {
+      throw new ContractError(`${entryWhere}.binding: duplicate binding ${fmt(binding)}`);
+    }
+    usedBindings.add(binding);
+    const namespaceName = expectNonEmptyString(
+      entry['namespaceName'],
+      `${entryWhere}.namespaceName`,
+    );
+    if (!WORKER_NAME_RE.test(namespaceName) || !namespaceName.includes('staging')) {
+      throw new ContractError(
+        `${entryWhere}.namespaceName: expected staging KV namespace slug, got ${fmt(namespaceName)}`,
+      );
+    }
+    if (entry['required'] !== true) {
+      throw new ContractError(`${entryWhere}.required: expected true`);
+    }
+    const workerName = parseOptionalOwnerWorker(entry['workerName'], knownWorkerNames, entryWhere);
+    kv.push({
+      binding,
+      namespaceName,
+      ...(workerName !== undefined ? { workerName } : {}),
+      required: true,
+    });
+  }
+
+  const durableObjects: StagingDurableObjectChecklistEntry[] = [];
+  for (const [idx, item] of expectArray(
+    obj['durableObjects'],
+    `${where}.durableObjects`,
+  ).entries()) {
+    const entryWhere = `${where}.durableObjects[${idx}]`;
+    const entry = expectObject(item, entryWhere);
+    const binding = entry['binding'];
+    if (!isBindingIdentifier(binding)) {
+      throw new ContractError(
+        `${entryWhere}.binding: expected UPPER_SNAKE_CASE identifier, got ${fmt(binding)}`,
+      );
+    }
+    if (usedBindings.has(binding)) {
+      throw new ContractError(`${entryWhere}.binding: duplicate binding ${fmt(binding)}`);
+    }
+    usedBindings.add(binding);
+    const className = expectNonEmptyString(entry['className'], `${entryWhere}.className`);
+    if (!CLASS_NAME_RE.test(className)) {
+      throw new ContractError(
+        `${entryWhere}.className: expected PascalCase Durable Object class name, got ${fmt(className)}`,
+      );
+    }
+    if (entry['required'] !== true) {
+      throw new ContractError(`${entryWhere}.required: expected true`);
+    }
+    const workerName = parseOptionalOwnerWorker(entry['workerName'], knownWorkerNames, entryWhere);
+    durableObjects.push({
+      binding,
+      className,
+      ...(workerName !== undefined ? { workerName } : {}),
+      required: true,
+    });
+  }
+
+  const seenSecrets = new Set<string>();
+  const secrets: StagingSecretChecklistEntry[] = [];
+  for (const [idx, item] of expectArray(obj['secrets'], `${where}.secrets`).entries()) {
+    const entryWhere = `${where}.secrets[${idx}]`;
+    const entry = expectObject(item, entryWhere);
+    const key = entry['key'];
+    if (!isBindingIdentifier(key)) {
+      throw new ContractError(
+        `${entryWhere}.key: expected UPPER_SNAKE_CASE secret key, got ${fmt(key)}`,
+      );
+    }
+    if (seenSecrets.has(key)) {
+      throw new ContractError(`${entryWhere}.key: duplicate secret key ${fmt(key)}`);
+    }
+    seenSecrets.add(key);
+    const minLength = expectPositiveSafeInt(entry['minLength'], `${entryWhere}.minLength`);
+    if (minLength < 3) {
+      throw new ContractError(`${entryWhere}.minLength: must be >= 3, got ${String(minLength)}`);
+    }
+    const required = expectBoolean(entry['required'], `${entryWhere}.required`);
+    const purpose = expectNonEmptyString(entry['purpose'], `${entryWhere}.purpose`);
+    secrets.push({ key, minLength, required, purpose });
+  }
+
+  const seenForbidden = new Set<string>();
+  const forbiddenPlaintextVars: string[] = [];
+  for (const [idx, item] of expectArray(
+    obj['forbiddenPlaintextVars'],
+    `${where}.forbiddenPlaintextVars`,
+  ).entries()) {
+    const key = expectNonEmptyString(item, `${where}.forbiddenPlaintextVars[${idx}]`);
+    if (!isBindingIdentifier(key)) {
+      throw new ContractError(
+        `${where}.forbiddenPlaintextVars[${idx}]: expected UPPER_SNAKE_CASE env key, got ${fmt(key)}`,
+      );
+    }
+    if (seenForbidden.has(key)) {
+      throw new ContractError(
+        `${where}.forbiddenPlaintextVars[${idx}]: duplicate key ${fmt(key)}`,
+      );
+    }
+    seenForbidden.add(key);
+    forbiddenPlaintextVars.push(key);
+  }
+
+  return {
+    d1,
+    r2,
+    kv,
+    durableObjects,
+    secrets,
+    forbiddenPlaintextVars,
+  };
+}
+
+function parseStagingRepoTopology(args: {
+  readonly raw: unknown;
+  readonly expectedRepoId: StagingRepoId;
+  readonly baseDomain: string;
+  readonly rootIssuerOrigin: HttpsOrigin;
+  readonly rootIssuerUrl: HttpsUrl;
+  readonly where: string;
+}): StagingRepoTopology {
+  const { raw, expectedRepoId, baseDomain, rootIssuerOrigin, rootIssuerUrl, where } = args;
+  const obj = expectObject(raw, where);
+  const repoId = obj['repoId'];
+  if (!isStagingRepoId(repoId) || repoId !== expectedRepoId) {
+    throw new ContractError(
+      `${where}.repoId: expected ${fmt(expectedRepoId)}, got ${fmt(repoId)}`,
+    );
+  }
+  const repoName = expectNonEmptyString(obj['repoName'], `${where}.repoName`);
+
+  const rawDomains = expectArray(obj['domains'], `${where}.domains`);
+  const seenDomains = new Set<string>();
+  const domains: StagingDomain[] = [];
+  for (const [idx, item] of rawDomains.entries()) {
+    if (!isStagingDomain(item) || !isDomainUnderApex(item, baseDomain)) {
+      throw new ContractError(
+        `${where}.domains[${idx}]: expected staging domain under .${baseDomain}, got ${fmt(item)}`,
+      );
+    }
+    if (seenDomains.has(item)) {
+      throw new ContractError(`${where}.domains[${idx}]: duplicate domain ${fmt(item)}`);
+    }
+    seenDomains.add(item);
+    domains.push(item);
+  }
+  if (!isNonEmpty(domains)) {
+    throw new ContractError(`${where}.domains: must declare at least one staging domain`);
+  }
+
+  const origins = parseUniqueNonEmptyHttpsOrigins(obj['origins'], `${where}.origins`);
+  if (origins.length !== domains.length) {
+    throw new ContractError(
+      `${where}.origins: length (${String(origins.length)}) must match domains length (${String(domains.length)})`,
+    );
+  }
+  for (const [idx, domain] of domains.entries()) {
+    const expectedOrigin = `https://${domain}`;
+    if (origins[idx] !== expectedOrigin) {
+      throw new ContractError(
+        `${where}.origins[${idx}]: expected ${fmt(expectedOrigin)}, got ${fmt(origins[idx])}`,
+      );
+    }
+  }
+
+  const primaryDomain = obj['primaryDomain'];
+  if (!isStagingDomain(primaryDomain) || primaryDomain !== domains[0]) {
+    throw new ContractError(
+      `${where}.primaryDomain: must match domains[0] (${domains[0]}), got ${fmt(primaryDomain)}`,
+    );
+  }
+  const primaryOrigin = obj['primaryOrigin'];
+  if (!isHttpsOrigin(primaryOrigin) || primaryOrigin !== origins[0]) {
+    throw new ContractError(
+      `${where}.primaryOrigin: must match origins[0] (${origins[0]}), got ${fmt(primaryOrigin)}`,
+    );
+  }
+
+  const rawWorkers = expectArray(obj['workers'], `${where}.workers`);
+  const workers: StagingWorkerSpec[] = [];
+  for (const [idx, item] of rawWorkers.entries()) {
+    const workerWhere = `${where}.workers[${idx}]`;
+    const workerObj = expectObject(item, workerWhere);
+    const name = workerObj['name'];
+    if (!isWorkerName(name) || !name.includes('staging')) {
+      throw new ContractError(
+        `${workerWhere}.name: expected staging WorkerName containing "staging", got ${fmt(name)}`,
+      );
+    }
+    const configPath = expectCanonicalRelativePath(
+      workerObj['configPath'],
+      `${workerWhere}.configPath`,
+      { forbidDevLocks: true },
+    );
+    const domain = workerObj['domain'];
+    if (!isStagingDomain(domain) || !seenDomains.has(domain)) {
+      throw new ContractError(
+        `${workerWhere}.domain: must be one of repo domains, got ${fmt(domain)}`,
+      );
+    }
+    const origin = workerObj['origin'];
+    if (!isHttpsOrigin(origin) || origin !== `https://${domain}`) {
+      throw new ContractError(
+        `${workerWhere}.origin: expected "https://${domain}", got ${fmt(origin)}`,
+      );
+    }
+    const role = expectNonEmptyString(workerObj['role'], `${workerWhere}.role`);
+    workers.push({ name, configPath, domain, origin, role });
+  }
+  if (!isNonEmpty(workers)) {
+    throw new ContractError(`${where}.workers: must declare at least one staging worker`);
+  }
+
+  const oauth = parseStagingOAuthConfig({
+    raw: obj['oauth'],
+    repoId,
+    repoOrigins: origins,
+    rootIssuerOrigin,
+    rootIssuerUrl,
+    where: `${where}.oauth`,
+  });
+  const cors = parseStagingCorsPolicy({
+    raw: obj['cors'],
+    primaryOrigin,
+    baseDomain,
+    where: `${where}.cors`,
+  });
+  const knownWorkerNames = new Set(workers.map((worker) => worker.name));
+  const bindings = parseStagingResourceBindings(
+    obj['bindings'],
+    knownWorkerNames,
+    `${where}.bindings`,
+  );
+
+  const requiredVarsObj = expectObject(obj['requiredVars'], `${where}.requiredVars`);
+  const secretKeySet = new Set(bindings.secrets.map((entry) => entry.key));
+  const forbiddenVarSet = new Set(bindings.forbiddenPlaintextVars);
+  const requiredVars: Record<string, string> = {};
+  for (const [key, value] of Object.entries(requiredVarsObj)) {
+    if (!isBindingIdentifier(key)) {
+      throw new ContractError(
+        `${where}.requiredVars.${key}: expected UPPER_SNAKE_CASE env var key`,
+      );
+    }
+    if (
+      FORBIDDEN_PLAINTEXT_VAR_KEY_RE.test(key) ||
+      secretKeySet.has(key) ||
+      forbiddenVarSet.has(key)
+    ) {
+      throw new ContractError(
+        `${where}.requiredVars.${key}: secret or forbidden key cannot be declared in requiredVars`,
+      );
+    }
+    requiredVars[key] = expectString(value, `${where}.requiredVars.${key}`);
+  }
+
+  return {
+    repoId,
+    repoName,
+    primaryDomain,
+    primaryOrigin,
+    domains,
+    origins,
+    workers,
+    oauth,
+    cors,
+    bindings,
+    requiredVars,
+  };
+}
+
+export function computeStagingTopologyDigest(topology: StagingTopologyContract): Digest {
+  return digestOfJson({
+    schemaVersion: topology.schemaVersion,
+    environment: topology.environment,
+    baseDomain: topology.baseDomain,
+    ssoIssuerOrigin: topology.ssoIssuerOrigin,
+    ssoIssuerUrl: topology.ssoIssuerUrl,
+    repos: topology.repos,
+  });
+}
+
+export function parseStagingTopology(
+  input: unknown,
+  where = 'stagingTopology',
+): StagingTopologyContract {
+  const root = expectObject(input, where);
+  if (root['schemaVersion'] !== STAGING_TOPOLOGY_SCHEMA_VERSION) {
+    throw new ContractError(
+      `${where}.schemaVersion: expected ${String(STAGING_TOPOLOGY_SCHEMA_VERSION)}, got ${fmt(root['schemaVersion'])}`,
+    );
+  }
+  if (root['environment'] !== 'staging') {
+    throw new ContractError(
+      `${where}.environment: expected "staging", got ${fmt(root['environment'])}`,
+    );
+  }
+  const baseDomain = expectNonEmptyString(root['baseDomain'], `${where}.baseDomain`);
+  if (!APEX_DOMAIN_RE.test(baseDomain) || isForbiddenStagingHost(baseDomain)) {
+    throw new ContractError(
+      `${where}.baseDomain: expected non-loopback apex domain, got ${fmt(baseDomain)}`,
+    );
+  }
+  const ssoIssuerOrigin = root['ssoIssuerOrigin'];
+  if (
+    !isHttpsOrigin(ssoIssuerOrigin) ||
+    !isDomainUnderApex(new URL(ssoIssuerOrigin).hostname, baseDomain)
+  ) {
+    throw new ContractError(
+      `${where}.ssoIssuerOrigin: expected https origin under .${baseDomain}, got ${fmt(ssoIssuerOrigin)}`,
+    );
+  }
+  const ssoIssuerUrl = root['ssoIssuerUrl'];
+  if (!isHttpsUrl(ssoIssuerUrl)) {
+    throw new ContractError(
+      `${where}.ssoIssuerUrl: expected non-loopback https URL, got ${fmt(ssoIssuerUrl)}`,
+    );
+  }
+  const parsedIssuerUrl = new URL(ssoIssuerUrl);
+  if (parsedIssuerUrl.origin !== ssoIssuerOrigin || parsedIssuerUrl.pathname !== '/api/auth') {
+    throw new ContractError(
+      `${where}.ssoIssuerUrl: expected "${ssoIssuerOrigin}/api/auth", got ${fmt(ssoIssuerUrl)}`,
+    );
+  }
+
+  const reposObj = expectObject(root['repos'], `${where}.repos`);
+  for (const key of Object.keys(reposObj)) {
+    if (!isStagingRepoId(key)) {
+      throw new ContractError(`${where}.repos: unknown repoId ${fmt(key)}`);
+    }
+  }
+
+  const parseRepo = (repoId: StagingRepoId): StagingRepoTopology =>
+    parseStagingRepoTopology({
+      raw: reposObj[repoId],
+      expectedRepoId: repoId,
+      baseDomain,
+      rootIssuerOrigin: ssoIssuerOrigin,
+      rootIssuerUrl: ssoIssuerUrl,
+      where: `${where}.repos.${repoId}`,
+    });
+
+  const repos: Record<StagingRepoId, StagingRepoTopology> = {
+    core: parseRepo('core'),
+    store: parseRepo('store'),
+    dsh: parseRepo('dsh'),
+    domon: parseRepo('domon'),
+    gitcell: parseRepo('gitcell'),
+    comfyui: parseRepo('comfyui'),
+  };
+
+  const seenDomains = new Map<string, StagingRepoId>();
+  const seenWorkers = new Map<string, StagingRepoId>();
+  const allKnownOrigins = new Set<string>();
+
+  for (const repoId of STAGING_REPO_IDS) {
+    const repo = repos[repoId];
+    for (const domain of repo.domains) {
+      const existing = seenDomains.get(domain);
+      if (existing !== undefined) {
+        throw new ContractError(
+          `${where}.repos.${repoId}.domains: domain ${fmt(domain)} already owned by ${fmt(existing)}`,
+        );
+      }
+      seenDomains.set(domain, repoId);
+    }
+    for (const origin of repo.origins) {
+      allKnownOrigins.add(origin);
+    }
+    for (const worker of repo.workers) {
+      const existing = seenWorkers.get(worker.name);
+      if (existing !== undefined) {
+        throw new ContractError(
+          `${where}.repos.${repoId}.workers: worker ${fmt(worker.name)} already owned by ${fmt(existing)}`,
+        );
+      }
+      seenWorkers.set(worker.name, repoId);
+    }
+  }
+
+  const domonOAuth = repos.domon.oauth;
+  if (domonOAuth.kind !== 'issuer') {
+    throw new ContractError(`${where}.repos.domon.oauth: domon must be the staging OAuth issuer`);
+  }
+  if (!repos.domon.origins.includes(ssoIssuerOrigin)) {
+    throw new ContractError(
+      `${where}.repos.domon.origins: must own ssoIssuerOrigin ${fmt(ssoIssuerOrigin)}`,
+    );
+  }
+
+  const seenRegisteredRedirectUris = new Map<string, ManagedOAuthFamily>();
+  for (const family of MANAGED_OAUTH_FAMILIES) {
+    const reg = domonOAuth.registeredFamilies[family];
+    const familyRepo = repos[family];
+    for (const uri of reg.redirectUris) {
+      const previousFamily = seenRegisteredRedirectUris.get(uri);
+      if (previousFamily !== undefined) {
+        throw new ContractError(
+          `${where}.repos.domon.oauth.registeredFamilies.${family}: redirectUri ${fmt(uri)} collides with family ${fmt(previousFamily)}`,
+        );
+      }
+      seenRegisteredRedirectUris.set(uri, family);
+      const uriOrigin = new URL(uri).origin;
+      const ownedByFamily = familyRepo.origins.some((origin) => origin === uriOrigin);
+      const ownedByDomonSite =
+        family === 'dsh' && repos.domon.origins.some((origin) => origin === uriOrigin);
+      if (!ownedByFamily && !ownedByDomonSite) {
+        throw new ContractError(
+          `${where}.repos.domon.oauth.registeredFamilies.${family}: redirectUri ${fmt(uri)} origin is not owned by ${fmt(family)}`,
+        );
+      }
+    }
+  }
+
+  for (const repoId of STAGING_REPO_IDS) {
+    const repo = repos[repoId];
+    for (const origin of repo.cors.allowedOrigins) {
+      if (!allKnownOrigins.has(origin)) {
+        throw new ContractError(
+          `${where}.repos.${repoId}.cors.allowedOrigins: unknown staging origin ${fmt(origin)}`,
+        );
+      }
+    }
+
+    const oauth = repo.oauth;
+    switch (oauth.kind) {
+      case 'issuer':
+        break;
+      case 'session-consumer':
+        break;
+      case 'client': {
+        const reg = domonOAuth.registeredFamilies[oauth.family];
+        if (!reg.sourceIds.includes(oauth.sourceId)) {
+          throw new ContractError(
+            `${where}.repos.${repoId}.oauth.sourceId: ${fmt(oauth.sourceId)} is not registered on domon issuer`,
+          );
+        }
+        for (const uri of oauth.redirectUris) {
+          if (!reg.redirectUris.includes(uri)) {
+            throw new ContractError(
+              `${where}.repos.${repoId}.oauth.redirectUris: ${fmt(uri)} is not registered on domon issuer`,
+            );
+          }
+        }
+        break;
+      }
+      default: {
+        const _exhaustive: never = oauth;
+        return _exhaustive;
+      }
+    }
+  }
+
+  const contract: StagingTopologyContract = {
+    schemaVersion: STAGING_TOPOLOGY_SCHEMA_VERSION,
+    environment: 'staging',
+    baseDomain,
+    ssoIssuerOrigin,
+    ssoIssuerUrl,
+    repos,
+  };
+
+  if (root['topologyDigest'] !== undefined) {
+    const declaredDigest = expectDigest(root['topologyDigest'], `${where}.topologyDigest`);
+    const computedDigest = computeStagingTopologyDigest(contract);
+    if (declaredDigest !== computedDigest) {
+      throw new ContractError(
+        `${where}.topologyDigest: expected ${computedDigest}, got ${declaredDigest}`,
+      );
+    }
+  }
+
+  return contract;
+}
+
+export function safeParseStagingTopology(
+  input: unknown,
+  where = 'stagingTopology',
+): StagingParseResult<StagingTopologyContract> {
+  try {
+    return { ok: true, value: parseStagingTopology(input, where) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof ContractError ? err : new ContractError(String(err)),
+    };
+  }
+}
+
+export function buildStagingTopologyArtifact(
+  topology: StagingTopologyContract = DEFAULT_STAGING_TOPOLOGY,
+): StagingTopologyArtifact {
+  return {
+    ...topology,
+    topologyDigest: computeStagingTopologyDigest(topology),
+  };
+}
+
+export const DEFAULT_STAGING_TOPOLOGY: StagingTopologyContract = parseStagingTopology(
+  {
+    schemaVersion: 1,
+    environment: 'staging',
+    baseDomain: STAGING_BASE_DOMAIN,
+    ssoIssuerOrigin: 'https://staging-auth.aiapp.run',
+    ssoIssuerUrl: 'https://staging-auth.aiapp.run/api/auth',
+    repos: {
+      core: {
+        repoId: 'core',
+        repoName: 'aiapp-core',
+        primaryDomain: 'staging.aiapp.run',
+        primaryOrigin: 'https://staging.aiapp.run',
+        domains: ['staging.aiapp.run'],
+        origins: ['https://staging.aiapp.run'],
+        workers: [
+          {
+            name: 'aiapp-core-staging',
+            configPath: 'config/wrangler-staging.jsonc',
+            domain: 'staging.aiapp.run',
+            origin: 'https://staging.aiapp.run',
+            role: 'catalog-and-host-dispatch',
+          },
+        ],
+        oauth: {
+          kind: 'session-consumer',
+          issuerUrl: 'https://staging-auth.aiapp.run/api/auth',
+          verifierSeam: 'ZA01',
+        },
+        cors: {
+          kind: 'strict-allowlist',
+          allowedOrigins: ['https://staging.aiapp.run'],
+          allowCredentials: true,
+        },
+        bindings: {
+          d1: [
+            {
+              binding: 'CATALOG_DB',
+              databaseName: 'aiapp-core-catalog-staging',
+              migrationsDir: 'db/migrations',
+              required: true,
+            },
+          ],
+          r2: [
+            {
+              binding: 'ARTIFACTS_BUCKET',
+              bucketName: 'aiapp-core-artifacts-staging',
+              required: true,
+            },
+          ],
+          kv: [],
+          durableObjects: [],
+          secrets: [
+            {
+              key: 'AIAPP_SESSION_SECRET',
+              minLength: 16,
+              required: true,
+              purpose: 'Signs and verifies fallback core session tokens',
+            },
+            {
+              key: 'STORE_PUBLISH_IDENTITY',
+              minLength: 3,
+              required: true,
+              purpose: 'Publisher identity for store-publish/1 admission',
+            },
+            {
+              key: 'STORE_PUBLISH_TOKEN',
+              minLength: 16,
+              required: true,
+              purpose: 'Shared authentication token for store-publish/1 admission',
+            },
+          ],
+          forbiddenPlaintextVars: [
+            'AIAPP_SESSION_SECRET',
+            'STORE_PUBLISH_TOKEN',
+            'CLOUDFLARE_API_TOKEN',
+          ],
+        },
+        requiredVars: {
+          AIAPP_ENV: 'staging',
+          AIAPP_ALLOWED_ORIGINS: 'https://staging.aiapp.run',
+          AIAPP_RELEASE_CATALOG_MODE: 'read-only',
+          AIAPP_SSO_ISSUER: 'https://staging-auth.aiapp.run/api/auth',
+        },
+      },
+      store: {
+        repoId: 'store',
+        repoName: 'aiapp-store',
+        primaryDomain: 'staging-store.aiapp.run',
+        primaryOrigin: 'https://staging-store.aiapp.run',
+        domains: ['staging-store.aiapp.run'],
+        origins: ['https://staging-store.aiapp.run'],
+        workers: [
+          {
+            name: 'aiapp-store-worker-staging',
+            configPath: 'packages/store-worker/wrangler.jsonc',
+            domain: 'staging-store.aiapp.run',
+            origin: 'https://staging-store.aiapp.run',
+            role: 'store-catalog-and-sso-worker',
+          },
+        ],
+        oauth: {
+          kind: 'client',
+          family: 'store',
+          clientId: 'store_domon-store',
+          sourceId: 'domon-store',
+          issuerUrl: 'https://staging-auth.aiapp.run/api/auth',
+          scope: 'app:identity',
+          pkceMethod: 'S256',
+          redirectUris: ['https://staging-store.aiapp.run/auth/callback'],
+        },
+        cors: {
+          kind: 'same-site-and-public-read',
+          sameSiteApex: STAGING_BASE_DOMAIN,
+          allowedOrigins: [
+            'https://staging-store.aiapp.run',
+            'https://staging-dsh.aiapp.run',
+            'https://staging-domon.aiapp.run',
+            'https://staging-git.aiapp.run',
+            'https://staging-comfyui.aiapp.run',
+          ],
+          publicReadWildcard: true,
+          allowCredentials: true,
+        },
+        bindings: {
+          d1: [
+            {
+              binding: 'DATABASE',
+              databaseName: 'aiapp-store-db-staging',
+              migrationsDir: 'packages/store-worker/src',
+              required: true,
+            },
+          ],
+          r2: [],
+          kv: [],
+          durableObjects: [],
+          secrets: [
+            {
+              key: 'STORE_SSO_CLIENT_SECRET',
+              minLength: 16,
+              required: true,
+              purpose: 'OAuth2 client_secret_post credential and AES-GCM transaction key',
+            },
+            {
+              key: 'STORE_REPORT_IP_SALT',
+              minLength: 16,
+              required: true,
+              purpose: 'Salts anonymous report source IP hashes',
+            },
+            {
+              key: 'STORE_REVIEWER_SUBJECTS',
+              minLength: 3,
+              required: false,
+              purpose: 'Comma-separated SSO reviewer subjects (empty fails closed)',
+            },
+            {
+              key: 'CORE_PUBLISH_APP_SECRETS_JSON',
+              minLength: 16,
+              required: false,
+              purpose: 'Per-app store-publish/1 credentials map when core publish bridge is active',
+            },
+          ],
+          forbiddenPlaintextVars: [
+            'DOMON_SSO_ISSUER',
+            'DOMON_SSO_CLIENT_ID',
+            'DOMON_SSO_CLIENT_SECRET',
+            'STORE_LOCAL_REGISTRATION_ENABLED',
+            'STORE_LOCAL_PASSWORD_LOGIN_ENABLED',
+            'STORE_PILOT_ALLOW_LOOPBACK_ISSUER',
+          ],
+        },
+        requiredVars: {
+          SSO_ISSUER: 'https://staging-auth.aiapp.run/api/auth',
+          STORE_SSO_CLIENT_ID: 'store_domon-store',
+          STORE_SESSION_TTL_SECONDS: '604800',
+        },
+      },
+      dsh: {
+        repoId: 'dsh',
+        repoName: 'aiapp-dsh',
+        primaryDomain: 'staging-dsh.aiapp.run',
+        primaryOrigin: 'https://staging-dsh.aiapp.run',
+        domains: ['staging-dsh.aiapp.run'],
+        origins: ['https://staging-dsh.aiapp.run'],
+        workers: [
+          {
+            name: 'aiapp-dsh-staging',
+            configPath: 'apps/dsh-site/wrangler.jsonc',
+            domain: 'staging-dsh.aiapp.run',
+            origin: 'https://staging-dsh.aiapp.run',
+            role: 'neutral-dsh-host-worker',
+          },
+        ],
+        oauth: {
+          kind: 'client',
+          family: 'dsh',
+          clientId: 'dsh_domon-dsh',
+          sourceId: 'domon-dsh',
+          issuerUrl: 'https://staging-auth.aiapp.run/api/auth',
+          scope: 'app:identity',
+          pkceMethod: 'S256',
+          redirectUris: ['https://staging-dsh.aiapp.run/auth/callback'],
+          verifyUrl: 'https://staging-auth.aiapp.run/api/auth/get-session',
+        },
+        cors: {
+          kind: 'strict-allowlist',
+          allowedOrigins: ['https://staging-dsh.aiapp.run'],
+          allowCredentials: true,
+        },
+        bindings: {
+          d1: [],
+          r2: [],
+          kv: [
+            {
+              binding: 'DSH_DRAFTS_KV',
+              namespaceName: 'aiapp-dsh-drafts-staging',
+              required: true,
+            },
+          ],
+          durableObjects: [],
+          secrets: [
+            {
+              key: 'DSH_SSO_CLIENT_SECRET',
+              minLength: 16,
+              required: false,
+              purpose: 'Managed OAuth2 client secret when OAuth callback exchange runs on DSH',
+            },
+          ],
+          forbiddenPlaintextVars: ['DSH_SSO_CLIENT_SECRET'],
+        },
+        requiredVars: {
+          DSH_ENVIRONMENT: 'staging',
+          DSH_APP_ID: 'aiapp-dsh',
+          DSH_SSO_VERIFY_URL: 'https://staging-auth.aiapp.run/api/auth/get-session',
+          DSH_SSO_COOKIE_NAME: 'dsh_session',
+          DSH_SSO_HEADER_NAME: 'authorization',
+          DSH_SSO_TIMEOUT_MS: '3000',
+          DSH_ALLOWED_ORIGINS: 'https://staging-dsh.aiapp.run',
+        },
+      },
+      domon: {
+        repoId: 'domon',
+        repoName: 'aiapp-domon',
+        primaryDomain: 'staging-auth.aiapp.run',
+        primaryOrigin: 'https://staging-auth.aiapp.run',
+        domains: ['staging-auth.aiapp.run', 'staging-domon.aiapp.run'],
+        origins: ['https://staging-auth.aiapp.run', 'https://staging-domon.aiapp.run'],
+        workers: [
+          {
+            name: 'domon-auth-worker-staging',
+            configPath: 'packages/domon-auth-worker/wrangler.jsonc',
+            domain: 'staging-auth.aiapp.run',
+            origin: 'https://staging-auth.aiapp.run',
+            role: 'oauth2-pkce-sso-issuer',
+          },
+          {
+            name: 'domon-site-staging',
+            configPath: 'apps/domon-site/wrangler.jsonc',
+            domain: 'staging-domon.aiapp.run',
+            origin: 'https://staging-domon.aiapp.run',
+            role: 'domon-brand-workspace-site',
+          },
+        ],
+        oauth: {
+          kind: 'issuer',
+          issuerUrl: 'https://staging-auth.aiapp.run/api/auth',
+          discoveryUrl: 'https://staging-auth.aiapp.run/.well-known/oauth-authorization-server/api/auth',
+          introspectUrl: 'https://staging-auth.aiapp.run/api/auth/oauth2/introspect',
+          sessionUrl: 'https://staging-auth.aiapp.run/api/auth/get-session',
+          registeredFamilies: {
+            store: {
+              sourcesEnvKey: 'STORE_OAUTH_CLIENT_SOURCES',
+              callbacksEnvKey: 'STORE_OAUTH_CALLBACKS',
+              sourceIds: ['domon-store'],
+              redirectUris: ['https://staging-store.aiapp.run/auth/callback'],
+            },
+            dsh: {
+              sourcesEnvKey: 'DSH_OAUTH_CLIENT_SOURCES',
+              callbacksEnvKey: 'DSH_OAUTH_CALLBACKS',
+              sourceIds: ['domon-dsh'],
+              redirectUris: [
+                'https://staging-dsh.aiapp.run/auth/callback',
+                'https://staging-domon.aiapp.run/auth/callback',
+              ],
+            },
+            gitcell: {
+              sourcesEnvKey: 'GITCELL_OAUTH_CLIENT_SOURCES',
+              callbacksEnvKey: 'GITCELL_OAUTH_CALLBACKS',
+              sourceIds: ['domon-git'],
+              redirectUris: ['https://staging-git.aiapp.run/user/oauth2/domon-git/callback'],
+            },
+            comfyui: {
+              sourcesEnvKey: 'COMFYUI_OAUTH_CLIENT_SOURCES',
+              callbacksEnvKey: 'COMFYUI_OAUTH_CALLBACKS',
+              sourceIds: ['domon-comfyui'],
+              redirectUris: ['https://staging-comfyui.aiapp.run/auth/callback'],
+            },
+          },
+        },
+        cors: {
+          kind: 'strict-allowlist',
+          allowedOrigins: ['https://staging-auth.aiapp.run', 'https://staging-domon.aiapp.run'],
+          allowCredentials: true,
+        },
+        bindings: {
+          d1: [
+            {
+              binding: 'DATABASE',
+              databaseName: 'domon-auth-db-staging',
+              migrationsDir: 'drizzle',
+              workerName: 'domon-auth-worker-staging',
+              required: true,
+            },
+          ],
+          r2: [],
+          kv: [
+            {
+              binding: 'KV',
+              namespaceName: 'domon-auth-kv-staging',
+              workerName: 'domon-auth-worker-staging',
+              required: true,
+            },
+          ],
+          durableObjects: [],
+          secrets: [
+            {
+              key: 'BETTER_AUTH_SECRET',
+              minLength: 32,
+              required: true,
+              purpose: 'Signs session JWTs, CSRF tokens, and encrypts managed OAuth client secrets',
+            },
+          ],
+          forbiddenPlaintextVars: ['BETTER_AUTH_SECRET'],
+        },
+        requiredVars: {
+          PUBLIC_BASE_URL: 'https://staging-auth.aiapp.run',
+          APP_SSO_ENABLED: '1',
+          STORE_OAUTH_CLIENT_SOURCES: 'domon-store',
+          STORE_OAUTH_CALLBACKS: 'https://staging-store.aiapp.run/auth/callback',
+          DSH_OAUTH_CLIENT_SOURCES: 'domon-dsh',
+          DSH_OAUTH_CALLBACKS:
+            'https://staging-dsh.aiapp.run/auth/callback,https://staging-domon.aiapp.run/auth/callback',
+          GITCELL_OAUTH_CLIENT_SOURCES: 'domon-git',
+          GITCELL_OAUTH_CALLBACKS: 'https://staging-git.aiapp.run/user/oauth2/domon-git/callback',
+          COMFYUI_OAUTH_CLIENT_SOURCES: 'domon-comfyui',
+          COMFYUI_OAUTH_CALLBACKS: 'https://staging-comfyui.aiapp.run/auth/callback',
+          DOMON_SITE_PUBLIC_BASE_URL: 'https://staging-domon.aiapp.run',
+          DOMON_AUTH_ISSUER: 'https://staging-auth.aiapp.run',
+        },
+      },
+      gitcell: {
+        repoId: 'gitcell',
+        repoName: 'aiapp-gitcell',
+        primaryDomain: 'staging-git.aiapp.run',
+        primaryOrigin: 'https://staging-git.aiapp.run',
+        domains: ['staging-git.aiapp.run'],
+        origins: ['https://staging-git.aiapp.run'],
+        workers: [
+          {
+            name: 'aiapp-gitcell-staging',
+            configPath: 'wrangler.jsonc',
+            domain: 'staging-git.aiapp.run',
+            origin: 'https://staging-git.aiapp.run',
+            role: 'repocell-git-host-worker',
+          },
+        ],
+        oauth: {
+          kind: 'client',
+          family: 'gitcell',
+          clientId: 'gitcell_domon-git',
+          sourceId: 'domon-git',
+          issuerUrl: 'https://staging-auth.aiapp.run/api/auth',
+          scope: 'app:identity',
+          pkceMethod: 'S256',
+          redirectUris: ['https://staging-git.aiapp.run/user/oauth2/domon-git/callback'],
+          verifyUrl: 'https://staging-auth.aiapp.run/api/auth/oauth2/introspect',
+        },
+        cors: {
+          kind: 'strict-allowlist',
+          allowedOrigins: ['https://staging-git.aiapp.run', 'https://staging-dsh.aiapp.run'],
+          allowCredentials: true,
+        },
+        bindings: {
+          d1: [
+            {
+              binding: 'DB',
+              databaseName: 'gitcell-db-staging',
+              required: true,
+            },
+          ],
+          r2: [
+            {
+              binding: 'REPO_PACKS',
+              bucketName: 'gitcell-packs-staging',
+              required: true,
+            },
+          ],
+          kv: [],
+          durableObjects: [
+            {
+              binding: 'REPO',
+              className: 'RepoCell',
+              required: true,
+            },
+            {
+              binding: 'REGISTRY',
+              className: 'Registry',
+              required: true,
+            },
+          ],
+          secrets: [
+            {
+              key: 'GITCELL_OAUTH_CLIENT_SECRET',
+              minLength: 16,
+              required: true,
+              purpose: 'Managed OAuth2 client secret for gitcell_domon-git',
+            },
+            {
+              key: 'GITCELL_SESSION_SECRET',
+              minLength: 16,
+              required: true,
+              purpose: 'Signs ZA01 session cookies for GitCell worker routes',
+            },
+          ],
+          forbiddenPlaintextVars: ['GITCELL_OAUTH_CLIENT_SECRET', 'GITCELL_SESSION_SECRET'],
+        },
+        requiredVars: {
+          GITCELL_APP_URL: 'https://staging-git.aiapp.run',
+          DOMON_ISSUER_ORIGIN: 'https://staging-auth.aiapp.run',
+          GITCELL_OAUTH_CLIENT_SOURCES: 'domon-git',
+          GITCELL_OAUTH_CALLBACKS: 'https://staging-git.aiapp.run/user/oauth2/domon-git/callback',
+          GITCELL_LOCAL_DEV: 'false',
+          OAUTH2_ENABLED: 'true',
+        },
+      },
+      comfyui: {
+        repoId: 'comfyui',
+        repoName: 'aiapp-comfyui',
+        primaryDomain: 'staging-comfyui.aiapp.run',
+        primaryOrigin: 'https://staging-comfyui.aiapp.run',
+        domains: ['staging-comfyui.aiapp.run'],
+        origins: ['https://staging-comfyui.aiapp.run'],
+        workers: [
+          {
+            name: 'aiapp-comfyui-worker-staging',
+            configPath: 'wrangler.jsonc',
+            domain: 'staging-comfyui.aiapp.run',
+            origin: 'https://staging-comfyui.aiapp.run',
+            role: 'comfyui-workflow-worker',
+          },
+        ],
+        oauth: {
+          kind: 'client',
+          family: 'comfyui',
+          clientId: 'comfyui_domon-comfyui',
+          sourceId: 'domon-comfyui',
+          issuerUrl: 'https://staging-auth.aiapp.run/api/auth',
+          scope: 'app:identity',
+          pkceMethod: 'S256',
+          redirectUris: ['https://staging-comfyui.aiapp.run/auth/callback'],
+          verifyUrl: 'https://staging-auth.aiapp.run/api/auth/oauth2/introspect',
+        },
+        cors: {
+          kind: 'strict-allowlist',
+          allowedOrigins: ['https://staging-comfyui.aiapp.run', 'https://staging-dsh.aiapp.run'],
+          allowCredentials: true,
+        },
+        bindings: {
+          d1: [
+            {
+              binding: 'DATABASE',
+              databaseName: 'aiapp-comfyui-db-staging',
+              required: true,
+            },
+          ],
+          r2: [
+            {
+              binding: 'STORAGE',
+              bucketName: 'aiapp-comfyui-storage-staging',
+              required: true,
+            },
+          ],
+          kv: [],
+          durableObjects: [],
+          secrets: [
+            {
+              key: 'COMFYUI_SSO_CLIENT_SECRET',
+              minLength: 16,
+              required: true,
+              purpose: 'Managed OAuth2 client secret for comfyui_domon-comfyui',
+            },
+            {
+              key: 'COMFY_QUEUE_AUTH_TOKEN',
+              minLength: 16,
+              required: false,
+              purpose: 'Bearer token for remote ComfyUI GPU queue bridge when attached',
+            },
+          ],
+          forbiddenPlaintextVars: [
+            'COMFYUI_SSO_CLIENT_SECRET',
+            'COMFY_QUEUE_AUTH_TOKEN',
+            'SYNTHETIC_AUTH_SECRET',
+          ],
+        },
+        requiredVars: {
+          DOMON_SSO_ISSUER: 'https://staging-auth.aiapp.run',
+          COMFYUI_SSO_CLIENT_ID: 'comfyui_domon-comfyui',
+          COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER: '0',
+          COMFYUI_SSO_TIMEOUT_MS: '5000',
+          COMFY_QUEUE_ALLOW_INSECURE_HTTP: '0',
+        },
+      },
+    },
+  },
+  'DEFAULT_STAGING_TOPOLOGY',
+);
+
+function collectBindingNames(
+  rawList: unknown,
+  fieldKey: 'binding' | 'name',
+): ReadonlyMap<string, Record<string, unknown>> {
+  const result = new Map<string, Record<string, unknown>>();
+  if (!Array.isArray(rawList)) {
+    return result;
+  }
+  for (const item of rawList) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      continue;
+    }
+    const obj = expectObject(item, 'binding');
+    const name = obj[fieldKey];
+    if (typeof name === 'string' && name.length > 0) {
+      result.set(name, obj);
+    }
+  }
+  return result;
+}
+
+export function auditRepoConfigAgainstTopology(args: {
+  readonly repoId: StagingRepoId;
+  readonly configInput: unknown;
+  readonly topology?: StagingTopologyContract;
+  readonly mode?: StagingValidationMode;
+}): StagingTopologyAuditVerdict {
+  const topology = args.topology ?? DEFAULT_STAGING_TOPOLOGY;
+  const mode: StagingValidationMode = args.mode ?? 'deploy';
+  const repo = topology.repos[args.repoId];
+  const issues: StagingTopologyAuditIssue[] = [];
+
+  if (typeof args.configInput !== 'object' || args.configInput === null || Array.isArray(args.configInput)) {
+    return {
+      kind: 'drifted',
+      repoId: args.repoId,
+      issues: [{ kind: 'invalid-config', repoId: args.repoId, detail: 'config must be an object' }],
+    };
+  }
+  const root = expectObject(args.configInput, `${args.repoId}.wrangler`);
+  const rawName = root['name'];
+  const matchedWorker = isWorkerName(rawName)
+    ? repo.workers.find((worker) => worker.name === rawName)
+    : undefined;
+  if (matchedWorker === undefined) {
+    issues.push({
+      kind: 'invalid-config',
+      repoId: args.repoId,
+      detail: `worker name ${fmt(rawName)} is not in [${repo.workers.map((w) => w.name).join(', ')}]`,
+    });
+  }
+
+  const appliesToWorker = (ownerWorker: WorkerName | undefined): boolean =>
+    ownerWorker === undefined || matchedWorker === undefined || ownerWorker === matchedWorker.name;
+
+  const d1Map = collectBindingNames(root['d1_databases'], 'binding');
+  for (const requiredD1 of repo.bindings.d1) {
+    if (!appliesToWorker(requiredD1.workerName)) {
+      continue;
+    }
+    const found = d1Map.get(requiredD1.binding);
+    if (found === undefined) {
+      issues.push({
+        kind: 'missing-binding',
+        repoId: args.repoId,
+        resourceType: 'd1',
+        key: requiredD1.binding,
+      });
+    } else if (mode === 'deploy') {
+      const dbId = found['database_id'];
+      if (typeof dbId !== 'string' || isPlaceholderValue(dbId) || !isCloudflareUuid(dbId)) {
+        issues.push({
+          kind: 'invalid-config',
+          repoId: args.repoId,
+          detail: `D1 binding ${requiredD1.binding} requires a non-placeholder Cloudflare UUID in deploy mode`,
+        });
+      }
+    }
+  }
+
+  const r2Map = collectBindingNames(root['r2_buckets'], 'binding');
+  for (const requiredR2 of repo.bindings.r2) {
+    if (!appliesToWorker(requiredR2.workerName)) {
+      continue;
+    }
+    if (!r2Map.has(requiredR2.binding)) {
+      issues.push({
+        kind: 'missing-binding',
+        repoId: args.repoId,
+        resourceType: 'r2',
+        key: requiredR2.binding,
+      });
+    }
+  }
+
+  const kvMap = collectBindingNames(root['kv_namespaces'], 'binding');
+  for (const requiredKv of repo.bindings.kv) {
+    if (!appliesToWorker(requiredKv.workerName)) {
+      continue;
+    }
+    const found = kvMap.get(requiredKv.binding);
+    if (found === undefined) {
+      issues.push({
+        kind: 'missing-binding',
+        repoId: args.repoId,
+        resourceType: 'kv',
+        key: requiredKv.binding,
+      });
+    } else if (mode === 'deploy') {
+      const kvId = found['id'];
+      if (typeof kvId !== 'string' || isPlaceholderValue(kvId) || !isCloudflareAccountId(kvId)) {
+        issues.push({
+          kind: 'invalid-config',
+          repoId: args.repoId,
+          detail: `KV binding ${requiredKv.binding} requires a non-placeholder 32-char hex id in deploy mode`,
+        });
+      }
+    }
+  }
+
+  const rawDo = root['durable_objects'];
+  const doBindings =
+    typeof rawDo === 'object' && rawDo !== null && !Array.isArray(rawDo)
+      ? collectBindingNames(expectObject(rawDo, 'durable_objects')['bindings'], 'name')
+      : new Map<string, Record<string, unknown>>();
+  for (const requiredDo of repo.bindings.durableObjects) {
+    if (!appliesToWorker(requiredDo.workerName)) {
+      continue;
+    }
+    const found = doBindings.get(requiredDo.binding);
+    if (found === undefined || found['class_name'] !== requiredDo.className) {
+      issues.push({
+        kind: 'missing-binding',
+        repoId: args.repoId,
+        resourceType: 'durable-object',
+        key: `${requiredDo.binding}:${requiredDo.className}`,
+      });
+    }
+  }
+
+  const varsObj =
+    typeof root['vars'] === 'object' && root['vars'] !== null && !Array.isArray(root['vars'])
+      ? expectObject(root['vars'], `${args.repoId}.vars`)
+      : {};
+  const forbiddenSet = new Set<string>([
+    ...repo.bindings.forbiddenPlaintextVars,
+    ...repo.bindings.secrets.map((entry) => entry.key),
+  ]);
+  for (const key of Object.keys(varsObj)) {
+    if (forbiddenSet.has(key) || FORBIDDEN_PLAINTEXT_VAR_KEY_RE.test(key)) {
+      issues.push({
+        kind: 'forbidden-plaintext-var',
+        repoId: args.repoId,
+        key,
+      });
+    }
+  }
+
+  const checkAllowedOriginsVar = (varKey: string): void => {
+    const rawVal = varsObj[varKey];
+    if (typeof rawVal !== 'string' || rawVal.trim().length === 0) {
+      issues.push({
+        kind: 'origin-mismatch',
+        repoId: args.repoId,
+        detail: `${varKey} is missing`,
+      });
+      return;
+    }
+    const items = rawVal
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    for (const item of items) {
+      if (!isHttpsOrigin(item) || !repo.cors.allowedOrigins.includes(item)) {
+        issues.push({
+          kind: 'origin-mismatch',
+          repoId: args.repoId,
+          detail: `${varKey} contains unlisted or invalid staging origin ${fmt(item)}`,
+        });
+      }
+    }
+  };
+
+  switch (args.repoId) {
+    case 'core': {
+      checkAllowedOriginsVar('AIAPP_ALLOWED_ORIGINS');
+      if (varsObj['AIAPP_SSO_ISSUER'] !== topology.ssoIssuerUrl) {
+        issues.push({
+          kind: 'oauth-mismatch',
+          repoId: args.repoId,
+          detail: `AIAPP_SSO_ISSUER must equal ${topology.ssoIssuerUrl}, got ${fmt(varsObj['AIAPP_SSO_ISSUER'])}`,
+        });
+      }
+      const secretsField = root['secrets'];
+      const declaredSecrets =
+        typeof secretsField === 'object' &&
+        secretsField !== null &&
+        !Array.isArray(secretsField) &&
+        Array.isArray(expectObject(secretsField, 'secrets')['required'])
+          ? new Set(
+              expectArray(expectObject(secretsField, 'secrets')['required'], 'secrets.required')
+                .filter((v): v is string => typeof v === 'string'),
+            )
+          : new Set<string>();
+      for (const secret of repo.bindings.secrets) {
+        if (secret.required && !declaredSecrets.has(secret.key)) {
+          issues.push({
+            kind: 'missing-binding',
+            repoId: args.repoId,
+            resourceType: 'secret',
+            key: secret.key,
+          });
+        }
+      }
+      break;
+    }
+    case 'store': {
+      if (varsObj['SSO_ISSUER'] !== topology.ssoIssuerUrl) {
+        issues.push({
+          kind: 'oauth-mismatch',
+          repoId: args.repoId,
+          detail: `SSO_ISSUER must equal ${topology.ssoIssuerUrl}, got ${fmt(varsObj['SSO_ISSUER'])}`,
+        });
+      }
+      if (repo.oauth.kind === 'client' && varsObj['STORE_SSO_CLIENT_ID'] !== repo.oauth.clientId) {
+        issues.push({
+          kind: 'oauth-mismatch',
+          repoId: args.repoId,
+          detail: `STORE_SSO_CLIENT_ID must equal ${repo.oauth.clientId}, got ${fmt(varsObj['STORE_SSO_CLIENT_ID'])}`,
+        });
+      }
+      break;
+    }
+    case 'dsh': {
+      checkAllowedOriginsVar('DSH_ALLOWED_ORIGINS');
+      if (repo.oauth.kind === 'client' && varsObj['DSH_SSO_VERIFY_URL'] !== repo.oauth.verifyUrl) {
+        issues.push({
+          kind: 'oauth-mismatch',
+          repoId: args.repoId,
+          detail: `DSH_SSO_VERIFY_URL must equal ${String(repo.oauth.verifyUrl)}, got ${fmt(varsObj['DSH_SSO_VERIFY_URL'])}`,
+        });
+      }
+      break;
+    }
+    case 'domon': {
+      const expectedBase = matchedWorker?.origin ?? repo.primaryOrigin;
+      if (varsObj['PUBLIC_BASE_URL'] !== expectedBase) {
+        issues.push({
+          kind: 'origin-mismatch',
+          repoId: args.repoId,
+          detail: `PUBLIC_BASE_URL must equal ${expectedBase}, got ${fmt(varsObj['PUBLIC_BASE_URL'])}`,
+        });
+      }
+      if (matchedWorker?.role === 'oauth2-pkce-sso-issuer' && repo.oauth.kind === 'issuer') {
+        if (varsObj['APP_SSO_ENABLED'] !== '1') {
+          issues.push({
+            kind: 'oauth-mismatch',
+            repoId: args.repoId,
+            detail: `APP_SSO_ENABLED must be "1", got ${fmt(varsObj['APP_SSO_ENABLED'])}`,
+          });
+        }
+        for (const family of MANAGED_OAUTH_FAMILIES) {
+          const reg = repo.oauth.registeredFamilies[family];
+          const rawCallbacks = varsObj[reg.callbacksEnvKey];
+          const expectedCallbacks = reg.redirectUris.join(',');
+          if (rawCallbacks !== expectedCallbacks) {
+            issues.push({
+              kind: 'oauth-mismatch',
+              repoId: args.repoId,
+              detail: `${reg.callbacksEnvKey} must equal ${expectedCallbacks}, got ${fmt(rawCallbacks)}`,
+            });
+          }
+        }
+      } else if (matchedWorker?.role === 'domon-brand-workspace-site') {
+        if (varsObj['ENVIRONMENT'] !== 'staging') {
+          issues.push({
+            kind: 'invalid-config',
+            repoId: args.repoId,
+            detail: `ENVIRONMENT must be "staging", got ${fmt(varsObj['ENVIRONMENT'])}`,
+          });
+        }
+        if (varsObj['DOMON_AUTH_ISSUER'] !== topology.ssoIssuerOrigin) {
+          issues.push({
+            kind: 'oauth-mismatch',
+            repoId: args.repoId,
+            detail: `DOMON_AUTH_ISSUER must equal ${topology.ssoIssuerOrigin}, got ${fmt(varsObj['DOMON_AUTH_ISSUER'])}`,
+          });
+        }
+      }
+      break;
+    }
+    case 'gitcell': {
+      if (varsObj['GITCELL_APP_URL'] !== repo.primaryOrigin) {
+        issues.push({
+          kind: 'origin-mismatch',
+          repoId: args.repoId,
+          detail: `GITCELL_APP_URL must equal ${repo.primaryOrigin}, got ${fmt(varsObj['GITCELL_APP_URL'])}`,
+        });
+      }
+      if (varsObj['DOMON_ISSUER_ORIGIN'] !== topology.ssoIssuerOrigin) {
+        issues.push({
+          kind: 'oauth-mismatch',
+          repoId: args.repoId,
+          detail: `DOMON_ISSUER_ORIGIN must equal ${topology.ssoIssuerOrigin}, got ${fmt(varsObj['DOMON_ISSUER_ORIGIN'])}`,
+        });
+      }
+      if (
+        repo.oauth.kind === 'client' &&
+        varsObj['GITCELL_OAUTH_CALLBACKS'] !== repo.oauth.redirectUris.join(',')
+      ) {
+        issues.push({
+          kind: 'oauth-mismatch',
+          repoId: args.repoId,
+          detail: `GITCELL_OAUTH_CALLBACKS must equal ${repo.oauth.redirectUris.join(',')}, got ${fmt(varsObj['GITCELL_OAUTH_CALLBACKS'])}`,
+        });
+      }
+      if (varsObj['GITCELL_LOCAL_DEV'] !== 'false') {
+        issues.push({
+          kind: 'invalid-config',
+          repoId: args.repoId,
+          detail: `GITCELL_LOCAL_DEV must be "false" in staging, got ${fmt(varsObj['GITCELL_LOCAL_DEV'])}`,
+        });
+      }
+      break;
+    }
+    case 'comfyui': {
+      if (varsObj['DOMON_SSO_ISSUER'] !== topology.ssoIssuerOrigin) {
+        issues.push({
+          kind: 'oauth-mismatch',
+          repoId: args.repoId,
+          detail: `DOMON_SSO_ISSUER must equal ${topology.ssoIssuerOrigin}, got ${fmt(varsObj['DOMON_SSO_ISSUER'])}`,
+        });
+      }
+      if (repo.oauth.kind === 'client' && varsObj['COMFYUI_SSO_CLIENT_ID'] !== repo.oauth.clientId) {
+        issues.push({
+          kind: 'oauth-mismatch',
+          repoId: args.repoId,
+          detail: `COMFYUI_SSO_CLIENT_ID must equal ${repo.oauth.clientId}, got ${fmt(varsObj['COMFYUI_SSO_CLIENT_ID'])}`,
+        });
+      }
+      if (varsObj['COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER'] !== '0') {
+        issues.push({
+          kind: 'oauth-mismatch',
+          repoId: args.repoId,
+          detail: `COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER must be "0" in staging`,
+        });
+      }
+      break;
+    }
+    default: {
+      const _exhaustive: never = args.repoId;
+      return _exhaustive;
+    }
+  }
+
+  if (isNonEmpty(issues)) {
+    return { kind: 'drifted', repoId: args.repoId, issues };
+  }
+  if (matchedWorker === undefined) {
+    return {
+      kind: 'drifted',
+      repoId: args.repoId,
+      issues: [{ kind: 'invalid-config', repoId: args.repoId, detail: 'missing matched worker' }],
+    };
+  }
+  return {
+    kind: 'aligned',
+    repoId: args.repoId,
+    workerName: matchedWorker.name,
+    origin: matchedWorker.origin,
+  };
 }

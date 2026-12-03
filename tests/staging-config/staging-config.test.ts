@@ -6,14 +6,24 @@ import { expect, test } from '@playwright/test';
 
 import { ContractError } from '../../src/contracts/errors.js';
 import {
+  DEFAULT_STAGING_TOPOLOGY,
+  MANAGED_OAUTH_FAMILIES,
   REQUIRED_STAGING_D1_BINDINGS,
   REQUIRED_STAGING_R2_BINDINGS,
   REQUIRED_STAGING_SECRET_ENV_KEYS,
+  STAGING_REPO_IDS,
+  auditRepoConfigAgainstTopology,
+  buildStagingTopologyArtifact,
+  computeStagingTopologyDigest,
   evaluateStagingDeployPreflight,
+  isOAuthClientId,
+  isStagingDomain,
   loadWranglerStagingConfigFile,
   parseJsonc,
   parseStagingRuntimeEnv,
+  parseStagingTopology,
   parseWranglerStagingConfig,
+  safeParseStagingTopology,
   safeParseWranglerStagingConfig,
   stripJsoncCommentsAndTrailingCommas,
 } from '../../src/control/staging-config.js';
@@ -349,5 +359,471 @@ test.describe('staging-config: fail-closed D1, R2, vars, and runtime env validat
         expectedAccountId: 'fedcba9876543210fedcba9876543210',
       }),
     ).toThrow(/does not match wrangler account_id/i);
+  });
+});
+
+test.describe('staging-config: 6-repo unified staging topology contract', () => {
+  test('validates DEFAULT_STAGING_TOPOLOGY, deterministic digest, committed core config, and sync artifact', () => {
+    expect(Object.keys(DEFAULT_STAGING_TOPOLOGY.repos)).toEqual([...STAGING_REPO_IDS]);
+    expect(DEFAULT_STAGING_TOPOLOGY.baseDomain).toBe('aiapp.run');
+    expect(DEFAULT_STAGING_TOPOLOGY.ssoIssuerOrigin).toBe('https://staging-auth.aiapp.run');
+    expect(DEFAULT_STAGING_TOPOLOGY.ssoIssuerUrl).toBe('https://staging-auth.aiapp.run/api/auth');
+
+    expect(isStagingDomain('staging.aiapp.run')).toBe(true);
+    expect(isStagingDomain('staging-git.aiapp.run')).toBe(true);
+    expect(isStagingDomain('store.aiapp.run')).toBe(false);
+    expect(isStagingDomain('staging-dsh.dsh.invalid')).toBe(false);
+    expect(isOAuthClientId('store_domon-store')).toBe(true);
+    expect(isOAuthClientId('gitcell_domon-git')).toBe(true);
+    expect(isOAuthClientId('unknown_client')).toBe(false);
+
+    const artifact = buildStagingTopologyArtifact(DEFAULT_STAGING_TOPOLOGY);
+    const roundTripped = parseStagingTopology(JSON.parse(JSON.stringify(artifact)));
+    expect(computeStagingTopologyDigest(roundTripped)).toBe(artifact.topologyDigest);
+
+    expect(() =>
+      parseStagingTopology({
+        ...artifact,
+        topologyDigest: 'sha256:0000000000000000000000000000000000000000000000000000000000000000',
+      }),
+    ).toThrow(/topologyDigest/i);
+
+    const domonOAuth = DEFAULT_STAGING_TOPOLOGY.repos.domon.oauth;
+    expect(domonOAuth.kind).toBe('issuer');
+    if (domonOAuth.kind === 'issuer') {
+      expect(Object.keys(domonOAuth.registeredFamilies)).toEqual([...MANAGED_OAUTH_FAMILIES]);
+      expect(domonOAuth.registeredFamilies.gitcell.redirectUris).toEqual([
+        'https://staging-git.aiapp.run/user/oauth2/domon-git/callback',
+      ]);
+    }
+
+    const coreRaw = parseJsonc(readFileSync(STAGING_CONFIG_PATH, 'utf8'), STAGING_CONFIG_PATH);
+    expect(
+      auditRepoConfigAgainstTopology({
+        repoId: 'core',
+        configInput: coreRaw,
+        mode: 'template',
+      }),
+    ).toEqual({
+      kind: 'aligned',
+      repoId: 'core',
+      workerName: 'aiapp-core-staging',
+      origin: 'https://staging.aiapp.run',
+    });
+
+    expect(existsSync(path.join(REPO_ROOT, 'docs', 'STAGING_TOPOLOGY.md'))).toBe(true);
+
+    const syncArtifactPath = '/tmp/aiapp-6repo-sync/staging-topology.json';
+    if (existsSync(syncArtifactPath)) {
+      const parsedArtifact = parseStagingTopology(
+        JSON.parse(readFileSync(syncArtifactPath, 'utf8')),
+        syncArtifactPath,
+      );
+      expect(computeStagingTopologyDigest(parsedArtifact)).toBe(artifact.topologyDigest);
+    }
+  });
+
+  test('fails closed on cross-repo domain, OAuth redirect, CORS, binding, and secret drift', () => {
+    expect(safeParseStagingTopology(null).ok).toBe(false);
+
+    expect(() =>
+      parseStagingTopology({
+        ...DEFAULT_STAGING_TOPOLOGY,
+        repos: {
+          ...DEFAULT_STAGING_TOPOLOGY.repos,
+          extra: DEFAULT_STAGING_TOPOLOGY.repos.core,
+        },
+      }),
+    ).toThrow(/unknown repoId/i);
+
+    expect(() =>
+      parseStagingTopology({
+        ...DEFAULT_STAGING_TOPOLOGY,
+        repos: {
+          ...DEFAULT_STAGING_TOPOLOGY.repos,
+          store: {
+            ...DEFAULT_STAGING_TOPOLOGY.repos.store,
+            primaryDomain: 'store.aiapp.run',
+            domains: ['store.aiapp.run'],
+            origins: ['https://store.aiapp.run'],
+          },
+        },
+      }),
+    ).toThrow(/expected staging domain/i);
+
+    expect(() =>
+      parseStagingTopology({
+        ...DEFAULT_STAGING_TOPOLOGY,
+        repos: {
+          ...DEFAULT_STAGING_TOPOLOGY.repos,
+          dsh: {
+            ...DEFAULT_STAGING_TOPOLOGY.repos.dsh,
+            primaryDomain: 'staging.aiapp.run',
+            primaryOrigin: 'https://staging.aiapp.run',
+            domains: ['staging.aiapp.run'],
+            origins: ['https://staging.aiapp.run'],
+            workers: [
+              {
+                ...DEFAULT_STAGING_TOPOLOGY.repos.dsh.workers[0],
+                domain: 'staging.aiapp.run',
+                origin: 'https://staging.aiapp.run',
+              },
+            ],
+            oauth: {
+              ...DEFAULT_STAGING_TOPOLOGY.repos.dsh.oauth,
+              redirectUris: ['https://staging.aiapp.run/auth/callback'],
+            },
+            cors: {
+              ...DEFAULT_STAGING_TOPOLOGY.repos.dsh.cors,
+              allowedOrigins: ['https://staging.aiapp.run'],
+            },
+          },
+        },
+      }),
+    ).toThrow(/already owned by "core"/i);
+
+    expect(() =>
+      parseStagingTopology({
+        ...DEFAULT_STAGING_TOPOLOGY,
+        repos: {
+          ...DEFAULT_STAGING_TOPOLOGY.repos,
+          comfyui: {
+            ...DEFAULT_STAGING_TOPOLOGY.repos.comfyui,
+            workers: [
+              {
+                ...DEFAULT_STAGING_TOPOLOGY.repos.comfyui.workers[0],
+                name: 'aiapp-core-staging',
+              },
+            ],
+          },
+        },
+      }),
+    ).toThrow(/worker "aiapp-core-staging" already owned by "core"/i);
+
+    expect(() =>
+      parseStagingTopology({
+        ...DEFAULT_STAGING_TOPOLOGY,
+        repos: {
+          ...DEFAULT_STAGING_TOPOLOGY.repos,
+          gitcell: {
+            ...DEFAULT_STAGING_TOPOLOGY.repos.gitcell,
+            oauth: {
+              ...DEFAULT_STAGING_TOPOLOGY.repos.gitcell.oauth,
+              redirectUris: ['https://staging-git.aiapp.run/unregistered/callback'],
+            },
+          },
+        },
+      }),
+    ).toThrow(/not registered on domon issuer/i);
+
+    expect(() =>
+      parseStagingTopology({
+        ...DEFAULT_STAGING_TOPOLOGY,
+        repos: {
+          ...DEFAULT_STAGING_TOPOLOGY.repos,
+          store: {
+            ...DEFAULT_STAGING_TOPOLOGY.repos.store,
+            oauth: {
+              ...DEFAULT_STAGING_TOPOLOGY.repos.store.oauth,
+              redirectUris: ['https://staging-dsh.aiapp.run/auth/callback'],
+            },
+          },
+        },
+      }),
+    ).toThrow(/not owned by repo "store"/i);
+
+    expect(() =>
+      parseStagingTopology({
+        ...DEFAULT_STAGING_TOPOLOGY,
+        repos: {
+          ...DEFAULT_STAGING_TOPOLOGY.repos,
+          comfyui: {
+            ...DEFAULT_STAGING_TOPOLOGY.repos.comfyui,
+            cors: {
+              kind: 'strict-allowlist',
+              allowedOrigins: [
+                'https://staging-comfyui.aiapp.run',
+                'https://staging-unknown.aiapp.run',
+              ],
+              allowCredentials: true,
+            },
+          },
+        },
+      }),
+    ).toThrow(/unknown staging origin/i);
+
+    expect(() =>
+      parseStagingTopology({
+        ...DEFAULT_STAGING_TOPOLOGY,
+        repos: {
+          ...DEFAULT_STAGING_TOPOLOGY.repos,
+          gitcell: {
+            ...DEFAULT_STAGING_TOPOLOGY.repos.gitcell,
+            bindings: {
+              ...DEFAULT_STAGING_TOPOLOGY.repos.gitcell.bindings,
+              r2: [
+                {
+                  binding: 'DB',
+                  bucketName: 'gitcell-packs-staging',
+                  required: true,
+                },
+              ],
+            },
+          },
+        },
+      }),
+    ).toThrow(/duplicate binding "DB"/i);
+
+    expect(() =>
+      parseStagingTopology({
+        ...DEFAULT_STAGING_TOPOLOGY,
+        repos: {
+          ...DEFAULT_STAGING_TOPOLOGY.repos,
+          store: {
+            ...DEFAULT_STAGING_TOPOLOGY.repos.store,
+            requiredVars: {
+              ...DEFAULT_STAGING_TOPOLOGY.repos.store.requiredVars,
+              STORE_SSO_CLIENT_SECRET: 'leaked',
+            },
+          },
+        },
+      }),
+    ).toThrow(/secret or forbidden key/i);
+  });
+
+  test('audits all 6 repositories staging configs and detects missing bindings, placeholders, and leaks', () => {
+    const validKvId = '0123456789abcdef0123456789abcdef';
+
+    const alignedConfigs: readonly {
+      readonly repoId: (typeof STAGING_REPO_IDS)[number];
+      readonly configInput: Record<string, unknown>;
+      readonly expectedWorker: string;
+      readonly expectedOrigin: string;
+    }[] = [
+      {
+        repoId: 'core',
+        configInput: makeProvisionedConfig(),
+        expectedWorker: 'aiapp-core-staging',
+        expectedOrigin: 'https://staging.aiapp.run',
+      },
+      {
+        repoId: 'store',
+        configInput: {
+          name: 'aiapp-store-worker-staging',
+          d1_databases: [
+            { binding: 'DATABASE', database_name: 'aiapp-store-db-staging', database_id: VALID_D1_UUID },
+          ],
+          vars: {
+            SSO_ISSUER: 'https://staging-auth.aiapp.run/api/auth',
+            STORE_SSO_CLIENT_ID: 'store_domon-store',
+          },
+        },
+        expectedWorker: 'aiapp-store-worker-staging',
+        expectedOrigin: 'https://staging-store.aiapp.run',
+      },
+      {
+        repoId: 'dsh',
+        configInput: {
+          name: 'aiapp-dsh-staging',
+          kv_namespaces: [{ binding: 'DSH_DRAFTS_KV', id: validKvId }],
+          vars: {
+            DSH_ENVIRONMENT: 'staging',
+            DSH_APP_ID: 'aiapp-dsh',
+            DSH_SSO_VERIFY_URL: 'https://staging-auth.aiapp.run/api/auth/get-session',
+            DSH_ALLOWED_ORIGINS: 'https://staging-dsh.aiapp.run',
+          },
+        },
+        expectedWorker: 'aiapp-dsh-staging',
+        expectedOrigin: 'https://staging-dsh.aiapp.run',
+      },
+      {
+        repoId: 'domon',
+        configInput: {
+          name: 'domon-auth-worker-staging',
+          d1_databases: [
+            { binding: 'DATABASE', database_name: 'domon-auth-db-staging', database_id: VALID_D1_UUID },
+          ],
+          kv_namespaces: [{ binding: 'KV', id: validKvId }],
+          vars: {
+            PUBLIC_BASE_URL: 'https://staging-auth.aiapp.run',
+            APP_SSO_ENABLED: '1',
+            STORE_OAUTH_CALLBACKS: 'https://staging-store.aiapp.run/auth/callback',
+            DSH_OAUTH_CALLBACKS:
+              'https://staging-dsh.aiapp.run/auth/callback,https://staging-domon.aiapp.run/auth/callback',
+            GITCELL_OAUTH_CALLBACKS: 'https://staging-git.aiapp.run/user/oauth2/domon-git/callback',
+            COMFYUI_OAUTH_CALLBACKS: 'https://staging-comfyui.aiapp.run/auth/callback',
+          },
+        },
+        expectedWorker: 'domon-auth-worker-staging',
+        expectedOrigin: 'https://staging-auth.aiapp.run',
+      },
+      {
+        repoId: 'domon',
+        configInput: {
+          name: 'domon-site-staging',
+          vars: {
+            APP_ID: 'domon-site',
+            ENVIRONMENT: 'staging',
+            PUBLIC_BASE_URL: 'https://staging-domon.aiapp.run',
+            DOMON_AUTH_ISSUER: 'https://staging-auth.aiapp.run',
+          },
+        },
+        expectedWorker: 'domon-site-staging',
+        expectedOrigin: 'https://staging-domon.aiapp.run',
+      },
+      {
+        repoId: 'gitcell',
+        configInput: {
+          name: 'aiapp-gitcell-staging',
+          d1_databases: [
+            { binding: 'DB', database_name: 'gitcell-db-staging', database_id: VALID_D1_UUID },
+          ],
+          r2_buckets: [{ binding: 'REPO_PACKS', bucket_name: 'gitcell-packs-staging' }],
+          durable_objects: {
+            bindings: [
+              { name: 'REPO', class_name: 'RepoCell' },
+              { name: 'REGISTRY', class_name: 'Registry' },
+            ],
+          },
+          vars: {
+            GITCELL_APP_URL: 'https://staging-git.aiapp.run',
+            DOMON_ISSUER_ORIGIN: 'https://staging-auth.aiapp.run',
+            GITCELL_OAUTH_CALLBACKS: 'https://staging-git.aiapp.run/user/oauth2/domon-git/callback',
+            GITCELL_LOCAL_DEV: 'false',
+          },
+        },
+        expectedWorker: 'aiapp-gitcell-staging',
+        expectedOrigin: 'https://staging-git.aiapp.run',
+      },
+      {
+        repoId: 'comfyui',
+        configInput: {
+          name: 'aiapp-comfyui-worker-staging',
+          d1_databases: [
+            { binding: 'DATABASE', database_name: 'aiapp-comfyui-db-staging', database_id: VALID_D1_UUID },
+          ],
+          r2_buckets: [{ binding: 'STORAGE', bucket_name: 'aiapp-comfyui-storage-staging' }],
+          vars: {
+            DOMON_SSO_ISSUER: 'https://staging-auth.aiapp.run',
+            COMFYUI_SSO_CLIENT_ID: 'comfyui_domon-comfyui',
+            COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER: '0',
+          },
+        },
+        expectedWorker: 'aiapp-comfyui-worker-staging',
+        expectedOrigin: 'https://staging-comfyui.aiapp.run',
+      },
+    ];
+
+    for (const item of alignedConfigs) {
+      expect(
+        auditRepoConfigAgainstTopology({
+          repoId: item.repoId,
+          configInput: item.configInput,
+          mode: 'deploy',
+        }),
+      ).toEqual({
+        kind: 'aligned',
+        repoId: item.repoId,
+        workerName: item.expectedWorker,
+        origin: item.expectedOrigin,
+      });
+    }
+
+    const driftedStore = auditRepoConfigAgainstTopology({
+      repoId: 'store',
+      configInput: {
+        name: 'aiapp-store-worker-staging',
+        d1_databases: [],
+        vars: {
+          SSO_ISSUER: 'https://domon.ai/api/auth',
+          STORE_SSO_CLIENT_ID: 'store_wrong',
+          DOMON_SSO_CLIENT_SECRET: 'retired-leak',
+        },
+      },
+      mode: 'deploy',
+    });
+    expect(driftedStore.kind).toBe('drifted');
+    if (driftedStore.kind === 'drifted') {
+      const kinds = driftedStore.issues.map((issue) => issue.kind);
+      expect(kinds).toContain('missing-binding');
+      expect(kinds).toContain('forbidden-plaintext-var');
+      expect(kinds).toContain('oauth-mismatch');
+    }
+
+    const driftedDsh = auditRepoConfigAgainstTopology({
+      repoId: 'dsh',
+      configInput: {
+        name: 'aiapp-dsh-staging',
+        kv_namespaces: [{ binding: 'DSH_DRAFTS_KV', id: '00000000000000000000000000000000' }],
+        vars: {
+          DSH_SSO_VERIFY_URL: 'https://sso-staging.dsh.invalid/verify',
+          DSH_ALLOWED_ORIGINS: 'https://dsh-staging.dsh.invalid',
+        },
+      },
+      mode: 'deploy',
+    });
+    expect(driftedDsh.kind).toBe('drifted');
+    if (driftedDsh.kind === 'drifted') {
+      const kinds = driftedDsh.issues.map((issue) => issue.kind);
+      expect(kinds).toContain('invalid-config');
+      expect(kinds).toContain('origin-mismatch');
+      expect(kinds).toContain('oauth-mismatch');
+    }
+
+    const driftedGitcell = auditRepoConfigAgainstTopology({
+      repoId: 'gitcell',
+      configInput: {
+        name: 'aiapp-gitcell-staging',
+        d1_databases: [
+          { binding: 'DB', database_name: 'gitcell-db-staging', database_id: VALID_D1_UUID },
+        ],
+        r2_buckets: [],
+        durable_objects: { bindings: [] },
+        vars: {
+          GITCELL_APP_URL: 'http://127.0.0.1:19620',
+          DOMON_ISSUER_ORIGIN: 'http://127.0.0.1:19740',
+          GITCELL_OAUTH_CALLBACKS: 'http://127.0.0.1:19620/user/oauth2/domon-git/callback',
+          GITCELL_LOCAL_DEV: 'true',
+        },
+      },
+      mode: 'deploy',
+    });
+    expect(driftedGitcell.kind).toBe('drifted');
+    if (driftedGitcell.kind === 'drifted') {
+      expect(
+        driftedGitcell.issues.some(
+          (issue) => issue.kind === 'missing-binding' && issue.resourceType === 'r2',
+        ),
+      ).toBe(true);
+      expect(
+        driftedGitcell.issues.some(
+          (issue) => issue.kind === 'missing-binding' && issue.resourceType === 'durable-object',
+        ),
+      ).toBe(true);
+    }
+
+    const driftedComfy = auditRepoConfigAgainstTopology({
+      repoId: 'comfyui',
+      configInput: {
+        name: 'aiapp-comfyui-worker-staging',
+        d1_databases: [
+          { binding: 'DATABASE', database_name: 'aiapp-comfyui-db-staging', database_id: VALID_D1_UUID },
+        ],
+        r2_buckets: [{ binding: 'STORAGE', bucket_name: 'aiapp-comfyui-storage-staging' }],
+        vars: {
+          DOMON_SSO_ISSUER: 'https://staging-auth.aiapp.run',
+          COMFYUI_SSO_CLIENT_ID: 'comfyui_domon-comfyui',
+          COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER: '1',
+          SYNTHETIC_AUTH_SECRET: 'forbidden-in-staging',
+        },
+      },
+      mode: 'deploy',
+    });
+    expect(driftedComfy.kind).toBe('drifted');
+    if (driftedComfy.kind === 'drifted') {
+      const kinds = driftedComfy.issues.map((issue) => issue.kind);
+      expect(kinds).toContain('forbidden-plaintext-var');
+      expect(kinds).toContain('oauth-mismatch');
+    }
   });
 });
