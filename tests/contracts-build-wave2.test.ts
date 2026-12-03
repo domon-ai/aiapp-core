@@ -11,6 +11,11 @@ import { expectNonNegativeInt, expectObject } from '../src/contracts/validate.js
 import { parseJsonText, stableJsonStringify } from '../src/build/repro-json.js';
 import { injectViewsManifest } from '../src/build/shell.js';
 import { parseAdvisory } from '../src/control/release-advisory.js';
+import {
+  buildStagingTopologyArtifact,
+  DEFAULT_STAGING_TOPOLOGY,
+  parseJsonc,
+} from '../src/control/staging-config.js';
 
 test('expectObject rejects non-enumerable prototype-pollution keys', () => {
   const obj: Record<string, unknown> = { ok: true };
@@ -142,4 +147,16 @@ test('createDynamicPluginRuntimeSlot isolates slot contract with structuredClone
   const slot = createDynamicPluginRuntimeSlot(parsed);
   Reflect.set(parsed.sharedExternals[0]!, 'specifier', 'mutated-external');
   assert.equal(slot.contract.sharedExternals[0]?.specifier, 'react');
+});
+
+test('parseJsonc rejects nested prototype-pollution keys and buildStagingTopologyArtifact isolates DEFAULT_STAGING_TOPOLOGY', () => {
+  assert.throws(
+    () => parseJsonc('{"vars":{"__proto__":{"polluted":true}}}', 'wrangler.jsonc'),
+    ContractError,
+  );
+
+  const artifact = buildStagingTopologyArtifact();
+  const originalOrigin = DEFAULT_STAGING_TOPOLOGY.repos.core.primaryOrigin;
+  Reflect.set(artifact.repos.core, 'primaryOrigin', 'https://mutated.example.test');
+  assert.equal(DEFAULT_STAGING_TOPOLOGY.repos.core.primaryOrigin, originalOrigin);
 });
