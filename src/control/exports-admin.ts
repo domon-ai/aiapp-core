@@ -156,6 +156,11 @@ function parseDependenciesJson(raw: unknown): ExportDependencyDecl[] {
     if (!isRecord(item)) {
       throw new Error('dependencies_json entry is not an object');
     }
+    for (const key of Object.getOwnPropertyNames(item)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        throw new Error(`dependencies_json entry contains forbidden key "${key}"`);
+      }
+    }
     const packageId = Object.hasOwn(item, 'packageId') ? item['packageId'] : undefined;
     const version = Object.hasOwn(item, 'version') ? item['version'] : undefined;
     const exportName = Object.hasOwn(item, 'exportName') ? item['exportName'] : undefined;

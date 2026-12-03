@@ -1368,6 +1368,11 @@ function verifyTargetRowWithDb(
     if (!isPlainRecord(parsed)) {
       throw new Error('params_json is not an object');
     }
+    for (const key of Object.getOwnPropertyNames(parsed)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        throw new Error(`params_json contains forbidden key "${key}"`);
+      }
+    }
     params = parsed;
   } catch (err) {
     throw new ContractError(`${operation}: corrupt params_json on target ${targetId}: ${errText(err)}`);
@@ -1812,7 +1817,12 @@ export function getKernelStatus(opts: {
               let parsedParams: Record<string, unknown> = {};
               try {
                 const rawParams: unknown = JSON.parse(String(row['paramsJson']));
-                if (isPlainRecord(rawParams)) {
+                if (
+                  isPlainRecord(rawParams) &&
+                  !Object.getOwnPropertyNames(rawParams).some(
+                    (key) => key === '__proto__' || key === 'constructor' || key === 'prototype',
+                  )
+                ) {
                   parsedParams = rawParams;
                 }
               } catch {

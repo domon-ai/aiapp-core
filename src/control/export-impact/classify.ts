@@ -728,7 +728,9 @@ function parseNormalizedLock(raw: ReleaseFactInput): NormalizedLock {
         const alias =
           typeof entry['alias'] === 'string' && entry['alias'].length > 0 ? entry['alias'] : null;
         const interfaceVersion =
-          typeof entry['interfaceVersion'] === 'number' && Number.isFinite(entry['interfaceVersion'])
+          typeof entry['interfaceVersion'] === 'number' &&
+          Number.isSafeInteger(entry['interfaceVersion']) &&
+          entry['interfaceVersion'] >= 1
             ? entry['interfaceVersion']
             : null;
         serviceRefs.push({ alias, providerAppId, exportName, interfaceVersion });
