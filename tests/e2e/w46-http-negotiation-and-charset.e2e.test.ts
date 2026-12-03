@@ -323,6 +323,28 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
         headers: { 'if-none-match': `"unclosed, ${assetEtag}` },
       });
       expect(assetUnclosed200.status).toBe(200);
+      const assetBody = Buffer.from(await assetUnclosed200.arrayBuffer());
+
+      const assetRange206 = await fetch(`${peerOrigin}${assetPath}`, {
+        headers: { range: 'bytes=0-15', 'if-range': assetEtag },
+      });
+      expect(assetRange206.status).toBe(206);
+      expect(assetRange206.headers.get('content-range')).toBe(`bytes 0-15/${assetBody.byteLength}`);
+      expect(Buffer.from(await assetRange206.arrayBuffer()).equals(assetBody.subarray(0, 16))).toBe(true);
+
+      const assetIfRangeMiss = await fetch(`${peerOrigin}${assetPath}`, {
+        headers: { range: 'bytes=0-15', 'if-range': '"stale-asset-etag"' },
+      });
+      expect(assetIfRangeMiss.status).toBe(200);
+      expect((await assetIfRangeMiss.arrayBuffer()).byteLength).toBe(assetBody.byteLength);
+
+      const assetRange416 = await fetch(`${peerOrigin}${assetPath}`, {
+        headers: { range: 'bytes=-0' },
+      });
+      expect(assetRange416.status).toBe(416);
+      expect(assetRange416.headers.get('content-range')).toBe(`bytes */${assetBody.byteLength}`);
+      expect(assetRange416.headers.get('cache-control')).toBe('no-store');
+      expect(assetRange416.headers.get('x-content-type-options')).toBe('nosniff');
 
       // 2d. HEAD / + Range: bytes=0-9 (206) and POST /service/greet >1MiB (413)
       const headRange206 = await fetch(`${peerOrigin}/`, {
@@ -422,6 +444,39 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
         'provider stats after',
       );
       expect(hostStatsAfter['hostDispatches']).toBe(hostDispatchesBefore);
+
+      // 2g. /host/* unknown service (404 no-store/nosniff), GET /host/greet (404), and /host/kv 415/400
+      const getHost404 = await fetch(`${providerOrigin}/host/greet`);
+      expect(getHost404.status).toBe(404);
+      expect(getHost404.headers.get('cache-control')).toBe('no-store');
+      expect(getHost404.headers.get('x-content-type-options')).toBe('nosniff');
+
+      const hostKv415 = await fetch(`${providerOrigin}/host/kv`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json; charset=latin1' },
+        body: '{}',
+      });
+      expect(hostKv415.status).toBe(415);
+      expect(hostKv415.headers.get('cache-control')).toBe('no-store');
+      expect(hostKv415.headers.get('x-content-type-options')).toBe('nosniff');
+
+      const hostKv400 = await fetch(`${providerOrigin}/host/kv`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{"__proto__":{"polluted":true}}',
+      });
+      expect(hostKv400.status).toBe(400);
+      expect(hostKv400.headers.get('cache-control')).toBe('no-store');
+      expect(hostKv400.headers.get('x-content-type-options')).toBe('nosniff');
+
+      const hostKv404 = await fetch(`${providerOrigin}/host/kv`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      expect(hostKv404.status).toBe(404);
+      expect(hostKv404.headers.get('cache-control')).toBe('no-store');
+      expect(hostKv404.headers.get('x-content-type-options')).toBe('nosniff');
 
       const statsMid = parseJsonRecord(await (await fetch(`${peerOrigin}/_aiapp/stats`)).text(), 'stats mid');
       expect(statsMid['serviceDispatches']).toBe(dispatchesBefore);
