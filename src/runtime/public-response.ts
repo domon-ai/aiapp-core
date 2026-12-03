@@ -8,7 +8,28 @@
 //   `x-aiapp-release`, `link`, `server-timing`, and error headers (e.g.
 //   `retry-after`) as `GET`, while ending with an empty body (`res.end()`),
 //   matching Node.js `node:http` and RFC 9110 HEAD semantics.
+// - Every response starts from the baseline security headers
+//   (`x-content-type-options: nosniff`, `x-frame-options: DENY`,
+//   `referrer-policy: no-referrer`), applied once per request before any send
+//   helper runs; HTML responses additionally carry the fallback
+//   `content-security-policy` unless the response already names one.
 import type { ServerResponse } from 'node:http';
+
+const BASELINE_SECURITY_HEADERS: Record<string, string> = {
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'no-referrer',
+};
+
+/** Pin the baseline security headers on a response before any body is sent. */
+export function applyBaselineSecurityHeaders(res: ServerResponse): void {
+  for (const [name, value] of Object.entries(BASELINE_SECURITY_HEADERS)) {
+    res.setHeader(name, value);
+  }
+}
+
+const FALLBACK_HTML_CONTENT_SECURITY_POLICY =
+  "frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
 
 /** True strictly for HTTP `HEAD`. */
 export function isHeadMethod(method: string): boolean {
@@ -67,6 +88,8 @@ export function sendText(
  * Send a locked static public artifact (HTML page or JS asset).
  * Preserves exact status, `content-type`, `content-length`, `x-aiapp-release`,
  * and any extra headers (`link`, `server-timing`) on `HEAD` with an empty body.
+ * HTML responses fall back to `FALLBACK_HTML_CONTENT_SECURITY_POLICY` unless the
+ * caller already supplied a `content-security-policy` header.
  */
 export function sendPublicBytes(
   res: ServerResponse,
@@ -83,6 +106,13 @@ export function sendPublicBytes(
   res.setHeader('x-aiapp-release', releaseId);
   if (extra !== undefined) {
     for (const [name, value] of Object.entries(extra)) res.setHeader(name, value);
+  }
+  if (
+    contentType.startsWith('text/html') &&
+    extra?.['content-security-policy'] === undefined &&
+    res.getHeader('content-security-policy') === undefined
+  ) {
+    res.setHeader('content-security-policy', FALLBACK_HTML_CONTENT_SECURITY_POLICY);
   }
   if (headOnly) {
     res.end();

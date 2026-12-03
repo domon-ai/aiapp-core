@@ -29,7 +29,11 @@
 // — the pre-existing behavior).
 //
 // The runtime never writes the database, never migrates, never creates files,
-// exposes no write route, and never links src/control/**.
+// exposes no write route, and never links src/control/**. Every response
+// starts from the baseline security headers (see public-response.ts); HTML
+// responses add the fallback CSP unless one is already set; `/host/*`
+// responses are never cached and cap request bodies at `maxHostBodyBytes`
+// (default 1 MiB), answering 413 `payload_too_large` before any dispatch.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
@@ -67,6 +71,7 @@ import {
 import type { SyntheticUser } from './identity.js';
 import { resolvePublicPage, validateLockPublicPages } from './public-pages.js';
 import {
+  applyBaselineSecurityHeaders,
   buildPublicHtmlHeaders,
   isHeadMethod,
   isPublicReadMethod,
@@ -82,6 +87,7 @@ const SITEMAP_NS = 'http://www.sitemaps.org/schemas/sitemap/0.9';
 const RELOAD_REQUIRED_BODY: Record<string, string> = { error: 'reload_required' };
 const PAGE_RELEASE_HEADER = 'x-aiapp-page-release';
 const HOST_INTERFACE_HEADER = 'x-aiapp-host-interface';
+const DEFAULT_MAX_HOST_BODY_BYTES = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Structural bridges to concurrently evolving sibling modules
@@ -382,6 +388,8 @@ export interface RuntimeState {
   readonly verifySession?: DevServerOptions['verifySession'];
   /** True only when the server is bound to a loopback address (`127.0.0.1` / `::1`). */
   isLoopback: boolean;
+  /** Maximum accepted `POST /host/<service>` request body size in bytes. */
+  readonly maxHostBodyBytes: number;
   /** Optional test hook invoked right before `executor.dispatch(...)`. */
   readonly onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
   /** Optional entry resolver override for isolated unit/fixture tests; production always uses `resolveActiveEntry`. */
@@ -394,6 +402,7 @@ export function createRuntimeState(init: {
   kernel: string;
   gateway: LoaderGateway;
   ownsGateway?: boolean;
+  maxHostBodyBytes?: number;
   syntheticAuthSecret?: string;
   demoSessionUser?: SyntheticUser;
   verifySession?: DevServerOptions['verifySession'];
@@ -418,6 +427,7 @@ export function createRuntimeState(init: {
     demoSessionUser: init.demoSessionUser,
     verifySession: init.verifySession,
     isLoopback: init.isLoopback ?? false,
+    maxHostBodyBytes: init.maxHostBodyBytes ?? DEFAULT_MAX_HOST_BODY_BYTES,
     onBeforeHostDispatch: init.onBeforeHostDispatch,
     resolveEntry: init.resolveEntry,
   };
@@ -476,9 +486,25 @@ export function stripDigestPrefix(digest: Digest): string {
   return digest.startsWith(SHA256_PREFIX) ? digest.slice(SHA256_PREFIX.length) : digest;
 }
 
-export async function startDevServer(opts: DevServerOptions): Promise<DevServer> {
+/** `DevServerOptions` plus the runtime-only `POST /host/*` request body cap. */
+export type StartDevServerOptions = DevServerOptions & {
+  /**
+   * Maximum accepted `POST /host/<service>` request body size in bytes.
+   * Defaults to 1 MiB; larger bodies are answered 413 `payload_too_large`
+   * before any dispatch.
+   */
+  maxHostBodyBytes?: number;
+};
+
+export async function startDevServer(opts: StartDevServerOptions): Promise<DevServer> {
   const dbPath = path.resolve(opts.dbPath);
   const workDir = path.resolve(opts.workDir);
+  const maxHostBodyBytes = opts.maxHostBodyBytes ?? DEFAULT_MAX_HOST_BODY_BYTES;
+  if (!Number.isSafeInteger(maxHostBodyBytes) || maxHostBodyBytes < 1) {
+    throw new Error(
+      `aiapp-core: maxHostBodyBytes must be a positive integer, got ${String(opts.maxHostBodyBytes)}`,
+    );
+  }
 
   // 0. Prime the native host loader and obtain the gateway (reuse an injected
   //    shared gateway with ownsGateway=false, or create one owned by this server).
@@ -552,6 +578,7 @@ export async function startDevServer(opts: DevServerOptions): Promise<DevServer>
     kernel,
     gateway,
     ownsGateway,
+    maxHostBodyBytes,
     syntheticAuthSecret: opts.syntheticAuthSecret,
     demoSessionUser: opts.demoSessionUser,
     verifySession: opts.verifySession,
@@ -649,6 +676,7 @@ async function closeServer(server: http.Server, sockets: Set<Socket>, state: Run
 // ---------------------------------------------------------------------------
 
 export async function handleRequest(state: RuntimeState, req: IncomingMessage, res: ServerResponse): Promise<void> {
+  applyBaselineSecurityHeaders(res);
   const counters = state.counters;
   counters.requests += 1;
   const method = req.method ?? '';
@@ -865,6 +893,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         sendEmpty(res, 404);
         return;
       }
+      res.setHeader('cache-control', 'no-store');
       const hostArtifact = byRole.get('host-module');
 
       // Legacy-page compatibility (fail closed, BEFORE any dispatch, never
@@ -924,10 +953,16 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
 
       let input: unknown;
       try {
-        const raw = await readBody(req);
+        const raw = await readBody(req, state.maxHostBodyBytes);
         input = raw.length === 0 ? null : (JSON.parse(raw.toString('utf8')) as unknown);
       } catch (err) {
-        sendJsonError(res, 400, `invalid JSON body: ${describeError(err)}`);
+        if (err instanceof RequestBodyTooLargeError) {
+          sendJson(res, 413, { error: 'payload_too_large', message: err.message }, undefined, {
+            connection: 'close',
+          });
+        } else {
+          sendJsonError(res, 400, `invalid JSON body: ${describeError(err)}`);
+        }
         return;
       }
 
@@ -1296,14 +1331,39 @@ async function loadVerifiedArtifact(state: RuntimeState, digest: Digest): Promis
   return bytes;
 }
 
-function readBody(req: IncomingMessage): Promise<Buffer> {
+/** Thrown by `readBody` when the request body exceeds the configured byte cap. */
+class RequestBodyTooLargeError extends Error {
+  constructor(readonly maxBytes: number) {
+    super(`request body exceeds the ${String(maxBytes)} byte limit`);
+    this.name = 'RequestBodyTooLargeError';
+  }
+}
+
+function readBody(req: IncomingMessage, maxBytes?: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    if (maxBytes !== undefined) {
+      const declared = Number(req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        reject(new RequestBodyTooLargeError(maxBytes));
+        return;
+      }
+    }
     const chunks: Buffer[] = [];
+    let total = 0;
+    let overLimit = false;
     req.on('data', (chunk: Buffer) => {
+      if (overLimit) return;
+      total += chunk.byteLength;
+      if (maxBytes !== undefined && total > maxBytes) {
+        overLimit = true;
+        req.pause();
+        reject(new RequestBodyTooLargeError(maxBytes));
+        return;
+      }
       chunks.push(chunk);
     });
     req.on('end', () => {
-      resolve(Buffer.concat(chunks));
+      if (!overLimit) resolve(Buffer.concat(chunks));
     });
     req.on('error', reject);
   });
