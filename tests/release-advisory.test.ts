@@ -782,4 +782,51 @@ test.describe('W14 advisory and catalog coordination', () => {
       cleanupFixture(fx);
     }
   });
+
+  test('nested structuredClone isolation and Object.getOwnPropertyNames pollution rejection', () => {
+    const pollutedRoot = deprecationRaw({ advisoryId: 'adv-polluted-root' });
+    Object.defineProperty(pollutedRoot, 'constructor', { value: { evil: true }, enumerable: false });
+    expect(() => parseAdvisory(pollutedRoot)).toThrow(ContractError);
+
+    const pollutedAffects = deprecationRaw({ advisoryId: 'adv-polluted-affects' });
+    const affectsObj = pollutedAffects['affects'];
+    if (typeof affectsObj === 'object' && affectsObj !== null) {
+      Object.defineProperty(affectsObj, 'prototype', { value: { evil: true }, enumerable: false });
+    }
+    expect(() => parseAdvisory(pollutedAffects)).toThrow(ContractError);
+
+    const baseStore = createAdvisoryStore();
+    const s1 = publishAdvisory(baseStore, deprecationRaw({ advisoryId: 'adv-clone-1' }));
+    const s2 = enforceDeactivation(s1, {
+      advisoryId: 'adv-clone-1',
+      subject: makeSubject({
+        releaseId: RELEASE_A,
+        referencedExports: [refExport('acme/search', 'search', '1.2.0', 1)],
+      }),
+      now: T_STOP_RUN,
+      scope: 'export',
+      exportRef: { packageId: 'acme/search', exportName: 'search' },
+    });
+    expect(s2.status).toBe('deactivated');
+
+    // Mutate nested structures in s2.store and verify s1 remains isolated.
+    const advInS2 = s2.store.advisories.get('adv-clone-1');
+    expect(advInS2).toBeDefined();
+    if (advInS2 && advInS2.affects.selector === 'export-names') {
+      Reflect.set(advInS2.affects.items[0]!, 'exportName', 'mutated-export');
+    }
+    const advInS1 = s1.advisories.get('adv-clone-1');
+    expect(advInS1).toBeDefined();
+    if (advInS1 && advInS1.affects.selector === 'export-names') {
+      expect(advInS1.affects.items[0]?.exportName).toBe('search');
+    }
+
+    // Also verify restoreDeactivation clones deactivation records without mutating s2.store.
+    const s3 = restoreDeactivation(s2.store, {
+      deactivationId: s2.deactivationId,
+      restoredAt: T_STOP_NEW,
+    });
+    expect(s2.store.deactivations.get(s2.deactivationId)?.events).toHaveLength(1);
+    expect(s3.store.deactivations.get(s2.deactivationId)?.events).toHaveLength(2);
+  });
 });
