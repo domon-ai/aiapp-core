@@ -8,6 +8,7 @@ import * as esbuild from 'esbuild';
 import { createLoaderGateway, type LoaderGateway } from '../../../src/runtime/loader/index.js';
 import { DEFAULT_COMPOSER_HOST_ENDPOINT } from '../../dsh-official-composer/action/submission-bridge.js';
 import { evaluateOfficialWebInventory } from '../inventory/evaluate.js';
+import { allocateLoopbackPort } from '../reference/runner.js';
 
 const ADAPTER_DIR = dirname(fileURLToPath(import.meta.url));
 const EXAMPLE_ROOT = resolve(ADAPTER_DIR, '..');
@@ -275,14 +276,22 @@ export async function startOfficialWebProfileAdapterServer(
     sendJson(res, 404, JSON.stringify({ ok: false, error: `Not found: ${method} ${urlPath}` }));
   });
 
-  const requestedPort = options?.port ?? 0;
-  await new Promise<void>((resolveListen, rejectListen) => {
-    server.once('error', rejectListen);
-    server.listen(requestedPort, '127.0.0.1', () => {
-      server.removeListener('error', rejectListen);
-      resolveListen();
+  const requestedPort =
+    options?.port === undefined || options.port === 0
+      ? await allocateLoopbackPort('127.0.0.1')
+      : options.port;
+  try {
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once('error', rejectListen);
+      server.listen(requestedPort, '127.0.0.1', () => {
+        server.removeListener('error', rejectListen);
+        resolveListen();
+      });
     });
-  });
+  } catch (err) {
+    await gateway.dispose();
+    throw err;
+  }
 
   const address = server.address() as AddressInfo | null;
   if (address === null || address.port <= 0) {
