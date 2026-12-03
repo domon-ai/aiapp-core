@@ -20,13 +20,17 @@
 //
 // Legacy-page compatibility (SPEC): an old page calls the current backend with
 // its own page release id (`x-aiapp-page-release`) and the host interface
-// version it was built against (`x-aiapp-host-interface`). The runtime proves
-// the page release belongs to the same App and environment (catalog lookup)
-// and that the interface version still matches the current release's lock.
-// On any mismatch the request is answered 409 {error:'reload_required'} BEFORE
-// any dispatch and is never automatically replayed. The current release not
-// providing a host export at all stays a plain 404 (no host route provisioned
-// — the pre-existing behavior).
+// version it was built against (`x-aiapp-host-interface`). The pure decision
+// lives in host-interface-gate.ts and is enforced on BOTH dispatch entries
+// (`/host/<service>` and `/service/<alias>`): the page release must be a live
+// release of the same App and environment (catalog lookup) and the interface
+// version must still match the current release's lock. On any mismatch the
+// request is answered 409 {error:'reload_required'} BEFORE any dispatch and is
+// never automatically replayed. A request carrying a session with a
+// releaseId/generation binding gets the session gate verdict FIRST (401 on
+// mismatch below); a session-less request with stale markers walks the 409
+// gate. The current release not providing a host export at all stays a plain
+// 404 (no host route provisioned — the pre-existing behavior).
 //
 // The runtime never writes the database, never migrates, never creates files,
 // exposes no write route, and never links src/control/**. Every response
@@ -75,6 +79,13 @@ import {
 import type { FrameEmbeddingPolicy } from './frame-policy.js';
 import type { DevServer, DevServerOptions, HostLastDispatch, RuntimeStats, ServiceLastDispatch } from './entry.js';
 import {
+  evaluateHostInterfaceGate,
+  HOST_INTERFACE_HEADER,
+  lockHostInterfaceVersion,
+  PAGE_RELEASE_HEADER,
+  parseHostInterfaceClaim,
+} from './host-interface-gate.js';
+import {
   DEFAULT_LOCAL_SYNTHETIC_SECRET,
   mintSyntheticSessionToken,
   verifySyntheticSessionToken,
@@ -97,8 +108,6 @@ const SHA256_PREFIX = 'sha256:';
 const CATALOG_UNAVAILABLE_BODY = 'aiapp-core: catalog unavailable\n';
 const SITEMAP_NS = 'http://www.sitemaps.org/schemas/sitemap/0.9';
 const RELOAD_REQUIRED_BODY: Record<string, string> = { error: 'reload_required' };
-const PAGE_RELEASE_HEADER = 'x-aiapp-page-release';
-const HOST_INTERFACE_HEADER = 'x-aiapp-host-interface';
 const DEFAULT_MAX_HOST_BODY_BYTES = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
@@ -205,31 +214,6 @@ export function serverTimingHeader(releaseId: string, hostInterfaceVersion: numb
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/**
- * The lock's host interface version, read tolerantly: C-track locks carry
- * `hostInterfaceVersion: number | null`; an OLDER lock without the field
- * counts as 1 when it has a host export and null when it does not. A present
- * but non-numeric field falls back to the same rule (never throws).
- */
-export function lockHostInterfaceVersion(lock: CompositionLock): number | null {
-  const raw: unknown = lock.hostInterfaceVersion;
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1) return raw;
-  const hasHostExport = lock.artifacts.some((artifact) => artifact.role === 'host-module');
-  return hasHostExport ? 1 : null;
-}
-
-/**
- * Parse the `x-aiapp-host-interface` request header onto a comparable value:
- * decimal digits -> number, "null" -> null, anything else -> undefined
- * (unknown form, treated as a mismatch: fail closed).
- */
-function parseInterfaceHeader(raw: string): number | null | undefined {
-  const value = raw.trim();
-  if (value === 'null') return null;
-  if (/^\d+$/.test(value)) return Number(value);
-  return undefined;
 }
 
 /**
@@ -929,6 +913,9 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           sendEmpty(res, 404);
           return;
         }
+        // Any /service/<alias> response is per-dispatch and never cacheable,
+        // mirroring the /host/* namespace posture.
+        res.setHeader('cache-control', 'no-store');
         await handleServiceDispatch(state, req, res, resolution, alias);
         return;
       }
@@ -941,25 +928,43 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       }
       const hostArtifact = byRole.get('host-module');
 
-      // Legacy-page compatibility (fail closed, BEFORE any dispatch, never
-      // auto-replayed). An absent header skips its check: header-less callers
-      // (curl, tests, first-generation pages) keep the plain behavior.
-      const pageRelease = headerValue(req, PAGE_RELEASE_HEADER);
-      if (pageRelease !== null && !verifyPageRelease(state.dbPath, pageRelease, resolution.appId, resolution.environment)) {
-        // The page names a release that is not a registered release of this
-        // App+environment: it can never become valid here — reload required.
-        sendJson(res, 409, RELOAD_REQUIRED_BODY, releaseId);
-        return;
-      }
-      const interfaceHeader = headerValue(req, HOST_INTERFACE_HEADER);
-      if (interfaceHeader !== null) {
-        const requested = parseInterfaceHeader(interfaceHeader);
-        if (requested === undefined || requested !== hostInterfaceVersion) {
-          // The page was built against a different host interface (or an
-          // unreadable one): refuse before dispatch; the page must reload.
-          sendJson(res, 409, RELOAD_REQUIRED_BODY, releaseId);
+      // Identity first: a session carrying a releaseId/generation binding is
+      // adjudicated by the session gate BEFORE the public page markers are
+      // consulted (the markers never substitute for identity).
+      const verifiedUser = await extractVerifiedSessionUser(state, req);
+      if (verifiedUser !== null) {
+        const bindingRefusal = sessionReleaseRefusal(
+          state,
+          verifiedUser,
+          releaseId,
+          resolution.appId,
+          resolution.environment,
+        );
+        if (bindingRefusal !== null) {
+          sendJsonError(res, 401, bindingRefusal);
           return;
         }
+      }
+
+      // Legacy-page compatibility (fail closed, BEFORE any dispatch, never
+      // auto-replayed). Absent markers skip the gate: header-less callers
+      // (curl, tests, first-generation pages) keep the plain behavior.
+      const pageRelease = headerValue(req, PAGE_RELEASE_HEADER);
+      const pageGate = evaluateHostInterfaceGate({
+        pageReleaseId: pageRelease,
+        pageReleaseVerified:
+          pageRelease === null
+            ? null
+            : verifyPageRelease(state.dbPath, pageRelease, resolution.appId, resolution.environment),
+        claim: parseHostInterfaceClaim(headerValue(req, HOST_INTERFACE_HEADER)),
+        currentHostInterfaceVersion: hostInterfaceVersion,
+      });
+      if (pageGate.gate === 'reload-required') {
+        // The page names a release that is not a live release of this
+        // App+environment, or claims an interface the current release no
+        // longer provides: it can never become valid here — reload required.
+        sendJson(res, 409, RELOAD_REQUIRED_BODY, releaseId);
+        return;
       }
 
       // The current release does not provide a host export at all: the host
@@ -1048,14 +1053,6 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
 
       await state.onBeforeHostDispatch?.({ releaseId, hostKey, service });
 
-      const verifiedUser = await extractVerifiedSessionUser(state, req);
-      const bindingRefusal = verifiedUser === null
-        ? null
-        : sessionReleaseRefusal(state, verifiedUser, releaseId, resolution.appId, resolution.environment);
-      if (bindingRefusal !== null) {
-        sendJsonError(res, 401, bindingRefusal);
-        return;
-      }
       const callContext: HostCallContext = {
         user: verifiedUser,
         caller: null,
@@ -1238,16 +1235,39 @@ async function handleServiceDispatch(
 ): Promise<void> {
   const { releaseId, lock } = resolution;
 
-  const pageRelease = headerValue(req, PAGE_RELEASE_HEADER);
-  let pageLock: CompositionLock | null = null;
-  if (pageRelease !== null) {
-    const resolvedPage = resolvePageReleaseLock(state.dbPath, pageRelease, resolution.appId, resolution.environment);
-    if (!resolvedPage.ok) {
-      sendJson(res, 409, RELOAD_REQUIRED_BODY, releaseId);
+  // Identity first, same seam and same precedence as `/host/*`: a session
+  // carrying a releaseId/generation binding gets the session gate verdict
+  // before the public page markers are consulted.
+  const user = await extractVerifiedSessionUser(state, req);
+  if (user !== null) {
+    const bindingRefusal = sessionReleaseRefusal(state, user, releaseId, resolution.appId, resolution.environment);
+    if (bindingRefusal !== null) {
+      sendJsonError(res, 401, bindingRefusal);
       return;
     }
-    pageLock = resolvedPage.lock;
   }
+
+  // Legacy-page compatibility (fail closed, BEFORE any dispatch): the claimed
+  // page release must be a live release of this App+environment, and its
+  // markers must match the interface the current release still provides.
+  // A session-less request with stale markers walks this gate before the
+  // mandatory service auth below.
+  const pageRelease = headerValue(req, PAGE_RELEASE_HEADER);
+  const resolvedPage =
+    pageRelease === null
+      ? null
+      : resolvePageReleaseLock(state.dbPath, pageRelease, resolution.appId, resolution.environment);
+  const pageGate = evaluateHostInterfaceGate({
+    pageReleaseId: pageRelease,
+    pageReleaseVerified: resolvedPage === null ? null : resolvedPage.ok,
+    claim: parseHostInterfaceClaim(headerValue(req, HOST_INTERFACE_HEADER)),
+    currentHostInterfaceVersion: lockHostInterfaceVersion(lock),
+  });
+  if (pageGate.gate === 'reload-required') {
+    sendJson(res, 409, RELOAD_REQUIRED_BODY, releaseId);
+    return;
+  }
+  const pageLock: CompositionLock | null = resolvedPage !== null && resolvedPage.ok ? resolvedPage.lock : null;
 
   const serviceRef = lock.serviceRefs?.find((item) => item.alias === alias);
   if (pageLock !== null) {
@@ -1270,7 +1290,6 @@ async function handleServiceDispatch(
     return;
   }
 
-  const user = await extractVerifiedSessionUser(state, req);
   if (user === null) {
     sendJsonError(res, 401, 'unauthorized: missing or invalid synthetic session');
     return;
@@ -1279,12 +1298,6 @@ async function handleServiceDispatch(
   const claimedUser = headerValue(req, 'x-aiapp-user');
   if (claimedUser !== null && claimedUser !== user.id) {
     sendJsonError(res, 403, 'forbidden: x-aiapp-user does not match authenticated session user');
-    return;
-  }
-
-  const bindingRefusal = sessionReleaseRefusal(state, user, releaseId, resolution.appId, resolution.environment);
-  if (bindingRefusal !== null) {
-    sendJsonError(res, 401, bindingRefusal);
     return;
   }
 
