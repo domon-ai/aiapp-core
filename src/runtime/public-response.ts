@@ -106,17 +106,17 @@ function splitEtagListTokens(header: string): string[] {
 
 /**
  * RFC 9110 If-None-Match evaluation with weak comparison: the header may be a
- * comma-separated validator list, carry a `W/` prefix, or be `*`. Empty and
- * absent headers never match.
+ * standalone `*` or a comma-separated validator list (optionally `W/`).
+ * Empty, absent, or mixed `*, <tag>` headers never match.
  */
 export function ifNoneMatchSatisfies(header: string | null | undefined, etag: string): boolean {
   if (header === null || header === undefined || header.length === 0 || etag.length === 0) {
     return false;
   }
+  if (header.trim() === '*') return true;
   for (const token of splitEtagListTokens(header)) {
     const candidate = token.trim();
-    if (candidate.length === 0) continue;
-    if (candidate === '*') return true;
+    if (candidate.length === 0 || candidate === '*') continue;
     const opaque = candidate.startsWith('W/') ? candidate.slice(2) : candidate;
     if (opaque === etag) return true;
   }
@@ -125,18 +125,18 @@ export function ifNoneMatchSatisfies(header: string | null | undefined, etag: st
 
 /**
  * RFC 9110 If-Match evaluation with strong comparison: weak (`W/`) validators
- * never match, even against themselves. Only `*` or an exact strong ETag match
- * satisfies the precondition.
+ * never match, even against themselves. Only standalone `*` or an exact strong
+ * ETag match satisfies the precondition.
  */
 export function ifMatchSatisfies(header: string | null | undefined, etag: string): boolean {
   if (header === null || header === undefined || header.length === 0 || etag.length === 0) {
     return false;
   }
   if (etag.startsWith('W/')) return false;
+  if (header.trim() === '*') return true;
   for (const token of splitEtagListTokens(header)) {
     const candidate = token.trim();
-    if (candidate.length === 0) continue;
-    if (candidate === '*') return true;
+    if (candidate.length === 0 || candidate === '*') continue;
     if (!candidate.startsWith('W/') && candidate === etag) return true;
   }
   return false;
@@ -163,7 +163,9 @@ export function evaluateAcceptHeader(
   const slashIdx = baseOffered.indexOf('/');
   const offeredType = slashIdx > 0 ? baseOffered.slice(0, slashIdx) : '';
 
-  let anyPositiveMatch = false;
+  let exactQ: number | null = null;
+  let typeQ: number | null = null;
+  let wildQ: number | null = null;
   for (const rawItem of header.split(',')) {
     const item = rawItem.trim();
     if (item.length === 0) return 'malformed';
@@ -185,17 +187,18 @@ export function evaluateAcceptHeader(
       }
     }
 
-    if (q > 0 && offeredType.length > 0) {
-      if (
-        mediaRange === '*/*' ||
-        mediaRange === `${offeredType}/*` ||
-        mediaRange === baseOffered
-      ) {
-        anyPositiveMatch = true;
+    if (offeredType.length > 0) {
+      if (mediaRange === baseOffered) {
+        exactQ = exactQ === null ? q : Math.max(exactQ, q);
+      } else if (mediaRange === `${offeredType}/*`) {
+        typeQ = typeQ === null ? q : Math.max(typeQ, q);
+      } else if (mediaRange === '*/*') {
+        wildQ = wildQ === null ? q : Math.max(wildQ, q);
       }
     }
   }
-  return anyPositiveMatch ? 'ok' : 'not-acceptable';
+  const effectiveQ = exactQ ?? typeQ ?? wildQ ?? 0;
+  return effectiveQ > 0 ? 'ok' : 'not-acceptable';
 }
 
 export type ByteRangeParseResult =
@@ -315,6 +318,7 @@ export function sendPublicBytes(
   ifNoneMatch?: string | null,
   ifMatch?: string | null,
   rangeHeader?: string | null,
+  ifRange?: string | null,
 ): void {
   const etag = publicEtag(releaseId, body);
   const isHtml = contentType.startsWith('text/html');
@@ -359,7 +363,9 @@ export function sendPublicBytes(
   let statusCode = code;
   if (code === 200) {
     res.setHeader('accept-ranges', 'bytes');
-    const rangeResult = parseByteRange(rangeHeader, body.byteLength);
+    const ifRangeMatches =
+      ifRange === null || ifRange === undefined || (!etag.startsWith('W/') && ifRange.trim() === etag);
+    const rangeResult = ifRangeMatches ? parseByteRange(rangeHeader, body.byteLength) : { kind: 'none' as const };
     if (rangeResult.kind === 'unsatisfiable') {
       res.statusCode = 416;
       res.setHeader('content-range', `bytes */${body.byteLength}`);

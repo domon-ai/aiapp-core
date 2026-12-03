@@ -826,13 +826,14 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
 
   const { releaseId, lock } = resolution;
 
-  let pathname: string;
+  let requestUrl: URL;
   try {
-    pathname = new URL(req.url ?? '/', 'http://aiapp-core.invalid').pathname;
+    requestUrl = new URL(req.url ?? '/', 'http://aiapp-core.invalid');
   } catch {
     sendEmpty(res, 404);
     return;
   }
+  const pathname = requestUrl.pathname;
 
   // Proxy-header smuggling gate: an upstream proxy sets each X-Forwarded-*
   // variant exactly once, so a repeated variant line is attacker input no
@@ -858,9 +859,26 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
   // unnamed /_aiapp/* paths stay 404 (a method answer would name a route
   // that does not exist).
   const aiappAllowedMethod = aiappRouteAllowedMethod(pathname);
-  if (aiappAllowedMethod !== null && method !== 'HEAD' && method !== aiappAllowedMethod) {
-    sendMethodNotAllowed(res, aiappAllowedMethod);
-    return;
+  if (aiappAllowedMethod !== null) {
+    if (method !== 'HEAD' && method !== aiappAllowedMethod) {
+      sendMethodNotAllowed(res, aiappAllowedMethod);
+      return;
+    }
+    const seenParams = new Set<string>();
+    for (const key of requestUrl.searchParams.keys()) {
+      if (seenParams.has(key)) {
+        sendJson(
+          res,
+          400,
+          { error: 'duplicate-query-param', message: `duplicate "${key}" query parameter` },
+          undefined,
+          undefined,
+          headOnly,
+        );
+        return;
+      }
+      seenParams.add(key);
+    }
   }
 
   const acceptHeader = rawHeaderValue(req, 'accept');
@@ -884,6 +902,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
   const ifNoneMatch = rawHeaderValue(req, 'if-none-match');
   const ifMatch = rawHeaderValue(req, 'if-match');
   const rangeHeader = rawHeaderValue(req, 'range');
+  const ifRange = rawHeaderValue(req, 'if-range');
 
   // Any /host/<service> response is per-dispatch and never cacheable, whatever
   // the method or outcome (including the method-miss 404s below): conditional
@@ -910,7 +929,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           serverTimingHeader(releaseId, hostInterfaceVersion),
         );
         applyFrameEmbeddingHeaders(res, frameAncestorsCsp(state.frameEmbeddingPolicy, '/'));
-        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch, ifMatch, rangeHeader);
+        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch, ifMatch, rangeHeader, ifRange);
         return;
       }
 
@@ -930,7 +949,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           serverTimingHeader(releaseId, hostInterfaceVersion),
         );
         applyFrameEmbeddingHeaders(res, frameAncestorsCsp(state.frameEmbeddingPolicy, '/detail'));
-        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch, ifMatch, rangeHeader);
+        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch, ifMatch, rangeHeader, ifRange);
         return;
       }
 
@@ -963,6 +982,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
             ifNoneMatch,
             ifMatch,
             rangeHeader,
+            ifRange,
           );
         } else {
           sendEmpty(res, 404);
@@ -1044,7 +1064,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           serverTimingHeader(releaseId, hostInterfaceVersion),
         );
         applyFrameEmbeddingHeaders(res, frameAncestorsCsp(state.frameEmbeddingPolicy, publicPage.path));
-        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch, ifMatch, rangeHeader);
+        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch, ifMatch, rangeHeader, ifRange);
         return;
       }
       if (publicPage.status === 'invalid-lock') {
