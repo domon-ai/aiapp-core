@@ -166,10 +166,11 @@ export function deriveDiscoveryTarget(topology) {
   };
 }
 
-async function probeRequest(urlString, { method, timeoutMs }) {
+async function probeRequest(urlString, { method, timeoutMs, headers }) {
   try {
     const response = await fetch(urlString, {
       method,
+      headers,
       redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -201,7 +202,43 @@ async function probeWorkerHealth(origin, timeoutMs) {
   return { ok: false, endpoint: null, httpStatus: attempts.at(-1)?.httpStatus ?? null, attempts };
 }
 
-async function probeWorkerEntry(origin, timeoutMs) {
+async function verifyEntryEtag(origin, entryHeaders, timeoutMs) {
+  const etagHeader = headerGet(entryHeaders, 'etag');
+  const etag = etagHeader === null ? '' : String(etagHeader).trim();
+  if (etag.length === 0) {
+    return {
+      ok: false,
+      etag: null,
+      revalidationStatus: null,
+      error: 'entry response is missing an ETag header',
+    };
+  }
+  const revalidation = await probeRequest(`${origin}/`, {
+    method: 'GET',
+    timeoutMs,
+    headers: { 'if-none-match': etag },
+  });
+  if (revalidation.error !== null) {
+    return {
+      ok: false,
+      etag,
+      revalidationStatus: null,
+      error: `etag revalidation request failed: ${revalidation.error}`,
+    };
+  }
+  await revalidation.response.text();
+  if (revalidation.status !== 304) {
+    return {
+      ok: false,
+      etag,
+      revalidationStatus: revalidation.status,
+      error: `expected 304 Not Modified for If-None-Match ${etag}, got status ${String(revalidation.status)}`,
+    };
+  }
+  return { ok: true, etag, revalidationStatus: revalidation.status, error: null };
+}
+
+async function probeWorkerEntry(origin, timeoutMs, { verifyEtag = false } = {}) {
   const probe = await probeRequest(`${origin}/`, { method: 'GET', timeoutMs });
   if (probe.error !== null) {
     return {
@@ -225,13 +262,19 @@ async function probeWorkerEntry(origin, timeoutMs) {
     };
   }
   const evaluation = evaluateSecurityHeaders(probe.headers);
+  let etag = null;
+  if (verifyEtag) {
+    etag = await verifyEntryEtag(origin, probe.headers, timeoutMs);
+  }
+  const ok = evaluation.ok && (etag === null || etag.ok);
   return {
-    ok: evaluation.ok,
-    reason: evaluation.ok ? null : 'entry-headers',
+    ok,
+    reason: !evaluation.ok ? 'entry-headers' : ok ? null : 'entry-etag',
     httpStatus: probe.status,
-    error: null,
+    error: !evaluation.ok || ok ? null : etag.error,
     failures: evaluation.failures,
     checks: evaluation.checks,
+    ...(verifyEtag ? { etag } : {}),
   };
 }
 
@@ -298,13 +341,13 @@ async function probeDiscovery(target, originByDomain, timeoutMs) {
   };
 }
 
-async function probeWorkerTarget(repoId, repo, worker, originByDomain, timeoutMs) {
+async function probeWorkerTarget(repoId, repo, worker, originByDomain, timeoutMs, verifyEtag) {
   const probedOrigin = mapOriginToOrigin(worker.origin, originByDomain);
   const healthStartedAt = Date.now();
   const health = await probeWorkerHealth(probedOrigin, timeoutMs);
   health.latencyMs = Date.now() - healthStartedAt;
   const entryStartedAt = Date.now();
-  const entry = await probeWorkerEntry(probedOrigin, timeoutMs);
+  const entry = await probeWorkerEntry(probedOrigin, timeoutMs, { verifyEtag });
   entry.latencyMs = Date.now() - entryStartedAt;
   return {
     repoId,
@@ -327,6 +370,7 @@ export async function runSmokeProbes({
   originByDomain = new Map(),
   timeoutMs = DEFAULT_TIMEOUT_MS,
   concurrency = DEFAULT_CONCURRENCY,
+  verifyEtag = false,
 }) {
   const startedAt = Date.now();
   const discoveryTarget = deriveDiscoveryTarget(topology);
@@ -349,7 +393,14 @@ export async function runSmokeProbes({
         const target = workerTargets[taskIndex];
         results[taskIndex] = {
           kind: 'worker',
-          value: await probeWorkerTarget(target.repoId, target.repo, target.worker, originByDomain, timeoutMs),
+          value: await probeWorkerTarget(
+            target.repoId,
+            target.repo,
+            target.worker,
+            originByDomain,
+            timeoutMs,
+            verifyEtag,
+          ),
         };
       } else {
         const discoveryStartedAt = Date.now();
@@ -402,6 +453,7 @@ export function parseSmokeCliArgs(argv) {
     originMapRaw: null,
     timeoutMs: DEFAULT_TIMEOUT_MS,
     concurrency: DEFAULT_CONCURRENCY,
+    verifyEtag: false,
     help: false,
   };
   const readValue = (arg, index, label) => {
@@ -417,6 +469,8 @@ export function parseSmokeCliArgs(argv) {
       opts.json = true;
     } else if (arg === '--use-default-topology') {
       opts.useDefaultTopology = true;
+    } else if (arg === '--verify-etag') {
+      opts.verifyEtag = true;
     } else if (arg === '--help' || arg === '-h') {
       opts.help = true;
     } else if (arg === '--topology') {
@@ -454,6 +508,7 @@ const USAGE_TEXT = [
   '  --topology <path>         Explicit staging-topology.json path (fail-closed on digest/schema error)',
   '  --use-default-topology    Use the built-in DEFAULT_STAGING_TOPOLOGY without reading the sync file',
   '  --origin-map <json|file>  Map topology domains to probe origins, as inline JSON or a JSON file path',
+  '  --verify-etag             Re-GET each HTML entry with If-None-Match and require 304 Not Modified',
   '  --timeout-ms <n>          Per-request timeout in milliseconds (default: 10000)',
   '  --concurrency <n>         Max workers probed in parallel (default: 4)',
   '  --help, -h                Show this help text',
@@ -480,6 +535,8 @@ function describeWorkerVerdict(worker) {
     parts.push(`entry=FAIL(status ${String(worker.entry.httpStatus)})`);
   } else if (worker.entry.reason === 'entry-unreachable') {
     parts.push(`entry=FAIL(${worker.entry.error})`);
+  } else if (worker.entry.reason === 'entry-etag') {
+    parts.push(`entry=FAIL(etag: ${worker.entry.error ?? 'etag validation failed'})`);
   } else {
     parts.push(`entry=FAIL(headers: ${worker.entry.failures.join(', ')})`);
   }
@@ -534,6 +591,7 @@ export async function runSmokeCheckCli(argv, streamOptions = {}) {
       originByDomain,
       timeoutMs: cli.timeoutMs,
       concurrency: cli.concurrency,
+      verifyEtag: cli.verifyEtag,
     });
     stdout.write(cli.json ? `${JSON.stringify(report, null, 2)}\n` : formatTextReport(report));
     return report.ok ? 0 : 1;

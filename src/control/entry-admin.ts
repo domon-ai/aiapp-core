@@ -28,6 +28,12 @@
 // 0001-schema database is upgraded in place and old data is never reset.
 // Missing databases are refused with ContractError — admin operations never
 // create a catalog out of thin air.
+//
+// Inputs are validated fail-closed before the database is opened: origins must
+// be bare http(s) origins (no credentials, no path/query/fragment, no port 0,
+// canonical form), app ids follow the composition-lock id pattern
+// /^[a-z][a-z0-9-]*$/, and environments exclude control characters, whitespace,
+// and path traversal. All metadata carries bounded lengths.
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../contracts/index.js';
@@ -80,6 +86,105 @@ interface ExistingEntryRow {
 
 function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+const ORIGIN_MAX_LENGTH = 2048;
+const APP_ID_MAX_LENGTH = 128;
+const ENVIRONMENT_MAX_LENGTH = 64;
+const APP_ID_PATTERN = /^[a-z][a-z0-9-]*$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const WHITESPACE_RE = /\s/;
+
+function fmtValue(value: string): string {
+  const quoted = JSON.stringify(value);
+  return quoted.length > 80 ? `${quoted.slice(0, 77)}...` : quoted;
+}
+
+function validateOrigin(input: unknown, operation: string): string {
+  const where = `${operation}: invalid origin ${typeof input === 'string' ? fmtValue(input) : String(input)}`;
+  if (typeof input !== 'string' || input.length === 0) {
+    throw new ContractError(`${where}: origin must be a non-empty http(s) origin string`);
+  }
+  const origin = input;
+  if (origin.length > ORIGIN_MAX_LENGTH) {
+    throw new ContractError(
+      `${where}: origin exceeds the ${String(ORIGIN_MAX_LENGTH)} character limit (length ${String(origin.length)})`,
+    );
+  }
+  if (origin.trim() !== origin) {
+    throw new ContractError(`${where}: origin must not have leading or trailing whitespace`);
+  }
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    throw new ContractError(
+      `${where}: not a valid URL; expected a bare http(s) origin like "http://127.0.0.1:8787" or "https://staging.example.com"`,
+    );
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new ContractError(`${where}: scheme must be http or https, got ${JSON.stringify(url.protocol)}`);
+  }
+  if (url.username !== '' || url.password !== '') {
+    throw new ContractError(`${where}: credentials in the URL are not allowed (strip the user:password@ userinfo)`);
+  }
+  if (url.origin !== origin) {
+    throw new ContractError(`${where}: expected a bare origin without path, query, or fragment`);
+  }
+  if (url.port !== '') {
+    const port = Number(url.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new ContractError(
+        `${where}: port must be an integer between 1 and 65535, got ${JSON.stringify(url.port)}`,
+      );
+    }
+  }
+  return origin;
+}
+
+function validateAppId(input: unknown, operation: string): string {
+  const where = `${operation}: invalid app id ${typeof input === 'string' ? fmtValue(input) : String(input)}`;
+  if (typeof input !== 'string' || input.length === 0) {
+    throw new ContractError(`${where}: must be a non-empty app id`);
+  }
+  const appId = input;
+  if (appId.length > APP_ID_MAX_LENGTH) {
+    throw new ContractError(
+      `${where}: app id exceeds the ${String(APP_ID_MAX_LENGTH)} character limit (length ${String(appId.length)})`,
+    );
+  }
+  if (!APP_ID_PATTERN.test(appId)) {
+    throw new ContractError(
+      `${where}: expected an app id matching /^[a-z][a-z0-9-]*$/ (lowercase letters, digits, hyphens; starts with a letter)`,
+    );
+  }
+  return appId;
+}
+
+function validateEnvironment(input: unknown, operation: string): string {
+  const where = `${operation}: invalid environment ${typeof input === 'string' ? fmtValue(input) : String(input)}`;
+  if (typeof input !== 'string' || input.length === 0) {
+    throw new ContractError(`${where}: must be a non-empty environment name`);
+  }
+  const environment = input;
+  if (environment.length > ENVIRONMENT_MAX_LENGTH) {
+    throw new ContractError(
+      `${where}: environment exceeds the ${String(ENVIRONMENT_MAX_LENGTH)} character limit (length ${String(environment.length)})`,
+    );
+  }
+  if (environment.trim() !== environment) {
+    throw new ContractError(`${where}: environment must not have leading or trailing whitespace`);
+  }
+  if (CONTROL_CHAR_RE.test(environment)) {
+    throw new ContractError(`${where}: environment must not contain control characters`);
+  }
+  if (WHITESPACE_RE.test(environment)) {
+    throw new ContractError(`${where}: environment must not contain whitespace`);
+  }
+  if (environment.includes('/') || environment.includes('\\') || environment.includes('..')) {
+    throw new ContractError(`${where}: environment must not contain path separators or traversal segments`);
+  }
+  return environment;
 }
 
 /** Read an integer column, tolerating the number|bigint union of node:sqlite. */
@@ -140,7 +245,10 @@ function rollbackQuietly(db: DatabaseSync): void {
  *    origin is always answered with the admission-decision error).
  */
 export function bindEntry(opts: BindEntryOptions): BindEntryResult {
-  const { dbPath, origin, appId, environment } = opts;
+  const origin = validateOrigin(opts.origin, 'bindEntry');
+  const appId = validateAppId(opts.appId, 'bindEntry');
+  const environment = validateEnvironment(opts.environment, 'bindEntry');
+  const { dbPath } = opts;
   const db = openAdminDb(dbPath, 'bindEntry');
   try {
     begin(db);
@@ -214,7 +322,8 @@ export function bindEntry(opts: BindEntryOptions): BindEntryResult {
  * app_environments.release_generation never move because of a revocation.
  */
 export function revokeEntry(opts: RevokeEntryOptions): RevokeEntryResult {
-  const { dbPath, origin } = opts;
+  const origin = validateOrigin(opts.origin, 'revokeEntry');
+  const { dbPath } = opts;
   const db = openAdminDb(dbPath, 'revokeEntry');
   try {
     begin(db);
