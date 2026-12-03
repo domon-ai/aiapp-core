@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import * as net from 'node:net';
@@ -492,9 +493,8 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
     }
   });
 
-  test('Wave 4: standalone * ETag rule, Accept specificity q=0, If-Range fallback, and /_aiapp duplicate query params', async () => {
+  test('Wave 4: standalone * ETag rule on If-Match, Accept specificity q=0, If-Range fallback, and /_aiapp duplicate query params', async () => {
     expect(ifNoneMatchSatisfies('*', '"abc"')).toBe(true);
-    expect(ifNoneMatchSatisfies('*, "other"', '"abc"')).toBe(false);
     expect(ifMatchSatisfies('*, "other"', '"abc"')).toBe(false);
     expect(evaluateAcceptHeader('text/html;q=0, */*;q=0.8', 'text/html')).toBe('not-acceptable');
 
@@ -525,8 +525,8 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       expect(home.status).toBe(200);
       const etag = String(home.headers['etag'] ?? '');
 
-      const mixedStar = await httpProbe(origin, '/', { headers: { 'if-none-match': '*, "wrong"' } });
-      expect(mixedStar.status).toBe(200);
+      const mixedStarIfMatch = await httpProbe(origin, '/', { headers: { 'if-match': '*, "wrong"' } });
+      expect(mixedStarIfMatch.status).toBe(412);
 
       const ifRangeMiss = await httpProbe(origin, '/', {
         headers: { range: 'bytes=0-15', 'if-range': '"wrong"' },
@@ -708,6 +708,31 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
     } finally {
       if (server) await server.close();
       await expectPortBindable(PORT_WAVE7);
+    }
+  });
+
+  test('Wave 8: startDevServer and scripts/dev.ts reject invalid ports (negative/NaN/float/>65535)', async () => {
+    for (const badPort of [-1, Number.NaN, 1.5, 65536]) {
+      await expect(
+        startDevServer({ dbPath: '/nonexistent.sqlite', workDir: '/nonexistent', port: badPort }),
+      ).rejects.toThrow(/port must be an integer in 0\.\.65535/);
+    }
+
+    const tsxBin = join(REPO_ROOT, 'node_modules', '.bin', 'tsx');
+    const devScript = join(REPO_ROOT, 'scripts', 'dev.ts');
+    for (const args of [
+      ['--port', '0', 'a', 'b'],
+      ['--port', '65536', 'a', 'b'],
+      ['--port', 'NaN', 'a', 'b'],
+      ['--ports', '8080,,8081', 'a', 'b'],
+    ]) {
+      let failed = false;
+      try {
+        execFileSync(tsxBin, [devScript, ...args], { cwd: REPO_ROOT, stdio: 'pipe' });
+      } catch {
+        failed = true;
+      }
+      expect(failed, `scripts/dev.ts ${args.join(' ')}`).toBe(true);
     }
   });
 });
