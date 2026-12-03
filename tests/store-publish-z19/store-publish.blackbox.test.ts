@@ -929,4 +929,103 @@ test.describe('store-publish/1 black-box acceptance (S195)', () => {
     expect(existsSync(`${fixture.dbPath}-journal`)).toBe(false);
     expect(fixture.dbSha256()).toBe(hashBeforeReads);
   });
+
+  test('11. every HTTP response carries the standard security headers (200/400/401/403/404/405/409)', async () => {
+    const fixture = await launchStandardFixture();
+
+    const expectSecurityHeaders = (label: string, headers: Headers): void => {
+      expect(headers.get('x-content-type-options'), `${label}: x-content-type-options`).toBe('nosniff');
+      expect(headers.get('x-frame-options'), `${label}: x-frame-options`).toBe('DENY');
+      expect(headers.get('referrer-policy'), `${label}: referrer-policy`).toBe('no-referrer');
+      expect(headers.get('cache-control'), `${label}: cache-control`).toBe('no-store');
+    };
+
+    const notFound = await fetch(`${fixture.baseUrl}/no-such-route`);
+    expect(notFound.status).toBe(404);
+    expectSecurityHeaders('404 unknown route', notFound.headers);
+    await notFound.text();
+
+    const wrongMethod = await fetch(`${fixture.baseUrl}/store-publish/1/publish`, { method: 'GET' });
+    expect(wrongMethod.status).toBe(405);
+    expect(wrongMethod.headers.get('allow')).toBe('POST');
+    expectSecurityHeaders('405 method-not-allowed', wrongMethod.headers);
+    await wrongMethod.text();
+
+    const unauthorized = await fetch(`${fixture.baseUrl}/store-publish/1/publish`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        operationId: 'op-s195-headers-noauth',
+        appId: APP_ID,
+        environment: ENVIRONMENT,
+        candidateReleaseId: candidates.v1.releaseId,
+        expectedGeneration: 0,
+      }),
+    });
+    expect(unauthorized.status).toBe(401);
+    expectSecurityHeaders('401 unauthorized', unauthorized.headers);
+    await unauthorized.text();
+
+    const published = await fixture.publish({
+      operationId: 'op-s195-headers-1',
+      appId: APP_ID,
+      environment: ENVIRONMENT,
+      candidateReleaseId: candidates.v1.releaseId,
+      expectedGeneration: 0,
+    });
+    expect(published.status).toBe(200);
+    expectSecurityHeaders('200 publish', published.headers);
+
+    const badField = await fixture.publish({
+      operationId: 'op-s195-headers-2',
+      appId: APP_ID,
+      environment: ENVIRONMENT,
+      candidateReleaseId: candidates.v1.releaseId,
+      expectedGeneration: 0,
+      unexpectedField: true,
+    });
+    expect(badField.status).toBe(400);
+    expectSecurityHeaders('400 unexpected field', badField.headers);
+
+    const forbidden = await fixture.publish({
+      operationId: 'op-s195-headers-3',
+      appId: 'other-app',
+      environment: ENVIRONMENT,
+      candidateReleaseId: candidates.v1.releaseId,
+      expectedGeneration: 1,
+    });
+    expect(forbidden.status).toBe(403);
+    expectSecurityHeaders('403 scope-forbidden', forbidden.headers);
+
+    const staleGeneration = await fixture.publish({
+      operationId: 'op-s195-headers-4',
+      appId: APP_ID,
+      environment: ENVIRONMENT,
+      candidateReleaseId: candidates.v2.releaseId,
+      expectedGeneration: 5,
+    });
+    expect(staleGeneration.status).toBe(409);
+    expect(staleGeneration.json['error']).toBe('generation-conflict');
+    expectSecurityHeaders('409 generation-conflict', staleGeneration.headers);
+
+    const statusRes = await fixture.getStatus();
+    expect(statusRes.status).toBe(200);
+    expectSecurityHeaders('200 status', statusRes.headers);
+
+    const operationRes = await fixture.getOperation('op-s195-headers-1');
+    expect(operationRes.status).toBe(200);
+    expectSecurityHeaders('200 get-operation', operationRes.headers);
+
+    const unknownOperation = await fixture.getOperation('op-s195-headers-missing');
+    expect(unknownOperation.status).toBe(404);
+    expectSecurityHeaders('404 unknown-operation', unknownOperation.headers);
+
+    await assertUnchangedAfterRejection({
+      fixture,
+      expectedActiveReleaseId: candidates.v1.releaseId,
+      expectedGeneration: 1,
+      expectedLedgerCount: 1,
+      rejectedOperationId: 'op-s195-headers-4',
+    });
+  });
 });
