@@ -654,8 +654,8 @@ function parseAffectedInterfaceVersion(input: unknown): AffectedInterfaceVersion
 }
 
 function parseInterfaceVersion(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new ContractError(`interfaceVersions entries must be finite numbers, got ${describeValue(value)}`);
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new ContractError(`interfaceVersions entries must be positive safe integers, got ${describeValue(value)}`);
   }
   return value;
 }

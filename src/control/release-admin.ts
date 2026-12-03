@@ -841,7 +841,7 @@ function readHostInterfaceVersion(lockJson: string): number | null {
   }
   if (!isRecord(parsed) || !Object.hasOwn(parsed, 'hostInterfaceVersion')) return null;
   const value = parsed['hostInterfaceVersion'];
-  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) return null;
   return value;
 }
 

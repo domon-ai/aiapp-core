@@ -29,13 +29,15 @@ function assertNoPollutionKeys(value: unknown, where: string, file: string, what
     return;
   }
   if (!isPlainRecord(value)) return;
-  for (const key of Object.keys(value)) {
+  for (const key of Object.getOwnPropertyNames(value)) {
     if (POLLUTION_KEYS.has(key)) {
       throw new ContractError(
         `${what} (${file}) carries the prototype-pollution key "${key}" at ${where}; refusing to parse`,
       );
     }
-    assertNoPollutionKeys(value[key], `${where}.${key}`, file, what);
+    if (Object.hasOwn(value, key) && Object.prototype.propertyIsEnumerable.call(value, key)) {
+      assertNoPollutionKeys(value[key], `${where}.${key}`, file, what);
+    }
   }
 }
 
@@ -78,12 +80,16 @@ function stableStringify(value: unknown, indent: string, where: string): string 
   if (!isPlainRecord(value)) {
     throw new ContractError(`stableJsonStringify: only plain objects are serializable at ${where}`);
   }
-  const keys = Object.keys(value);
-  for (const key of keys) {
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new ContractError(`stableJsonStringify: only plain objects are serializable at ${where}`);
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
     if (POLLUTION_KEYS.has(key)) {
       throw new ContractError(`stableJsonStringify: prototype-pollution key "${key}" at ${where}`);
     }
   }
+  const keys = Object.keys(value);
   if (keys.length === 0) return '{}';
   const parts = keys
     .sort()

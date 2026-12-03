@@ -36,7 +36,7 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { inflateSync } from 'node:zlib';
 
-import { ContractError, digestOf } from '../contracts/index.js';
+import { canonicalJson, ContractError, digestOf } from '../contracts/index.js';
 import type { AppServiceRef, Digest } from '../contracts/index.js';
 
 /** Conservative single-PNG raw byte limit (64 KiB). */
@@ -2409,7 +2409,7 @@ function injectJsonManifestScript(
         `export "${ctx.exportName}" (${ctx.sourcePath}): the shell has no </body> tag to inject the ${label} before`,
     );
   }
-  const json = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const json = canonicalJson(payload).replace(/</g, '\\u003c');
   const tag = `<script id="${id}" type="application/json">${json}</script>`;
   return `${html.slice(0, last.index)}${tag}${html.slice(last.index)}`;
 }
