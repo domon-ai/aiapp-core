@@ -47,6 +47,18 @@ function parseArgs(argv: string[]): ParsedArgs {
   return { shellOnly, workDir, dbPath, origins };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseJsonObject(raw: string, filePath: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(raw);
+  if (!isRecord(parsed)) {
+    throw new Error(`${filePath}: expected JSON object`);
+  }
+  return parsed;
+}
+
 function createTempResolvedAppInput(resolvedApp: unknown): {
   tempInputDir: string;
   tempAppJsonPath: string;
@@ -78,7 +90,7 @@ async function main(): Promise<void> {
   mkdirSync(workDir, { recursive: true });
 
   const baseAppJsonPath = join(exampleDir, args.shellOnly ? 'app-shell-only.json' : 'app.json');
-  const rawApp = JSON.parse(readFileSync(baseAppJsonPath, 'utf8')) as Record<string, unknown>;
+  const rawApp = parseJsonObject(readFileSync(baseAppJsonPath, 'utf8'), baseAppJsonPath);
 
   let effectiveAppJsonPath = baseAppJsonPath;
   let tempInputDir: string | undefined;
