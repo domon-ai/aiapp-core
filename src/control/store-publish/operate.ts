@@ -876,12 +876,20 @@ function parseStoredPublishResult(row: LedgerRow): StorePublishResult {
       `${OPERATION_NAME}: store_publish_operations.response_json for (${row.publisher}, ${row.operationId}) is not an object`,
     );
   }
+  for (const key of Object.getOwnPropertyNames(parsed)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new ContractError(
+        `${OPERATION_NAME}: store_publish_operations.response_json for (${row.publisher}, ${row.operationId}) contains forbidden key "${key}"`,
+      );
+    }
+  }
   const rec: Record<string, unknown> = Object.fromEntries(Object.entries(parsed));
   if (
     rec['status'] !== 'published' ||
     typeof rec['releaseId'] !== 'string' ||
     typeof rec['generation'] !== 'number' ||
     !Number.isSafeInteger(rec['generation']) ||
+    rec['generation'] < 0 ||
     typeof rec['origin'] !== 'string' ||
     typeof rec['activatedAt'] !== 'string'
   ) {
