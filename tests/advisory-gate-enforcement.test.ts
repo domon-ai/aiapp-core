@@ -798,4 +798,45 @@ test.describe('advisory phased enforcement gate', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('malformed Cookie encoding and invalid x-aiapp-page-release fail closed without dispatch', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'aiapp-ep2-w16-cookie-page-'));
+    const workDir = join(root, 'work');
+    const dbPath = join(root, 'catalog.sqlite');
+    runMigrations(dbPath);
+    const dispatchCalls: string[] = [];
+    let server: DevServer | undefined;
+
+    try {
+      server = await startDevServer({
+        dbPath,
+        workDir,
+        port: GATE_PORT,
+        gateway: makeEchoGateway(dispatchCalls),
+      });
+      registerRelease({ name: 'r1', domains: [server.origin], hostInterfaceVersion: 1 }, dbPath, workDir);
+
+      const badCookieService = await fetch(`${server.origin}/service/unknown`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          cookie: 'aiapp_session=%E0%A4%A',
+        },
+        body: '{}',
+      });
+      expect(badCookieService.status).toBe(404);
+
+      const badPageRelease = await probe(server.origin, '/host/greet', {
+        method: 'POST',
+        pageRelease: 'unknown-release-id',
+        hostInterface: '1',
+      });
+      expect(badPageRelease.status).toBe(409);
+      expect(parseJsonObject(badPageRelease.body)).toEqual({ error: 'reload_required' });
+      expect(dispatchCalls).toHaveLength(0);
+    } finally {
+      if (server !== undefined) await server.close().catch(() => {});
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
