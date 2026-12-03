@@ -380,19 +380,43 @@ async function main() {
     mkdirSync(join(dshDir, 'node_modules', '@types', 'react'), { recursive: true });
     writeFileSync(
       join(dshDir, 'node_modules', '@deepseek-ai', 'cordis', 'package.json'),
-      JSON.stringify({ name: '@deepseek-ai/cordis', version: '0.0.0-stub' }),
+      JSON.stringify({ name: '@deepseek-ai/cordis', version: '0.0.0-stub', exports: { '.': './index.js' } }),
       'utf8',
     );
     writeFileSync(
       join(dshDir, 'node_modules', 'react', 'package.json'),
-      JSON.stringify({ name: 'react', version: '19.3.1' }),
+      JSON.stringify({
+        name: 'react',
+        version: '19.3.1',
+        exports: { '.': './index.js', './jsx-runtime': './jsx-runtime.js' },
+      }),
       'utf8',
     );
     writeFileSync(
       join(dshDir, 'node_modules', '@types', 'react', 'package.json'),
-      JSON.stringify({ name: '@types/react', version: '19.2.18' }),
+      JSON.stringify({
+        name: '@types/react',
+        version: '19.2.18',
+        types: 'index.d.ts',
+        exports: { '.': { types: './index.d.ts' }, './jsx-runtime': { types: './jsx-runtime.d.ts' } },
+      }),
       'utf8',
     );
+
+    const dshVerifyManifestOnly = runPrepScript(
+      sandboxRepo,
+      ['--only', 'examples/dsh-boot-handoff', '--verify', '--json'],
+      unreachableEnv,
+    );
+    assert.equal(dshVerifyManifestOnly.exitCode, 1);
+    assert.equal(dshVerifyManifestOnly.json?.ok, false);
+    assert.equal(dshVerifyManifestOnly.json?.results?.[0]?.status, 'missing_deps');
+
+    writeFileSync(join(dshDir, 'node_modules', '@deepseek-ai', 'cordis', 'index.js'), 'export {};\n', 'utf8');
+    writeFileSync(join(dshDir, 'node_modules', 'react', 'index.js'), 'export {};\n', 'utf8');
+    writeFileSync(join(dshDir, 'node_modules', 'react', 'jsx-runtime.js'), 'export {};\n', 'utf8');
+    writeFileSync(join(dshDir, 'node_modules', '@types', 'react', 'index.d.ts'), 'export {};\n', 'utf8');
+    writeFileSync(join(dshDir, 'node_modules', '@types', 'react', 'jsx-runtime.d.ts'), 'export {};\n', 'utf8');
 
     const dshVerifyPresent = runPrepScript(
       sandboxRepo,

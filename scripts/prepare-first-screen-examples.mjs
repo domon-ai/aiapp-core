@@ -20,7 +20,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -30,6 +30,16 @@ export const APPROVED_EXAMPLES = Object.freeze([
   'examples/dsh-official-composer',
   'examples/official-idle-startup',
 ]);
+
+export const REQUIRED_PUBLIC_ENTRYPOINTS = Object.freeze({
+  react: Object.freeze(['.', './jsx-runtime']),
+  'react-dom': Object.freeze(['.', './client']),
+  '@deepseek-ai/dsh-client-ui-renderer': Object.freeze(['./client']),
+  'use-sync-external-store': Object.freeze(['.', './shim/with-selector']),
+  zustand: Object.freeze(['.', './vanilla', './middleware', './shallow']),
+  '@types/react': Object.freeze(['.', './jsx-runtime']),
+  '@types/react-dom': Object.freeze(['.', './client']),
+});
 
 const EXACT_SEMVER_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
@@ -125,7 +135,235 @@ function readJsonFile(filePath) {
   return JSON.parse(readFileSync(filePath, 'utf8'));
 }
 
-function verifyLeafDependencies(exampleDir) {
+function isExistingFile(filePath) {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function formatEntrypointSpecifier(pkgName, subpath) {
+  if (subpath === '.') return pkgName;
+  return `${pkgName}/${subpath.replace(/^\.\//, '')}`;
+}
+
+function resolveContainedPath(pkgDir, relPath) {
+  if (typeof relPath !== 'string' || relPath.trim().length === 0) return null;
+  if (relPath.startsWith('/')) return null;
+  const candidate = resolve(pkgDir, relPath);
+  const rel = relative(pkgDir, candidate);
+  if (rel === '..' || rel.startsWith(`..${sep}`)) return null;
+  return candidate;
+}
+
+function resolveRelativeTarget(pkgDir, relPath, allowExtensionless) {
+  const base = resolveContainedPath(pkgDir, relPath);
+  if (!base) return null;
+  if (isExistingFile(base)) {
+    return `./${relative(pkgDir, base).replaceAll('\\', '/')}`;
+  }
+  if (!allowExtensionless) return null;
+
+  const extensions = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.d.ts'];
+  for (const ext of extensions) {
+    const withExt = `${base}${ext}`;
+    if (isExistingFile(withExt)) {
+      return `./${relative(pkgDir, withExt).replaceAll('\\', '/')}`;
+    }
+  }
+  for (const idx of ['index.js', 'index.mjs', 'index.cjs', 'index.ts', 'index.d.ts']) {
+    const withIdx = join(base, idx);
+    if (isExistingFile(withIdx)) {
+      return `./${relative(pkgDir, withIdx).replaceAll('\\', '/')}`;
+    }
+  }
+  return null;
+}
+
+function extractExportTarget(exportVal, isTypePkg) {
+  if (typeof exportVal === 'string') {
+    return exportVal.trim().length > 0 ? exportVal : null;
+  }
+  if (Array.isArray(exportVal)) {
+    for (const item of exportVal) {
+      const hit = extractExportTarget(item, isTypePkg);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (exportVal && typeof exportVal === 'object') {
+    const keys = Object.keys(exportVal);
+    if (isTypePkg) {
+      const preferred = ['types', 'default', ...keys.filter((k) => k.startsWith('types@'))];
+      for (const k of preferred) {
+        if (Object.prototype.hasOwnProperty.call(exportVal, k)) {
+          const hit = extractExportTarget(exportVal[k], true);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    }
+    const preferred = ['import', 'module', 'browser', 'default', 'node', 'require', 'source'];
+    for (const k of preferred) {
+      if (Object.prototype.hasOwnProperty.call(exportVal, k)) {
+        const hit = extractExportTarget(exportVal[k], false);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+  return null;
+}
+
+function lookupExportsSubpath(exportsField, subpath) {
+  if (typeof exportsField === 'string' || Array.isArray(exportsField)) {
+    return subpath === '.' ? { exported: true, value: exportsField } : { exported: false };
+  }
+  if (exportsField && typeof exportsField === 'object') {
+    const keys = Object.keys(exportsField);
+    const hasSubpathKeys = keys.some((k) => k.startsWith('.'));
+    if (!hasSubpathKeys) {
+      return subpath === '.' ? { exported: true, value: exportsField } : { exported: false };
+    }
+    if (Object.prototype.hasOwnProperty.call(exportsField, subpath)) {
+      return { exported: true, value: exportsField[subpath] };
+    }
+    for (const key of keys) {
+      const starIdx = key.indexOf('*');
+      if (starIdx === -1) continue;
+      const prefix = key.slice(0, starIdx);
+      const suffix = key.slice(starIdx + 1);
+      if (subpath.startsWith(prefix) && subpath.endsWith(suffix) && subpath.length >= prefix.length + suffix.length) {
+        const matched = subpath.slice(prefix.length, subpath.length - suffix.length);
+        const rawVal = exportsField[key];
+        const substitute = (v) => {
+          if (typeof v === 'string') return v.replaceAll('*', matched);
+          if (Array.isArray(v)) return v.map(substitute);
+          if (v && typeof v === 'object') {
+            return Object.fromEntries(Object.entries(v).map(([ck, cv]) => [ck, substitute(cv)]));
+          }
+          return v;
+        };
+        return { exported: true, value: substitute(rawVal) };
+      }
+    }
+    return { exported: false };
+  }
+  return { exported: false };
+}
+
+function requiredSubpathsForPackage(pkgName, installedPkg) {
+  if (Object.prototype.hasOwnProperty.call(REQUIRED_PUBLIC_ENTRYPOINTS, pkgName)) {
+    return REQUIRED_PUBLIC_ENTRYPOINTS[pkgName];
+  }
+  const exp = installedPkg.exports;
+  if (exp && typeof exp === 'object' && !Array.isArray(exp)) {
+    const subpathKeys = Object.keys(exp).filter((k) => k.startsWith('.') && k !== './package.json' && !k.includes('*'));
+    if (subpathKeys.length > 0 && !subpathKeys.includes('.')) {
+      return subpathKeys;
+    }
+  }
+  return ['.'];
+}
+
+function verifyPackageEntrypoint(pkgDir, installedPkg, pkgName, subpath) {
+  const specifier = formatEntrypointSpecifier(pkgName, subpath);
+  const isTypePkg = pkgName.startsWith('@types/');
+
+  if (installedPkg.exports !== undefined && installedPkg.exports !== null) {
+    const lookup = lookupExportsSubpath(installedPkg.exports, subpath);
+    if (!lookup.exported) {
+      return {
+        specifier,
+        subpath,
+        ok: false,
+        reason: `public entrypoint "${specifier}" is not exported by ${pkgName}/package.json`,
+      };
+    }
+    const target = extractExportTarget(lookup.value, isTypePkg);
+    if (!target) {
+      return {
+        specifier,
+        subpath,
+        ok: false,
+        reason: `public entrypoint "${specifier}" has no resolvable ${isTypePkg ? 'types' : 'runtime'} target in ${pkgName}/package.json exports`,
+      };
+    }
+    const resolved = resolveRelativeTarget(pkgDir, target, false);
+    if (!resolved) {
+      return {
+        specifier,
+        subpath,
+        ok: false,
+        target,
+        reason: `public entrypoint "${specifier}" resolves to missing file "${target}"`,
+      };
+    }
+    return { specifier, subpath, ok: true, resolved };
+  }
+
+  if (subpath === '.') {
+    const candidates = isTypePkg
+      ? [installedPkg.types, installedPkg.typings, 'index.d.ts']
+      : [installedPkg.module, installedPkg.main, 'index.js'];
+    for (const candidate of candidates) {
+      if (typeof candidate !== 'string' || candidate.trim().length === 0) continue;
+      const resolved = resolveRelativeTarget(pkgDir, candidate, true);
+      if (resolved) {
+        return { specifier, subpath, ok: true, resolved };
+      }
+    }
+    return {
+      specifier,
+      subpath,
+      ok: false,
+      reason: `public entrypoint "${specifier}" resolves to missing entry file in ${pkgName}`,
+    };
+  }
+
+  const directResolved = resolveRelativeTarget(pkgDir, subpath, true);
+  if (directResolved) {
+    return { specifier, subpath, ok: true, resolved: directResolved };
+  }
+  const subPkgPath = resolveContainedPath(pkgDir, join(subpath, 'package.json'));
+  if (subPkgPath && isExistingFile(subPkgPath)) {
+    try {
+      const subPkg = readJsonFile(subPkgPath);
+      const subCandidates = isTypePkg
+        ? [subPkg.types, subPkg.typings, 'index.d.ts']
+        : [subPkg.module, subPkg.main, 'index.js'];
+      for (const candidate of subCandidates) {
+        if (typeof candidate !== 'string' || candidate.trim().length === 0) continue;
+        const resolved = resolveRelativeTarget(dirname(subPkgPath), candidate, true);
+        if (resolved) {
+          return {
+            specifier,
+            subpath,
+            ok: true,
+            resolved: `./${relative(pkgDir, resolve(dirname(subPkgPath), resolved)).replaceAll('\\', '/')}`,
+          };
+        }
+      }
+    } catch {
+      return {
+        specifier,
+        subpath,
+        ok: false,
+        reason: `public entrypoint "${specifier}" has unreadable subpath package.json`,
+      };
+    }
+  }
+
+  return {
+    specifier,
+    subpath,
+    ok: false,
+    reason: `public entrypoint "${specifier}" cannot be resolved in ${pkgName}`,
+  };
+}
+
+export function verifyLeafDependencies(exampleDir) {
   const pkgPath = join(exampleDir, 'package.json');
   const pkg = readJsonFile(pkgPath);
   const declaredEntries = [
@@ -147,11 +385,8 @@ function verifyLeafDependencies(exampleDir) {
   const missing = [];
 
   for (const entry of declaredEntries) {
-    const installedPkgPath = join(
-      nodeModulesDir,
-      ...entry.name.split('/'),
-      'package.json',
-    );
+    const installedPkgDir = join(nodeModulesDir, ...entry.name.split('/'));
+    const installedPkgPath = join(installedPkgDir, 'package.json');
 
     if (entry.spec.startsWith('file:')) {
       const targetRel = entry.spec.slice('file:'.length);
@@ -208,10 +443,31 @@ function verifyLeafDependencies(exampleDir) {
       continue;
     }
 
+    const requiredSubpaths = requiredSubpathsForPackage(entry.name, installedPkg);
+    const entrypoints = requiredSubpaths.map((subpath) =>
+      verifyPackageEntrypoint(installedPkgDir, installedPkg, entry.name, subpath),
+    );
+    const missingEntrypoints = entrypoints.filter((ep) => !ep.ok);
+
+    if (missingEntrypoints.length > 0) {
+      const detail = {
+        ...entry,
+        ok: false,
+        installedVersion,
+        entrypoints,
+        missingEntrypoints,
+        reason: `unresolved public entrypoint(s): ${missingEntrypoints.map((ep) => ep.reason).join('; ')}`,
+      };
+      dependencies.push(detail);
+      missing.push(detail);
+      continue;
+    }
+
     dependencies.push({
       ...entry,
       ok: true,
       installedVersion,
+      entrypoints,
     });
   }
 
@@ -304,6 +560,7 @@ function remediationCommands(relPath) {
     offlinePrewarmed: `node scripts/prepare-first-screen-examples.mjs --only ${relPath} --offline`,
     rawPnpmOnline: `pnpm --dir ${relPath} install --frozen-lockfile${workspaceFlags}`,
     rawPnpmOffline: `pnpm --dir ${relPath} install --frozen-lockfile${workspaceFlags} --offline`,
+    cleanReinstallOffline: `rm -rf ${relPath}/node_modules && pnpm --dir ${relPath} install --frozen-lockfile${workspaceFlags} --offline`,
   };
 }
 
@@ -474,9 +731,17 @@ function main() {
         const missingList = item.verification.missing
           .map((m) => `${m.name}@${m.spec} (${m.reason})`)
           .join(', ');
+        const hasBrokenEntrypoints = item.verification.missing.some(
+          (m) => Array.isArray(m.missingEntrypoints) && m.missingEntrypoints.length > 0,
+        );
         console.error(`[FAIL] ${item.example}: missing/mismatched leaf deps: ${missingList}`);
         console.error(`       First-time (online):  ${item.remediation.firstTimeOnline}`);
         console.error(`       Prewarmed (offline):  ${item.remediation.offlinePrewarmed}`);
+        if (hasBrokenEntrypoints) {
+          console.error(
+            `       Corrupt/partial node_modules? Reinstall cleanly: ${item.remediation.cleanReinstallOffline}`,
+          );
+        }
       } else if (item.status === 'install_failed') {
         console.error(
           `[FAIL] ${item.example}: pnpm exited ${item.install.exitCode}${item.install.errorCode ? ` (${item.install.errorCode})` : ''}`,
