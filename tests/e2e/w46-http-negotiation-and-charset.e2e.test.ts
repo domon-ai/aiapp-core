@@ -478,6 +478,29 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
       expect(hostKv404.headers.get('cache-control')).toBe('no-store');
       expect(hostKv404.headers.get('x-content-type-options')).toBe('nosniff');
 
+      // 2h. POST /host/kv 413 oversized body, OPTIONS /host/kv 404, and /_aiapp/stats 405 Allow: GET
+      const hostKv413 = await fetch(`${providerOrigin}/host/kv`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ pad: 'x'.repeat(1024 * 1024 + 64) }),
+      });
+      expect(hostKv413.status).toBe(413);
+      expect(hostKv413.headers.get('cache-control')).toBe('no-store');
+      expect(hostKv413.headers.get('x-content-type-options')).toBe('nosniff');
+
+      const optHostKv404 = await fetch(`${providerOrigin}/host/kv`, { method: 'OPTIONS' });
+      expect(optHostKv404.status).toBe(404);
+      expect(optHostKv404.headers.get('cache-control')).toBe('no-store');
+      expect(optHostKv404.headers.get('x-content-type-options')).toBe('nosniff');
+
+      for (const method of ['POST', 'PUT', 'DELETE'] as const) {
+        const stats405 = await fetch(`${providerOrigin}/_aiapp/stats`, { method });
+        expect(stats405.status, `${method} /_aiapp/stats`).toBe(405);
+        expect(stats405.headers.get('allow'), `${method} /_aiapp/stats`).toBe('GET');
+        expect(stats405.headers.get('cache-control'), `${method} /_aiapp/stats`).toBe('no-store');
+        expect(stats405.headers.get('x-content-type-options'), `${method} /_aiapp/stats`).toBe('nosniff');
+      }
+
       const statsMid = parseJsonRecord(await (await fetch(`${peerOrigin}/_aiapp/stats`)).text(), 'stats mid');
       expect(statsMid['serviceDispatches']).toBe(dispatchesBefore);
 
