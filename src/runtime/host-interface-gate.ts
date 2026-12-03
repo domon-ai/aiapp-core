@@ -70,7 +70,7 @@ export function parseHostInterfaceClaim(raw: string | null): HostInterfaceClaim 
 }
 
 export function evaluateHostInterfaceGate(input: HostInterfaceGateInput): HostInterfaceGateVerdict {
-  if (input.pageReleaseId !== null && input.pageReleaseVerified !== true) {
+  if (input.pageReleaseId !== null && (input.pageReleaseId.trim().length === 0 || input.pageReleaseVerified !== true)) {
     return { gate: 'reload-required' };
   }
   const current = input.currentHostInterfaceVersion;

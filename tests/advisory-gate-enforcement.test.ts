@@ -702,4 +702,60 @@ test.describe('advisory phased enforcement gate', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('empty/whitespace releaseId and targetReleaseId fail closed across gate, advisory, and release-admin', () => {
+    expect(
+      evaluateHostInterfaceGate({
+        pageReleaseId: '   ',
+        pageReleaseVerified: true,
+        claim: parseHostInterfaceClaim('1'),
+        currentHostInterfaceVersion: 1,
+      }),
+    ).toEqual({ gate: 'reload-required' });
+
+    const store = createAdvisoryStore();
+    expect(() =>
+      findAffected(store, {
+        subject: {
+          appId: APP_ID,
+          environment: ENVIRONMENT,
+          releaseId: '   ',
+          pageReleaseId: null,
+          referencedExports: [],
+        },
+        now: T_NOTIFY,
+      }),
+    ).toThrow(/subject\.releaseId must be a non-empty string/);
+
+    expect(() =>
+      prepareActivation({
+        dbPath: '/nonexistent/catalog.sqlite',
+        workDir: '/nonexistent/work',
+        appId: APP_ID,
+        environment: ENVIRONMENT,
+        targetReleaseId: '  ',
+      }),
+    ).toThrow(/targetReleaseId must be a non-empty string/);
+
+    expect(() =>
+      activateRelease({
+        dbPath: '/nonexistent/catalog.sqlite',
+        workDir: '/nonexistent/work',
+        appId: APP_ID,
+        environment: ENVIRONMENT,
+        targetReleaseId: '',
+        expectedReleaseGeneration: 0,
+      }),
+    ).toThrow(/targetReleaseId must be a non-empty string/);
+
+    expect(() =>
+      rollbackRelease({
+        dbPath: '/nonexistent/catalog.sqlite',
+        appId: APP_ID,
+        environment: ENVIRONMENT,
+        targetReleaseId: '   ',
+        expectedGeneration: 0,
+      }),
+    ).toThrow(/targetReleaseId must be a non-empty string/);
+  });
 });

@@ -371,6 +371,12 @@ export interface PrepareResult {
   targetReleaseId: string;
 }
 
+function validateTargetReleaseId(targetReleaseId: string, operation: string): void {
+  if (typeof targetReleaseId !== 'string' || targetReleaseId.trim().length === 0) {
+    throw new ContractError(`${operation}: targetReleaseId must be a non-empty string`);
+  }
+}
+
 export function prepareActivation(opts: {
   dbPath: string;
   workDir: string;
@@ -380,6 +386,7 @@ export function prepareActivation(opts: {
   busyTimeoutMs?: number;
 }): PrepareResult {
   const { dbPath, workDir, appId, environment } = opts;
+  if (opts.targetReleaseId !== undefined) validateTargetReleaseId(opts.targetReleaseId, 'prepareActivation');
   const busyTimeoutMs = validateBusyTimeoutMs(opts.busyTimeoutMs, 'prepareActivation');
   let targetReleaseId: string;
   let workDirLock: CompositionLock | undefined;
@@ -433,6 +440,7 @@ export function activateRelease(opts: {
   busyTimeoutMs?: number;
 }): ActivateResult {
   const { dbPath, workDir, appId, environment, targetReleaseId, expectedReleaseGeneration } = opts;
+  validateTargetReleaseId(targetReleaseId, 'activateRelease');
   if (!Number.isSafeInteger(expectedReleaseGeneration) || expectedReleaseGeneration < 0) {
     throw new ContractError(
       `activateRelease: expectedReleaseGeneration must be a non-negative integer, got ${expectedReleaseGeneration}`,
@@ -561,6 +569,7 @@ export function rollbackRelease(opts: {
   busyTimeoutMs?: number;
 }): RollbackResult {
   const { dbPath, appId, environment, expectedGeneration } = opts;
+  if (opts.targetReleaseId !== undefined) validateTargetReleaseId(opts.targetReleaseId, 'rollbackRelease');
   if (typeof expectedGeneration !== 'number' || !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0) {
     throw new ContractError(
       `rollbackRelease: expectedGeneration must be a non-negative safe integer, got ${String(expectedGeneration)}`,

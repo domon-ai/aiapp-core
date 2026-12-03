@@ -347,6 +347,9 @@ function actionFor(advisory: ReleaseAdvisory, nowIso: string): AdvisoryAction {
 }
 
 export function findAffected(store: AdvisoryStore, opts: { subject: AdvisorySubject; now: string }): AdvisoryMatch[] {
+  if (opts.subject.releaseId.trim().length === 0) {
+    throw new ContractError('findAffected: subject.releaseId must be a non-empty string');
+  }
   const nowIso = parseIsoTime(opts.now, 'now');
   const bucket = resolveCanaryBucket(opts.subject);
   const matches: AdvisoryMatch[] = [];
