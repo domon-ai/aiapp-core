@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { expect, test, type APIRequestContext, type BrowserContext, type Page, type Request, type Route } from '@playwright/test';
+import { expect, test, type APIRequestContext, type BrowserContext, type Page, type Request, type Route, type TestInfo } from '@playwright/test';
 
 import {
   loadCrossAppControl,
@@ -156,6 +156,70 @@ async function fetchViewUrls(
   expect(map['react-app'], '#aiapp-views 应包含 react-app').toBeTruthy();
   expect(map['ondemand-inspector'], '#aiapp-views 应包含 ondemand-inspector').toBeTruthy();
   return map;
+}
+
+interface Case4PageDiagnostics {
+  bootPhase?: string;
+  aiappTiming: unknown;
+  deferredAutoSettled: boolean;
+  staticShellCount: number;
+  reactWorkspaceMounted: string | null;
+  deferredStates: Record<string, string | null>;
+}
+
+async function collectCase4PageDiagnostics(page: Page): Promise<Case4PageDiagnostics | { pageEvaluateError: string }> {
+  return await page
+    .evaluate(() => {
+      const g = globalThis as unknown as {
+        document: {
+          documentElement: { dataset: Record<string, string | undefined> };
+          querySelector(selector: string): { getAttribute(name: string): string | null } | null;
+          querySelectorAll(selectors: string): ArrayLike<{
+            getAttribute(name: string): string | null;
+          }>;
+        };
+        __aiappTiming?: unknown;
+        __deferredAutoSettled?: boolean;
+      };
+      const deferredStates: Record<string, string | null> = {};
+      for (const el of Array.from(g.document.querySelectorAll('[data-deferred-module]'))) {
+        deferredStates[el.getAttribute('data-deferred-module') ?? ''] =
+          el.getAttribute('data-deferred-state');
+      }
+      return {
+        bootPhase: g.document.documentElement.dataset['aiappBootPhase'],
+        aiappTiming: g.__aiappTiming ?? null,
+        deferredAutoSettled: g.__deferredAutoSettled === true,
+        staticShellCount: g.document.querySelectorAll('#static-shell').length,
+        reactWorkspaceMounted:
+          g.document.querySelector('#react-workspace')?.getAttribute('data-react-mounted') ?? null,
+        deferredStates,
+      };
+    })
+    .catch((err: unknown) => ({
+      pageEvaluateError: err instanceof Error ? err.message : String(err),
+    }));
+}
+
+async function attachCase4Diagnostics(
+  testInfo: TestInfo,
+  page: Page,
+  consoleErrors: string[],
+  pageErrors: string[],
+  onDemandRequests: string[],
+  gatewayStats: LoaderGatewayStats,
+): Promise<void> {
+  const report = {
+    pageState: await collectCase4PageDiagnostics(page),
+    consoleErrors,
+    pageErrors,
+    onDemandRequests,
+    gatewayStats,
+  };
+  await testInfo.attach('r8-case4-diagnostics', {
+    body: `${JSON.stringify(report, null, 2)}\n`,
+    contentType: 'application/json',
+  });
 }
 
 test.describe('React 首屏接管与同窗基线（R8 真实浏览器黑盒验收）', () => {
@@ -459,7 +523,7 @@ test.describe('React 首屏接管与同窗基线（R8 真实浏览器黑盒验�
     }
   });
 
-  test('用例 4：无点击自动补加载 vs 按需模块 + 同窗基线报告', async ({ browser, request }) => {
+  test('用例 4：无点击自动补加载 vs 按需模块 + 同窗基线报告', async ({ browser, request }, testInfo) => {
     const app = fullApp!;
     const shellOnly = shellOnlyApp!;
     const viewUrls = await fetchViewUrls(app.origin, request);
@@ -480,6 +544,8 @@ test.describe('React 首屏接管与同窗基线（R8 真实浏览器黑盒验�
 
     // 4B. 完整应用无点击自动补加载 + 按需加载 + 同窗基线指标
     const context: BrowserContext = await browser.newContext();
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
     try {
       const page: Page = await context.newPage();
       const onDemandRequests: string[] = [];
@@ -487,6 +553,12 @@ test.describe('React 首屏接管与同窗基线（R8 真实浏览器黑盒验�
         if (new URL(req.url()).pathname === onDemandPath) {
           onDemandRequests.push(req.url());
         }
+      });
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') consoleErrors.push(msg.text());
+      });
+      page.on('pageerror', (err) => {
+        pageErrors.push(err.message);
       });
 
       await page.addInitScript(`
@@ -537,87 +609,104 @@ test.describe('React 首屏接管与同窗基线（R8 真实浏览器黑盒验�
       const loaderGetsBefore = statsBefore.loaderGets;
       const loaderBindsBefore = statsBefore.loaderBinds;
       const dispatchesBefore = statsBefore.businessDispatches ?? 0;
-      await page.goto(app.origin, { waitUntil: 'domcontentloaded' });
+      try {
+        await page.goto(app.origin, { waitUntil: 'domcontentloaded' });
 
-      await page.waitForFunction(
-        () => (globalThis as unknown as Record<string, unknown>).__deferredAutoSettled === true,
-      );
+        await page.waitForFunction(
+          () => (globalThis as unknown as Record<string, unknown>).__deferredAutoSettled === true,
+          undefined,
+          { timeout: 20_000 },
+        );
 
-      const timings = await page.evaluate(
-        () =>
-          (
-            globalThis as unknown as {
-              __aiappTiming?: {
-                navStart: number;
-                shellVisibleMs?: number;
-                shellVisibleBeforeReact?: boolean;
-                reactReadyMs?: number;
-                deferredAutoSettledMs?: number;
-              };
-            }
-          ).__aiappTiming,
-      );
-      expect(timings?.shellVisibleBeforeReact).toBe(true);
-      expect(typeof timings?.shellVisibleMs).toBe('number');
-      expect(typeof timings?.reactReadyMs).toBe('number');
-      expect(timings!.shellVisibleMs!).toBeLessThanOrEqual(timings!.reactReadyMs!);
-      await expect(page.locator('#react-workspace')).toBeVisible();
-      await expect(page.locator('#static-shell')).toHaveCount(0);
+        const timings = await page.evaluate(
+          () =>
+            (
+              globalThis as unknown as {
+                __aiappTiming?: {
+                  navStart: number;
+                  shellVisibleMs?: number;
+                  shellVisibleBeforeReact?: boolean;
+                  reactReadyMs?: number;
+                  deferredAutoSettledMs?: number;
+                };
+              }
+            ).__aiappTiming,
+        );
+        expect(timings?.shellVisibleBeforeReact).toBe(true);
+        expect(typeof timings?.shellVisibleMs).toBe('number');
+        expect(typeof timings?.reactReadyMs).toBe('number');
+        expect(timings!.shellVisibleMs!).toBeLessThanOrEqual(timings!.reactReadyMs!);
+        await expect(page.locator('#react-workspace')).toBeVisible();
+        await expect(page.locator('#static-shell')).toHaveCount(0);
 
-      await expect(page.locator('[data-deferred-module="auto-outline"]')).toHaveAttribute(
-        'data-deferred-state',
-        'ready',
-      );
-      await expect(page.locator('[data-deferred-module="auto-shortcuts"]')).toHaveAttribute(
-        'data-deferred-state',
-        'ready',
-      );
-      await expect(page.locator('[data-deferred-module="ondemand-inspector"]')).toHaveAttribute(
-        'data-deferred-state',
-        'idle',
-      );
-      expect(onDemandRequests).toEqual([]);
+        await expect(page.locator('[data-deferred-module="auto-outline"]')).toHaveAttribute(
+          'data-deferred-state',
+          'ready',
+        );
+        await expect(page.locator('[data-deferred-module="auto-shortcuts"]')).toHaveAttribute(
+          'data-deferred-state',
+          'ready',
+        );
+        await expect(page.locator('[data-deferred-module="ondemand-inspector"]')).toHaveAttribute(
+          'data-deferred-state',
+          'idle',
+        );
+        expect(onDemandRequests).toEqual([]);
 
-      const statsAfterAuto = app.gatewayStats();
-      expect(statsAfterAuto.loaderGets - loaderGetsBefore).toBe(0);
-      expect(statsAfterAuto.loaderBinds - loaderBindsBefore).toBe(0);
-      expect((statsAfterAuto.businessDispatches ?? 0) - dispatchesBefore).toBe(0);
+        const statsAfterAuto = app.gatewayStats();
+        expect(statsAfterAuto.loaderGets - loaderGetsBefore).toBe(0);
+        expect(statsAfterAuto.loaderBinds - loaderBindsBefore).toBe(0);
+        expect((statsAfterAuto.businessDispatches ?? 0) - dispatchesBefore).toBe(0);
 
-      // 点击按需模块按钮
-      await page.locator('#load-ondemand-btn').click();
-      await expect(page.locator('[data-deferred-module="ondemand-inspector"]')).toHaveAttribute(
-        'data-deferred-state',
-        'ready',
-      );
-      expect(onDemandRequests.length).toBeGreaterThanOrEqual(1);
-      const statsAfterOnDemand = app.gatewayStats();
-      expect(statsAfterOnDemand.loaderGets - loaderGetsBefore).toBe(0);
-      expect(statsAfterOnDemand.loaderBinds - loaderBindsBefore).toBe(0);
-      expect((statsAfterOnDemand.businessDispatches ?? 0) - dispatchesBefore).toBe(0);
+        // 点击按需模块按钮
+        await page.locator('#load-ondemand-btn').click();
+        await expect(page.locator('[data-deferred-module="ondemand-inspector"]')).toHaveAttribute(
+          'data-deferred-state',
+          'ready',
+        );
+        expect(onDemandRequests.length).toBeGreaterThanOrEqual(1);
+        const statsAfterOnDemand = app.gatewayStats();
+        expect(statsAfterOnDemand.loaderGets - loaderGetsBefore).toBe(0);
+        expect(statsAfterOnDemand.loaderBinds - loaderBindsBefore).toBe(0);
+        expect((statsAfterOnDemand.businessDispatches ?? 0) - dispatchesBefore).toBe(0);
 
-      // 首次真实宿主动作耗时
-      const tActionStart = performance.now();
-      const [hostResp] = await Promise.all([
-        page.waitForResponse(
-          (resp) => new URL(resp.url()).pathname === '/host/analyzeDraft' && resp.request().method() === 'POST',
-        ),
-        page.locator('#react-first-action-btn').click(),
-      ]);
-      expect(hostResp.status()).toBe(200);
-      const firstHostActionMs = Number((performance.now() - tActionStart).toFixed(2));
+        // 首次真实宿主动作耗时
+        const tActionStart = performance.now();
+        const [hostResp] = await Promise.all([
+          page.waitForResponse(
+            (resp) => new URL(resp.url()).pathname === '/host/analyzeDraft' && resp.request().method() === 'POST',
+          ),
+          page.locator('#react-first-action-btn').click(),
+        ]);
+        expect(hostResp.status()).toBe(200);
+        const firstHostActionMs = Number((performance.now() - tActionStart).toFixed(2));
 
-      const baselineReport = {
-        shellVisibleMs: timings?.shellVisibleMs ?? null,
-        reactReadyMs: timings?.reactReadyMs ?? null,
-        deferredAutoSettledMs: timings?.deferredAutoSettledMs ?? null,
-        firstHostActionMs,
-        shellOnlyComparison: {
-          shellOnlyVisibleMs,
-          scriptRequests: 0,
-          hostAnalyzeStatus: 404,
-        },
-      };
-      console.log('AIAPP_R8_BASELINE_JSON:', JSON.stringify(baselineReport));
+        const baselineReport = {
+          shellVisibleMs: timings?.shellVisibleMs ?? null,
+          reactReadyMs: timings?.reactReadyMs ?? null,
+          deferredAutoSettledMs: timings?.deferredAutoSettledMs ?? null,
+          firstHostActionMs,
+          shellOnlyComparison: {
+            shellOnlyVisibleMs,
+            scriptRequests: 0,
+            hostAnalyzeStatus: 404,
+          },
+        };
+        console.log('AIAPP_R8_BASELINE_JSON:', JSON.stringify(baselineReport));
+      } catch (err) {
+        await attachCase4Diagnostics(
+          testInfo,
+          page,
+          consoleErrors,
+          pageErrors,
+          onDemandRequests,
+          app.gatewayStats(),
+        );
+        throw err;
+      }
+
+      expect(consoleErrors).toEqual([]);
+      expect(pageErrors).toEqual([]);
     } finally {
       await context.close();
     }
