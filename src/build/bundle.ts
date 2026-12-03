@@ -13,8 +13,17 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import type { Plugin } from 'esbuild';
 
-import { ContractError, digestOf } from '../contracts/index.js';
-import type { ExportDependencyDecl, PublishedExportInput } from '../contracts/index.js';
+import {
+  ContractError,
+  digestOf,
+  parseDepImportSpecifier,
+  resolveSharedExternalTarget,
+} from '../contracts/index.js';
+import type {
+  ExportDependencyDecl,
+  PublishedExportInput,
+  SharedExternalEntry,
+} from '../contracts/index.js';
 import type { BuildTarget } from './module-map.js';
 
 /** Identifies the export being bundled, for error messages. */
@@ -28,6 +37,10 @@ export interface BundleContext {
   dependencies?: ExportDependencyDecl[];
   /** Pre-built, content-addressed exports indexed by `${packageId}@${version}#${exportName}`. */
   publishedDeps?: ReadonlyMap<string, PublishedExportInput>;
+  /** Deduplicated host-provided shared external dependencies excluded from plugin bundles. */
+  sharedExternals?: readonly SharedExternalEntry[];
+  /** Optional observer called when a shared external specifier is matched during bundling. */
+  onExternalMatched?: (importSpecifier: string, resolvedPath: string) => void;
   /** Target host platform for bundling (defaults to `'workerd'`). */
   target?: BuildTarget;
 }
@@ -41,7 +54,6 @@ interface BundleFlavor {
 }
 
 const MAX_ESBUILD_ERRORS = 5;
-const DEP_SPECIFIER_RE = /^aiapp:dep\/([^/]+)\/(.+)$/;
 const KERNEL_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 /** Format the canonical index key for a published export. */
@@ -212,6 +224,9 @@ async function runBundle(
   if (flavor.rewriteDshHostExternals) {
     plugins.push(createDshHostExternalsPlugin(flavor.buildTarget ?? ctx.target ?? 'workerd'));
   }
+  if (ctx.sharedExternals !== undefined && ctx.sharedExternals.length > 0) {
+    plugins.push(createSharedExternalsPlugin(ctx.sharedExternals, ctx.onExternalMatched));
+  }
   let result;
   try {
     result = await build({
@@ -262,16 +277,26 @@ function createPublishedDepsPlugin(
     name: 'aiapp-published-deps',
     setup(pluginBuild) {
       pluginBuild.onResolve({ filter: /^aiapp:dep\// }, (args) => {
-        const match = DEP_SPECIFIER_RE.exec(args.path);
-        if (match === null) {
-          const err = new ContractError(
-            `plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) export "${ctx.exportName}": ` +
-              `invalid dependency specifier "${args.path}" (expected "aiapp:dep/<packageId>/<exportName>")`,
+        let packageId: string;
+        let exportName: string;
+        try {
+          const parsed = parseDepImportSpecifier(
+            args.path,
+            `plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) export "${ctx.exportName}"`,
           );
+          packageId = parsed.packageId;
+          exportName = parsed.exportName;
+        } catch (error) {
+          const err =
+            error instanceof ContractError
+              ? error
+              : new ContractError(
+                  `plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) export "${ctx.exportName}": ` +
+                    `invalid dependency specifier "${args.path}" (expected "aiapp:dep/<packageId>/<exportName>")`,
+                );
           onError(err);
           return { errors: [{ text: err.message }] };
         }
-        const [, packageId, exportName] = match;
         const decl = declared.find((d) => d.packageId === packageId && d.exportName === exportName);
         if (decl === undefined) {
           const err = new ContractError(
@@ -298,7 +323,15 @@ function createPublishedDepsPlugin(
           onError(err);
           return { errors: [{ text: err.message }] };
         }
-        if (pub.exportKind === 'shell' || (pub.exportKind as string) === 'public-detail') {
+        if (decl.artifactDigest !== undefined && pub.artifactDigest !== decl.artifactDigest) {
+          const err = new ContractError(
+            `plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) export "${ctx.exportName}": ` +
+              `dependency "${key}" artifactDigest mismatch (declared ${decl.artifactDigest}, actual ${pub.artifactDigest})`,
+          );
+          onError(err);
+          return { errors: [{ text: err.message }] };
+        }
+        if (pub.exportKind === 'shell' || pub.exportKind === 'public-detail') {
           const err = new ContractError(
             `plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) export "${ctx.exportName}": ` +
               `cannot import ${pub.exportKind} export "${key}" as a module dependency`,
@@ -320,6 +353,31 @@ function createPublishedDepsPlugin(
           return { errors: [{ text: err.message }] };
         }
         return { contents: pub.bytes, loader: 'js' };
+      });
+    },
+  };
+}
+
+function createSharedExternalsPlugin(
+  externals: readonly SharedExternalEntry[],
+  onMatched?: (importSpecifier: string, resolvedPath: string) => void,
+): Plugin {
+  return {
+    name: 'aiapp-shared-externals',
+    setup(pluginBuild) {
+      pluginBuild.onResolve({ filter: /^[^./]/ }, (args) => {
+        if (args.path.startsWith('aiapp:dep/')) {
+          return null;
+        }
+        const match = resolveSharedExternalTarget(args.path, externals);
+        if (match === null) {
+          return null;
+        }
+        onMatched?.(args.path, match.resolvedPath);
+        return {
+          path: match.resolvedPath,
+          external: true,
+        };
       });
     },
   };

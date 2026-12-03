@@ -14,8 +14,21 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'no
 import type { Stats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { ContractError, canonicalJson, digestOf } from '../contracts/index.js';
-import type { Digest, ExportDependencyDecl, ExportKind, PublishedExportInput } from '../contracts/index.js';
+import {
+  ContractError,
+  canonicalJson,
+  digestOf,
+  parseManifestPackageId,
+  parsePackageDependencyLock,
+  verifyPackageDependencyLockIntegrity,
+} from '../contracts/index.js';
+import type {
+  Digest,
+  ExportDependencyDecl,
+  ExportKind,
+  PackageDependencyLock,
+  PublishedExportInput,
+} from '../contracts/index.js';
 import { runMigrations } from './index.js';
 import { ReleaseLockTimeoutError } from './release-admin.js';
 
@@ -61,6 +74,19 @@ export interface RevokeAppServiceOptions {
   exportName: string;
   interfaceVersion: number;
   busyTimeoutMs?: number;
+}
+
+export interface VerifyPublishedExportLockOptions {
+  readonly dbPath: string;
+  readonly workDir?: string;
+  readonly artifactDir?: string;
+  readonly lock: PackageDependencyLock;
+}
+
+export interface VerifiedPublishedExportLockResult {
+  readonly lockDigest: Digest;
+  readonly rootDigest: Digest;
+  readonly verifiedDependencyCount: number;
 }
 
 function errText(err: unknown): string {
@@ -181,7 +207,7 @@ function validateAndNormalizeInput(
   if (item.sourceKind !== 'local') {
     throw new ContractError(`${operation}: item.sourceKind must be "local", got ${String(item.sourceKind)}`);
   }
-  requireNonEmptyString(item.packageId, 'item.packageId', operation);
+  parseManifestPackageId(item.packageId, `${operation}: item.packageId`);
   requireNonEmptyString(item.version, 'item.version', operation);
   requireNonEmptyString(item.exportName, 'item.exportName', operation);
   requireNonEmptyString(item.mediaType, 'item.mediaType', operation);
@@ -238,11 +264,29 @@ function validateAndNormalizeInput(
     if (dep === null || typeof dep !== 'object') {
       throw new ContractError(`${operation}: item.dependencies[${index}] must be an object`);
     }
-    return {
-      packageId: requireNonEmptyString(dep.packageId, `item.dependencies[${index}].packageId`, operation),
-      version: requireNonEmptyString(dep.version, `item.dependencies[${index}].version`, operation),
-      exportName: requireNonEmptyString(dep.exportName, `item.dependencies[${index}].exportName`, operation),
-    };
+    const packageId = parseManifestPackageId(
+      dep.packageId,
+      `${operation}: item.dependencies[${index}].packageId`,
+    );
+    const version = requireNonEmptyString(
+      dep.version,
+      `item.dependencies[${index}].version`,
+      operation,
+    );
+    const exportName = requireNonEmptyString(
+      dep.exportName,
+      `item.dependencies[${index}].exportName`,
+      operation,
+    );
+    if (dep.artifactDigest !== undefined) {
+      if (typeof dep.artifactDigest !== 'string' || !DIGEST_RE.test(dep.artifactDigest)) {
+        throw new ContractError(
+          `${operation}: invalid item.dependencies[${index}].artifactDigest "${String(dep.artifactDigest)}"`,
+        );
+      }
+      return { packageId, version, exportName, artifactDigest: dep.artifactDigest };
+    }
+    return { packageId, version, exportName };
   });
   const depsJson = canonicalJson(normalizedDeps);
 
@@ -398,7 +442,7 @@ export function publishExport(opts: PublishExportOptions): PublishExportResult {
 
 export function readPublishedExport(opts: ReadPublishedExportOptions): PublishedExportInput {
   const { dbPath, workDir } = opts;
-  const packageId = requireNonEmptyString(opts.packageId, 'packageId', 'readPublishedExport');
+  const packageId = parseManifestPackageId(opts.packageId, 'readPublishedExport: packageId');
   const version = requireNonEmptyString(opts.version, 'version', 'readPublishedExport');
   const exportName = requireNonEmptyString(opts.exportName, 'exportName', 'readPublishedExport');
 
@@ -557,7 +601,7 @@ export function readPublishedExport(opts: ReadPublishedExportOptions): Published
 
 export function revokePublishedExport(opts: RevokePublishedExportOptions): { revoked: boolean } {
   const { dbPath } = opts;
-  const packageId = requireNonEmptyString(opts.packageId, 'packageId', 'revokePublishedExport');
+  const packageId = parseManifestPackageId(opts.packageId, 'revokePublishedExport: packageId');
   const version = requireNonEmptyString(opts.version, 'version', 'revokePublishedExport');
   const exportName = requireNonEmptyString(opts.exportName, 'exportName', 'revokePublishedExport');
   const busyTimeoutMs = validateBusyTimeoutMs(opts.busyTimeoutMs, 'revokePublishedExport');
@@ -651,4 +695,48 @@ export function revokeAppService(opts: RevokeAppServiceOptions): { revoked: bool
   } finally {
     db.close();
   }
+}
+
+/**
+ * Verify a PackageDependencyLock against the published catalog database and
+ * on-disk content-addressed artifacts (read-only, fail-closed on missing,
+ * revoked, or SHA-256/byteSize-mismatched artifacts).
+ */
+export function verifyPublishedExportLock(
+  opts: VerifyPublishedExportLockOptions,
+): VerifiedPublishedExportLockResult {
+  const verifiedLock = parsePackageDependencyLock(opts.lock, 'verifyPublishedExportLock.lock');
+  const rootExport = readPublishedExport({
+    dbPath: opts.dbPath,
+    ...(opts.workDir !== undefined ? { workDir: opts.workDir } : {}),
+    ...(opts.artifactDir !== undefined ? { artifactDir: opts.artifactDir } : {}),
+    packageId: verifiedLock.packageId,
+    version: verifiedLock.version,
+    exportName: verifiedLock.exportName,
+    expectedDigest: verifiedLock.artifactDigest,
+  });
+
+  const resolvedDeps: PublishedExportInput[] = verifiedLock.dependencies.map((dep) =>
+    readPublishedExport({
+      dbPath: opts.dbPath,
+      ...(opts.workDir !== undefined ? { workDir: opts.workDir } : {}),
+      ...(opts.artifactDir !== undefined ? { artifactDir: opts.artifactDir } : {}),
+      packageId: dep.packageId,
+      version: dep.version,
+      exportName: dep.exportName,
+      expectedDigest: dep.artifactDigest,
+    }),
+  );
+
+  verifyPackageDependencyLockIntegrity({
+    lock: verifiedLock,
+    rootBytes: rootExport.bytes,
+    dependencyArtifacts: resolvedDeps,
+  });
+
+  return {
+    lockDigest: verifiedLock.lockDigest,
+    rootDigest: rootExport.artifactDigest,
+    verifiedDependencyCount: resolvedDeps.length,
+  };
 }

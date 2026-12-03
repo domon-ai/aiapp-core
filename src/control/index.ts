@@ -449,6 +449,7 @@ export {
   readPublishedExport,
   revokeAppService,
   revokePublishedExport,
+  verifyPublishedExportLock,
 } from './exports-admin.js';
 export type {
   PublishExportOptions,
@@ -456,6 +457,8 @@ export type {
   ReadPublishedExportOptions,
   RevokeAppServiceOptions,
   RevokePublishedExportOptions,
+  VerifiedPublishedExportLockResult,
+  VerifyPublishedExportLockOptions,
 } from './exports-admin.js';
 
 export {

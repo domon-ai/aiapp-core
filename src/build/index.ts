@@ -30,12 +30,15 @@ import { version as ESBUILD_VERSION } from 'esbuild';
 
 import {
   ContractError,
+  createPackageDependencyLock,
   digestOf,
   digestOfJson,
   parseAppDeclaration,
   parseBuildInfo,
   parseCompositionLock,
+  parseManifestPackageId,
   parsePluginManifest,
+  verifyPackageDependencyLockIntegrity,
 } from '../contracts/index.js';
 import type {
   AppAssembledExportRef,
@@ -53,8 +56,11 @@ import type {
   DshKernelPin,
   ExportDependencyDecl,
   ExportKind,
+  PackageDependencyLock,
   PluginManifest,
   PublishedExportInput,
+  SharedExternalEntry,
+  SharedExternalInput,
 } from '../contracts/index.js';
 import {
   bundleClient,
@@ -66,6 +72,15 @@ import {
   verifyPublishedExport,
 } from './bundle.js';
 import type { BundleContext } from './bundle.js';
+import {
+  resolvePluginExportDependencies,
+  resolveSharedExternals,
+} from './packaging.js';
+import type {
+  ResolvePluginExportDepsArgs,
+  ResolveSharedExternalsArgs,
+  ResolvedPluginDependencies,
+} from './packaging.js';
 import {
   assembleWorkerdModuleMap,
   CORDIS_SHIM_SOURCE,
@@ -101,6 +116,8 @@ export {
   CORDIS_SHIM_SOURCE,
   DEVICE_FS_UNSUPPORTED_STUB_SOURCE,
   normalizeDshKernelForWorkerd,
+  resolvePluginExportDependencies,
+  resolveSharedExternals,
 };
 export type {
   AppPublicPageDecl,
@@ -108,6 +125,9 @@ export type {
   BuildTarget,
   CapabilityLayer,
   DeviceTargetManifest,
+  ResolvePluginExportDepsArgs,
+  ResolveSharedExternalsArgs,
+  ResolvedPluginDependencies,
   WorkerdModuleEntry,
   WorkerdModuleMap,
   WorkerdModuleRole,
@@ -126,6 +146,10 @@ export interface BuildOptions {
   dshKernelBase?: { pin: DshKernelPin; content: Buffer };
   /** Target host platform (`'workerd'` default, or `'device'` for native/Tauri builds). */
   target?: BuildTarget;
+  /** Optional host-provided shared externals excluded from bundled JS plugin outputs. */
+  sharedExternals?: readonly SharedExternalInput[];
+  /** Optional host-provided shared external versions enforced fail-closed against `sharedExternals`. */
+  hostProvidedExternals?: Readonly<Record<string, string>>;
 }
 
 export interface BuildPackageExportOptions {
@@ -143,6 +167,16 @@ export interface BuildPackageExportOptions {
    * re-validates all links against the consumer app's own declared routes.
    */
   allowedNavigationPaths?: readonly string[];
+  /** Optional host-provided shared externals excluded from bundled JS plugin outputs. */
+  sharedExternals?: readonly SharedExternalInput[];
+  /** Optional host-provided shared external versions enforced fail-closed against `sharedExternals`. */
+  hostProvidedExternals?: Readonly<Record<string, string>>;
+}
+
+export interface LockedPackageExportResult {
+  readonly exportItem: PublishedExportInput;
+  readonly dependencyLock: PackageDependencyLock;
+  readonly externalizedSpecifiers: readonly string[];
 }
 
 export interface BuildPluginForTargetOptions {
@@ -156,6 +190,10 @@ export interface BuildPluginForTargetOptions {
   publishedDeps?: PublishedExportInput[];
   /** Optional distilled DSH kernel base bytes (only used when `target === 'workerd'`). */
   dshKernelBytes?: Buffer;
+  /** Optional host-provided shared externals excluded from bundled JS plugin outputs. */
+  sharedExternals?: readonly SharedExternalInput[];
+  /** Optional host-provided shared external versions enforced fail-closed against `sharedExternals`. */
+  hostProvidedExternals?: Readonly<Record<string, string>>;
 }
 
 export interface TargetPluginBundle {
@@ -309,6 +347,8 @@ interface SelectedExport {
   kind: ExportKind;
   interfaceVersion?: number;
   dependencies?: ExportDependencyDecl[];
+  manifestSharedExternals?: readonly string[];
+  exportSharedExternals?: readonly string[];
   pluginDir: string;
   entryAbs: string;
 }
@@ -375,11 +415,12 @@ const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '..', '..');
 
 /**
  * Build a single plugin export into a content-addressed, immutable
- * `PublishedExportInput` without touching any provider source directories.
+ * `PublishedExportInput` together with its verified `PackageDependencyLock`
+ * and deduplicated host shared externals.
  */
-export async function buildPackageExport(
+export async function buildLockedPackageExport(
   opts: BuildPackageExportOptions,
-): Promise<PublishedExportInput> {
+): Promise<LockedPackageExportResult> {
   if (typeof opts !== 'object' || opts === null) {
     throw new ContractError('buildPackageExport: options must be an object');
   }
@@ -391,6 +432,19 @@ export async function buildPackageExport(
   }
   if (opts.publishedDeps !== undefined && !Array.isArray(opts.publishedDeps)) {
     throw new ContractError('buildPackageExport: options.publishedDeps must be an array');
+  }
+  if (opts.sharedExternals !== undefined && !Array.isArray(opts.sharedExternals)) {
+    throw new ContractError('buildPackageExport: options.sharedExternals must be an array');
+  }
+  if (
+    opts.hostProvidedExternals !== undefined &&
+    (typeof opts.hostProvidedExternals !== 'object' ||
+      opts.hostProvidedExternals === null ||
+      Array.isArray(opts.hostProvidedExternals))
+  ) {
+    throw new ContractError(
+      'buildPackageExport: options.hostProvidedExternals must be a plain object mapping package specifiers to versions',
+    );
   }
   let exportAllowedNavPaths: ReadonlySet<string> | undefined;
   if (opts.allowedNavigationPaths !== undefined) {
@@ -441,20 +495,22 @@ export async function buildPackageExport(
 
   const dependencies = decl.dependencies ? [...decl.dependencies] : [];
   const publishedMap = indexPublishedExports(opts.publishedDeps);
-  for (const dep of dependencies) {
-    const key = publishedExportKey(dep.packageId, dep.version, dep.exportName);
-    const pub = publishedMap.get(key);
-    if (pub === undefined) {
-      throw new ContractError(
-        `plugin "${manifest.id}" (version ${manifest.version}) export "${opts.exportName}": ` +
-          `missing published dependency "${key}"`,
-      );
-    }
-    verifyPublishedExport(pub);
-  }
+  const resolvedDeps =
+    decl.kind === 'shell' || isPublicDetailKind(decl.kind)
+      ? { locked: [], resolvedMap: new Map<string, PublishedExportInput>() }
+      : resolvePluginExportDependencies({
+          rootPackageId: manifest.id,
+          rootVersion: manifest.version,
+          rootExportName: opts.exportName,
+          declaredDependencies: dependencies,
+          publishedMap,
+        });
 
   let bytes: Buffer;
   let mediaType: string;
+  let resolvedExternals: SharedExternalEntry[] = [];
+  const matchedExternalSet = new Set<string>();
+
   if (decl.kind === 'shell' || isPublicDetailKind(decl.kind)) {
     if (dependencies.length > 0) {
       throw new ContractError(
@@ -496,13 +552,24 @@ export async function buildPackageExport(
   } else {
     const target = opts.target ?? 'workerd';
     assertBuildTarget(target, 'buildPackageExport');
+    resolvedExternals = resolveSharedExternals({
+      manifestExternals: manifest.sharedExternals,
+      exportExternals: decl.sharedExternals,
+      buildExternals: opts.sharedExternals,
+      hostProvidedExternals: opts.hostProvidedExternals,
+      where: `plugin "${manifest.id}" (version ${manifest.version}) export "${opts.exportName}"`,
+    });
     const ctx: BundleContext = {
       pluginId: manifest.id,
       pluginVersion: manifest.version,
       exportName: opts.exportName,
       entryAbs,
       dependencies,
-      publishedDeps: publishedMap,
+      publishedDeps: resolvedDeps.resolvedMap,
+      sharedExternals: resolvedExternals,
+      onExternalMatched: (specifier) => {
+        matchedExternalSet.add(specifier);
+      },
       target,
     };
     const bundled =
@@ -517,7 +584,7 @@ export async function buildPackageExport(
     mediaType = 'text/javascript';
   }
 
-  return {
+  const exportItem: PublishedExportInput = {
     sourceKind: 'local',
     packageId: manifest.id,
     version: manifest.version,
@@ -530,6 +597,45 @@ export async function buildPackageExport(
     dependencies,
     bytes,
   };
+
+  const dependencyLock = createPackageDependencyLock({
+    schemaVersion: 1,
+    packageId: parseManifestPackageId(manifest.id, 'plugin.json.id'),
+    version: manifest.version,
+    exportName: opts.exportName,
+    exportKind: decl.kind,
+    artifactDigest: exportItem.artifactDigest,
+    byteSize: exportItem.byteSize,
+    sharedExternals: resolvedExternals,
+    dependencies: resolvedDeps.locked,
+  });
+
+  verifyPackageDependencyLockIntegrity({
+    lock: dependencyLock,
+    rootBytes: bytes,
+    dependencyArtifacts: [...resolvedDeps.resolvedMap.values()],
+  });
+
+  const externalizedSpecifiers = [...matchedExternalSet].sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+
+  return {
+    exportItem,
+    dependencyLock,
+    externalizedSpecifiers,
+  };
+}
+
+/**
+ * Build a single plugin export into a content-addressed, immutable
+ * `PublishedExportInput` without touching any provider source directories.
+ */
+export async function buildPackageExport(
+  opts: BuildPackageExportOptions,
+): Promise<PublishedExportInput> {
+  const locked = await buildLockedPackageExport(opts);
+  return locked.exportItem;
 }
 
 /**
@@ -549,6 +655,10 @@ export async function buildPluginForTarget(
     pluginDir: opts.pluginDir,
     exportName: opts.exportName,
     ...(opts.publishedDeps !== undefined ? { publishedDeps: opts.publishedDeps } : {}),
+    ...(opts.sharedExternals !== undefined ? { sharedExternals: opts.sharedExternals } : {}),
+    ...(opts.hostProvidedExternals !== undefined
+      ? { hostProvidedExternals: opts.hostProvidedExternals }
+      : {}),
     target: opts.target,
   });
 
@@ -801,15 +911,44 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     }
   }
 
+  for (const selected of [...selection.clients, ...selection.hosts, ...selection.views]) {
+    if (selected.dependencies !== undefined && selected.dependencies.length > 0) {
+      resolvePluginExportDependencies({
+        rootPackageId: selected.ref.id,
+        rootVersion: selected.ref.version,
+        rootExportName: selected.name,
+        declaredDependencies: selected.dependencies,
+        publishedMap,
+      });
+    }
+  }
+  for (const item of assembled) {
+    if (item.pub.dependencies.length > 0) {
+      resolvePluginExportDependencies({
+        rootPackageId: item.pub.packageId,
+        rootVersion: item.pub.version,
+        rootExportName: item.pub.exportName,
+        declaredDependencies: item.pub.dependencies,
+        publishedMap,
+      });
+    }
+  }
+
   // 3. Client, host, and view bundles.
+  const bundleExternalOpts = {
+    sharedExternals: opts.sharedExternals,
+    hostProvidedExternals: opts.hostProvidedExternals,
+  };
   const client = selection.clients[0];
   const clientBytes =
-    client === undefined ? undefined : await bundleFor(client, publishedMap, target);
+    client === undefined
+      ? undefined
+      : await bundleFor(client, publishedMap, target, bundleExternalOpts);
   const localHost = selection.hosts[0];
   const assembledHost = assembled.find((a) => a.ref.asRole === 'host');
   const hostBytes =
     localHost !== undefined
-      ? await bundleFor(localHost, publishedMap, target)
+      ? await bundleFor(localHost, publishedMap, target, bundleExternalOpts)
       : assembledHost !== undefined
         ? assembledHost.pub.bytes
         : undefined;
@@ -833,7 +972,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
         (v) => v.ref.id === item.plugin && v.name === item.export,
       );
       if (selected !== undefined) {
-        const bytes = await bundleFor(selected, publishedMap, target);
+        const bytes = await bundleFor(selected, publishedMap, target, bundleExternalOpts);
         const digest = digestOf(bytes);
         bundledViews.push({
           id: item.id,
@@ -1163,7 +1302,18 @@ async function bundleFor(
   selected: SelectedExport,
   publishedDeps: ReadonlyMap<string, PublishedExportInput>,
   target: BuildTarget,
+  externalOpts?: {
+    readonly sharedExternals?: readonly SharedExternalInput[];
+    readonly hostProvidedExternals?: Readonly<Record<string, string>>;
+  },
 ): Promise<Buffer> {
+  const sharedExternals = resolveSharedExternals({
+    manifestExternals: selected.manifestSharedExternals,
+    exportExternals: selected.exportSharedExternals,
+    buildExternals: externalOpts?.sharedExternals,
+    hostProvidedExternals: externalOpts?.hostProvidedExternals,
+    where: `plugin "${selected.ref.id}" (version ${selected.ref.version}) export "${selected.name}"`,
+  });
   const ctx: BundleContext = {
     pluginId: selected.ref.id,
     pluginVersion: selected.ref.version,
@@ -1171,6 +1321,7 @@ async function bundleFor(
     entryAbs: selected.entryAbs,
     ...(selected.dependencies !== undefined ? { dependencies: selected.dependencies } : {}),
     publishedDeps,
+    ...(sharedExternals.length > 0 ? { sharedExternals } : {}),
     target,
   };
   const bytes =
@@ -1260,6 +1411,12 @@ async function resolvePlugins(
         kind: decl.kind,
         ...(decl.interfaceVersion !== undefined ? { interfaceVersion: decl.interfaceVersion } : {}),
         ...(decl.dependencies !== undefined ? { dependencies: decl.dependencies } : {}),
+        ...(manifest.sharedExternals !== undefined
+          ? { manifestSharedExternals: manifest.sharedExternals }
+          : {}),
+        ...(decl.sharedExternals !== undefined
+          ? { exportSharedExternals: decl.sharedExternals }
+          : {}),
         pluginDir,
         entryAbs,
       });
@@ -1955,6 +2112,19 @@ function assertBuildOptions(opts: BuildOptions): void {
   }
   if (opts.publishedExports !== undefined && !Array.isArray(opts.publishedExports)) {
     throw new ContractError('buildApp: options.publishedExports must be an array');
+  }
+  if (opts.sharedExternals !== undefined && !Array.isArray(opts.sharedExternals)) {
+    throw new ContractError('buildApp: options.sharedExternals must be an array');
+  }
+  if (
+    opts.hostProvidedExternals !== undefined &&
+    (typeof opts.hostProvidedExternals !== 'object' ||
+      opts.hostProvidedExternals === null ||
+      Array.isArray(opts.hostProvidedExternals))
+  ) {
+    throw new ContractError(
+      'buildApp: options.hostProvidedExternals must be a plain object mapping package specifiers to versions',
+    );
   }
   if (opts.dshKernelBase !== undefined) {
     if (typeof opts.dshKernelBase !== 'object' || opts.dshKernelBase === null) {
