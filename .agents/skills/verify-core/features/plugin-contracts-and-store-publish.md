@@ -6,6 +6,9 @@ Plugin contracts and store-publish verifies the TypeScript compiler contract che
 
 - `typecheck-strict` validates all `src/**/*.ts`, `scripts/**/*.ts`, and `tests/**/*.ts` files with `tsc --noEmit`.
 - `plugin-layers-contract` runs `tests/plugin-layers/plugin-layers.contract.test.ts` (Layer 1 publicity audit, Layer 2 fault isolation and shared external deduplication, Layer 3 `ZA01` and `store-publish/1` rules).
+- `plugin-packaging` runs `tests/plugin-packaging/plugin-packaging.test.ts` (scoped package IDs, host external deduplication, SHA-256 `PackageDependencyLock` integrity, and fail-closed dependency resolution).
+- `downstream-contracts` runs `tests/downstream-contracts/downstream-contracts.test.ts` (read-only contract and build lock verification against `aiapp-store`, `aiapp-dsh`, and `aiapp-comfyui`).
+- `staging-config` runs `tests/staging-config/staging-config.test.ts` (Cloudflare Workers staging manifest template and fail-closed D1/R2/env validation).
 - `public-pages-contract` runs `tests/guide-decl-r9/public-pages-contract.test.ts`.
 - `session-verifier-za01` runs `tests/session-verifier-za01/session-verifier.e2e.test.ts`.
 - `store-publish-blackbox` runs `tests/store-publish-z19/store-publish.blackbox.test.ts`.
@@ -14,7 +17,7 @@ Plugin contracts and store-publish verifies the TypeScript compiler contract che
 ## How to get to it (user POV)
 
 - Run `pnpm run typecheck` from the repository root.
-- Run `pnpm exec playwright test tests/plugin-layers/ tests/guide-decl-r9/ tests/session-verifier-za01/ tests/store-publish-z19/ tests/hello.e2e.test.ts`.
+- Run `pnpm exec playwright test tests/plugin-layers/ tests/plugin-packaging/ tests/downstream-contracts/ tests/staging-config/ tests/guide-decl-r9/ tests/session-verifier-za01/ tests/store-publish-z19/ tests/hello.e2e.test.ts`.
 
 ## Driving it with verify-core
 

@@ -22,6 +22,9 @@ const DEFAULT_PORTS = [19610, 19611];
 
 const CORE_TEST_TARGETS = [
   'tests/plugin-layers/plugin-layers.contract.test.ts',
+  'tests/plugin-packaging/plugin-packaging.test.ts',
+  'tests/downstream-contracts/downstream-contracts.test.ts',
+  'tests/staging-config/staging-config.test.ts',
   'tests/guide-decl-r9/public-pages-contract.test.ts',
   'tests/session-verifier-za01/session-verifier.e2e.test.ts',
   'tests/store-publish-z19/store-publish.blackbox.test.ts',

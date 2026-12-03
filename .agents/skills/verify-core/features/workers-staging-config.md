@@ -1,0 +1,29 @@
+# Workers staging config
+
+Workers staging config verifies the committed Cloudflare Workers staging manifest template (`config/wrangler-staging.jsonc`) and the fail-closed validator (`src/control/staging-config.ts`) that checks D1 database bindings, R2 bucket bindings, staging variables, plaintext secret prevention, and required deployment environment variables.
+
+## Sub-features
+
+- `staging-template-shape` parses `config/wrangler-staging.jsonc` in `template` mode and verifies `CATALOG_DB` (`migrations_dir: "db/migrations"`), `ARTIFACTS_BUCKET`, `workers_dev: false`, observability logs plus traces, staging `vars`, and `secrets.required`.
+- `staging-deploy-fail-closed` rejects unprovisioned placeholder IDs (`REPLACE_WITH_*` or zero UUID) in default `deploy` mode, rejects missing D1 or R2 bindings, rejects loopback or HTTP origins in `AIAPP_ALLOWED_ORIGINS`, and rejects secret-like keys inside plaintext `vars`.
+- `staging-runtime-env` parses deployment environment variables from `unknown` input and rejects missing, placeholder, short, or account-mismatched credentials.
+
+## How to get to it (user POV)
+
+- Inspect `config/wrangler-staging.jsonc` and `src/control/staging-config.ts`.
+- Run `pnpm exec playwright test tests/staging-config/`.
+
+## Driving it with verify-core
+
+Preconditions:
+
+- Dependencies are installed (`node_modules` present in repository root).
+- No live `verify-core` server is required.
+
+- **Run staging config checks.** Run `.agents/skills/verify-core/scripts/verify-core.mjs check --evidence-dir /tmp/aiapp-core-verify-evidence` (or run `pnpm exec playwright test tests/staging-config/` directly). Exit code is `0`.
+- **Inspect proof.** Read `/tmp/aiapp-core-verify-evidence/core-checks.json` and confirm `tests/staging-config/staging-config.test.ts` is included in `playwright.command` with `exitCode: 0`.
+
+## Gotchas
+
+- `config/wrangler-staging.jsonc` intentionally ships with `REPLACE_WITH_STAGING_ACCOUNT_ID` and `REPLACE_WITH_STAGING_D1_DATABASE_ID` so an unprovisioned checkout cannot deploy accidentally; `loadWranglerStagingConfigFile` defaults to `mode: 'deploy'` and fails closed until real staging IDs are supplied.
+- Secret values (`AIAPP_SESSION_SECRET`, `STORE_PUBLISH_IDENTITY`, `STORE_PUBLISH_TOKEN`) belong in Wrangler secrets (`wrangler secret put`), never in `vars`.

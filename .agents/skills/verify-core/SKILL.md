@@ -53,7 +53,7 @@ Read [`features/README.md`](./features/README.md) first, then drive the mapped f
   --evidence-dir /tmp/aiapp-core-verify-evidence
 ```
 
-Each `drive` subcommand runs `doctor` before exercising the real HTTP or CLI path (`GET /`, `GET /sitemap.xml`, `POST /host/greet`, `POST /host/unregistered-probe`, `scripts/entry-admin.ts revoke`, `scripts/entry-admin.ts list`). `check` runs `pnpm run typecheck` and the core Playwright suites (`tests/plugin-layers/`, `tests/guide-decl-r9/`, `tests/session-verifier-za01/`, `tests/store-publish-z19/`, `tests/hello.e2e.test.ts`).
+Each `drive` subcommand runs `doctor` before exercising the real HTTP or CLI path (`GET /`, `GET /sitemap.xml`, `POST /host/greet`, `POST /host/unregistered-probe`, `scripts/entry-admin.ts revoke`, `scripts/entry-admin.ts list`). `check` runs `pnpm run typecheck` and the core Playwright suites (`tests/plugin-layers/`, `tests/plugin-packaging/`, `tests/downstream-contracts/`, `tests/staging-config/`, `tests/guide-decl-r9/`, `tests/session-verifier-za01/`, `tests/store-publish-z19/`, `tests/hello.e2e.test.ts`).
 
 ## Evidence
 
