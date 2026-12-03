@@ -651,4 +651,63 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
     expect(parseByteRange('bytes=9007199254740992-', 100)).toEqual({ kind: 'unsatisfiable' });
     expect(parseByteRange('bytes=-9007199254740992', 100)).toEqual({ kind: 'unsatisfiable' });
   });
+
+  test('Wave 7: multi-range syntax validation and HEAD bytes=-0 416 parity', async () => {
+    expect(parseByteRange('bytes=0-1, 2-3', 100)).toEqual({ kind: 'none' });
+    expect(parseByteRange('bytes=0-1, invalid', 100)).toEqual({ kind: 'unsatisfiable' });
+    expect(parseByteRange('bytes=0-1, -', 100)).toEqual({ kind: 'unsatisfiable' });
+
+    const PORT_WAVE7 = 19714;
+    const scratch = createScratchDir('ep4-wave7-');
+    const workDir = join(scratch, 'work');
+    const dbPath = join(scratch, 'catalog.sqlite');
+    const origin = `http://127.0.0.1:${PORT_WAVE7}`;
+
+    const appJson = join(scratch, 'hello.app.json');
+    const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
+    writeFileSync(appJson, `${JSON.stringify({ ...baseApp, domains: [origin] }, null, 2)}\n`, 'utf8');
+
+    await buildApp({
+      appJsonPath: appJson,
+      workDir,
+      pluginDirs: { 'hello-plugin': HELLO_PLUGIN_DIR },
+    });
+    runMigrations(dbPath);
+    prepareDshKernel({ dbPath, workDir, version: '0.2.2-rc.4' });
+    initHello({ dbPath, workDir, allowedOrigins: [origin] });
+
+    let server: DevServer | undefined;
+    try {
+      server = await startDevServer({ dbPath, workDir, port: PORT_WAVE7 });
+
+      const home = await httpProbe(origin, '/');
+      expect(home.status).toBe(200);
+      const total = home.rawBody.byteLength;
+
+      const headSuffixZero = await httpProbe(origin, '/', {
+        method: 'HEAD',
+        headers: { range: 'bytes=-0' },
+      });
+      expect(headSuffixZero.status).toBe(416);
+      expect(headSuffixZero.headers['content-range']).toBe(`bytes */${total}`);
+      expect(headSuffixZero.headers['cache-control']).toBe('no-store');
+      expect(headSuffixZero.headers['x-content-type-options']).toBe('nosniff');
+      expect(headSuffixZero.rawBody.byteLength).toBe(0);
+
+      const badMulti = await httpProbe(origin, '/', {
+        headers: { range: 'bytes=0-1, bad' },
+      });
+      expect(badMulti.status).toBe(416);
+      expect(badMulti.headers['content-range']).toBe(`bytes */${total}`);
+
+      const validMulti = await httpProbe(origin, '/', {
+        headers: { range: 'bytes=0-1, 2-3' },
+      });
+      expect(validMulti.status).toBe(200);
+      expect(validMulti.rawBody.byteLength).toBe(total);
+    } finally {
+      if (server) await server.close();
+      await expectPortBindable(PORT_WAVE7);
+    }
+  });
 });
