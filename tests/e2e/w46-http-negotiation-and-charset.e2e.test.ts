@@ -535,6 +535,29 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
       expect(getStats200.headers.get('cache-control')).toBe('no-store');
       expect(getStats200.headers.get('x-content-type-options')).toBe('nosniff');
 
+      // 2j. demo-session malformed JSON (400), GET / Accept q=0 (406), and /_aiapp/health duplicate query param (400)
+      const demoMalformed400 = await fetch(`${peerOrigin}/_aiapp/demo-session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{"broken"',
+      });
+      expect(demoMalformed400.status).toBe(400);
+      expect(demoMalformed400.headers.get('cache-control')).toBe('no-store');
+      expect(demoMalformed400.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(demoMalformed400.headers.get('set-cookie')).toBeNull();
+
+      const homeAccept406 = await fetch(`${peerOrigin}/`, {
+        headers: { accept: 'text/html;q=0, */*;q=0.5' },
+      });
+      expect(homeAccept406.status).toBe(406);
+      expect(homeAccept406.headers.get('cache-control')).toBe('no-store');
+      expect(homeAccept406.headers.get('x-content-type-options')).toBe('nosniff');
+
+      const healthDupQuery400 = await fetch(`${peerOrigin}/_aiapp/health?k=1&k=2`);
+      expect(healthDupQuery400.status).toBe(400);
+      expect(healthDupQuery400.headers.get('cache-control')).toBe('no-store');
+      expect(healthDupQuery400.headers.get('x-content-type-options')).toBe('nosniff');
+
       const statsMid = parseJsonRecord(await (await fetch(`${peerOrigin}/_aiapp/stats`)).text(), 'stats mid');
       expect(statsMid['serviceDispatches']).toBe(dispatchesBefore);
 
