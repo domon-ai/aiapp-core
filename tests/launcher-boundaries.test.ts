@@ -30,6 +30,7 @@ import {
 import {
   InvalidContentLengthError,
   parseContentLengthHeader,
+  parseCookieValue,
   readBody,
   RequestBodyTooLargeError,
 } from '../src/runtime/server.js';
@@ -429,4 +430,22 @@ test('ifNoneMatchSatisfies enforces RFC 9110 weak/multi-tag/wildcard and quote/c
   assert.equal(ifNoneMatchSatisfies('"ABC123"', etag), false);
   assert.equal(ifNoneMatchSatisfies('abc123', etag), false);
   assert.equal(ifNoneMatchSatisfies('"*"', etag), false);
+  assert.equal(ifNoneMatchSatisfies('"a,b"', '"a,b"'), true);
+  assert.equal(ifNoneMatchSatisfies('"deadbeef", W/"a,b"', '"a,b"'), true);
+  assert.equal(ifNoneMatchSatisfies('"a,b', '"a,b'), false);
+});
+
+test('parseCookieValue preserves = values and rejects duplicates, control chars, and malformed encodings', () => {
+  assert.equal(
+    parseCookieValue(' other=1 ; aiapp_session = abc== ; trailing=2 ', 'aiapp_session'),
+    'abc==',
+  );
+  assert.equal(parseCookieValue(null, 'aiapp_session'), null);
+  assert.equal(parseCookieValue('aiapp_session=a', ''), null);
+  assert.equal(parseCookieValue('aiapp_session=   ', 'aiapp_session'), null);
+  assert.equal(parseCookieValue('aiapp_session=first; aiapp_session=second', 'aiapp_session'), null);
+  assert.equal(parseCookieValue('aiapp_session=a\nb', 'aiapp_session'), null);
+  assert.equal(parseCookieValue('aiapp_session=a%00b', 'aiapp_session'), null);
+  assert.equal(parseCookieValue('aiapp_session=a%7Fb', 'aiapp_session'), null);
+  assert.equal(parseCookieValue('aiapp_session=%E0%A4%A', 'aiapp_session'), null);
 });
