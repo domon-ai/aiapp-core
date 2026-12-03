@@ -15,7 +15,9 @@ import {
   activateRelease,
   advisoryObserverFromStore,
   createAdvisoryStore,
+  findAffected,
   initHello,
+  parseAdvisory,
   prepareActivation,
   publishAdvisory,
   rollbackRelease,
@@ -24,9 +26,11 @@ import {
 } from '../src/control/index.js';
 import {
   evaluateAdvisoryGate,
+  parseAdvisoryDrainTelemetry,
   parseAdvisoryObservations,
 } from '../src/runtime/advisory-observability.js';
 import { startDevServer, type DevServer } from '../src/runtime/entry.js';
+import { DEFAULT_LOCAL_SYNTHETIC_SECRET, mintSyntheticSessionToken } from '../src/runtime/identity.js';
 import type { LoaderDispatchRequest, LoaderGateway } from '../src/runtime/loader/index.js';
 
 const APP_ID = 'ep2-advisory-gate';
@@ -136,12 +140,20 @@ function registerRelease(
 async function probe(
   origin: string,
   path: string,
-  opts: { readonly method?: 'GET' | 'POST'; readonly pageRelease?: string; readonly hostInterface?: string } = {},
+  opts: {
+    readonly method?: 'GET' | 'POST';
+    readonly pageRelease?: string;
+    readonly hostInterface?: string;
+    readonly canaryKey?: string;
+    readonly token?: string;
+  } = {},
 ): Promise<{ status: number; body: string; headers: Record<string, string> }> {
   const headers: Record<string, string> = {};
   if (opts.method === 'POST') headers['content-type'] = 'application/json';
   if (opts.pageRelease !== undefined) headers['x-aiapp-page-release'] = opts.pageRelease;
   if (opts.hostInterface !== undefined) headers['x-aiapp-host-interface'] = opts.hostInterface;
+  if (opts.canaryKey !== undefined) headers['x-aiapp-canary-key'] = opts.canaryKey;
+  if (opts.token !== undefined) headers['x-aiapp-session'] = opts.token;
   const res = await fetch(`${origin}${path}`, {
     method: opts.method ?? 'GET',
     headers,
@@ -384,6 +396,155 @@ test.describe('advisory phased enforcement gate', () => {
       const health = await probe(server.origin, '/_aiapp/health');
       expect(health.status).toBe(503);
       expect(parseJsonObject(health.body)['status']).toBe('unhealthy');
+    } finally {
+      if (server !== undefined) await server.close().catch(() => {});
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('canaryPercent boundary validation and findAffected bucket filtering', () => {
+    expect(() =>
+      parseAdvisory({
+        advisoryId: 'adv-canary-bad',
+        declaredBy: 'platform',
+        source: 'audit',
+        impact: 'high',
+        kind: 'forced-exit',
+        mode: 'immediate-block',
+        affects: { selector: 'release-ids', releaseIds: ['rel-1'] },
+        effectiveAt: EFFECTIVE_PAST,
+        canaryPercent: 101,
+      }),
+    ).toThrow();
+    expect(() =>
+      parseAdvisory({
+        advisoryId: 'adv-canary-neg',
+        declaredBy: 'platform',
+        source: 'audit',
+        impact: 'high',
+        kind: 'forced-exit',
+        mode: 'immediate-block',
+        affects: { selector: 'release-ids', releaseIds: ['rel-1'] },
+        effectiveAt: EFFECTIVE_PAST,
+        canaryPercent: -1,
+      }),
+    ).toThrow();
+
+    let store = createAdvisoryStore();
+    store = publishAdvisory(store, {
+      advisoryId: 'adv-canary-25',
+      declaredBy: 'platform',
+      source: 'audit',
+      impact: 'high',
+      kind: 'forced-exit',
+      mode: 'immediate-block',
+      affects: { selector: 'release-ids', releaseIds: ['rel-1'] },
+      effectiveAt: EFFECTIVE_PAST,
+      canaryPercent: 25,
+    });
+
+    const baseSubject = {
+      appId: APP_ID,
+      environment: ENVIRONMENT,
+      releaseId: 'rel-1',
+      pageReleaseId: null,
+      referencedExports: [],
+    };
+    expect(findAffected(store, { subject: { ...baseSubject, canaryBucket: 10 }, now: T_NOTIFY })).toHaveLength(1);
+    expect(findAffected(store, { subject: { ...baseSubject, canaryBucket: 25 }, now: T_NOTIFY })).toHaveLength(0);
+    expect(findAffected(store, { subject: { ...baseSubject, canaryBucket: 80 }, now: T_NOTIFY })).toHaveLength(0);
+    expect(findAffected(store, { subject: baseSubject, now: T_NOTIFY })[0]?.canaryPercent).toBe(25);
+  });
+
+  test('parseAdvisoryDrainTelemetry validates unknown telemetry payloads and health exposes canary + drain telemetry', async () => {
+    expect(() => parseAdvisoryDrainTelemetry(null)).toThrow();
+    expect(() => parseAdvisoryDrainTelemetry({ activeSessions: -1 })).toThrow();
+
+    const root = mkdtempSync(join(tmpdir(), 'aiapp-ep2-drain-telemetry-'));
+    const workDir = join(root, 'work');
+    const dbPath = join(root, 'catalog.sqlite');
+    runMigrations(dbPath);
+
+    const storeBox: { current: AdvisoryStore } = { current: createAdvisoryStore() };
+    const dispatchCalls: string[] = [];
+    let server: DevServer | undefined;
+
+    try {
+      server = await startDevServer({
+        dbPath,
+        workDir,
+        port: GATE_PORT,
+        gateway: makeEchoGateway(dispatchCalls),
+        findAdvisories: advisoryObserverFromStore({
+          store: () => storeBox.current,
+          now: () => T_STOP_NEW,
+        }),
+      });
+      const r1 = registerRelease({ name: 'r1', domains: [server.origin], hostInterfaceVersion: 1 }, dbPath, workDir);
+
+      // Find one key in [0, 50) and one key in [50, 100) deterministically via sha256 mod 100.
+      const bucketOf = (key: string): number => {
+        const hex = createHash('sha256').update(key).digest('hex').slice(0, 8);
+        return Number.parseInt(hex, 16) % 100;
+      };
+      let inCanaryKey = 'k-0';
+      let outCanaryKey = 'k-1';
+      for (let i = 0; i < 200; i += 1) {
+        const candidate = `canary-user-${i}`;
+        if (bucketOf(candidate) < 50) inCanaryKey = candidate;
+        else outCanaryKey = candidate;
+      }
+
+      storeBox.current = publishAdvisory(storeBox.current, {
+        advisoryId: 'adv-canary-exit',
+        declaredBy: 'security',
+        source: 'audit',
+        impact: 'high',
+        kind: 'forced-exit',
+        mode: 'immediate-block',
+        affects: { selector: 'release-ids', releaseIds: [r1] },
+        effectiveAt: EFFECTIVE_PAST,
+        canaryPercent: 50,
+      });
+
+      const token = mintSyntheticSessionToken(
+        { id: 'session-user-1', scopes: ['greet'], releaseId: r1, generation: 0 },
+        DEFAULT_LOCAL_SYNTHETIC_SECRET,
+      );
+
+      // Outside canary -> allowed (200), activeSessions recorded
+      const allowed = await probe(server.origin, '/host/greet', {
+        method: 'POST',
+        canaryKey: outCanaryKey,
+        token,
+      });
+      expect(allowed.status).toBe(200);
+
+      // Inside canary -> blocked (410)
+      const blocked = await probe(server.origin, '/host/greet', {
+        method: 'POST',
+        canaryKey: inCanaryKey,
+        token,
+      });
+      expect(blocked.status).toBe(410);
+
+      const health = await probe(server.origin, '/_aiapp/health');
+      expect(health.status).toBe(200);
+      const body = parseJsonObject(health.body);
+      const telemetry = parseAdvisoryDrainTelemetry(body['advisoryDrainTelemetry']);
+      expect(telemetry.activeSessions).toBe(1);
+      expect(telemetry.blockedRequests.total).toBe(1);
+      expect(telemetry.blockedRequests.forcedExit).toBe(1);
+      expect(telemetry.blockedRequests.stopNewReferences).toBe(0);
+      expect(telemetry.canaryAveragePercent).toBe(50);
+      expect(telemetry.activeEnforcement).toEqual([
+        {
+          advisoryId: 'adv-canary-exit',
+          kind: 'forced-exit',
+          action: 'block',
+          canaryPercent: 50,
+        },
+      ]);
     } finally {
       if (server !== undefined) await server.close().catch(() => {});
       rmSync(root, { recursive: true, force: true });
