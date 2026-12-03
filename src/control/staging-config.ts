@@ -362,14 +362,35 @@ export function stripJsoncCommentsAndTrailingCommas(raw: string): string {
   return cleaned.join('');
 }
 
+function assertNoPollutionKeys(value: unknown, where: string): void {
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertNoPollutionKeys(value[i], `${where}[${String(i)}]`);
+    }
+    return;
+  }
+  if (typeof value !== 'object' || value === null) return;
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new ContractError(`${where}: forbidden object key "${key}" (prototype pollution)`);
+    }
+    if (Object.hasOwn(value, key) && Object.prototype.propertyIsEnumerable.call(value, key)) {
+      assertNoPollutionKeys(Reflect.get(value, key), `${where}.${key}`);
+    }
+  }
+}
+
 export function parseJsonc(raw: string, where = 'wrangler-staging.jsonc'): unknown {
   const jsonText = stripJsoncCommentsAndTrailingCommas(raw);
+  let parsed: unknown;
   try {
-    return JSON.parse(jsonText);
+    parsed = JSON.parse(jsonText);
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new ContractError(`${where}: invalid JSONC syntax: ${detail}`);
   }
+  assertNoPollutionKeys(parsed, where);
+  return parsed;
 }
 
 const WRANGLER_ENV_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
@@ -2209,7 +2230,7 @@ export function buildStagingTopologyArtifact(
   topology: StagingTopologyContract = DEFAULT_STAGING_TOPOLOGY,
 ): StagingTopologyArtifact {
   return {
-    ...topology,
+    ...structuredClone(topology),
     topologyDigest: computeStagingTopologyDigest(topology),
   };
 }
@@ -2256,6 +2277,7 @@ export function loadStagingTopologyArtifact(filePath: string): StagingTopologyAr
     const detail = err instanceof Error ? err.message : String(err);
     throw new ContractError(`${filePath}: invalid JSON syntax: ${detail}`);
   }
+  assertNoPollutionKeys(parsed, filePath);
   return parseStagingTopologyArtifact(parsed, filePath);
 }
 
