@@ -814,13 +814,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
     return;
   }
 
-  const rawCanaryHdr = pathname === '/_aiapp/health' ? undefined : req.headers['x-aiapp-canary-key'];
-  const rawCanaryKey =
-    typeof rawCanaryHdr === 'string'
-      ? rawCanaryHdr
-      : Array.isArray(rawCanaryHdr)
-        ? (rawCanaryHdr[0] ?? '')
-        : null;
+  const rawCanaryKey = pathname === '/_aiapp/health' ? null : rawHeaderValue(req, 'x-aiapp-canary-key');
   const canaryKeyParsed = parseCanaryKey(rawCanaryKey);
   const canaryKey = canaryKeyParsed.kind === 'ok' ? canaryKeyParsed.value : null;
   const advisoryResult = observeAdvisories(state, resolution, req, lock, canaryKey);
@@ -1075,7 +1069,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       // Legacy-page compatibility (fail closed, BEFORE any dispatch, never
       // auto-replayed). Absent markers skip the gate: header-less callers
       // (curl, tests, first-generation pages) keep the plain behavior.
-      const pageRelease = headerValue(req, PAGE_RELEASE_HEADER);
+      const pageRelease = rawHeaderValue(req, PAGE_RELEASE_HEADER);
       const pageGate = evaluateHostInterfaceGate({
         pageReleaseId: pageRelease,
         pageReleaseVerified:
@@ -1406,6 +1400,13 @@ function parseCanaryKey(
   return { kind: 'ok', value: raw };
 }
 
+/** Raw first header value of `name` (preserving empty string when header is present), or null when absent. */
+function rawHeaderValue(req: IncomingMessage, name: string): string | null {
+  const value = req.headers[name];
+  if (Array.isArray(value)) return value.length > 0 ? (value[0] ?? '') : '';
+  return typeof value === 'string' ? value : null;
+}
+
 /** First header value of `name`, or null when absent/empty. */
 function headerValue(req: IncomingMessage, name: string): string | null {
   const value = req.headers[name];
@@ -1554,7 +1555,7 @@ async function handleServiceDispatch(
   // markers must match the interface the current release still provides.
   // A session-less request with stale markers walks this gate before the
   // mandatory service auth below.
-  const pageRelease = headerValue(req, PAGE_RELEASE_HEADER);
+  const pageRelease = rawHeaderValue(req, PAGE_RELEASE_HEADER);
   const resolvedPage =
     pageRelease === null
       ? null

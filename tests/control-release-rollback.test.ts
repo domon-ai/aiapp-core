@@ -694,6 +694,25 @@ test.describe('W11 rollbackRelease', () => {
           expectedGeneration: 0,
         }),
       ).toThrow(ReleaseGenerationConflict);
+
+      // activateRelease with stale expectedReleaseGeneration throws ReleaseGenerationConflict and keeps pointer intact
+      const r3 = registerRelease(fx, APP_ID, ORIGINS, 'r3');
+      const r3WorkDir = fx.workDirs.get(r3);
+      if (r3WorkDir === undefined) throw new Error('expected r3 workDir');
+      expect(() =>
+        activateRelease({
+          dbPath: fx.dbPath,
+          workDir: r3WorkDir,
+          appId: APP_ID,
+          environment: ENVIRONMENT,
+          targetReleaseId: r3,
+          expectedReleaseGeneration: 0,
+        }),
+      ).toThrow(ReleaseGenerationConflict);
+      expect(getReleaseStatus({ dbPath: fx.dbPath, appId: APP_ID, environment: ENVIRONMENT })).toMatchObject({
+        activeReleaseId: r2,
+        releaseGeneration: 1,
+      });
     } finally {
       cleanupFixture(fx);
     }
