@@ -1067,12 +1067,22 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           sendDuplicateHeader(res, 'content-type');
           return;
         }
+        try {
+          parseContentLengthHeader(
+            Object.hasOwn(req.headers, 'content-length') ? req.headers['content-length'] : undefined,
+          );
+        } catch (err) {
+          sendJsonError(res, 400, describeError(err));
+          return;
+        }
         const contentType = controlPlaneJsonContentType(req);
         if (!contentType.ok) {
           sendJson(res, 415, { error: 'unsupported-media-type', message: contentType.reason });
           return;
         }
         if (rejectUnacceptable(res, acceptHeader, 'application/json', headOnly)) return;
+        const bodyResult = await readJsonRequestBody(req, res, state.maxHostBodyBytes);
+        if (!bodyResult.ok) return;
         const token = mintSyntheticSessionToken(state.demoSessionUser, state.syntheticAuthSecret);
         sendJson(
           res,
@@ -1497,7 +1507,10 @@ export function parseCookieValue(cookieHeader: string | null, name: string): str
   let found: string | null = null;
   for (const part of cookieHeader.split(';')) {
     const eqIdx = part.indexOf('=');
-    if (eqIdx <= 0) continue;
+    if (eqIdx <= 0) {
+      if (part.trim() === name) return null;
+      continue;
+    }
     const key = part.slice(0, eqIdx).trim();
     if (key !== name) continue;
     if (found !== null) return null;
@@ -1584,7 +1597,27 @@ function sessionReleaseRefusal(
  * synthetic session tokens (`x-aiapp-session` header, else `aiapp_session`
  * cookie) are verified against `syntheticAuthSecret`.
  */
+function hasValidAuthorizationShape(req: IncomingMessage): boolean {
+  const counts = rawHeaderNameCounts(req);
+  if ((counts.get('authorization') ?? 0) > 1) return false;
+  if (!Object.hasOwn(req.headers, 'authorization')) return true;
+  const raw = rawHeaderValue(req, 'authorization');
+  if (raw === null || CONTROL_CHAR_RE.test(raw)) return false;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return false;
+  const spaceIdx = trimmed.search(/\s/);
+  if (spaceIdx === -1) {
+    const lower = trimmed.toLowerCase();
+    return lower !== 'bearer' && lower !== 'basic';
+  }
+  const scheme = trimmed.slice(0, spaceIdx).toLowerCase();
+  const credentials = trimmed.slice(spaceIdx + 1).trim();
+  if ((scheme === 'bearer' || scheme === 'basic') && credentials.length === 0) return false;
+  return true;
+}
+
 async function extractVerifiedSessionUser(state: RuntimeState, req: IncomingMessage): Promise<SyntheticUser | null> {
+  if (!hasValidAuthorizationShape(req)) return null;
   if (state.verifySession !== undefined) {
     try {
       return await state.verifySession(req);
@@ -1595,8 +1628,15 @@ async function extractVerifiedSessionUser(state: RuntimeState, req: IncomingMess
       return null;
     }
   }
-  const sessionToken =
-    headerValue(req, 'x-aiapp-session') ?? parseCookieValue(headerValue(req, 'cookie'), 'aiapp_session');
+  if (Object.hasOwn(req.headers, 'x-aiapp-session')) {
+    if ((rawHeaderNameCounts(req).get('x-aiapp-session') ?? 0) > 1) return null;
+    const rawSession = rawHeaderValue(req, 'x-aiapp-session');
+    if (rawSession === null || rawSession.trim().length === 0 || CONTROL_CHAR_RE.test(rawSession)) {
+      return null;
+    }
+    return verifySyntheticSessionToken(rawSession, state.syntheticAuthSecret);
+  }
+  const sessionToken = parseCookieValue(headerValue(req, 'cookie'), 'aiapp_session');
   return sessionToken === null ? null : verifySyntheticSessionToken(sessionToken, state.syntheticAuthSecret);
 }
 

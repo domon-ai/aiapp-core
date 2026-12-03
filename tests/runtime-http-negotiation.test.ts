@@ -9,12 +9,13 @@ import { fileURLToPath } from 'node:url';
 import { buildApp } from '../src/build/index.js';
 import { initHello, prepareDshKernel, runMigrations } from '../src/control/index.js';
 import type { DevServer } from '../src/runtime/entry.js';
+import { DEFAULT_LOCAL_SYNTHETIC_SECRET, mintSyntheticSessionToken } from '../src/runtime/identity.js';
 import {
   evaluateAcceptHeader,
   ifMatchSatisfies,
   parseByteRange,
 } from '../src/runtime/public-response.js';
-import { startDevServer } from '../src/runtime/server.js';
+import { parseCookieValue, startDevServer } from '../src/runtime/server.js';
 import { expectPortBindable } from './helpers/pickPort.js';
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -284,6 +285,133 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
     } finally {
       if (server) await server.close();
       await expectPortBindable(PORT_HTTP_BOUNDARY);
+    }
+  });
+
+  test('Wave 2: demo-session Content-Length/413 bounds, parseCookieValue, zero-fallback x-aiapp-session, and malformed/duplicate Authorization', async () => {
+    expect(parseCookieValue('aiapp_session; aiapp_session=valid', 'aiapp_session')).toBeNull();
+
+    const PORT_AUTH_BOUNDS = 19716;
+    const scratch = createScratchDir('ep4-auth-bounds-');
+    const workDir = join(scratch, 'work');
+    const dbPath = join(scratch, 'catalog.sqlite');
+    const origin = `http://127.0.0.1:${PORT_AUTH_BOUNDS}`;
+
+    const appJson = join(scratch, 'hello.app.json');
+    const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
+    writeFileSync(appJson, `${JSON.stringify({ ...baseApp, domains: [origin] }, null, 2)}\n`, 'utf8');
+
+    await buildApp({
+      appJsonPath: appJson,
+      workDir,
+      pluginDirs: { 'hello-plugin': HELLO_PLUGIN_DIR },
+    });
+    runMigrations(dbPath);
+    prepareDshKernel({ dbPath, workDir, version: '0.2.2-rc.4' });
+    initHello({ dbPath, workDir, allowedOrigins: [origin] });
+
+    const validToken = mintSyntheticSessionToken(
+      { id: 'cookie-user', scopes: ['greet'] },
+      DEFAULT_LOCAL_SYNTHETIC_SECRET,
+    );
+
+    let server: DevServer | undefined;
+    try {
+      let verifyCalls = 0;
+      server = await startDevServer({
+        dbPath,
+        workDir,
+        port: PORT_AUTH_BOUNDS,
+        maxHostBodyBytes: 64,
+        demoSessionUser: { id: 'demo-user', scopes: ['greet'] },
+      });
+
+      // 1. demo-session rejects malformed Content-Length (400), malformed JSON (400), and oversized body (413)
+      const badLength = await rawSocketRequest(
+        PORT_AUTH_BOUNDS,
+        `POST /_aiapp/demo-session HTTP/1.1\r\nHost: 127.0.0.1:${PORT_AUTH_BOUNDS}\r\nContent-Type: application/json\r\nContent-Length: abc\r\nConnection: close\r\n\r\n`,
+      );
+      expect(badLength.statusLine === '' || badLength.statusLine.includes(' 400 ')).toBe(true);
+      expect(badLength.headers).not.toContain('set-cookie:');
+
+      const badJson = await httpProbe(origin, '/_aiapp/demo-session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{bad',
+      });
+      expect(badJson.status).toBe(400);
+      expect(badJson.headers['cache-control']).toBe('no-store');
+      expect(badJson.headers['x-content-type-options']).toBe('nosniff');
+      expect(badJson.headers['set-cookie']).toBeUndefined();
+
+      const oversized = await httpProbe(origin, '/_aiapp/demo-session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ pad: 'x'.repeat(128) }),
+      });
+      expect(oversized.status).toBe(413);
+      expect(oversized.headers['cache-control']).toBe('no-store');
+      expect(oversized.headers['x-content-type-options']).toBe('nosniff');
+      expect(oversized.headers['set-cookie']).toBeUndefined();
+
+      // 2. Present empty/duplicate x-aiapp-session must NOT fall back to a valid cookie on /host/greet
+      const fallbackAttempt = await httpProbe(origin, '/host/greet', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-aiapp-session': '',
+          cookie: `aiapp_session=${encodeURIComponent(validToken)}`,
+        },
+        body: JSON.stringify({ name: 'guest-check' }),
+      });
+      expect(fallbackAttempt.status).toBe(200);
+      // Verify no active session was recorded (zero fallback to cookie user)
+      const healthRes = await httpProbe(origin, '/_aiapp/health');
+      expect(healthRes.status).toBe(200);
+      const healthJson = JSON.parse(healthRes.rawBody.toString('utf8')) as {
+        advisoryDrainTelemetry?: { activeSessions?: number };
+      };
+      expect(healthJson.advisoryDrainTelemetry?.activeSessions ?? 0).toBe(0);
+
+      // 3. Duplicate or malformed Authorization fails closed BEFORE verifySession is ever invoked
+      await server.close();
+      await expectPortBindable(PORT_AUTH_BOUNDS);
+      server = await startDevServer({
+        dbPath,
+        workDir,
+        port: PORT_AUTH_BOUNDS,
+        verifySession: async (req) => {
+          verifyCalls += 1;
+          const auth = req.headers['authorization'];
+          return auth === 'Bearer good' ? { id: 'verified-alice', scopes: ['greet'] } : null;
+        },
+      });
+
+      const dupAuth = await rawSocketRequest(
+        PORT_AUTH_BOUNDS,
+        `POST /host/greet HTTP/1.1\r\nHost: 127.0.0.1:${PORT_AUTH_BOUNDS}\r\nContent-Type: application/json\r\nAuthorization: Bearer good\r\nAuthorization: Bearer evil\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{"name":"alice"}`,
+      );
+      expect(dupAuth.statusLine).toContain(' 200 ');
+      expect(verifyCalls).toBe(0);
+
+      const bareBearer = await httpProbe(origin, '/host/greet', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer' },
+        body: JSON.stringify({ name: 'alice' }),
+      });
+      expect(bareBearer.status).toBe(200);
+      expect(verifyCalls).toBe(0);
+
+      const goodAuth = await httpProbe(origin, '/host/greet', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer good' },
+        body: JSON.stringify({ name: 'alice' }),
+      });
+      expect(goodAuth.status).toBe(200);
+      expect(verifyCalls).toBe(1);
+    } finally {
+      if (server) await server.close();
+      await expectPortBindable(PORT_AUTH_BOUNDS);
     }
   });
 });
