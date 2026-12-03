@@ -359,6 +359,14 @@ test.describe('W14 advisory declaration parsing', () => {
       ],
       [deprecationRaw({ stopRunningAt: '2026-13-40' }), 'stopRunningAt'],
       [routineFixRaw({ withdrawal: { withdrawnAt: T_EFFECTIVE, reason: 'pre-withdrawn' } }), 'withdrawal'],
+      [routineFixRaw({ canaryPercent: -0.01 }), 'canaryPercent'],
+      [routineFixRaw({ canaryPercent: -1 }), 'canaryPercent'],
+      [routineFixRaw({ canaryPercent: 100.01 }), 'canaryPercent'],
+      [routineFixRaw({ canaryPercent: 101 }), 'canaryPercent'],
+      [routineFixRaw({ canaryPercent: Number.NaN }), 'canaryPercent'],
+      [routineFixRaw({ canaryPercent: Number.POSITIVE_INFINITY }), 'canaryPercent'],
+      [routineFixRaw({ canaryPercent: Number.NEGATIVE_INFINITY }), 'canaryPercent'],
+      [routineFixRaw({ canaryPercent: '50' }), 'canaryPercent'],
       ['just a string', 'advisory'],
       [null, 'advisory'],
     ] as Array<[Record<string, unknown>, string]>) {
@@ -374,6 +382,13 @@ test.describe('W14 advisory declaration parsing', () => {
     const kept = store.advisories.get('adv-routine-1');
     if (kept === undefined) throw new Error('expected the first declaration to be kept');
     expect(kept.impact).toBe('low');
+  });
+
+  test('canaryPercent accepts [0, 100] and normalizes -0 to 0', () => {
+    expect(parseAdvisory(routineFixRaw({ canaryPercent: 0 })).canaryPercent).toBe(0);
+    expect(Object.is(parseAdvisory(routineFixRaw({ canaryPercent: -0 })).canaryPercent, 0)).toBe(true);
+    expect(parseAdvisory(routineFixRaw({ canaryPercent: 37.5 })).canaryPercent).toBe(37.5);
+    expect(parseAdvisory(routineFixRaw({ canaryPercent: 100 })).canaryPercent).toBe(100);
   });
 });
 
