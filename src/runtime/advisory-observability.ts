@@ -372,9 +372,13 @@ export function buildAdvisoryDrainTelemetry(opts: {
  */
 export function advisoryHeaderValues(matches: readonly AdvisoryObservation[]): string[] {
   const values: string[] = [];
+  const seen = new Set<string>();
   for (const match of matches) {
     const value = `${match.advisoryId};${match.kind};${match.action}`;
-    if (/^[\x20-\x7E]+$/.test(value)) values.push(value);
+    if (/^[\x20-\x7E]+$/.test(value) && !seen.has(value)) {
+      seen.add(value);
+      values.push(value);
+    }
   }
   return values;
 }

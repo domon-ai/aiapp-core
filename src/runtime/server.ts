@@ -1397,13 +1397,16 @@ function parseCanaryKey(
   if (/[\x00-\x1f\x7f]/.test(raw)) {
     return { kind: 'invalid', reason: 'invalid x-aiapp-canary-key: contains control characters' };
   }
+  if (raw.includes(',')) {
+    return { kind: 'invalid', reason: 'invalid x-aiapp-canary-key: duplicate or comma-separated values are not allowed' };
+  }
   return { kind: 'ok', value: raw };
 }
 
-/** Raw first header value of `name` (preserving empty string when header is present), or null when absent. */
+/** Raw header value of `name` (comma-joined if repeated, preserving empty string), or null when absent. */
 function rawHeaderValue(req: IncomingMessage, name: string): string | null {
   const value = req.headers[name];
-  if (Array.isArray(value)) return value.length > 0 ? (value[0] ?? '') : '';
+  if (Array.isArray(value)) return value.join(', ');
   return typeof value === 'string' ? value : null;
 }
 
