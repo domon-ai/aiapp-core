@@ -13,6 +13,7 @@ import { DEFAULT_LOCAL_SYNTHETIC_SECRET, mintSyntheticSessionToken } from '../sr
 import {
   evaluateAcceptHeader,
   ifMatchSatisfies,
+  ifNoneMatchSatisfies,
   parseByteRange,
 } from '../src/runtime/public-response.js';
 import { parseCookieValue, startDevServer } from '../src/runtime/server.js';
@@ -487,6 +488,70 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
     } finally {
       if (server) await server.close();
       await expectPortBindable(PORT_WAVE3);
+    }
+  });
+
+  test('Wave 4: standalone * ETag rule, Accept specificity q=0, If-Range fallback, and /_aiapp duplicate query params', async () => {
+    expect(ifNoneMatchSatisfies('*', '"abc"')).toBe(true);
+    expect(ifNoneMatchSatisfies('*, "other"', '"abc"')).toBe(false);
+    expect(ifMatchSatisfies('*, "other"', '"abc"')).toBe(false);
+    expect(evaluateAcceptHeader('text/html;q=0, */*;q=0.8', 'text/html')).toBe('not-acceptable');
+
+    const PORT_WAVE4 = 19718;
+    const scratch = createScratchDir('ep4-wave4-');
+    const workDir = join(scratch, 'work');
+    const dbPath = join(scratch, 'catalog.sqlite');
+    const origin = `http://127.0.0.1:${PORT_WAVE4}`;
+
+    const appJson = join(scratch, 'hello.app.json');
+    const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
+    writeFileSync(appJson, `${JSON.stringify({ ...baseApp, domains: [origin] }, null, 2)}\n`, 'utf8');
+
+    await buildApp({
+      appJsonPath: appJson,
+      workDir,
+      pluginDirs: { 'hello-plugin': HELLO_PLUGIN_DIR },
+    });
+    runMigrations(dbPath);
+    prepareDshKernel({ dbPath, workDir, version: '0.2.2-rc.4' });
+    initHello({ dbPath, workDir, allowedOrigins: [origin] });
+
+    let server: DevServer | undefined;
+    try {
+      server = await startDevServer({ dbPath, workDir, port: PORT_WAVE4 });
+
+      const home = await httpProbe(origin, '/');
+      expect(home.status).toBe(200);
+      const etag = String(home.headers['etag'] ?? '');
+
+      const mixedStar = await httpProbe(origin, '/', { headers: { 'if-none-match': '*, "wrong"' } });
+      expect(mixedStar.status).toBe(200);
+
+      const ifRangeMiss = await httpProbe(origin, '/', {
+        headers: { range: 'bytes=0-15', 'if-range': '"wrong"' },
+      });
+      expect(ifRangeMiss.status).toBe(200);
+      expect(ifRangeMiss.rawBody.byteLength).toBe(home.rawBody.byteLength);
+
+      const ifRangeHit = await httpProbe(origin, '/', {
+        headers: { range: 'bytes=0-15', 'if-range': etag },
+      });
+      expect(ifRangeHit.status).toBe(206);
+      expect(ifRangeHit.rawBody.byteLength).toBe(16);
+
+      const acceptExcluded = await httpProbe(origin, '/', {
+        headers: { accept: 'text/html;q=0, */*;q=0.8' },
+      });
+      expect(acceptExcluded.status).toBe(406);
+
+      const dupQuery = await httpProbe(origin, '/_aiapp/health?a=1&a=2');
+      expect(dupQuery.status).toBe(400);
+      expect(dupQuery.headers['cache-control']).toBe('no-store');
+      expect(dupQuery.headers['x-content-type-options']).toBe('nosniff');
+      expect(JSON.parse(dupQuery.rawBody.toString('utf8'))).toMatchObject({ error: 'duplicate-query-param' });
+    } finally {
+      if (server) await server.close();
+      await expectPortBindable(PORT_WAVE4);
     }
   });
 });
