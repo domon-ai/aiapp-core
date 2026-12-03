@@ -33,6 +33,7 @@ import path from 'node:path';
 
 import { sha256Hex } from '../contracts/index.js';
 import type { Digest, DshKernelPin } from '../contracts/index.js';
+import type { SyntheticUser } from './identity.js';
 import {
   computeHostKey,
   createLoaderGateway,
@@ -138,6 +139,63 @@ export function computeExecutorHostKey(init: {
     ...init,
     runConfig: init.runConfig ?? HOST_RUN_CONFIG,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Session release binding
+// ---------------------------------------------------------------------------
+
+/** The release pointer a request resolved against (never cached across requests). */
+export interface ActiveReleaseBinding {
+  releaseId: string;
+  /** The catalog release generation, or null when it cannot be read (fail closed). */
+  generation: number | null;
+}
+
+export type ReleaseBindingVerdict =
+  | { status: 'ok' }
+  | { status: 'mismatch'; reason: string };
+
+/**
+ * Pure fail-closed check of a verified session's optional releaseId/generation
+ * binding against the active release. A session without either field always
+ * passes (full backward compatibility). An unreadable generation refuses any
+ * generation-bound session: the binding cannot be proven, so it does not grant.
+ */
+export function checkSessionReleaseBinding(
+  user: SyntheticUser,
+  active: ActiveReleaseBinding,
+): ReleaseBindingVerdict {
+  const boundRelease = user.releaseId;
+  const boundGeneration = user.generation;
+  if (boundRelease === undefined && boundGeneration === undefined) {
+    return { status: 'ok' };
+  }
+  if (boundRelease !== undefined && boundRelease !== active.releaseId) {
+    return {
+      status: 'mismatch',
+      reason:
+        `session release binding mismatch: session is bound to release ${boundRelease} ` +
+        `but the active release is ${active.releaseId}`,
+    };
+  }
+  if (boundGeneration !== undefined) {
+    if (active.generation === null) {
+      return {
+        status: 'mismatch',
+        reason: 'session generation binding mismatch: the active release generation is unreadable, refusing generation-bound session',
+      };
+    }
+    if (boundGeneration !== active.generation) {
+      return {
+        status: 'mismatch',
+        reason:
+          `session generation binding mismatch: session is bound to generation ${boundGeneration} ` +
+          `but the active release generation is ${active.generation}`,
+      };
+    }
+  }
+  return { status: 'ok' };
 }
 
 // ---------------------------------------------------------------------------

@@ -44,6 +44,7 @@ import * as http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 import type { CompositionLock, Digest } from '../contracts/index.js';
@@ -58,6 +59,7 @@ import {
 } from './catalog.js';
 import type { EntryResolution, ManagedServiceResolution } from './catalog.js';
 import {
+  checkSessionReleaseBinding,
   computeExecutorHostKey,
   hostLoader,
   HostDispatchFailed,
@@ -1047,6 +1049,13 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       await state.onBeforeHostDispatch?.({ releaseId, hostKey, service });
 
       const verifiedUser = await extractVerifiedSessionUser(state, req);
+      const bindingRefusal = verifiedUser === null
+        ? null
+        : sessionReleaseRefusal(state, verifiedUser, releaseId, resolution.appId, resolution.environment);
+      if (bindingRefusal !== null) {
+        sendJsonError(res, 401, bindingRefusal);
+        return;
+      }
       const callContext: HostCallContext = {
         user: verifiedUser,
         caller: null,
@@ -1125,6 +1134,57 @@ function parseCookieValue(cookieHeader: string | null, name: string): string | n
     }
   }
   return null;
+}
+
+/**
+ * The catalog's current `release_generation` for (appId, environment), read on
+ * a fresh read-only connection. Null on any missing row or read failure: the
+ * caller then refuses generation-bound sessions (fail closed, never guess).
+ */
+function activeReleaseGeneration(dbPath: string, appId: string, environment: string): number | null {
+  let db: DatabaseSync;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+  } catch {
+    return null;
+  }
+  try {
+    const row = db
+      .prepare('SELECT release_generation AS generation FROM app_environments WHERE app_id = ? AND environment = ?')
+      .get(appId, environment);
+    if (row === undefined) return null;
+    const raw: unknown = row['generation'];
+    if (typeof raw !== 'number' && typeof raw !== 'bigint') return null;
+    const generation = Number(raw);
+    return Number.isSafeInteger(generation) && generation >= 0 ? generation : null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      db.close();
+    } catch {
+    }
+  }
+}
+
+/**
+ * The 401 reason when `user` carries a releaseId/generation binding that does
+ * not match the request's resolved release, or null when the session passes.
+ * Unbound sessions (neither field present) always return null and never touch
+ * the catalog, so the legacy path keeps its exact prior behavior.
+ */
+function sessionReleaseRefusal(
+  state: RuntimeState,
+  user: SyntheticUser,
+  releaseId: string,
+  appId: string,
+  environment: string,
+): string | null {
+  if (user.releaseId === undefined && user.generation === undefined) return null;
+  const generation =
+    user.generation !== undefined ? activeReleaseGeneration(state.dbPath, appId, environment) : null;
+  const verdict = checkSessionReleaseBinding(user, { releaseId, generation });
+  return verdict.status === 'mismatch' ? verdict.reason : null;
 }
 
 /**
@@ -1219,6 +1279,12 @@ async function handleServiceDispatch(
   const claimedUser = headerValue(req, 'x-aiapp-user');
   if (claimedUser !== null && claimedUser !== user.id) {
     sendJsonError(res, 403, 'forbidden: x-aiapp-user does not match authenticated session user');
+    return;
+  }
+
+  const bindingRefusal = sessionReleaseRefusal(state, user, releaseId, resolution.appId, resolution.environment);
+  if (bindingRefusal !== null) {
+    sendJsonError(res, 401, bindingRefusal);
     return;
   }
 
