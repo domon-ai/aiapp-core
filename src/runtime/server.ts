@@ -826,7 +826,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
     lock.artifacts.map((artifact) => [artifact.role, artifact] as const),
   );
   const hostInterfaceVersion = lockHostInterfaceVersion(lock);
-  const ifNoneMatch = headerValue(req, 'if-none-match');
+  const ifNoneMatch = rawHeaderValue(req, 'if-none-match');
 
   // Any /host/<service> response is per-dispatch and never cacheable, whatever
   // the method or outcome (including the method-miss 404s below): conditional

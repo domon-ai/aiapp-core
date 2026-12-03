@@ -92,11 +92,14 @@ export function publicEtag(releaseId: string, body: Buffer): string {
  * absent headers never match.
  */
 export function ifNoneMatchSatisfies(header: string | null | undefined, etag: string): boolean {
-  if (header === null || header === undefined || header.length === 0) return false;
+  if (header === null || header === undefined || header.length === 0 || etag.length === 0) {
+    return false;
+  }
   for (const token of header.split(',')) {
     const candidate = token.trim();
+    if (candidate.length === 0) continue;
     if (candidate === '*') return true;
-    const opaque = candidate.startsWith('W/') ? candidate.slice(2).trim() : candidate;
+    const opaque = candidate.startsWith('W/') ? candidate.slice(2) : candidate;
     if (opaque === etag) return true;
   }
   return false;

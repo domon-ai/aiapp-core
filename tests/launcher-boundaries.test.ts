@@ -22,6 +22,7 @@ import { createLoaderGateway } from '../src/runtime/loader/index.js';
 import { materializeWorkerdModuleGraph } from '../src/runtime/loader/module-graph.js';
 import {
   applyBaselineSecurityHeaders,
+  ifNoneMatchSatisfies,
   sendEmpty,
   sendPublicBytes,
   sendText,
@@ -410,4 +411,22 @@ test('parseContentLengthHeader and readBody reject malformed/negative content-le
   const streamPromise = readBody(reqStreamTooLarge, 8);
   reqStreamTooLarge.emit('data', Buffer.from('0123456789'));
   await assert.rejects(() => streamPromise, RequestBodyTooLargeError);
+});
+
+test('ifNoneMatchSatisfies enforces RFC 9110 weak/multi-tag/wildcard and quote/case bounds', () => {
+  const etag = '"abc123"';
+  assert.equal(ifNoneMatchSatisfies(null, etag), false);
+  assert.equal(ifNoneMatchSatisfies(undefined, etag), false);
+  assert.equal(ifNoneMatchSatisfies('', etag), false);
+  assert.equal(ifNoneMatchSatisfies('   ,  ', etag), false);
+  assert.equal(ifNoneMatchSatisfies('*', ''), false);
+
+  assert.equal(ifNoneMatchSatisfies('*', etag), true);
+  assert.equal(ifNoneMatchSatisfies(' "deadbeef" , W/"abc123" ', etag), true);
+  assert.equal(ifNoneMatchSatisfies(' "deadbeef" , * ', etag), true);
+  assert.equal(ifNoneMatchSatisfies('w/"abc123"', etag), false);
+  assert.equal(ifNoneMatchSatisfies('W/ "abc123"', etag), false);
+  assert.equal(ifNoneMatchSatisfies('"ABC123"', etag), false);
+  assert.equal(ifNoneMatchSatisfies('abc123', etag), false);
+  assert.equal(ifNoneMatchSatisfies('"*"', etag), false);
 });
