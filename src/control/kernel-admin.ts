@@ -336,6 +336,17 @@ export interface VerifiedExecutionTargetBundle {
   modules: Array<ExecutionModuleRecord & { content: Buffer }>;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isVendorKernelManifest(value: unknown): value is VendorKernelManifest {
+  if (!isPlainRecord(value)) return false;
+  if (value['schemaVersion'] !== 1 || typeof value['version'] !== 'string') return false;
+  if (!isPlainRecord(value['upstream']) || !isPlainRecord(value['kernelBase'])) return false;
+  return isPlainRecord(value['targets']);
+}
+
 function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -546,12 +557,18 @@ export function readVendorKernelManifest(
       );
     }
   }
-  let parsed: VendorKernelManifest;
+  let parsedRaw: unknown;
   try {
-    parsed = JSON.parse(raw) as VendorKernelManifest;
+    parsedRaw = JSON.parse(raw);
   } catch (err) {
     throw new ContractError(`readVendorKernelManifest: invalid JSON at ${manifestPath}: ${errText(err)}`);
   }
+  if (!isVendorKernelManifest(parsedRaw)) {
+    throw new ContractError(
+      `readVendorKernelManifest: MANIFEST.json at ${manifestPath} does not match VendorKernelManifest shape`,
+    );
+  }
+  const parsed = parsedRaw;
   if (
     parsed.schemaVersion !== 1 ||
     parsed.version !== entry.version ||
@@ -1792,7 +1809,10 @@ export function getKernelStatus(opts: {
 
               let parsedParams: Record<string, unknown> = {};
               try {
-                parsedParams = JSON.parse(String(row['paramsJson'])) as Record<string, unknown>;
+                const rawParams: unknown = JSON.parse(String(row['paramsJson']));
+                if (isPlainRecord(rawParams)) {
+                  parsedParams = rawParams;
+                }
               } catch {
                 parsedParams = {};
               }

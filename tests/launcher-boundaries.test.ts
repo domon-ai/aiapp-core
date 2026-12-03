@@ -13,6 +13,7 @@ import { ContractError } from '../src/contracts/index.js';
 import { buildPackageExport } from '../src/build/index.js';
 import { resolveSharedExternals } from '../src/build/packaging.js';
 import { bindEntry, runMigrations } from '../src/control/index.js';
+import { readVendorKernelManifest } from '../src/control/kernel-admin.js';
 import { parseAdvisory } from '../src/control/release-advisory.js';
 import { LaunchError, launchDev, listEntries, portOfOrigin } from '../src/launcher/index.js';
 import { mintSyntheticSessionToken, verifySyntheticSessionToken } from '../src/runtime/identity.js';
@@ -260,5 +261,22 @@ test('sendPublicBytes recognizes mixed-case Content-Security-Policy in extra hea
   assert.equal(
     withoutCsp.getHeader('content-security-policy'),
     "frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+  );
+});
+
+test('readVendorKernelManifest fails closed on non-object or malformed MANIFEST.json', (t) => {
+  const vendorDir = makeTempDir(t, 'vendor-manifest-');
+  writeFileSync(path.join(vendorDir, 'MANIFEST.json'), '[]');
+  assert.throws(
+    () => readVendorKernelManifest(undefined, vendorDir),
+    (err: unknown) =>
+      err instanceof ContractError && err.message.includes('does not match VendorKernelManifest shape'),
+  );
+
+  writeFileSync(path.join(vendorDir, 'MANIFEST.json'), '{"schemaVersion":1,"version":"bad"}');
+  assert.throws(
+    () => readVendorKernelManifest(undefined, vendorDir),
+    (err: unknown) =>
+      err instanceof ContractError && err.message.includes('does not match VendorKernelManifest shape'),
   );
 });
