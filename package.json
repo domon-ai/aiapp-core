@@ -5,10 +5,64 @@
   "type": "module",
   "private": true,
   "license": "MIT",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./contracts": {
+      "types": "./dist/contracts/index.d.ts",
+      "import": "./dist/contracts/index.js"
+    },
+    "./contracts/plugin-layers": {
+      "types": "./dist/contracts/plugin-layers.d.ts",
+      "import": "./dist/contracts/plugin-layers.js"
+    },
+    "./build": {
+      "types": "./dist/build/index.d.ts",
+      "import": "./dist/build/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime/entry.d.ts",
+      "import": "./dist/runtime/entry.js"
+    },
+    "./control": {
+      "types": "./dist/control/index.d.ts",
+      "import": "./dist/control/index.js"
+    },
+    "./control/store-publish": {
+      "types": "./dist/control/store-publish/index.d.ts",
+      "import": "./dist/control/store-publish/index.js"
+    },
+    "./control/store-publish/operate": {
+      "types": "./dist/control/store-publish/operate.d.ts",
+      "import": "./dist/control/store-publish/operate.js"
+    },
+    "./control/store-publish/server": {
+      "types": "./dist/control/store-publish/server.d.ts",
+      "import": "./dist/control/store-publish/server.js"
+    },
+    "./control/store-publish/types": {
+      "types": "./dist/control/store-publish/types.d.ts",
+      "import": "./dist/control/store-publish/types.js"
+    },
+    "./launcher": {
+      "types": "./dist/launcher/index.d.ts",
+      "import": "./dist/launcher/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "db/migrations"
+  ],
   "engines": {
     "node": ">=22.5.0"
   },
   "scripts": {
+    "build": "node scripts/build-package.mjs",
+    "test:exports": "node --test tests/package-exports/package-exports.test.mjs",
     "build:hello": "tsx scripts/build.ts examples/hello/app.json .local/hello --plugin hello-plugin=examples/hello/plugin",
     "build:hello:views": "tsx scripts/build.ts examples/hello/views.app.json .local/hello --plugin hello-plugin=examples/hello/plugin --plugin hello-view-host=examples/hello/plugins/view-host --plugin hello-view-alpha=examples/hello/plugins/view-alpha --plugin hello-view-beta=examples/hello/plugins/view-beta --plugin hello-view-broken=examples/hello/plugins/view-broken",
     "db:init:hello": "tsx scripts/db-init.ts .local/hello/db.sqlite .local/hello --origins config/local-origins.json",
