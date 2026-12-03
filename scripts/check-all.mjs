@@ -109,6 +109,62 @@ function collectFiles(rootDir, predicate, baseDir = rootDir, out = []) {
   return out.sort();
 }
 
+const FORBIDDEN_HOME_PREFIX = ['/', 'home', '/'].join('');
+const HOME_PATH_SCAN_DIRS = ['src', 'scripts', 'config'];
+const HOME_PATH_ALLOWLIST = new Map([
+  ['src/control/kernel-admin.ts', /\bFORBIDDEN_PATH_MARKERS\b/],
+]);
+
+function checkNoHardcodedHomePaths() {
+  const violations = [];
+  let scannedCount = 0;
+  for (const dirName of HOME_PATH_SCAN_DIRS) {
+    const absDir = path.join(REPO_ROOT, dirName);
+    const files = collectFiles(absDir, () => true);
+    for (const rel of files) {
+      scannedCount += 1;
+      const repoRel = `${dirName}/${rel}`;
+      const allowPattern = HOME_PATH_ALLOWLIST.get(repoRel);
+      const lines = readFileSync(path.join(absDir, rel), 'utf8').split('\n');
+      for (let idx = 0; idx < lines.length; idx += 1) {
+        const line = lines[idx];
+        if (!line.includes(FORBIDDEN_HOME_PREFIX)) {
+          continue;
+        }
+        if (allowPattern && allowPattern.test(line)) {
+          continue;
+        }
+        violations.push(`${repoRel}:${String(idx + 1)}: ${line.trim().slice(0, 120)}`);
+      }
+    }
+  }
+  if (violations.length > 0) {
+    throw new Error(
+      `Hardcoded ${FORBIDDEN_HOME_PREFIX} paths found in production code/scripts/config:\n  - ${violations.join('\n  - ')}\n` +
+        'Use import.meta.url, process.cwd(), os.tmpdir(), or CLI/env options instead.',
+    );
+  }
+  return `0 hardcoded ${FORBIDDEN_HOME_PREFIX} paths across ${String(scannedCount)} files in ${HOME_PATH_SCAN_DIRS.join(', ')}`;
+}
+
+function checkWorkersDryRun() {
+  const stdout = runSubprocess(
+    process.execPath,
+    [path.join(REPO_ROOT, 'scripts', 'verify-workers-dry-run.mjs'), '--json'],
+    'node scripts/verify-workers-dry-run.mjs --json',
+  );
+  const report = JSON.parse(stdout);
+  assert.equal(report.ok, true, 'workers dry-run report.ok must be true');
+  assert.equal(report.healthStatus, 200, 'workers dry-run healthStatus must be 200');
+  assert.equal(report.tmpCleaned, true, 'workers dry-run must clean temporary directory');
+  runSubprocess(
+    process.execPath,
+    ['--test', path.join(REPO_ROOT, 'tests', 'workers-dry-run', 'workers-dry-run.test.mjs')],
+    'node --test tests/workers-dry-run/workers-dry-run.test.mjs',
+  );
+  return `${report.mode} (${String(report.bundleBytes)} bytes, HTTP ${String(report.healthStatus)}, tmp cleaned)`;
+}
+
 function checkTypecheck() {
   runSubprocess(TSC_BIN, ['--noEmit'], 'tsc --noEmit');
   return 'tsc --noEmit passed';
@@ -535,7 +591,9 @@ async function main() {
   const { rebuildDist, jsonOutput } = parseArgs(process.argv.slice(2));
   const checks = [
     { id: 'typecheck', run: () => checkTypecheck() },
+    { id: 'no-hardcoded-home-paths', run: () => checkNoHardcodedHomePaths() },
     { id: 'dist-exports-parity', run: () => checkDistAndExportsParity(rebuildDist) },
+    { id: 'workers-dry-run', run: () => checkWorkersDryRun() },
     { id: 'scoped-id-policy', run: () => checkScopedIdPolicy() },
     { id: 'shared-externals-dedup', run: () => checkSharedExternalsDeduplication() },
     { id: 'core-regression-suites', run: () => checkCoreAndRegressionSuites() },
