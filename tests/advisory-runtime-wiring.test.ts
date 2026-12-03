@@ -407,7 +407,7 @@ test.describe('advisory runtime wiring', () => {
     expect(JSON.parse(health.body)['advisories']).toEqual([]);
   });
 
-  test('4. forced-exit shows block observability, enforces nothing itself, and the platform action makes the 410 real', async () => {
+  test('4. forced-exit deterministically blocks host dispatch (410) and stays 410 after platform revocation', async () => {
     const f = fixture();
     const origin = f.server.origin;
     f.storeBox.current = publishAdvisory(f.storeBox.current, {
@@ -430,9 +430,10 @@ test.describe('advisory runtime wiring', () => {
       { advisoryId: 'adv-forced-exit-1', kind: 'forced-exit', impact: 'high', action: 'block' },
     ]);
 
-    const beforeEnforcement = await probe(origin, '/host/greet', { method: 'POST' });
-    expect(beforeEnforcement.status).toBe(200);
-    expect(beforeEnforcement.headers['x-aiapp-advisory']).toBe('adv-forced-exit-1;forced-exit;block');
+    const gated = await probe(origin, '/host/greet', { method: 'POST' });
+    expect(gated.status).toBe(410);
+    expect(gated.body).toContain('adv-forced-exit-1');
+    expect(gated.headers['x-aiapp-advisory']).toBe('adv-forced-exit-1;forced-exit;block');
 
     const enforced = enforceDeactivation(f.storeBox.current, {
       advisoryId: 'adv-forced-exit-1',
@@ -455,7 +456,6 @@ test.describe('advisory runtime wiring', () => {
 
     const blocked = await probe(origin, '/host/greet', { method: 'POST' });
     expect(blocked.status).toBe(410);
-    expect(blocked.body).toContain('host service revoked: greet');
     expect(blocked.headers['x-aiapp-advisory']).toBe('adv-forced-exit-1;forced-exit;block');
 
     const staticPage = await probe(origin, '/');

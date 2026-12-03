@@ -68,9 +68,12 @@ import {
 import type { EntryResolution, ManagedServiceResolution } from './catalog.js';
 import {
   advisoryHeaderValues,
+  evaluateAdvisoryGate,
+  parseAdvisoryObservations,
   referencedExportsOf,
 } from './advisory-observability.js';
 import type {
+  AdvisoryGateVerdict,
   AdvisoryObservation,
   AdvisoryObserver,
   AdvisorySubjectRef,
@@ -769,11 +772,9 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
 
   const { releaseId, lock } = resolution;
 
-  // Advisory observability: the header is attached before every gate so
-  // 401/409/410 responses carry it too; the verdict never changes a status.
-  const advisoryMatches = observeAdvisories(state, resolution, req, lock);
-  if (advisoryMatches.length > 0) {
-    const headerValues = advisoryHeaderValues(advisoryMatches);
+  const advisoryResult = observeAdvisories(state, resolution, req, lock);
+  if (advisoryResult.kind === 'ok' && advisoryResult.observations.length > 0) {
+    const headerValues = advisoryHeaderValues(advisoryResult.observations);
     if (headerValues.length > 0) res.setHeader('x-aiapp-advisory', headerValues);
   }
 
@@ -886,13 +887,30 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       }
 
       // GET /_aiapp/health -> readiness probe: the serving tuple plus the
-      // advisory observations for THIS release (empty when no observer is
-      // configured or nothing is active; strictly GET-only, never HEAD, and
-      // never cacheable — the verdict is per-request state).
+      // advisory observations and phased gate status for THIS release (empty
+      // when no observer is configured or nothing is active; strictly GET-only,
+      // never HEAD, and never cacheable — the verdict is per-request state).
       if (pathname === '/_aiapp/health') {
         if (method === 'GET') {
           res.setHeader('cache-control', 'no-store');
-          sendJson(res, 200, healthPayload(resolution, advisoryMatches), releaseId);
+          if (advisoryResult.kind === 'invalid') {
+            sendJson(
+              res,
+              503,
+              {
+                status: 'unhealthy',
+                appId: resolution.appId,
+                environment: resolution.environment,
+                releaseId: resolution.releaseId,
+                error: advisoryResult.reason,
+                advisories: [],
+              },
+              releaseId,
+            );
+          } else {
+            const gate = evaluateAdvisoryGate(advisoryResult.observations);
+            sendJson(res, 200, healthPayload(resolution, advisoryResult.observations, gate), releaseId);
+          }
         } else {
           sendEmpty(res, 404);
         }
@@ -970,7 +988,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         // Any /service/<alias> response is per-dispatch and never cacheable,
         // mirroring the /host/* namespace posture.
         res.setHeader('cache-control', 'no-store');
-        await handleServiceDispatch(state, req, res, resolution, alias);
+        await handleServiceDispatch(state, req, res, resolution, alias, advisoryResult);
         return;
       }
 
@@ -1026,6 +1044,12 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       // legacy question that could be answered was answered above).
       if (hostArtifact === undefined) {
         sendEmpty(res, 404);
+        return;
+      }
+
+      const advisoryRefusal = advisoryDispatchRefusal(advisoryResult);
+      if (advisoryRefusal !== null) {
+        sendJsonError(res, advisoryRefusal.status, advisoryRefusal.reason);
         return;
       }
 
@@ -1161,19 +1185,24 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
   }
 }
 
+type AdvisoryObservationResult =
+  | { readonly kind: 'ok'; readonly observations: AdvisoryObservation[] }
+  | { readonly kind: 'invalid'; readonly reason: string };
+
 /**
- * Judge the request's advisory subject through the trusted observer. No
- * observer configured, or an observer that throws: an empty list — the log
- * keeps the failure, serving never breaks, and no header is attached.
+ * Judge the request's advisory subject through the trusted observer and parse
+ * its output at the boundary. If the observer throws, log and treat as empty
+ * so observability never breaks static pages; if the observer returns a
+ * malformed payload, surface `invalid` so dispatch and health fail closed.
  */
 function observeAdvisories(
   state: RuntimeState,
   resolution: Extract<EntryResolution, { status: 'ok' }>,
   req: IncomingMessage,
   lock: CompositionLock,
-): AdvisoryObservation[] {
+): AdvisoryObservationResult {
   const observer = state.findAdvisories;
-  if (observer === undefined) return [];
+  if (observer === undefined) return { kind: 'ok', observations: [] };
   const subject: AdvisorySubjectRef = {
     appId: resolution.appId,
     environment: resolution.environment,
@@ -1181,21 +1210,43 @@ function observeAdvisories(
     pageReleaseId: headerValue(req, PAGE_RELEASE_HEADER),
     referencedExports: referencedExportsOf(lock),
   };
+  let raw: unknown;
   try {
-    return [...observer(subject)];
+    raw = observer(subject);
   } catch (err) {
     process.stderr.write(`aiapp-core: advisory observer failed: ${describeError(err)}\n`);
-    return [];
+    return { kind: 'ok', observations: [] };
   }
+  try {
+    return { kind: 'ok', observations: parseAdvisoryObservations(raw) };
+  } catch (err) {
+    const reason = describeError(err);
+    process.stderr.write(`aiapp-core: advisory observer returned invalid payload: ${reason}\n`);
+    return { kind: 'invalid', reason };
+  }
+}
+
+function advisoryDispatchRefusal(
+  result: AdvisoryObservationResult,
+): { readonly status: 410 | 503; readonly reason: string } | null {
+  if (result.kind === 'invalid') {
+    return { status: 503, reason: `advisory gate unavailable: ${result.reason}` };
+  }
+  const verdict = evaluateAdvisoryGate(result.observations);
+  if (verdict.gate === 'block') {
+    return { status: verdict.status, reason: verdict.reason };
+  }
+  return null;
 }
 
 /** The readiness-probe payload: the serving tuple plus its advisory observations. */
 function healthPayload(
   resolution: Extract<EntryResolution, { status: 'ok' }>,
   advisories: readonly AdvisoryObservation[],
+  gate: AdvisoryGateVerdict,
 ): Record<string, unknown> {
   return {
-    status: 'ok',
+    status: gate.gate === 'block' ? 'blocked' : 'ok',
     appId: resolution.appId,
     environment: resolution.environment,
     releaseId: resolution.releaseId,
@@ -1333,6 +1384,7 @@ async function handleServiceDispatch(
   res: ServerResponse,
   resolution: Extract<EntryResolution, { status: 'ok' }>,
   alias: string,
+  advisoryResult: AdvisoryObservationResult,
 ): Promise<void> {
   const { releaseId, lock } = resolution;
 
@@ -1399,6 +1451,12 @@ async function handleServiceDispatch(
   const claimedUser = headerValue(req, 'x-aiapp-user');
   if (claimedUser !== null && claimedUser !== user.id) {
     sendJsonError(res, 403, 'forbidden: x-aiapp-user does not match authenticated session user');
+    return;
+  }
+
+  const advisoryRefusal = advisoryDispatchRefusal(advisoryResult);
+  if (advisoryRefusal !== null) {
+    sendJsonError(res, advisoryRefusal.status, advisoryRefusal.reason);
     return;
   }
 
