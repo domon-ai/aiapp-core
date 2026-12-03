@@ -414,4 +414,79 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       await expectPortBindable(PORT_AUTH_BOUNDS);
     }
   });
+
+  test('Wave 3: demo-session 200 no-store, zero-CORS on errors, and prototype-pollution JSON rejection', async () => {
+    const PORT_WAVE3 = 19717;
+    const scratch = createScratchDir('ep4-wave3-');
+    const workDir = join(scratch, 'work');
+    const dbPath = join(scratch, 'catalog.sqlite');
+    const origin = `http://127.0.0.1:${PORT_WAVE3}`;
+
+    const appJson = join(scratch, 'hello.app.json');
+    const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
+    writeFileSync(appJson, `${JSON.stringify({ ...baseApp, domains: [origin] }, null, 2)}\n`, 'utf8');
+
+    await buildApp({
+      appJsonPath: appJson,
+      workDir,
+      pluginDirs: { 'hello-plugin': HELLO_PLUGIN_DIR },
+    });
+    runMigrations(dbPath);
+    prepareDshKernel({ dbPath, workDir, version: '0.2.2-rc.4' });
+    initHello({ dbPath, workDir, allowedOrigins: [origin] });
+
+    let server: DevServer | undefined;
+    try {
+      server = await startDevServer({
+        dbPath,
+        workDir,
+        port: PORT_WAVE3,
+        demoSessionUser: { id: 'demo-user', scopes: ['greet'] },
+      });
+
+      const mintOk = await httpProbe(origin, '/_aiapp/demo-session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://evil.example' },
+        body: '{}',
+      });
+      expect(mintOk.status).toBe(200);
+      expect(mintOk.headers['cache-control']).toBe('no-store');
+      expect(mintOk.headers['x-content-type-options']).toBe('nosniff');
+      expect(mintOk.headers['access-control-allow-origin']).toBeUndefined();
+
+      for (const payload of [
+        '{"__proto__":{"polluted":true}}',
+        '{"nested":[{"constructor":{"prototype":{}}}]}',
+        '{"prototype":{"x":1}}',
+      ]) {
+        const hostRes = await httpProbe(origin, '/host/greet', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', origin: 'https://evil.example' },
+          body: payload,
+        });
+        expect(hostRes.status, payload).toBe(400);
+        expect(hostRes.headers['cache-control'], payload).toBe('no-store');
+        expect(hostRes.headers['x-content-type-options'], payload).toBe('nosniff');
+        expect(hostRes.headers['access-control-allow-origin'], payload).toBeUndefined();
+        expect(JSON.parse(hostRes.rawBody.toString('utf8'))).toMatchObject({
+          error: expect.stringContaining('forbidden key'),
+        });
+
+        const demoRes = await httpProbe(origin, '/_aiapp/demo-session', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: payload,
+        });
+        expect(demoRes.status, `demo ${payload}`).toBe(400);
+        expect(demoRes.headers['set-cookie'], `demo ${payload}`).toBeUndefined();
+      }
+
+      const statsRes = await httpProbe(origin, '/_aiapp/stats');
+      expect(statsRes.status).toBe(200);
+      expect(JSON.parse(statsRes.rawBody.toString('utf8'))).toMatchObject({ hostDispatches: 0 });
+    } finally {
+      if (server) await server.close();
+      await expectPortBindable(PORT_WAVE3);
+    }
+  });
 });
