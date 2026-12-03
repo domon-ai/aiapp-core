@@ -1,0 +1,227 @@
+import { expect, test } from '@playwright/test';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { buildApp, buildPackageExport } from '../../src/build/index.js';
+import {
+  initHello,
+  prepareDshKernel,
+  publishExport,
+  readPublishedExport,
+  runMigrations,
+} from '../../src/control/index.js';
+import { launchDev } from '../../src/launcher/index.js';
+import {
+  DEFAULT_LOCAL_SYNTHETIC_SECRET,
+  mintSyntheticSessionToken,
+} from '../../src/runtime/identity.js';
+import { expectPortBindable } from '../helpers/pickPort.js';
+
+const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+const PROVIDER_B1_APP_JSON = join(REPO_ROOT, 'examples', 'cross-app', 'hello-provider', 'app-b1.json');
+const PROVIDER_B1_PKG_DIR = join(REPO_ROOT, 'examples', 'cross-app', 'hello-provider', 'pkg-b1');
+const PEER_APP_JSON = join(REPO_ROOT, 'examples', 'cross-app', 'hello-peer', 'app.json');
+const PEER_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'cross-app', 'hello-peer', 'plugin');
+
+const PORT_PROVIDER = 19710;
+const PORT_PEER = 19711;
+
+const tempDirs: string[] = [];
+
+function createScratchDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+test.afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseJsonRecord(raw: string, label: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(raw);
+  if (!isRecord(parsed)) {
+    throw new Error(`${label}: expected JSON object`);
+  }
+  return parsed;
+}
+
+function rewriteAppConfig(srcPath: string, dstPath: string, overrides: Record<string, unknown>): void {
+  const base = parseJsonRecord(readFileSync(srcPath, 'utf8'), srcPath);
+  writeFileSync(dstPath, `${JSON.stringify({ ...base, ...overrides }, null, 2)}\n`, 'utf8');
+}
+
+test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and precondition E2E on real workerd', () => {
+  test('real workerd + Chromium: If-Match 412, Range 206/416, If-Range fallback, Accept 406, and charset 415 across / and /service/greet', async ({
+    browser,
+  }) => {
+    const scratch = createScratchDir('ep4-w46-');
+    const workDir = join(scratch, 'work');
+    const dbPath = join(scratch, 'catalog.sqlite');
+    const providerOrigin = `http://127.0.0.1:${PORT_PROVIDER}`;
+    const peerOrigin = `http://127.0.0.1:${PORT_PEER}`;
+
+    const providerAppJson = join(scratch, 'provider.app.json');
+    const peerAppJson = join(scratch, 'peer.app.json');
+    rewriteAppConfig(PROVIDER_B1_APP_JSON, providerAppJson, { domains: [providerOrigin] });
+    rewriteAppConfig(PEER_APP_JSON, peerAppJson, { domains: [peerOrigin] });
+
+    await buildApp({
+      appJsonPath: providerAppJson,
+      workDir,
+      pluginDirs: { 'hello-provider-pkg': PROVIDER_B1_PKG_DIR },
+    });
+    runMigrations(dbPath);
+    prepareDshKernel({ dbPath, workDir, version: '0.2.2-rc.4' });
+    initHello({ dbPath, workDir, allowedOrigins: [providerOrigin] });
+
+    const uiExport = await buildPackageExport({
+      pluginDir: PROVIDER_B1_PKG_DIR,
+      exportName: 'ui',
+    });
+    publishExport({
+      dbPath,
+      workDir,
+      item: uiExport,
+      providerAppId: 'hello',
+    });
+    const publishedUi = readPublishedExport({
+      dbPath,
+      workDir,
+      packageId: 'hello-provider-pkg',
+      version: '1.0.0',
+      exportName: 'ui',
+    });
+
+    await buildApp({
+      appJsonPath: peerAppJson,
+      workDir,
+      pluginDirs: { 'hello-peer-client': PEER_PLUGIN_DIR },
+      publishedExports: [publishedUi],
+    });
+    initHello({ dbPath, workDir, allowedOrigins: [peerOrigin] });
+
+    const token = mintSyntheticSessionToken(
+      { id: 'w46-user', scopes: ['greet'] },
+      DEFAULT_LOCAL_SYNTHETIC_SECRET,
+    );
+
+    const devHandle = await launchDev({
+      dbPath,
+      workDir,
+      ports: [PORT_PROVIDER, PORT_PEER],
+    });
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await context.addCookies([
+        { name: 'aiapp_session', value: encodeURIComponent(token), domain: '127.0.0.1', path: '/' },
+      ]);
+      await page.goto(peerOrigin, { waitUntil: 'networkidle' });
+
+      const statsBefore = parseJsonRecord(await (await fetch(`${peerOrigin}/_aiapp/stats`)).text(), 'stats before');
+      const dispatchesBefore = Number(statsBefore['serviceDispatches'] ?? 0);
+
+      // 1. Static route negotiation: If-Match 412, Range 206/416, If-Range fallback, Accept 406
+      const homeRes = await fetch(`${peerOrigin}/`);
+      expect(homeRes.status).toBe(200);
+      const homeBody = Buffer.from(await homeRes.arrayBuffer());
+      const homeEtag = homeRes.headers.get('etag') ?? '';
+      expect(homeEtag.startsWith('"')).toBe(true);
+
+      const weakIfMatch = await fetch(`${peerOrigin}/`, { headers: { 'if-match': `W/${homeEtag}` } });
+      expect(weakIfMatch.status).toBe(412);
+      expect(weakIfMatch.headers.get('cache-control')).toBe('no-store');
+      expect(weakIfMatch.headers.get('x-content-type-options')).toBe('nosniff');
+
+      const range206 = await fetch(`${peerOrigin}/`, {
+        headers: { range: 'bytes=0-19', 'if-range': homeEtag },
+      });
+      expect(range206.status).toBe(206);
+      expect(range206.headers.get('content-range')).toBe(`bytes 0-19/${homeBody.byteLength}`);
+      expect(Buffer.from(await range206.arrayBuffer()).equals(homeBody.subarray(0, 20))).toBe(true);
+
+      const ifRangeMiss = await fetch(`${peerOrigin}/`, {
+        headers: { range: 'bytes=0-19', 'if-range': '"stale-etag"' },
+      });
+      expect(ifRangeMiss.status).toBe(200);
+      expect((await ifRangeMiss.arrayBuffer()).byteLength).toBe(homeBody.byteLength);
+
+      const range416 = await fetch(`${peerOrigin}/`, { headers: { range: 'bytes=-0' } });
+      expect(range416.status).toBe(416);
+      expect(range416.headers.get('content-range')).toBe(`bytes */${homeBody.byteLength}`);
+      expect(range416.headers.get('cache-control')).toBe('no-store');
+
+      const accept406 = await fetch(`${peerOrigin}/`, {
+        headers: { accept: 'text/html;q=0, */*;q=0.9' },
+      });
+      expect(accept406.status).toBe(406);
+      expect(accept406.headers.get('cache-control')).toBe('no-store');
+
+      // 2. /service/greet: Accept 406, charset=latin1 415, prototype-pollution 400 with zero serviceDispatches
+      const svcAccept406 = await fetch(`${peerOrigin}/service/greet`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'text/html',
+          cookie: `aiapp_session=${encodeURIComponent(token)}`,
+        },
+        body: JSON.stringify({ name: 'w46' }),
+      });
+      expect(svcAccept406.status).toBe(406);
+      expect(svcAccept406.headers.get('cache-control')).toBe('no-store');
+
+      const svcCharset415 = await fetch(`${peerOrigin}/service/greet`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json; charset=latin1',
+          cookie: `aiapp_session=${encodeURIComponent(token)}`,
+        },
+        body: JSON.stringify({ name: 'w46' }),
+      });
+      expect(svcCharset415.status).toBe(415);
+      expect(svcCharset415.headers.get('cache-control')).toBe('no-store');
+
+      const svcProto400 = await fetch(`${peerOrigin}/service/greet`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          cookie: `aiapp_session=${encodeURIComponent(token)}`,
+        },
+        body: '{"__proto__":{"polluted":true}}',
+      });
+      expect(svcProto400.status).toBe(400);
+      expect(svcProto400.headers.get('cache-control')).toBe('no-store');
+
+      const statsMid = parseJsonRecord(await (await fetch(`${peerOrigin}/_aiapp/stats`)).text(), 'stats mid');
+      expect(statsMid['serviceDispatches']).toBe(dispatchesBefore);
+
+      // 3. Valid /service/greet dispatch succeeds
+      const svcOk = await fetch(`${peerOrigin}/service/greet`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json; charset="UTF-8"',
+          cookie: `aiapp_session=${encodeURIComponent(token)}`,
+        },
+        body: JSON.stringify({ name: 'w46-ok' }),
+      });
+      expect(svcOk.status).toBe(200);
+      const statsAfter = parseJsonRecord(await (await fetch(`${peerOrigin}/_aiapp/stats`)).text(), 'stats after');
+      expect(statsAfter['serviceDispatches']).toBe(dispatchesBefore + 1);
+    } finally {
+      await context.close();
+      await devHandle.close();
+      await expectPortBindable(PORT_PROVIDER);
+      await expectPortBindable(PORT_PEER);
+    }
+  });
+});
