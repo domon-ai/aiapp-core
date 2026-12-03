@@ -808,7 +808,15 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
     return;
   }
 
-  const canaryKey = pathname === '/_aiapp/health' ? null : headerValue(req, 'x-aiapp-canary-key');
+  const rawCanaryHdr = pathname === '/_aiapp/health' ? undefined : req.headers['x-aiapp-canary-key'];
+  const rawCanaryKey =
+    typeof rawCanaryHdr === 'string'
+      ? rawCanaryHdr
+      : Array.isArray(rawCanaryHdr)
+        ? (rawCanaryHdr[0] ?? '')
+        : null;
+  const canaryKeyParsed = parseCanaryKey(rawCanaryKey);
+  const canaryKey = canaryKeyParsed.kind === 'ok' ? canaryKeyParsed.value : null;
   const advisoryResult = observeAdvisories(state, resolution, req, lock, canaryKey);
   if (advisoryResult.kind === 'ok' && advisoryResult.observations.length > 0) {
     const headerValues = advisoryHeaderValues(advisoryResult.observations);
@@ -1018,6 +1026,10 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         // Any /service/<alias> response is per-dispatch and never cacheable,
         // mirroring the /host/* namespace posture.
         res.setHeader('cache-control', 'no-store');
+        if (canaryKeyParsed.kind === 'invalid') {
+          sendJsonError(res, 400, canaryKeyParsed.reason);
+          return;
+        }
         await handleServiceDispatch(state, req, res, resolution, alias, advisoryResult);
         return;
       }
@@ -1026,6 +1038,10 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       // cache-control: no-store was already pinned for the whole /host/* namespace)
       if (hostMatch === null || service === undefined || service.length === 0) {
         sendEmpty(res, 404);
+        return;
+      }
+      if (canaryKeyParsed.kind === 'invalid') {
+        sendJsonError(res, 400, canaryKeyParsed.reason);
         return;
       }
       const hostArtifact = byRole.get('host-module');
@@ -1355,6 +1371,22 @@ function healthPayload(
   };
 }
 
+function parseCanaryKey(
+  raw: string | null,
+): { readonly kind: 'absent' } | { readonly kind: 'ok'; readonly value: string } | { readonly kind: 'invalid'; readonly reason: string } {
+  if (raw === null) return { kind: 'absent' };
+  if (raw.trim().length === 0) {
+    return { kind: 'invalid', reason: 'invalid x-aiapp-canary-key: must not be empty or whitespace' };
+  }
+  if (raw.length > 256) {
+    return { kind: 'invalid', reason: 'invalid x-aiapp-canary-key: exceeds 256 character limit' };
+  }
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    return { kind: 'invalid', reason: 'invalid x-aiapp-canary-key: contains control characters' };
+  }
+  return { kind: 'ok', value: raw };
+}
+
 /** First header value of `name`, or null when absent/empty. */
 function headerValue(req: IncomingMessage, name: string): string | null {
   const value = req.headers[name];
@@ -1549,6 +1581,11 @@ async function handleServiceDispatch(
   const claimedUser = headerValue(req, 'x-aiapp-user');
   if (claimedUser !== null && claimedUser !== user.id) {
     sendJsonError(res, 403, 'forbidden: x-aiapp-user does not match authenticated session user');
+    return;
+  }
+  const claimedUserId = headerValue(req, 'x-aiapp-user-id');
+  if (claimedUserId !== null && claimedUserId !== user.id) {
+    sendJsonError(res, 403, 'forbidden: x-aiapp-user-id does not match authenticated session user');
     return;
   }
 

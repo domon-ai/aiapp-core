@@ -758,4 +758,44 @@ test.describe('advisory phased enforcement gate', () => {
       }),
     ).toThrow(/targetReleaseId must be a non-empty string/);
   });
+
+  test('malformed/overlong x-aiapp-canary-key fails closed (400) and close() releases port cleanly', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'aiapp-ep2-w15-canary-header-'));
+    const workDir = join(root, 'work');
+    const dbPath = join(root, 'catalog.sqlite');
+    runMigrations(dbPath);
+    const dispatchCalls: string[] = [];
+    let server: DevServer | undefined;
+
+    try {
+      server = await startDevServer({
+        dbPath,
+        workDir,
+        port: GATE_PORT,
+        gateway: makeEchoGateway(dispatchCalls),
+      });
+      registerRelease({ name: 'r1', domains: [server.origin], hostInterfaceVersion: 1 }, dbPath, workDir);
+
+      for (const badKey of ['   ', 'k'.repeat(257)]) {
+        const res = await probe(server.origin, '/host/greet', { method: 'POST', canaryKey: badKey });
+        expect(res.status).toBe(400);
+      }
+      expect(dispatchCalls).toHaveLength(0);
+
+      await server.close();
+      server = undefined;
+
+      // Port is cleanly released and immediately re-bindable
+      const rebound = await startDevServer({
+        dbPath,
+        workDir,
+        port: GATE_PORT,
+        gateway: makeEchoGateway(dispatchCalls),
+      });
+      await rebound.close();
+    } finally {
+      if (server !== undefined) await server.close().catch(() => {});
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
