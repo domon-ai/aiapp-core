@@ -569,7 +569,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function readField(record: Record<string, unknown>, field: string): unknown {
-  return record[field];
+  return Object.hasOwn(record, field) ? record[field] : undefined;
 }
 
 function parseCanaryPercent(value: unknown): number {

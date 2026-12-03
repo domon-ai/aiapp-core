@@ -10,7 +10,9 @@ import { ContractError } from '../src/contracts/index.js';
 import { buildPackageExport } from '../src/build/index.js';
 import { resolveSharedExternals } from '../src/build/packaging.js';
 import { bindEntry, runMigrations } from '../src/control/index.js';
+import { parseAdvisory } from '../src/control/release-advisory.js';
 import { LaunchError, launchDev, listEntries, portOfOrigin } from '../src/launcher/index.js';
+import { materializeWorkerdModuleGraph } from '../src/runtime/loader/module-graph.js';
 
 const ACTIVE_RELEASE_ID = `sha256:${'a'.repeat(64)}`;
 
@@ -172,4 +174,27 @@ test('buildPackageExport rejects prototype-chain export names with ContractError
     (err: unknown) =>
       err instanceof ContractError && err.message.includes('is not declared in plugin.json'),
   );
+});
+
+test('materializeWorkerdModuleGraph and parseAdvisory ignore inherited prototype properties', () => {
+  const inheritedRoles: Record<string, 'plugin-host' | 'wrapper'> = Object.assign(
+    Object.create({ 'dep.js': 'wrapper' }),
+    {},
+  );
+  const graph = materializeWorkerdModuleGraph({
+    hostSource: 'export default { fetch() { return new Response("ok"); } };',
+    preBuiltModules: { 'dep.js': 'export const x = 1;' },
+    moduleRoles: inheritedRoles,
+  });
+  assert.equal(graph.moduleRoles['dep.js'], 'plugin-dep');
+
+  const inheritedAdvisory: Record<string, unknown> = Object.assign(
+    Object.create({
+      releaseId: 'sha256:' + 'a'.repeat(64),
+      reason: 'inherited',
+      impact: 'low',
+    }),
+    {},
+  );
+  assert.throws(() => parseAdvisory(inheritedAdvisory), ContractError);
 });

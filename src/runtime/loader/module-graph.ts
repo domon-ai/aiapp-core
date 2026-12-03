@@ -864,7 +864,10 @@ export function materializeWorkerdModuleGraph(
   if (input.preBuiltModules !== undefined) {
     for (const [name, source] of Object.entries(input.preBuiltModules)) {
       modules[name] = source;
-      moduleRoles[name] = input.moduleRoles?.[name] ?? inferWorkerModuleRole(name);
+      moduleRoles[name] =
+        (input.moduleRoles !== undefined && Object.hasOwn(input.moduleRoles, name)
+          ? input.moduleRoles[name]
+          : undefined) ?? inferWorkerModuleRole(name);
     }
     if (modules['host.js'] === undefined) {
       modules['host.js'] = input.hostSource;
@@ -923,7 +926,10 @@ export function materializeWorkerdModuleGraph(
         );
       }
       modules[name] = source;
-      moduleRoles[name] = input.moduleRoles?.[name] ?? inferWorkerModuleRole(name);
+      moduleRoles[name] =
+        (input.moduleRoles !== undefined && Object.hasOwn(input.moduleRoles, name)
+          ? input.moduleRoles[name]
+          : undefined) ?? inferWorkerModuleRole(name);
     }
   }
 

@@ -1130,7 +1130,9 @@ export function registerExecutionTarget(opts: RegisterExecutionTargetOptions): R
       });
     }
   } else {
-    const manifestTarget = manifest.targets[targetHost];
+    const manifestTarget = Object.hasOwn(manifest.targets, targetHost)
+      ? manifest.targets[targetHost]
+      : undefined;
     if (!manifestTarget) {
       throw new ContractError(
         `registerExecutionTarget: targetHost "${targetHost}" is not declared in MANIFEST.json for ${entry.version} (declared: ${Object.keys(manifest.targets).join(', ')})`,
@@ -1465,7 +1467,9 @@ export function verifyExecutionTarget(opts: VerifyExecutionTargetOptions): Verif
     let selectedTarget: VendorManifestTarget | undefined;
 
     for (const host of targetHosts) {
-      const targetSpec = manifest.targets[host];
+      const targetSpec = Object.hasOwn(manifest.targets, host)
+        ? manifest.targets[host]
+        : undefined;
       if (!targetSpec) {
         throw new ContractError(
           `verifyExecutionTarget: targetHost "${host}" not found in vendor MANIFEST.json for ${version}`,
