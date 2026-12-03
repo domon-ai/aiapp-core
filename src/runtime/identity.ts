@@ -11,6 +11,10 @@ function signPayload(payloadB64: string, secret: string): string {
   return createHmac('sha256', secret).update(payloadB64, 'utf8').digest('base64url');
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 /**
  * Mint an HMAC-SHA256 signed synthetic session token for local dev/testing.
  */
@@ -67,20 +71,20 @@ export function verifySyntheticSessionToken(
     return null;
   }
 
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+  if (!isPlainRecord(parsed)) {
     return null;
   }
-  const record = parsed as Record<string, unknown>;
-  if (typeof record['id'] !== 'string' || record['id'].length === 0) {
+  const userId = parsed['id'];
+  if (typeof userId !== 'string' || userId.length === 0) {
     return null;
   }
-  const scopes = record['scopes'];
+  const scopes = parsed['scopes'];
   if (!Array.isArray(scopes) || !scopes.every((s): s is string => typeof s === 'string')) {
     return null;
   }
 
   return {
-    id: record['id'],
+    id: userId,
     scopes: [...scopes],
   };
 }

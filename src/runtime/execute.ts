@@ -330,12 +330,15 @@ function bodyToText(body: unknown): string {
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function bodyErrorMessage(text: string): string {
   try {
-    const parsed = JSON.parse(text) as { error?: unknown };
-    if (typeof parsed?.error === 'string') return parsed.error;
+    const parsed: unknown = JSON.parse(text);
+    if (isRecord(parsed) && typeof parsed['error'] === 'string') return parsed['error'];
   } catch {
-    // fall through to the raw snippet
   }
   return text.slice(0, 200);
 }

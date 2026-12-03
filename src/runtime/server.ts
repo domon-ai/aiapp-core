@@ -185,6 +185,10 @@ export function serverTimingHeader(releaseId: string, hostInterfaceVersion: numb
   return `aiapppage;desc="${pageDesc}", aiapphost;desc="${String(hostInterfaceVersion)}"`;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 /**
  * The lock's host interface version, read tolerantly: C-track locks carry
  * `hostInterfaceVersion: number | null`; an OLDER lock without the field
@@ -192,7 +196,7 @@ export function serverTimingHeader(releaseId: string, hostInterfaceVersion: numb
  * but non-numeric field falls back to the same rule (never throws).
  */
 export function lockHostInterfaceVersion(lock: CompositionLock): number | null {
-  const raw = (lock as Partial<Record<'hostInterfaceVersion', unknown>>)['hostInterfaceVersion'];
+  const raw: unknown = lock.hostInterfaceVersion;
   if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1) return raw;
   const hasHostExport = lock.artifacts.some((artifact) => artifact.role === 'host-module');
   return hasHostExport ? 1 : null;
@@ -218,21 +222,26 @@ function parseInterfaceHeader(raw: string): number | null | undefined {
  */
 function readKernelId(): string {
   const packageJsonPath = path.resolve(fileURLToPath(new URL('../../package.json', import.meta.url)));
-  let parsed: { name?: unknown; version?: unknown };
+  let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(packageJsonPath, 'utf8')) as { name?: unknown; version?: unknown };
+    parsed = JSON.parse(readFileSync(packageJsonPath, 'utf8'));
   } catch (err) {
     throw new Error(
       `aiapp-core: cannot read the kernel version from ${packageJsonPath}: ` +
         `${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  if (parsed.name !== 'aiapp-core' || typeof parsed.version !== 'string' || parsed.version.length === 0) {
+  if (
+    !isRecord(parsed) ||
+    parsed['name'] !== 'aiapp-core' ||
+    typeof parsed['version'] !== 'string' ||
+    parsed['version'].length === 0
+  ) {
     throw new Error(
       `aiapp-core: ${packageJsonPath} does not declare an aiapp-core kernel version; refusing to derive host keys.`,
     );
   }
-  return `aiapp-core@${parsed.version}`;
+  return `aiapp-core@${parsed['version']}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -263,31 +272,42 @@ function lastDispatchOf(state: RuntimeState): HostLastDispatch | null {
   if (state.lastDispatchHostKey === null) return null;
   const executor = state.executors.get(state.lastDispatchHostKey);
   if (executor === undefined) return null;
-  const candidate = executor.info().lastDispatch;
-  if (typeof candidate !== 'object' || candidate === null) return null;
-  const record = candidate as Partial<HostLastDispatch>;
+  const candidate: unknown = executor.info().lastDispatch;
+  if (!isRecord(candidate)) return null;
+  const service = candidate['service'];
+  const status = candidate['status'];
+  const responseSnippet = candidate['responseSnippet'];
+  const runtime = candidate['runtime'];
+  const hostKey = candidate['hostKey'];
+  const releaseId = candidate['releaseId'];
   if (
-    typeof record.service !== 'string' ||
-    typeof record.status !== 'number' ||
-    typeof record.responseSnippet !== 'string' ||
-    record.runtime !== 'workerd' ||
-    typeof record.hostKey !== 'string' ||
-    (record.releaseId !== null && typeof record.releaseId !== 'string')
+    typeof service !== 'string' ||
+    typeof status !== 'number' ||
+    typeof responseSnippet !== 'string' ||
+    runtime !== 'workerd' ||
+    typeof hostKey !== 'string' ||
+    (releaseId !== null && typeof releaseId !== 'string')
   ) {
     return null;
   }
-  const executingAppId = state.lastDispatchMeta?.executingAppId ?? record.executingAppId;
+  const rawExecutingAppId = candidate['executingAppId'];
+  const rawPageReleaseId = candidate['pageReleaseId'];
+  const executingAppId =
+    state.lastDispatchMeta?.executingAppId ??
+    (typeof rawExecutingAppId === 'string' ? rawExecutingAppId : undefined);
   const pageReleaseId =
     state.lastDispatchMeta?.pageReleaseId !== undefined
       ? state.lastDispatchMeta.pageReleaseId
-      : record.pageReleaseId;
+      : rawPageReleaseId === null || typeof rawPageReleaseId === 'string'
+        ? rawPageReleaseId
+        : undefined;
   return {
-    service: record.service,
-    status: record.status,
-    responseSnippet: record.responseSnippet,
+    service,
+    status,
+    responseSnippet,
     runtime: 'workerd',
-    hostKey: record.hostKey,
-    releaseId: record.releaseId ?? null,
+    hostKey,
+    releaseId,
     ...(executingAppId !== undefined ? { executingAppId } : {}),
     ...(pageReleaseId !== undefined ? { pageReleaseId } : {}),
   };
@@ -302,18 +322,16 @@ function gatewayStats(state: RuntimeState): {
   unregisteredRejects: number;
 } {
   try {
-    const stats = state.gateway.stats() as {
-      loaderGets?: unknown;
-      loaderBinds?: unknown;
-      codeFetches?: unknown;
-      businessDispatches?: unknown;
-      unregisteredRejects?: unknown;
-    };
-    const loaderGets = Number(stats.loaderGets) || 0;
-    const loaderBinds = Number(stats.loaderBinds) || 0;
-    const codeFetches = stats.codeFetches !== undefined ? Number(stats.codeFetches) || 0 : loaderBinds;
-    const businessDispatches = Number(stats.businessDispatches) || 0;
-    const unregisteredRejects = Number(stats.unregisteredRejects) || 0;
+    const rawStats: unknown = state.gateway.stats();
+    if (!isRecord(rawStats)) {
+      return { loaderGets: 0, loaderBinds: 0, codeFetches: 0, businessDispatches: 0, unregisteredRejects: 0 };
+    }
+    const loaderGets = Number(rawStats['loaderGets']) || 0;
+    const loaderBinds = Number(rawStats['loaderBinds']) || 0;
+    const codeFetches =
+      rawStats['codeFetches'] !== undefined ? Number(rawStats['codeFetches']) || 0 : loaderBinds;
+    const businessDispatches = Number(rawStats['businessDispatches']) || 0;
+    const unregisteredRejects = Number(rawStats['unregisteredRejects']) || 0;
     return { loaderGets, loaderBinds, codeFetches, businessDispatches, unregisteredRejects };
   } catch {
     return { loaderGets: 0, loaderBinds: 0, codeFetches: 0, businessDispatches: 0, unregisteredRejects: 0 };
@@ -682,7 +700,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
     return;
   }
   const byRole = new Map<string, CompositionLock['artifacts'][number]>(
-    lock.artifacts.map((artifact) => [artifact.role as string, artifact] as const),
+    lock.artifacts.map((artifact) => [artifact.role, artifact] as const),
   );
   const hostInterfaceVersion = lockHostInterfaceVersion(lock);
 

@@ -84,7 +84,7 @@ function isHtmlMediaType(mediaType: string): boolean {
 }
 
 function readRawPublicPages(lock: CompositionLock): unknown {
-  return (lock as Partial<Record<'publicPages', unknown>>)['publicPages'];
+  return lock.publicPages;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -98,7 +98,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  */
 export function validateLockPublicPages(lock: CompositionLock): string | null {
   const byRole = new Map<string, ArtifactRecord>(
-    lock.artifacts.map((artifact) => [artifact.role as string, artifact] as const),
+    lock.artifacts.map((artifact) => [artifact.role, artifact] as const),
   );
   const publicPageArtifacts = lock.artifacts.filter((artifact) =>
     String(artifact.role).startsWith(PUBLIC_PAGE_ROLE_PREFIX),
@@ -207,7 +207,7 @@ export function resolvePublicPage(
   const artifact =
     byRole !== undefined
       ? byRole.get(role)
-      : lock.artifacts.find((candidate) => (candidate.role as string) === role);
+      : lock.artifacts.find((candidate) => candidate.role === role);
   if (artifact === undefined) {
     return {
       status: 'invalid-lock',

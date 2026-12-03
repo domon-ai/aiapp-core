@@ -677,6 +677,108 @@ interface GatewayWireResponse {
   actualAudit: LastDispatchModuleAudit | null;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isWorkerModuleRole(value: unknown): value is WorkerModuleRole {
+  return (
+    value === 'kernel-base' ||
+    value === 'wrapper' ||
+    value === 'shim' ||
+    value === 'bridge' ||
+    value === 'plugin-host' ||
+    value === 'plugin-dep'
+  );
+}
+
+function isWorkerModuleSnapshot(value: unknown): value is WorkerModuleSnapshot {
+  return (
+    isPlainRecord(value) &&
+    typeof value['name'] === 'string' &&
+    isWorkerModuleRole(value['role']) &&
+    typeof value['sha256'] === 'string' &&
+    typeof value['digest'] === 'string' &&
+    typeof value['byteSize'] === 'number'
+  );
+}
+
+function parseLastDispatchModuleAudit(value: unknown): LastDispatchModuleAudit | null {
+  if (value === null) return null;
+  if (
+    !isPlainRecord(value) ||
+    typeof value['hostKey'] !== 'string' ||
+    typeof value['service'] !== 'string' ||
+    typeof value['status'] !== 'number' ||
+    typeof value['isDsh'] !== 'boolean' ||
+    typeof value['didBind'] !== 'boolean' ||
+    typeof value['businessHandlerInvoked'] !== 'boolean' ||
+    (value['executedKernelDigest'] !== null && typeof value['executedKernelDigest'] !== 'string') ||
+    (value['executedKernelByteSize'] !== null && typeof value['executedKernelByteSize'] !== 'number') ||
+    typeof value['graphDigest'] !== 'string' ||
+    typeof value['adapterGraphDigest'] !== 'string' ||
+    !Array.isArray(value['modules']) ||
+    !value['modules'].every(isWorkerModuleSnapshot) ||
+    !Array.isArray(value['targetTransforms']) ||
+    !value['targetTransforms'].every((item): item is string => typeof item === 'string') ||
+    typeof value['transformedForWorkerd'] !== 'boolean' ||
+    (value['sourceArtifactSha256'] !== null && typeof value['sourceArtifactSha256'] !== 'string') ||
+    value['verifiedInGateway'] !== true
+  ) {
+    throw new Error('aiapp-core: invalid loader gateway actualAudit wire payload');
+  }
+  return {
+    hostKey: value['hostKey'],
+    service: value['service'],
+    status: value['status'],
+    isDsh: value['isDsh'],
+    didBind: value['didBind'],
+    businessHandlerInvoked: value['businessHandlerInvoked'],
+    executedKernelDigest: value['executedKernelDigest'],
+    executedKernelByteSize: value['executedKernelByteSize'],
+    graphDigest: value['graphDigest'],
+    adapterGraphDigest: value['adapterGraphDigest'],
+    modules: value['modules'],
+    targetTransforms: value['targetTransforms'],
+    transformedForWorkerd: value['transformedForWorkerd'],
+    sourceArtifactSha256: value['sourceArtifactSha256'],
+    verifiedInGateway: true,
+  };
+}
+
+function parseGatewayWireResponse(raw: unknown): GatewayWireResponse {
+  if (
+    !isPlainRecord(raw) ||
+    typeof raw['status'] !== 'number' ||
+    typeof raw['body'] !== 'string' ||
+    typeof raw['loaderGets'] !== 'number' ||
+    typeof raw['loaderBinds'] !== 'number' ||
+    typeof raw['codeFetches'] !== 'number' ||
+    typeof raw['businessDispatches'] !== 'number' ||
+    typeof raw['unregisteredRejects'] !== 'number' ||
+    typeof raw['contractViolations'] !== 'number' ||
+    typeof raw['digestFailures'] !== 'number' ||
+    typeof raw['didBind'] !== 'boolean' ||
+    typeof raw['businessHandlerInvoked'] !== 'boolean'
+  ) {
+    throw new Error('aiapp-core: invalid loader gateway wire response');
+  }
+  return {
+    status: raw['status'],
+    body: raw['body'],
+    loaderGets: raw['loaderGets'],
+    loaderBinds: raw['loaderBinds'],
+    codeFetches: raw['codeFetches'],
+    businessDispatches: raw['businessDispatches'],
+    unregisteredRejects: raw['unregisteredRejects'],
+    contractViolations: raw['contractViolations'],
+    digestFailures: raw['digestFailures'],
+    didBind: raw['didBind'],
+    businessHandlerInvoked: raw['businessHandlerInvoked'],
+    actualAudit: parseLastDispatchModuleAudit(raw['actualAudit']),
+  };
+}
+
 function scopeBindingKey(appId: string, environment: string): string {
   return JSON.stringify([appId, environment]);
 }
@@ -829,7 +931,7 @@ export async function createLoaderGateway(
         }),
       });
 
-      const payload = (await res.json()) as GatewayWireResponse;
+      const payload = parseGatewayWireResponse(await res.json());
       loaderGets = Math.max(loaderGets, payload.loaderGets);
       loaderBinds = Math.max(loaderBinds, payload.loaderBinds);
       codeFetches = Math.max(codeFetches, payload.codeFetches);
