@@ -1,0 +1,50 @@
+{
+  // Provision staging account_id and D1 database_id before running wrangler deploy;
+  // secrets listed under secrets.required are injected via `wrangler secret put`.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "aiapp-core-staging",
+  "account_id": "REPLACE_WITH_STAGING_ACCOUNT_ID",
+  "main": "dist/worker.js",
+  "compatibility_date": "2026-12-03",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "routes": [
+    {
+      "pattern": "staging.aiapp.run",
+      "custom_domain": true
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "CATALOG_DB",
+      "database_name": "aiapp-core-catalog-staging",
+      "database_id": "REPLACE_WITH_STAGING_D1_DATABASE_ID",
+      "migrations_dir": "db/migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "ARTIFACTS_BUCKET",
+      "bucket_name": "aiapp-core-artifacts-staging"
+    }
+  ],
+  "vars": {
+    "AIAPP_ENV": "staging",
+    "AIAPP_ALLOWED_ORIGINS": "https://staging.aiapp.run",
+    "AIAPP_RELEASE_CATALOG_MODE": "read-only",
+    "AIAPP_SSO_ISSUER": "https://staging-auth.aiapp.run/api/auth"
+  },
+  "secrets": {
+    "required": [
+      "AIAPP_SESSION_SECRET",
+      "STORE_PUBLISH_IDENTITY",
+      "STORE_PUBLISH_TOKEN"
+    ]
+  }
+}
