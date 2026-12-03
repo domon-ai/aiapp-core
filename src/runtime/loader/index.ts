@@ -368,7 +368,43 @@ async function sha256Digest(text) {
 
 export default {
   async fetch(req, env) {
-    const payload = await req.json();
+    let payload;
+    try {
+      payload = await req.json();
+    } catch {
+      contractViolations += 1;
+      return Response.json({
+        status: 400,
+        body: JSON.stringify({ error: 'invalid_gateway_payload' }),
+        loaderGets,
+        loaderBinds,
+        codeFetches,
+        businessDispatches,
+        unregisteredRejects,
+        contractViolations,
+        digestFailures,
+        didBind: false,
+        businessHandlerInvoked: false,
+        actualAudit: null,
+      });
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      contractViolations += 1;
+      return Response.json({
+        status: 400,
+        body: JSON.stringify({ error: 'invalid_gateway_payload_object' }),
+        loaderGets,
+        loaderBinds,
+        codeFetches,
+        businessDispatches,
+        unregisteredRejects,
+        contractViolations,
+        digestFailures,
+        didBind: false,
+        businessHandlerInvoked: false,
+        actualAudit: null,
+      });
+    }
     const {
       hostKey,
       modules,

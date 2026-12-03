@@ -16,7 +16,9 @@ import { bindEntry, runMigrations } from '../src/control/index.js';
 import { readVendorKernelManifest } from '../src/control/kernel-admin.js';
 import { parseAdvisory } from '../src/control/release-advisory.js';
 import { LaunchError, launchDev, listEntries, portOfOrigin } from '../src/launcher/index.js';
+import { CatalogUnavailableError, resolveActiveEntry } from '../src/runtime/catalog.js';
 import { mintSyntheticSessionToken, verifySyntheticSessionToken } from '../src/runtime/identity.js';
+import { createLoaderGateway } from '../src/runtime/loader/index.js';
 import { materializeWorkerdModuleGraph } from '../src/runtime/loader/module-graph.js';
 import { sendPublicBytes } from '../src/runtime/public-response.js';
 
@@ -323,5 +325,40 @@ test('buildApp rejects array pluginDirs and ignores inherited prototype pluginDi
       }),
     (err: unknown) =>
       err instanceof ContractError && err.message.includes('no source directory mapping in pluginDirs'),
+  );
+});
+
+test('resolveActiveEntry and createLoaderGateway fail closed on corrupt lock_json and invalid storage bindings', async (t) => {
+  const { dbPath } = seedCatalog(t);
+  bindEntry({ dbPath, origin: 'http://127.0.0.1:19704', appId: 'demo', environment: 'dev' });
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.prepare('UPDATE releases SET lock_json = ? WHERE id = ?').run('not-json', ACTIVE_RELEASE_ID);
+  } finally {
+    db.close();
+  }
+  assert.throws(
+    () => resolveActiveEntry(dbPath, 'http://127.0.0.1:19704'),
+    CatalogUnavailableError,
+  );
+
+  await assert.rejects(
+    () =>
+      createLoaderGateway({
+        testAppStorageBindings: [
+          { appId: '', environment: 'dev', handler: async () => new Response('ok') },
+        ],
+      }),
+    ContractError,
+  );
+  await assert.rejects(
+    () =>
+      createLoaderGateway({
+        testAppStorageBindings: [
+          { appId: 'demo', environment: 'dev', handler: async () => new Response('ok') },
+          { appId: 'demo', environment: 'dev', handler: async () => new Response('ok') },
+        ],
+      }),
+    ContractError,
   );
 });
