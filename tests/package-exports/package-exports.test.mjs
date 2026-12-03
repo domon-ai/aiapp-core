@@ -11,7 +11,7 @@ const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '..', '..');
 test('package.json exports resolve to built JS and .d.ts files', () => {
   const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const entries = Object.entries(pkg.exports ?? {});
-  assert.ok(entries.length >= 11, 'expected all core subpaths in package.json exports');
+  assert.ok(entries.length >= 15, 'expected all core subpaths in package.json exports');
 
   for (const [subpath, target] of entries) {
     assert.equal(typeof target, 'object', `${subpath} export target must be a conditional object`);
@@ -33,9 +33,13 @@ test('pure Node imports root and all subpaths without tsx loader', async () => {
     rootMod,
     contracts,
     pluginLayers,
+    pluginManifest,
     build,
+    buildPackaging,
     runtime,
+    runtimeServer,
     control,
+    stagingConfig,
     storePublish,
     storePublishOperate,
     storePublishServer,
@@ -45,9 +49,13 @@ test('pure Node imports root and all subpaths without tsx loader', async () => {
     import('aiapp-core'),
     import('aiapp-core/contracts'),
     import('aiapp-core/contracts/plugin-layers'),
+    import('aiapp-core/contracts/plugin-manifest'),
     import('aiapp-core/build'),
+    import('aiapp-core/build/packaging'),
     import('aiapp-core/runtime'),
+    import('aiapp-core/runtime/server'),
     import('aiapp-core/control'),
+    import('aiapp-core/control/staging-config'),
     import('aiapp-core/control/store-publish'),
     import('aiapp-core/control/store-publish/operate'),
     import('aiapp-core/control/store-publish/server'),
@@ -88,6 +96,18 @@ test('pure Node imports root and all subpaths without tsx loader', async () => {
 
   assert.equal(storePublish.STORE_PUBLISH_API_VERSION, 'store-publish/1');
   assert.equal(launcher.portOfOrigin('http://127.0.0.1:19605'), 19605);
+
+  assert.equal(
+    pluginManifest.parseManifestPackageId('@domon-ai/store-plugin', 'test'),
+    '@domon-ai/store-plugin',
+  );
+  assert.equal(
+    buildPackaging.resolvePluginExportDependencies,
+    build.resolvePluginExportDependencies,
+  );
+  assert.equal(runtimeServer.startDevServer, runtime.startDevServer);
+  assert.equal(typeof stagingConfig.evaluateStagingDeployPreflight, 'function');
+  assert.equal(typeof stagingConfig.parseWranglerStagingConfig, 'function');
 });
 
 test('dist/control runMigrations resolves db/migrations relative to dist/', async () => {

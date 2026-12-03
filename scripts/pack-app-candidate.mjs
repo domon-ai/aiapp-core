@@ -53,7 +53,12 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildApp } from '../src/build/index.js';
-import { digestOf, digestOfJson, parseAppDeclaration } from '../src/contracts/index.js';
+import {
+  digestOf,
+  digestOfJson,
+  parseAppDeclaration,
+  parseManifestPackageId,
+} from '../src/contracts/index.js';
 import { verifyLockArtifacts, verifyWorkDirArtifacts } from '../src/control/index.js';
 
 export const CANDIDATE_SCHEMA = 'app-candidate.v1';
@@ -186,11 +191,13 @@ function parsePluginDirFlag(raw) {
   if (eq <= 0 || eq === raw.length - 1) {
     throw new CliUsageError(`--plugin-dir expects <pluginId>=<dir> (got ${JSON.stringify(raw)})`);
   }
-  const id = raw.slice(0, eq).trim();
-  const dir = raw.slice(eq + 1).trim();
-  if (!APP_ID_RE.test(id)) {
-    throw new CliUsageError(`--plugin-dir plugin id ${JSON.stringify(id)} must match /^[a-z][a-z0-9-]*$/`);
+  let id;
+  try {
+    id = parseManifestPackageId(raw.slice(0, eq).trim(), '--plugin-dir plugin id');
+  } catch (err) {
+    throw new CliUsageError(err instanceof Error ? err.message : String(err));
   }
+  const dir = raw.slice(eq + 1).trim();
   if (dir.length === 0) {
     throw new CliUsageError(`--plugin-dir path for "${id}" must be non-empty`);
   }

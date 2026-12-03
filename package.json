@@ -20,17 +20,33 @@
       "types": "./dist/contracts/plugin-layers.d.ts",
       "import": "./dist/contracts/plugin-layers.js"
     },
+    "./contracts/plugin-manifest": {
+      "types": "./dist/contracts/plugin-manifest.d.ts",
+      "import": "./dist/contracts/plugin-manifest.js"
+    },
     "./build": {
       "types": "./dist/build/index.d.ts",
       "import": "./dist/build/index.js"
+    },
+    "./build/packaging": {
+      "types": "./dist/build/packaging.d.ts",
+      "import": "./dist/build/packaging.js"
     },
     "./runtime": {
       "types": "./dist/runtime/entry.d.ts",
       "import": "./dist/runtime/entry.js"
     },
+    "./runtime/server": {
+      "types": "./dist/runtime/server.d.ts",
+      "import": "./dist/runtime/server.js"
+    },
     "./control": {
       "types": "./dist/control/index.d.ts",
       "import": "./dist/control/index.js"
+    },
+    "./control/staging-config": {
+      "types": "./dist/control/staging-config.d.ts",
+      "import": "./dist/control/staging-config.js"
     },
     "./control/store-publish": {
       "types": "./dist/control/store-publish/index.d.ts",
