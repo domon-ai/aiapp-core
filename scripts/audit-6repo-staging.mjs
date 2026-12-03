@@ -57,8 +57,78 @@ function hasSiblingRepos(dir) {
   return (
     existsSync(path.join(dir, 'aiapp-store')) ||
     existsSync(path.join(dir, 'aiapp-dsh')) ||
-    existsSync(path.join(dir, 'aiapp-domon'))
+    existsSync(path.join(dir, 'aiapp-domon')) ||
+    existsSync(path.join(dir, 'aiapp-gitcell')) ||
+    existsSync(path.join(dir, 'aiapp-comfyui'))
   );
+}
+
+export function parseRepoSelectionList(raw) {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
+    throw new Error(`--repos requires a comma-separated list of repo IDs (${STAGING_REPO_IDS.join(', ')})`);
+  }
+  const selected = [];
+  const seen = new Set();
+  for (const part of raw.split(',')) {
+    const repoId = part.trim();
+    if (repoId.length === 0) {
+      throw new Error(`--repos contains an empty entry in ${JSON.stringify(raw)}`);
+    }
+    if (!isStagingRepoId(repoId)) {
+      throw new Error(
+        `Invalid repo ID ${JSON.stringify(repoId)} in --repos: expected one of ${STAGING_REPO_IDS.join(', ')}`,
+      );
+    }
+    if (!seen.has(repoId)) {
+      seen.add(repoId);
+      selected.push(repoId);
+    }
+  }
+  return selected;
+}
+
+export function normalizeSelectedRepos(reposInput) {
+  if (reposInput === undefined || reposInput === null) {
+    return [...STAGING_REPO_IDS];
+  }
+  if (typeof reposInput === 'string') {
+    return parseRepoSelectionList(reposInput);
+  }
+  if (!Array.isArray(reposInput) || reposInput.length === 0) {
+    throw new Error(`repos must be a non-empty list of repo IDs (${STAGING_REPO_IDS.join(', ')})`);
+  }
+  const selected = [];
+  const seen = new Set();
+  for (const item of reposInput) {
+    if (typeof item !== 'string' || item.trim().length === 0) {
+      throw new Error('repos contains an empty or non-string repo ID');
+    }
+    const repoId = item.trim();
+    if (!isStagingRepoId(repoId)) {
+      throw new Error(
+        `Invalid repo ID ${JSON.stringify(repoId)}: expected one of ${STAGING_REPO_IDS.join(', ')}`,
+      );
+    }
+    if (!seen.has(repoId)) {
+      seen.add(repoId);
+      selected.push(repoId);
+    }
+  }
+  return selected;
+}
+
+export function shouldFailAuditReport(report, { failOnDrift = false, requireAligned = false } = {}) {
+  if (
+    requireAligned &&
+    (report.summary.repos.aligned !== report.summary.repos.total ||
+      report.summary.workers.aligned !== report.summary.workers.total)
+  ) {
+    return true;
+  }
+  if (failOnDrift && (report.summary.repos.drifted > 0 || report.summary.workers.drifted > 0)) {
+    return true;
+  }
+  return false;
 }
 
 export function resolveDefaultWorkspaceDir(rootDir = REPO_ROOT) {
@@ -136,6 +206,7 @@ export function auditSixRepoStaging(options = {}) {
   if (mode !== 'template' && mode !== 'deploy') {
     throw new Error(`Invalid mode "${String(mode)}": expected "template" or "deploy"`);
   }
+  const selectedRepos = normalizeSelectedRepos(options.repos);
 
   const { artifact, topologySource, topologyPath } = loadAuditTopology({
     topologyPath: options.topologyPath ?? null,
@@ -152,7 +223,7 @@ export function auditSixRepoStaging(options = {}) {
   const repos = {};
   const allWorkers = [];
 
-  for (const repoId of STAGING_REPO_IDS) {
+  for (const repoId of selectedRepos) {
     const repo = artifact.repos[repoId];
     const repoDir = repoDirs[repoId];
     const workerResults = [];
@@ -225,16 +296,20 @@ export function auditSixRepoStaging(options = {}) {
     };
   }
 
+  const driftedRepos = selectedRepos.filter((id) => repos[id].verdict.kind === 'drifted');
+
   return {
     schemaVersion: artifact.schemaVersion,
     mode,
     topologySource,
     topologyPath,
     topologyDigest: artifact.topologyDigest,
+    selectedRepos,
+    driftedRepos,
     repos,
     workers: allWorkers,
     summary: {
-      repos: summarizeStagingAuditVerdicts(STAGING_REPO_IDS.map((id) => repos[id].verdict)),
+      repos: summarizeStagingAuditVerdicts(selectedRepos.map((id) => repos[id].verdict)),
       workers: summarizeStagingAuditVerdicts(allWorkers.map((entry) => entry.verdict)),
     },
   };
@@ -242,7 +317,7 @@ export function auditSixRepoStaging(options = {}) {
 
 function formatTextReport(report) {
   const lines = [
-    `6-repo staging topology audit (mode=${report.mode}, source=${report.topologySource})`,
+    `6-repo staging topology audit (mode=${report.mode}, source=${report.topologySource}, repos=${report.selectedRepos.join(',')})`,
     `topologyDigest=${report.topologyDigest}`,
   ];
   if (report.topologyPath !== null) {
@@ -250,7 +325,7 @@ function formatTextReport(report) {
   }
   lines.push('');
 
-  for (const repoId of STAGING_REPO_IDS) {
+  for (const repoId of report.selectedRepos) {
     const repoSummary = report.repos[repoId];
     lines.push(`${repoId} (${repoSummary.repoName}): ${repoSummary.verdict.kind}`);
     for (const worker of repoSummary.workers) {
@@ -280,6 +355,7 @@ export function parseCliArgs(argv) {
   const opts = {
     json: false,
     mode: 'template',
+    repos: null,
     topologyPath: null,
     useDefaultTopology: false,
     workspaceDir: null,
@@ -287,6 +363,21 @@ export function parseCliArgs(argv) {
     failOnDrift: false,
     requireAligned: false,
     help: false,
+  };
+
+  const appendRepos = (rawValue) => {
+    const parsed = parseRepoSelectionList(rawValue);
+    if (opts.repos === null) {
+      opts.repos = parsed;
+      return;
+    }
+    const seen = new Set(opts.repos);
+    for (const repoId of parsed) {
+      if (!seen.has(repoId)) {
+        seen.add(repoId);
+        opts.repos.push(repoId);
+      }
+    }
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -308,6 +399,12 @@ export function parseCliArgs(argv) {
       }
       opts.mode = value;
       i += 1;
+    } else if (arg === '--repos') {
+      const value = argv[i + 1];
+      appendRepos(value);
+      i += 1;
+    } else if (arg.startsWith('--repos=')) {
+      appendRepos(arg.slice('--repos='.length));
     } else if (arg === '--topology') {
       const value = argv[i + 1];
       if (typeof value !== 'string' || value.trim().length === 0) {
@@ -347,12 +444,13 @@ const USAGE_TEXT = [
   'Usage: node scripts/audit-6repo-staging.mjs [options]',
   '  --json                   Emit structured JSON StagingTopologyAuditReport to stdout',
   '  --mode <template|deploy> Validation mode (default: template)',
+  `  --repos <comma-list>     Audit only the specified repositories (${STAGING_REPO_IDS.join(',')})`,
   '  --topology <path>        Explicit staging-topology.json path (fail-closed on digest/schema error)',
   '  --use-default-topology   Use built-in DEFAULT_STAGING_TOPOLOGY without reading the sync file',
   '  --workspace-dir <dir>    Parent directory containing all six aiapp-* repositories',
   '  --repo-dir <id>=<dir>    Override the directory for a single repository (repeatable)',
-  '  --fail-on-drift          Exit 1 if any worker or repository verdict is drifted',
-  '  --require-aligned        Exit 1 if any worker or repository verdict is not aligned',
+  '  --fail-on-drift          Exit 1 if any selected worker or repository verdict is drifted',
+  '  --require-aligned        Exit 1 if any selected worker or repository verdict is not aligned',
   '  --help, -h               Show this help text',
   '',
 ].join('\n');
@@ -374,10 +472,7 @@ if (isDirectCli) {
     } else {
       process.stdout.write(formatTextReport(report));
     }
-    if (cli.requireAligned && report.summary.workers.aligned !== report.summary.workers.total) {
-      process.exit(1);
-    }
-    if (cli.failOnDrift && report.summary.workers.drifted > 0) {
+    if (shouldFailAuditReport(report, cli)) {
       process.exit(1);
     }
   } catch (err) {
