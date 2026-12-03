@@ -55,7 +55,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
-import type { CompositionLock, Digest } from '../contracts/index.js';
+import { digestOf, type CompositionLock, type Digest } from '../contracts/index.js';
 import {
   CatalogUnavailableError,
   isAppServiceRevoked,
@@ -1702,10 +1702,17 @@ async function handleServiceDispatch(
  * so the cache can never serve bytes for an unverified request.
  */
 async function loadVerifiedArtifact(state: RuntimeState, digest: Digest): Promise<Buffer> {
+  if (!/^sha256:[0-9a-f]{64}$/.test(digest)) {
+    throw new Error(`aiapp-core: invalid artifact digest format: ${String(digest)}`);
+  }
   const cached = state.artifactCache.get(digest);
   if (cached !== undefined) return cached;
   const artifactPath = path.join(state.workDir, 'artifacts', stripDigestPrefix(digest));
   const bytes = await readFile(artifactPath);
+  const actualDigest = digestOf(bytes);
+  if (actualDigest !== digest) {
+    throw new Error(`aiapp-core: artifact digest mismatch for ${digest} (got ${actualDigest})`);
+  }
   state.artifactCache.set(digest, bytes);
   return bytes;
 }

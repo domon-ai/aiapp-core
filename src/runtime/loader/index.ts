@@ -692,13 +692,17 @@ function isWorkerModuleRole(value: unknown): value is WorkerModuleRole {
   );
 }
 
+function isDigestString(value: unknown): value is Digest {
+  return typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value);
+}
+
 function isWorkerModuleSnapshot(value: unknown): value is WorkerModuleSnapshot {
   return (
     isPlainRecord(value) &&
     typeof value['name'] === 'string' &&
     isWorkerModuleRole(value['role']) &&
-    typeof value['sha256'] === 'string' &&
-    typeof value['digest'] === 'string' &&
+    isDigestString(value['sha256']) &&
+    isDigestString(value['digest']) &&
     typeof value['byteSize'] === 'number'
   );
 }
@@ -713,16 +717,16 @@ function parseLastDispatchModuleAudit(value: unknown): LastDispatchModuleAudit |
     typeof value['isDsh'] !== 'boolean' ||
     typeof value['didBind'] !== 'boolean' ||
     typeof value['businessHandlerInvoked'] !== 'boolean' ||
-    (value['executedKernelDigest'] !== null && typeof value['executedKernelDigest'] !== 'string') ||
+    (value['executedKernelDigest'] !== null && !isDigestString(value['executedKernelDigest'])) ||
     (value['executedKernelByteSize'] !== null && typeof value['executedKernelByteSize'] !== 'number') ||
-    typeof value['graphDigest'] !== 'string' ||
-    typeof value['adapterGraphDigest'] !== 'string' ||
+    !isDigestString(value['graphDigest']) ||
+    !isDigestString(value['adapterGraphDigest']) ||
     !Array.isArray(value['modules']) ||
     !value['modules'].every(isWorkerModuleSnapshot) ||
     !Array.isArray(value['targetTransforms']) ||
     !value['targetTransforms'].every((item): item is string => typeof item === 'string') ||
     typeof value['transformedForWorkerd'] !== 'boolean' ||
-    (value['sourceArtifactSha256'] !== null && typeof value['sourceArtifactSha256'] !== 'string') ||
+    (value['sourceArtifactSha256'] !== null && !isDigestString(value['sourceArtifactSha256'])) ||
     value['verifiedInGateway'] !== true
   ) {
     throw new Error('aiapp-core: invalid loader gateway actualAudit wire payload');

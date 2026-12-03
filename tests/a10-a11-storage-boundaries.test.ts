@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { buildApp } from '../src/build/index.js';
-import { ContractError, type Digest } from '../src/contracts/index.js';
+import { canonicalJson, parseCompositionLock, type Digest } from '../src/contracts/index.js';
+import { initHello, runMigrations } from '../src/control/index.js';
+import { startDevServer, type DevServer } from '../src/runtime/entry.js';
 import { createLoaderGateway } from '../src/runtime/loader/index.js';
 
 function sha256(content: string): { digest: Digest; bytes: Buffer } {
@@ -126,6 +128,45 @@ test.describe('A10 multi-version diagnostics and APP_STORAGE scoped boundaries',
         }),
       ).rejects.toThrow(/available published versions for @acme\/guide#guide: 1\.0\.0, 2\.0\.0/);
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('loadVerifiedArtifact fails closed (500) if artifact bytes on disk are tampered after startup', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'aiapp-ep2-w12-tamper-'));
+    const workDir = join(root, 'work');
+    const dbPath = join(root, 'catalog.sqlite');
+    let server: DevServer | undefined;
+
+    try {
+      runMigrations(dbPath);
+      const html = sha256('<!doctype html><html><body>clean</body></html>\n');
+      mkdirSync(join(workDir, 'artifacts'), { recursive: true });
+      const hex = html.digest.slice('sha256:'.length);
+      writeFileSync(join(workDir, 'artifacts', hex), html.bytes);
+      const port = 19703;
+      const origin = `http://127.0.0.1:${port}`;
+      const lock = parseCompositionLock({
+        schemaVersion: 1,
+        kernel: { name: 'aiapp-core', version: '0.1.0' },
+        app: { id: 'w12-tamper-app', environment: 'local', domains: [origin] },
+        plugins: [{ id: 'w12-plugin', version: '1.0.0', source: { kind: 'local' }, selectedExports: ['shell'] }],
+        hostInterfaceVersion: null,
+        artifacts: [{ role: 'index-html', digest: html.digest, mediaType: 'text/html', byteSize: html.bytes.byteLength }],
+      });
+      writeFileSync(join(workDir, 'lock.json'), `${canonicalJson(lock)}\n`, 'utf8');
+      initHello({ dbPath, workDir, allowedOrigins: [origin] });
+
+      const stubGateway = await createLoaderGateway();
+      server = await startDevServer({ dbPath, workDir, port, gateway: stubGateway });
+
+      // Tamper the artifact file on disk after startup verification succeeded
+      writeFileSync(join(workDir, 'artifacts', hex), Buffer.from('tampered!', 'utf8'));
+
+      const res = await fetch(`${server.origin}/`);
+      expect(res.status).toBe(500);
+    } finally {
+      if (server !== undefined) await server.close().catch(() => {});
       rmSync(root, { recursive: true, force: true });
     }
   });
