@@ -731,6 +731,16 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
     lock.artifacts.map((artifact) => [artifact.role, artifact] as const),
   );
   const hostInterfaceVersion = lockHostInterfaceVersion(lock);
+  const ifNoneMatch = headerValue(req, 'if-none-match');
+
+  // Any /host/<service> response is per-dispatch and never cacheable, whatever
+  // the method or outcome (including the method-miss 404s below): conditional
+  // request headers are ignored on this namespace.
+  const hostMatch = /^\/host\/([^/]+)$/.exec(pathname);
+  const service = hostMatch === null ? undefined : hostMatch[1];
+  if (service !== undefined && service.length > 0) {
+    res.setHeader('cache-control', 'no-store');
+  }
 
   try {
     if (isPublicReadMethod(method)) {
@@ -746,7 +756,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           canonicalLinkHeader(originsOf(resolution), '/'),
           serverTimingHeader(releaseId, hostInterfaceVersion),
         );
-        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly);
+        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch);
         return;
       }
 
@@ -764,7 +774,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           canonicalLinkHeader(originsOf(resolution), '/detail'),
           serverTimingHeader(releaseId, hostInterfaceVersion),
         );
-        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly);
+        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch);
         return;
       }
 
@@ -793,6 +803,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
             releaseId,
             timing === null ? undefined : { 'server-timing': timing },
             headOnly,
+            ifNoneMatch,
           );
         } else {
           sendEmpty(res, 404);
@@ -836,7 +847,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           canonicalLinkHeader(originsOf(resolution), publicPage.path),
           serverTimingHeader(releaseId, hostInterfaceVersion),
         );
-        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly);
+        sendPublicBytes(res, 200, body, 'text/html; charset=utf-8', releaseId, extra, headOnly, ifNoneMatch);
         return;
       }
       if (publicPage.status === 'invalid-lock') {
@@ -886,14 +897,12 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         return;
       }
 
-      // POST /host/<service> -> host dispatch (entry verification already passed above)
-      const hostMatch = /^\/host\/([^/]+)$/.exec(pathname);
-      const service = hostMatch === null ? undefined : hostMatch[1];
+      // POST /host/<service> -> host dispatch (entry verification already passed above;
+      // cache-control: no-store was already pinned for the whole /host/* namespace)
       if (hostMatch === null || service === undefined || service.length === 0) {
         sendEmpty(res, 404);
         return;
       }
-      res.setHeader('cache-control', 'no-store');
       const hostArtifact = byRole.get('host-module');
 
       // Legacy-page compatibility (fail closed, BEFORE any dispatch, never

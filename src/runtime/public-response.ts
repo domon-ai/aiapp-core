@@ -13,6 +13,12 @@
 //   `referrer-policy: no-referrer`), applied once per request before any send
 //   helper runs; HTML responses additionally carry the fallback
 //   `content-security-policy` unless the response already names one.
+// - Locked public bytes (`sendPublicBytes`) carry a deterministic strong ETag
+//   over (release id, body). A `GET`/`HEAD` whose `If-None-Match` matches the
+//   current ETag (weak comparison, list form, or `*`) is answered `304` with an
+//   empty body that keeps the ETag, `x-aiapp-release`, `content-type`, extras,
+//   baseline security headers, and the HTML fallback CSP.
+import { createHash } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 
 const BASELINE_SECURITY_HEADERS: Record<string, string> = {
@@ -53,6 +59,32 @@ export function buildPublicHtmlHeaders(
   return headers;
 }
 
+/**
+ * Deterministic strong ETag for a locked public representation: a SHA-256 over
+ * the serving release id followed by the exact body bytes, quoted per RFC
+ * 9110. Same release + same bytes always yields the same value; a release
+ * switch rotates it even when the bytes are unchanged.
+ */
+export function publicEtag(releaseId: string, body: Buffer): string {
+  return `"${createHash('sha256').update(releaseId, 'utf8').update(body).digest('hex')}"`;
+}
+
+/**
+ * RFC 9110 If-None-Match evaluation with weak comparison: the header may be a
+ * comma-separated validator list, carry a `W/` prefix, or be `*`. Empty and
+ * absent headers never match.
+ */
+export function ifNoneMatchSatisfies(header: string | null | undefined, etag: string): boolean {
+  if (header === null || header === undefined || header.length === 0) return false;
+  for (const token of header.split(',')) {
+    const candidate = token.trim();
+    if (candidate === '*') return true;
+    const opaque = candidate.startsWith('W/') ? candidate.slice(2).trim() : candidate;
+    if (opaque === etag) return true;
+  }
+  return false;
+}
+
 /** Send an empty response with `content-length: 0` (identical for GET and HEAD). */
 export function sendEmpty(res: ServerResponse, code: number): void {
   res.statusCode = code;
@@ -90,6 +122,11 @@ export function sendText(
  * and any extra headers (`link`, `server-timing`) on `HEAD` with an empty body.
  * HTML responses fall back to `FALLBACK_HTML_CONTENT_SECURITY_POLICY` unless the
  * caller already supplied a `content-security-policy` header.
+ *
+ * The response carries the deterministic strong ETag over (releaseId, body).
+ * When `code` is 200 and `ifNoneMatch` satisfies that ETag, the response is
+ * `304 Not Modified` with an empty body that keeps the ETag, `x-aiapp-release`,
+ * `content-type`, extras, and the HTML fallback CSP.
  */
 export function sendPublicBytes(
   res: ServerResponse,
@@ -99,19 +136,37 @@ export function sendPublicBytes(
   releaseId: string,
   extra?: Record<string, string>,
   headOnly = false,
+  ifNoneMatch?: string | null,
 ): void {
+  const etag = publicEtag(releaseId, body);
+  const isHtml = contentType.startsWith('text/html');
+  const needsCspFallback =
+    isHtml &&
+    extra?.['content-security-policy'] === undefined &&
+    res.getHeader('content-security-policy') === undefined;
+  if (code === 200 && ifNoneMatchSatisfies(ifNoneMatch, etag)) {
+    res.statusCode = 304;
+    res.setHeader('etag', etag);
+    res.setHeader('content-type', contentType);
+    res.setHeader('x-aiapp-release', releaseId);
+    if (extra !== undefined) {
+      for (const [name, value] of Object.entries(extra)) res.setHeader(name, value);
+    }
+    if (needsCspFallback) {
+      res.setHeader('content-security-policy', FALLBACK_HTML_CONTENT_SECURITY_POLICY);
+    }
+    res.end();
+    return;
+  }
   res.statusCode = code;
+  res.setHeader('etag', etag);
   res.setHeader('content-type', contentType);
   res.setHeader('content-length', String(body.byteLength));
   res.setHeader('x-aiapp-release', releaseId);
   if (extra !== undefined) {
     for (const [name, value] of Object.entries(extra)) res.setHeader(name, value);
   }
-  if (
-    contentType.startsWith('text/html') &&
-    extra?.['content-security-policy'] === undefined &&
-    res.getHeader('content-security-policy') === undefined
-  ) {
+  if (needsCspFallback) {
     res.setHeader('content-security-policy', FALLBACK_HTML_CONTENT_SECURITY_POLICY);
   }
   if (headOnly) {
