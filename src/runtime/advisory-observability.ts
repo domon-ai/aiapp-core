@@ -20,6 +20,7 @@
 // match like anywhere else. Full subjects (with interface versions) remain
 // the control plane's business.
 import { ContractError, type CompositionLock } from '../contracts/index.js';
+import { expectObject } from '../contracts/validate.js';
 
 export type AdvisoryObservationKind =
   | 'routine-fix'
@@ -138,19 +139,17 @@ export function parseAdvisoryObservations(input: unknown): AdvisoryObservation[]
   const items: unknown[] = input;
   const parsed: AdvisoryObservation[] = [];
   for (const item of items) {
-    if (!isRecord(item)) {
-      throw new ContractError('advisory observation entry must be an object');
-    }
-    const advisoryId = item['advisoryId'];
+    const record = expectObject(item, 'advisory observation entry');
+    const advisoryId = record['advisoryId'];
     if (typeof advisoryId !== 'string' || advisoryId.trim().length === 0) {
       throw new ContractError('advisory observation advisoryId must be a non-empty string');
     }
-    const canaryPercent = parseOptionalCanaryPercent(item['canaryPercent']);
+    const canaryPercent = parseOptionalCanaryPercent(record['canaryPercent']);
     parsed.push({
       advisoryId,
-      kind: parseObservationKind(item['kind']),
-      impact: parseObservationImpact(item['impact']),
-      action: parseObservationAction(item['action']),
+      kind: parseObservationKind(record['kind']),
+      impact: parseObservationImpact(record['impact']),
+      action: parseObservationAction(record['action']),
       ...(canaryPercent === undefined ? {} : { canaryPercent }),
     });
   }
@@ -238,22 +237,20 @@ function parsePercentValue(value: unknown, field: string): number {
 }
 
 function parseBlockingSummaryItem(input: unknown): AdvisoryDrainSummaryItem {
-  if (!isRecord(input)) {
-    throw new ContractError('advisoryDrainTelemetry.activeEnforcement items must be objects');
-  }
-  const advisoryId = input['advisoryId'];
+  const record = expectObject(input, 'advisoryDrainTelemetry.activeEnforcement items');
+  const advisoryId = record['advisoryId'];
   if (typeof advisoryId !== 'string' || advisoryId.trim().length === 0) {
     throw new ContractError('advisoryDrainTelemetry.activeEnforcement[].advisoryId must be a non-empty string');
   }
-  const kind = input['kind'];
+  const kind = record['kind'];
   if (kind !== 'forced-exit' && kind !== 'deprecation-retirement') {
     throw new ContractError(`advisoryDrainTelemetry.activeEnforcement[].kind is invalid: ${String(kind)}`);
   }
-  const action = input['action'];
+  const action = record['action'];
   if (action !== 'stop-new-references' && action !== 'stop-running' && action !== 'block') {
     throw new ContractError(`advisoryDrainTelemetry.activeEnforcement[].action is invalid: ${String(action)}`);
   }
-  const canaryPercent = parsePercentValue(input['canaryPercent'], 'activeEnforcement[].canaryPercent');
+  const canaryPercent = parsePercentValue(record['canaryPercent'], 'activeEnforcement[].canaryPercent');
   return { advisoryId, kind, action, canaryPercent };
 }
 

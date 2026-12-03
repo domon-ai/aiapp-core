@@ -506,7 +506,9 @@ export function aggregateStats(state: RuntimeState): RuntimeStats {
     unregisteredRejects: gateway.unregisteredRejects,
     hostLastDispatch: lastDispatchOf(state),
     serviceDispatches: state.serviceDispatches,
-    lastServiceDispatch: state.lastServiceDispatch,
+    // Clone: the stats face must never hand out the live internal dispatch
+    // object (a caller mutating its snapshot would drift later readouts).
+    lastServiceDispatch: state.lastServiceDispatch === null ? null : { ...state.lastServiceDispatch },
   };
 }
 

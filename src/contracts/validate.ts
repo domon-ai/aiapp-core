@@ -64,9 +64,19 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** The prototype-pollution key set every contract-parsed object rejects:
+ * a JSON document carrying any of them is attacker-shaped input, and
+ * key-building parsers must never iterate one. */
+export const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function expectObject(value: unknown, where: string): Record<string, unknown> {
   if (!isRecord(value)) {
     throw new ContractError(`${where}: expected an object, got ${fmt(value)}`);
+  }
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+      throw new ContractError(`${where}: forbidden object key "${key}" (prototype pollution)`);
+    }
   }
   return value;
 }

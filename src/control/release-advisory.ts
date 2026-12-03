@@ -30,6 +30,7 @@
 //   events are kept (disabled -> restored -> disabled again is one record).
 import { createHash } from 'node:crypto';
 import { ContractError, canonicalJson } from '../contracts/index.js';
+import { expectObject } from '../contracts/validate.js';
 import type { ListedRelease } from './release-admin.js';
 
 export type AdvisoryKind = 'routine-fix' | 'security-fix' | 'deprecation-retirement' | 'forced-exit';
@@ -190,21 +191,32 @@ export function createAdvisoryStore(): AdvisoryStore {
   return { advisories: new Map<string, ReleaseAdvisory>(), deactivations: new Map<string, DeactivationRecord>() };
 }
 
+/** A fully independent snapshot: every mutating operation clones BOTH maps
+ * and their record values (structuredClone over the plain-data model), so
+ * nothing is shared between a handed-out snapshot and any later generation —
+ * a mutation through an old snapshot can never drift a newer readout. */
+function cloneAdvisoryStore(store: AdvisoryStore): {
+  advisories: Map<string, ReleaseAdvisory>;
+  deactivations: Map<string, DeactivationRecord>;
+} {
+  const advisories = new Map(structuredClone([...store.advisories]));
+  const deactivations = new Map(structuredClone([...store.deactivations]));
+  return { advisories, deactivations };
+}
+
 export function parseAdvisory(input: unknown): ReleaseAdvisory {
-  if (!isRecord(input)) {
-    throw new ContractError(`advisory declaration must be a JSON object, got ${describeValue(input)}`);
-  }
-  if ('withdrawal' in input) {
+  const record = expectObject(input, 'advisory declaration');
+  if ('withdrawal' in record) {
     throw new ContractError('a publisher declaration cannot carry a withdrawal; withdraw with withdrawAdvisory');
   }
-  const advisoryId = parseNonEmptyText(readField(input, 'advisoryId'), 'advisoryId');
-  const declaredBy = parseNonEmptyText(readField(input, 'declaredBy'), 'declaredBy');
-  const source = parseNonEmptyText(readField(input, 'source'), 'source');
-  const impact = parseImpact(readField(input, 'impact'));
-  const affects = parseAffectedArtifacts(readField(input, 'affects'));
-  const effectiveAt = parseIsoTime(readField(input, 'effectiveAt'), 'effectiveAt');
-  const canaryPercent = parseCanaryPercent(readField(input, 'canaryPercent'));
-  const kind = readField(input, 'kind');
+  const advisoryId = parseNonEmptyText(readField(record, 'advisoryId'), 'advisoryId');
+  const declaredBy = parseNonEmptyText(readField(record, 'declaredBy'), 'declaredBy');
+  const source = parseNonEmptyText(readField(record, 'source'), 'source');
+  const impact = parseImpact(readField(record, 'impact'));
+  const affects = parseAffectedArtifacts(readField(record, 'affects'));
+  const effectiveAt = parseIsoTime(readField(record, 'effectiveAt'), 'effectiveAt');
+  const canaryPercent = parseCanaryPercent(readField(record, 'canaryPercent'));
+  const kind = readField(record, 'kind');
   if (kind !== 'routine-fix' && kind !== 'security-fix' && kind !== 'deprecation-retirement' && kind !== 'forced-exit') {
     throw new ContractError(
       `kind must be one of routine-fix, security-fix, deprecation-retirement, forced-exit, got ${describeValue(kind)}`,
@@ -222,8 +234,8 @@ export function parseAdvisory(input: unknown): ReleaseAdvisory {
         canaryPercent,
         withdrawal: null,
         kind,
-        fixReleaseId: parseNullableText(readField(input, 'fixReleaseId'), 'fixReleaseId'),
-        workaround: parseNullableText(readField(input, 'workaround'), 'workaround'),
+        fixReleaseId: parseNullableText(readField(record, 'fixReleaseId'), 'fixReleaseId'),
+        workaround: parseNullableText(readField(record, 'workaround'), 'workaround'),
       };
     case 'security-fix':
       return {
@@ -236,8 +248,8 @@ export function parseAdvisory(input: unknown): ReleaseAdvisory {
         canaryPercent,
         withdrawal: null,
         kind,
-        fixReleaseId: parseNullableText(readField(input, 'fixReleaseId'), 'fixReleaseId'),
-        workaround: parseNullableText(readField(input, 'workaround'), 'workaround'),
+        fixReleaseId: parseNullableText(readField(record, 'fixReleaseId'), 'fixReleaseId'),
+        workaround: parseNullableText(readField(record, 'workaround'), 'workaround'),
       };
     case 'deprecation-retirement':
       return {
@@ -250,11 +262,11 @@ export function parseAdvisory(input: unknown): ReleaseAdvisory {
         canaryPercent,
         withdrawal: null,
         kind,
-        stopNewReferencesAt: parseNullableIsoTime(readField(input, 'stopNewReferencesAt'), 'stopNewReferencesAt'),
-        stopRunningAt: parseNullableIsoTime(readField(input, 'stopRunningAt'), 'stopRunningAt'),
+        stopNewReferencesAt: parseNullableIsoTime(readField(record, 'stopNewReferencesAt'), 'stopNewReferencesAt'),
+        stopRunningAt: parseNullableIsoTime(readField(record, 'stopRunningAt'), 'stopRunningAt'),
       };
     case 'forced-exit': {
-      const mode = readField(input, 'mode');
+      const mode = readField(record, 'mode');
       if (mode === 'immediate-block') {
         return {
           advisoryId,
@@ -281,7 +293,7 @@ export function parseAdvisory(input: unknown): ReleaseAdvisory {
           withdrawal: null,
           kind: 'forced-exit',
           mode,
-          exitBy: parseIsoTime(readField(input, 'exitBy'), 'exitBy'),
+          exitBy: parseIsoTime(readField(record, 'exitBy'), 'exitBy'),
         };
       }
       throw new ContractError(`forced-exit mode must be "deadline" or "immediate-block", got ${describeValue(mode)}`);
@@ -298,9 +310,9 @@ export function publishAdvisory(store: AdvisoryStore, advisory: unknown): Adviso
   if (store.advisories.has(parsed.advisoryId)) {
     throw new ContractError(`publishAdvisory: advisory "${parsed.advisoryId}" is already published`);
   }
-  const advisories = new Map(store.advisories);
-  advisories.set(parsed.advisoryId, parsed);
-  return { advisories, deactivations: store.deactivations };
+  const next = cloneAdvisoryStore(store);
+  next.advisories.set(parsed.advisoryId, parsed);
+  return next;
 }
 
 export function withdrawAdvisory(
@@ -316,9 +328,13 @@ export function withdrawAdvisory(
   }
   const reason = parseNonEmptyText(opts.reason, 'reason');
   const withdrawnAt = parseIsoTime(opts.withdrawnAt, 'withdrawnAt');
-  const advisories = new Map(store.advisories);
-  advisories.set(opts.advisoryId, { ...advisory, withdrawal: { withdrawnAt, reason } });
-  return { advisories, deactivations: store.deactivations };
+  const next = cloneAdvisoryStore(store);
+  const nextAdvisory = next.advisories.get(opts.advisoryId);
+  if (nextAdvisory === undefined) {
+    throw new ContractError(`withdrawAdvisory: advisory "${opts.advisoryId}" vanished while cloning`);
+  }
+  next.advisories.set(opts.advisoryId, { ...nextAdvisory, withdrawal: { withdrawnAt, reason } });
+  return next;
 }
 
 export function advisoryActionAt(advisory: ReleaseAdvisory, now: string): AdvisoryAction {
@@ -467,17 +483,17 @@ export function enforceDeactivation(
   }
   const target = deactivationTarget(opts, opts.subject);
   const deactivationId = `${advisory.advisoryId}::${canonicalJson(target)}`;
-  const existing = store.deactivations.get(deactivationId);
+  const next = cloneAdvisoryStore(store);
+  const existing = next.deactivations.get(deactivationId);
   if (existing !== undefined && isDisabled(existing)) {
-    return { status: 'already-disabled', deactivationId, store };
+    return { status: 'already-disabled', deactivationId, store: next };
   }
   const record: DeactivationRecord =
     existing === undefined
       ? { deactivationId, advisoryId: advisory.advisoryId, target, events: [{ kind: 'disabled', at: nowIso }] }
       : { ...existing, events: appendEvent(existing.events, { kind: 'disabled', at: nowIso }) };
-  const deactivations = new Map(store.deactivations);
-  deactivations.set(deactivationId, record);
-  return { status: 'deactivated', deactivationId, store: { advisories: store.advisories, deactivations } };
+  next.deactivations.set(deactivationId, record);
+  return { status: 'deactivated', deactivationId, store: next };
 }
 
 export function restoreDeactivation(
@@ -492,12 +508,16 @@ export function restoreDeactivation(
   if (!isDisabled(record)) {
     throw new ContractError(`restoreDeactivation: deactivation "${opts.deactivationId}" is already restored`);
   }
-  const deactivations = new Map(store.deactivations);
-  deactivations.set(opts.deactivationId, {
-    ...record,
-    events: appendEvent(record.events, { kind: 'restored', at: restoredAt }),
+  const next = cloneAdvisoryStore(store);
+  const nextRecord = next.deactivations.get(opts.deactivationId);
+  if (nextRecord === undefined) {
+    throw new ContractError(`restoreDeactivation: deactivation "${opts.deactivationId}" vanished while cloning`);
+  }
+  next.deactivations.set(opts.deactivationId, {
+    ...nextRecord,
+    events: appendEvent(nextRecord.events, { kind: 'restored', at: restoredAt }),
   });
-  return { status: 'restored', deactivationId: opts.deactivationId, store: { advisories: store.advisories, deactivations } };
+  return { status: 'restored', deactivationId: opts.deactivationId, store: next };
 }
 
 export function advisorySubjectFromListedRelease(opts: {
@@ -564,10 +584,6 @@ function appendEvent(
   return [head, ...rest];
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function readField(record: Record<string, unknown>, field: string): unknown {
   return Object.hasOwn(record, field) ? record[field] : undefined;
 }
@@ -585,10 +601,8 @@ function parseImpact(value: unknown): AdvisoryImpact {
   throw new ContractError(`impact must be "low", "medium" or "high", got ${describeValue(value)}`);
 }
 
-function parseAffectedArtifacts(value: unknown): AffectedArtifacts {
-  if (!isRecord(value)) {
-    throw new ContractError(`affects must be a JSON object with a selector, got ${describeValue(value)}`);
-  }
+function parseAffectedArtifacts(input: unknown): AffectedArtifacts {
+  const value = expectObject(input, 'affects');
   const selector = readField(value, 'selector');
   if (selector !== 'release-ids' && selector !== 'export-names' && selector !== 'export-interface-versions') {
     throw new ContractError(
@@ -617,10 +631,8 @@ function parseAffectedArtifacts(value: unknown): AffectedArtifacts {
   }
 }
 
-function parseAffectedExportName(value: unknown): AffectedExportNameItem {
-  if (!isRecord(value)) {
-    throw new ContractError(`affects.items entries must be JSON objects, got ${describeValue(value)}`);
-  }
+function parseAffectedExportName(input: unknown): AffectedExportNameItem {
+  const value = expectObject(input, 'affects.items entries');
   return {
     packageId: parseNonEmptyText(readField(value, 'packageId'), 'packageId'),
     exportName: parseNonEmptyText(readField(value, 'exportName'), 'exportName'),
@@ -628,10 +640,8 @@ function parseAffectedExportName(value: unknown): AffectedExportNameItem {
   };
 }
 
-function parseAffectedInterfaceVersion(value: unknown): AffectedInterfaceVersionItem {
-  if (!isRecord(value)) {
-    throw new ContractError(`affects.items entries must be JSON objects, got ${describeValue(value)}`);
-  }
+function parseAffectedInterfaceVersion(input: unknown): AffectedInterfaceVersionItem {
+  const value = expectObject(input, 'affects.items entries');
   return {
     packageId: parseNonEmptyText(readField(value, 'packageId'), 'packageId'),
     exportName: parseNonEmptyText(readField(value, 'exportName'), 'exportName'),

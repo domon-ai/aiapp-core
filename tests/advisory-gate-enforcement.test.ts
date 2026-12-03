@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 
 import {
   canonicalJson,
+  ContractError,
   parseCompositionLock,
   type ArtifactRecord,
   type CompositionLock,
@@ -635,8 +636,7 @@ test.describe('advisory phased enforcement gate', () => {
     const pollutedJson: unknown = JSON.parse(
       '{"__proto__":{"polluted":true},"advisoryId":"constructor","declaredBy":"sec","source":"audit","impact":"high","kind":"routine-fix","affects":{"selector":"release-ids","releaseIds":["r1"]},"effectiveAt":"2026-05-01T00:00:00.000Z","fixReleaseId":null,"workaround":null}',
     );
-    const parsedAdv = parseAdvisory(pollutedJson);
-    expect(parsedAdv.advisoryId).toBe('constructor');
+    expect(() => parseAdvisory(pollutedJson)).toThrow(ContractError);
     expect(Object.prototype).not.toHaveProperty('polluted');
 
     expect(() =>
