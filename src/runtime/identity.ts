@@ -3,6 +3,16 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 export interface SyntheticUser {
   id: string;
   scopes: string[];
+  /**
+   * Optional release binding: when present, the session is only valid while
+   * this exact release is the active release of the request's (app, environment).
+   */
+  releaseId?: string;
+  /**
+   * Optional generation binding: when present, the session is only valid while
+   * the request's (app, environment) sits at exactly this release generation.
+   */
+  generation?: number;
 }
 
 export const DEFAULT_LOCAL_SYNTHETIC_SECRET = 'aiapp-local-dev-synthetic-secret-do-not-use-in-prod';
@@ -13,6 +23,14 @@ function signPayload(payloadB64: string, secret: string): string {
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidBindingReleaseId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isValidBindingGeneration(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 /**
@@ -28,11 +46,23 @@ export function mintSyntheticSessionToken(
   if (!Array.isArray(user.scopes) || !user.scopes.every((s) => typeof s === 'string')) {
     throw new Error('aiapp-core: SyntheticUser.scopes must be an array of strings');
   }
+  if (user.releaseId !== undefined && !isValidBindingReleaseId(user.releaseId)) {
+    throw new Error('aiapp-core: SyntheticUser.releaseId must be a non-empty string when present');
+  }
+  if (user.generation !== undefined && !isValidBindingGeneration(user.generation)) {
+    throw new Error('aiapp-core: SyntheticUser.generation must be a non-negative safe integer when present');
+  }
   if (typeof secret !== 'string' || secret.length === 0) {
     throw new Error('aiapp-core: synthetic auth secret must be a non-empty string');
   }
+  const payload: { id: string; scopes: string[]; releaseId?: string; generation?: number } = {
+    id: user.id,
+    scopes: [...user.scopes],
+  };
+  if (user.releaseId !== undefined) payload.releaseId = user.releaseId;
+  if (user.generation !== undefined) payload.generation = user.generation;
   const payloadB64 = Buffer.from(
-    JSON.stringify({ id: user.id, scopes: [...user.scopes] }),
+    JSON.stringify(payload),
     'utf8',
   ).toString('base64url');
   const sigB64 = signPayload(payloadB64, secret);
@@ -82,9 +112,19 @@ export function verifySyntheticSessionToken(
   if (!Array.isArray(scopes) || !scopes.every((s): s is string => typeof s === 'string')) {
     return null;
   }
+  const releaseId = parsed['releaseId'];
+  if (releaseId !== undefined && !isValidBindingReleaseId(releaseId)) {
+    return null;
+  }
+  const generation = parsed['generation'];
+  if (generation !== undefined && !isValidBindingGeneration(generation)) {
+    return null;
+  }
 
   return {
     id: userId,
     scopes: [...scopes],
+    ...(releaseId !== undefined ? { releaseId } : {}),
+    ...(generation !== undefined ? { generation } : {}),
   };
 }
