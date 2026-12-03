@@ -1,5 +1,7 @@
+import { spawnSync } from 'node:child_process';
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -7,7 +9,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { expect, test } from '@playwright/test';
 
@@ -49,6 +51,11 @@ import {
   verifyPublishedExportLock,
   verifyWorkDirArtifacts,
 } from '../../src/control/index.js';
+import {
+  DEFAULT_STAGING_TOPOLOGY,
+  buildStagingTopologyArtifact,
+  parseJsonc,
+} from '../../src/control/staging-config.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CORE_ROOT = path.resolve(THIS_DIR, '../..');
@@ -1004,6 +1011,320 @@ test.describe('downstream-contracts: real read-only verification against aiapp-g
       writeFileSync(domonHostPath, tamperedDomonHost);
       expect(() => verifyWorkDirArtifacts(domonWorkDir)).toThrow(/digest mismatch/i);
       writeFileSync(domonHostPath, originalDomonHost);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+});
+
+interface CheckAllHelpers {
+  readonly resolveZStagingAuditRepos: (
+    workspaceDir: string,
+    env?: NodeJS.ProcessEnv,
+  ) => {
+    readonly selectedRepos: readonly string[];
+    readonly absentRepos: readonly string[];
+  };
+  readonly auditHandshakeNoTmpPaths: (doc: unknown) => {
+    readonly violations: readonly {
+      readonly jsonPath: string;
+      readonly token: string;
+      readonly value: string;
+    }[];
+    readonly scannedStrings: number;
+    readonly allowedTmpMatches: number;
+  };
+  readonly checkHandshakeNoTmpPaths: (handshakePath?: string | null) => string;
+}
+
+test.describe('downstream-contracts: audit-6repo-staging --repos/--fail-on-drift and handshake-no-tmp-paths gates', () => {
+  test('filters repositories via --repos <comma-list>, enforces --fail-on-drift on selected subset only, and rejects invalid repo lists', () => {
+    const scriptPath = path.join(CORE_ROOT, 'scripts', 'audit-6repo-staging.mjs');
+    const coreStagingConfigPath = path.join(CORE_ROOT, 'config', 'wrangler-staging.jsonc');
+    expect(existsSync(scriptPath)).toBe(true);
+    expect(existsSync(coreStagingConfigPath)).toBe(true);
+
+    const scratch = makeTempDir('aiapp-audit-subset-');
+    try {
+      const workspaceDir = path.join(scratch, 'repos');
+      const writeRepoFile = (repoName: string, relPath: string, content: unknown): void => {
+        const fullPath = path.join(workspaceDir, repoName, relPath);
+        mkdirSync(path.dirname(fullPath), { recursive: true });
+        writeFileSync(fullPath, `${JSON.stringify(content, null, 2)}\n`, 'utf8');
+      };
+
+      writeRepoFile(
+        'aiapp-core',
+        'config/wrangler-staging.jsonc',
+        parseJsonc(readFileSync(coreStagingConfigPath, 'utf8'), coreStagingConfigPath),
+      );
+      writeRepoFile('aiapp-gitcell', 'wrangler.jsonc', {
+        name: 'aiapp-gitcell-staging',
+        d1_databases: [
+          {
+            binding: 'DB',
+            database_name: 'gitcell-db-staging',
+            database_id: '00000000-0000-0000-0000-000000000000',
+          },
+        ],
+        r2_buckets: [{ binding: 'REPO_PACKS', bucket_name: 'gitcell-packs-staging' }],
+        durable_objects: {
+          bindings: [
+            { name: 'REPO', class_name: 'RepoCell' },
+            { name: 'REGISTRY', class_name: 'Registry' },
+          ],
+        },
+        vars: {
+          GITCELL_APP_URL: 'https://staging-git.aiapp.run',
+          DOMON_ISSUER_ORIGIN: 'https://staging-auth.aiapp.run',
+          GITCELL_OAUTH_CLIENT_SOURCES: 'domon-git',
+          GITCELL_OAUTH_CALLBACKS: 'https://staging-git.aiapp.run/user/oauth2/domon-git/callback',
+          GITCELL_LOCAL_DEV: 'false',
+          OAUTH2_ENABLED: 'true',
+        },
+      });
+      writeRepoFile('aiapp-comfyui', 'wrangler.jsonc', {
+        name: 'aiapp-comfyui-worker-staging',
+        d1_databases: [
+          {
+            binding: 'DATABASE',
+            database_name: 'aiapp-comfyui-db-staging',
+            database_id: '00000000-0000-0000-0000-000000000000',
+          },
+        ],
+        r2_buckets: [{ binding: 'STORAGE', bucket_name: 'aiapp-comfyui-storage-staging' }],
+        vars: {
+          DOMON_SSO_ISSUER: 'https://staging-auth.aiapp.run',
+          COMFYUI_SSO_CLIENT_ID: 'comfyui_domon-comfyui',
+          COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER: '0',
+          COMFY_QUEUE_ALLOW_INSECURE_HTTP: '0',
+        },
+      });
+      writeRepoFile('aiapp-domon', 'packages/domon-auth-worker/wrangler.jsonc', {
+        name: 'domon-auth-worker',
+        vars: { PUBLIC_BASE_URL: 'http://127.0.0.1:19740' },
+      });
+
+      const artifactPath = path.join(scratch, 'staging-topology.json');
+      writeFileSync(
+        artifactPath,
+        JSON.stringify(buildStagingTopologyArtifact(DEFAULT_STAGING_TOPOLOGY), null, 2),
+        'utf8',
+      );
+
+      const zCleanRun = spawnSync(
+        process.execPath,
+        [
+          scriptPath,
+          '--repos',
+          'core,gitcell,comfyui',
+          '--fail-on-drift',
+          '--json',
+          '--workspace-dir',
+          workspaceDir,
+          '--topology',
+          artifactPath,
+        ],
+        { cwd: CORE_ROOT, encoding: 'utf8' },
+      );
+      expect(zCleanRun.status).toBe(0);
+      const zCleanReport = JSON.parse(zCleanRun.stdout);
+      expect(zCleanReport.selectedRepos).toEqual(['core', 'gitcell', 'comfyui']);
+      expect(zCleanReport.driftedRepos).toEqual([]);
+      expect(Object.keys(zCleanReport.repos)).toEqual(['core', 'gitcell', 'comfyui']);
+      expect(zCleanReport.summary.repos).toEqual({
+        total: 3,
+        aligned: 0,
+        templateOnly: 3,
+        drifted: 0,
+      });
+      expect(zCleanReport.summary.workers).toEqual({
+        total: 3,
+        aligned: 0,
+        templateOnly: 3,
+        drifted: 0,
+      });
+
+      const equalsSyntaxTextRun = spawnSync(
+        process.execPath,
+        [
+          scriptPath,
+          '--repos=core,comfyui',
+          '--fail-on-drift',
+          '--workspace-dir',
+          workspaceDir,
+          '--topology',
+          artifactPath,
+        ],
+        { cwd: CORE_ROOT, encoding: 'utf8' },
+      );
+      expect(equalsSyntaxTextRun.status).toBe(0);
+      expect(equalsSyntaxTextRun.stdout).toContain('repos=core,comfyui');
+      expect(equalsSyntaxTextRun.stdout).not.toContain('domon (aiapp-domon)');
+
+      writeRepoFile('aiapp-gitcell', 'wrangler.jsonc', {
+        name: 'aiapp-gitcell',
+        vars: { GITCELL_APP_URL: 'http://127.0.0.1:19620' },
+      });
+
+      const zDriftedStrictRun = spawnSync(
+        process.execPath,
+        [
+          scriptPath,
+          '--repos',
+          'core,gitcell,comfyui',
+          '--fail-on-drift',
+          '--json',
+          '--workspace-dir',
+          workspaceDir,
+          '--topology',
+          artifactPath,
+        ],
+        { cwd: CORE_ROOT, encoding: 'utf8' },
+      );
+      expect(zDriftedStrictRun.status).toBe(1);
+      const zDriftedReport = JSON.parse(zDriftedStrictRun.stdout);
+      expect(zDriftedReport.selectedRepos).toEqual(['core', 'gitcell', 'comfyui']);
+      expect(zDriftedReport.driftedRepos).toEqual(['gitcell']);
+      expect(zDriftedReport.summary.repos.drifted).toBe(1);
+      expect(zDriftedReport.summary.workers.drifted).toBe(1);
+
+      const coreOnlyRun = spawnSync(
+        process.execPath,
+        [
+          scriptPath,
+          '--repos',
+          'core',
+          '--fail-on-drift',
+          '--json',
+          '--workspace-dir',
+          workspaceDir,
+          '--topology',
+          artifactPath,
+        ],
+        { cwd: CORE_ROOT, encoding: 'utf8' },
+      );
+      expect(coreOnlyRun.status).toBe(0);
+      expect(JSON.parse(coreOnlyRun.stdout).selectedRepos).toEqual(['core']);
+
+      const zDriftedNonStrictRun = spawnSync(
+        process.execPath,
+        [
+          scriptPath,
+          '--repos',
+          'core,gitcell,comfyui',
+          '--json',
+          '--workspace-dir',
+          workspaceDir,
+          '--topology',
+          artifactPath,
+        ],
+        { cwd: CORE_ROOT, encoding: 'utf8' },
+      );
+      expect(zDriftedNonStrictRun.status).toBe(0);
+      expect(JSON.parse(zDriftedNonStrictRun.stdout).driftedRepos).toEqual(['gitcell']);
+
+      const invalidRepoRun = spawnSync(process.execPath, [scriptPath, '--repos', 'core,bogus'], {
+        cwd: CORE_ROOT,
+        encoding: 'utf8',
+      });
+      expect(invalidRepoRun.status).toBe(1);
+      expect(invalidRepoRun.stderr).toMatch(/Invalid repo ID "bogus"/);
+
+      const emptySegmentRun = spawnSync(process.execPath, [scriptPath, '--repos', 'core,,gitcell'], {
+        cwd: CORE_ROOT,
+        encoding: 'utf8',
+      });
+      expect(emptySegmentRun.status).toBe(1);
+      expect(emptySegmentRun.stderr).toMatch(/empty entry/i);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test('check-all resolveZStagingAuditRepos and handshake-no-tmp-paths enforce fail-closed boundaries', async () => {
+    const checkAllUrl = pathToFileURL(path.join(CORE_ROOT, 'scripts', 'check-all.mjs')).href;
+    const helpers = (await import(checkAllUrl)) as unknown as CheckAllHelpers;
+
+    const scratch = makeTempDir('aiapp-check-all-gates-');
+    try {
+      const emptyWorkspace = path.join(scratch, 'isolated-workspace');
+      mkdirSync(emptyWorkspace, { recursive: true });
+      expect(helpers.resolveZStagingAuditRepos(emptyWorkspace, {})).toEqual({
+        selectedRepos: ['core'],
+        absentRepos: ['gitcell', 'comfyui'],
+      });
+      expect(
+        helpers.resolveZStagingAuditRepos(emptyWorkspace, { AIAPP_REPOS_DIR: emptyWorkspace }),
+      ).toEqual({
+        selectedRepos: ['core', 'gitcell', 'comfyui'],
+        absentRepos: [],
+      });
+
+      mkdirSync(path.join(emptyWorkspace, 'aiapp-gitcell'), { recursive: true });
+      mkdirSync(path.join(emptyWorkspace, 'aiapp-comfyui'), { recursive: true });
+      expect(helpers.resolveZStagingAuditRepos(emptyWorkspace, {})).toEqual({
+        selectedRepos: ['core', 'gitcell', 'comfyui'],
+        absentRepos: [],
+      });
+
+      const missingHandshake = path.join(scratch, 'does-not-exist.json');
+      expect(helpers.checkHandshakeNoTmpPaths(missingHandshake)).toContain('absent');
+
+      const cleanHandshake = {
+        schemaVersion: 1,
+        ready: true,
+        coreRepoPath: '/workspace/aiapp-core',
+        authoritativeDocPath: '/workspace/aiapp-core/docs/PLUGIN_LAYERS_AND_PACKAGING.md',
+        packageExports: {
+          buildCommand: 'pnpm --dir /workspace/aiapp-core run build',
+        },
+        stagingTopology: {
+          artifactPath: '/tmp/aiapp-6repo-sync/staging-topology.json',
+          docPath: '/workspace/aiapp-core/docs/STAGING_TOPOLOGY.md',
+        },
+        verification: {
+          coreTestCommand:
+            '.agents/skills/verify-core/scripts/verify-core.mjs check --evidence-dir /tmp/aiapp-core-verify-evidence',
+          evidenceDir: '/tmp/aiapp-core-verify-evidence',
+        },
+      };
+      const cleanPath = path.join(scratch, 'clean-core-contract-ready.json');
+      writeFileSync(cleanPath, JSON.stringify(cleanHandshake, null, 2), 'utf8');
+      expect(helpers.checkHandshakeNoTmpPaths(cleanPath)).toContain('0 disallowed /tmp/ paths');
+
+      const poisonedCases: readonly Record<string, unknown>[] = [
+        { ...cleanHandshake, coreRepoPath: '/tmp/zw6-wt/z-w6-2' },
+        {
+          ...cleanHandshake,
+          authoritativeDocPath: '/tmp/zw5-wt/z-w5-4/docs/PLUGIN_LAYERS_AND_PACKAGING.md',
+        },
+        {
+          ...cleanHandshake,
+          packageExports: { buildCommand: 'pnpm --dir /tmp/zw6-wt/z-w6-2 run build' },
+        },
+        {
+          ...cleanHandshake,
+          stagingTopology: {
+            artifactPath: '/tmp/aiapp-6repo-sync/../zw6-wt/z-w6-2/staging-topology.json',
+            docPath: '/workspace/aiapp-core/docs/STAGING_TOPOLOGY.md',
+          },
+        },
+        {
+          ...cleanHandshake,
+          verification: {
+            coreTestCommand:
+              '/tmp/zw6-wt/z-w6-2/.agents/skills/verify-core/scripts/verify-core.mjs check --evidence-dir /tmp/aiapp-core-verify-evidence',
+            evidenceDir: '/tmp/aiapp-core-verify-evidence',
+          },
+        },
+      ];
+
+      for (let i = 0; i < poisonedCases.length; i += 1) {
+        const poisonedPath = path.join(scratch, `poisoned-${String(i)}.json`);
+        writeFileSync(poisonedPath, JSON.stringify(poisonedCases[i], null, 2), 'utf8');
+        expect(() => helpers.checkHandshakeNoTmpPaths(poisonedPath)).toThrow(/Temporary \/tmp\//);
+      }
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }

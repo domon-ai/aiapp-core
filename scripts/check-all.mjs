@@ -609,6 +609,221 @@ async function checkStagingTopologyAndContract() {
   return `${String(Object.keys(parsedBuilt.repos).length)} repos verified, ${syncDetail}`;
 }
 
+const Z_STAGING_AUDIT_REPOS = [
+  { repoId: 'core', repoName: 'aiapp-core' },
+  { repoId: 'gitcell', repoName: 'aiapp-gitcell' },
+  { repoId: 'comfyui', repoName: 'aiapp-comfyui' },
+];
+
+export function resolveZStagingAuditRepos(workspaceDir, env = process.env) {
+  if (typeof env.AIAPP_REPOS_DIR === 'string' && env.AIAPP_REPOS_DIR.trim().length > 0) {
+    return {
+      selectedRepos: Z_STAGING_AUDIT_REPOS.map((entry) => entry.repoId),
+      absentRepos: [],
+    };
+  }
+  const selectedRepos = ['core'];
+  const absentRepos = [];
+  for (const entry of Z_STAGING_AUDIT_REPOS) {
+    if (entry.repoId === 'core') {
+      continue;
+    }
+    if (existsSync(path.join(workspaceDir, entry.repoName))) {
+      selectedRepos.push(entry.repoId);
+    } else {
+      absentRepos.push(entry.repoId);
+    }
+  }
+  return { selectedRepos, absentRepos };
+}
+
+async function checkStagingAuditZRepos() {
+  const auditScriptPath = path.join(REPO_ROOT, 'scripts', 'audit-6repo-staging.mjs');
+  const auditMod = await import(pathToFileURL(auditScriptPath).href);
+  const workspaceDir = auditMod.resolveDefaultWorkspaceDir(REPO_ROOT);
+  const { selectedRepos, absentRepos } = resolveZStagingAuditRepos(workspaceDir);
+
+  const args = [
+    auditScriptPath,
+    '--repos',
+    selectedRepos.join(','),
+    '--fail-on-drift',
+    '--json',
+  ];
+  const result = spawnSync(process.execPath, args, {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    env: process.env,
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  if (result.error) {
+    throw new Error(`staging-audit-z-repos failed to spawn: ${result.error.message}`);
+  }
+
+  let report = null;
+  if (typeof result.stdout === 'string' && result.stdout.trim().length > 0) {
+    try {
+      report = JSON.parse(result.stdout);
+    } catch {
+      report = null;
+    }
+  }
+
+  if ((result.status ?? 1) !== 0) {
+    if (report !== null && Array.isArray(report.driftedRepos) && report.driftedRepos.length > 0) {
+      const issueLines = [];
+      for (const repoId of report.driftedRepos) {
+        const repoEntry = report.repos?.[repoId];
+        for (const worker of repoEntry?.workers ?? []) {
+          if (worker.verdict?.kind === 'drifted') {
+            for (const issue of worker.verdict.issues ?? []) {
+              issueLines.push(`[${repoId}/${worker.workerName}] ${issue.kind}: ${issue.detail}`);
+            }
+          }
+        }
+      }
+      throw new Error(
+        `staging-audit-z-repos exited with code ${String(result.status ?? 1)} ` +
+          `(selected=${selectedRepos.join(',')}, drifted=${report.driftedRepos.join(',')}):\n  - ${issueLines.join('\n  - ')}`,
+      );
+    }
+    const tail = [result.stdout, result.stderr]
+      .filter((part) => typeof part === 'string' && part.trim().length > 0)
+      .join('\n')
+      .trim()
+      .split('\n')
+      .slice(-40)
+      .join('\n');
+    throw new Error(
+      `node scripts/audit-6repo-staging.mjs --repos ${selectedRepos.join(',')} --fail-on-drift --json exited with code ${String(result.status ?? 1)}\n${tail}`,
+    );
+  }
+
+  assert.ok(report !== null && typeof report === 'object', 'audit-6repo-staging --json must return an object');
+  assert.deepEqual(
+    report.selectedRepos,
+    selectedRepos,
+    'audit-6repo-staging selectedRepos must match requested Z-repo subset',
+  );
+  assert.equal(report.summary?.repos?.drifted, 0, 'staging-audit-z-repos must report 0 drifted repos');
+  assert.equal(report.summary?.workers?.drifted, 0, 'staging-audit-z-repos must report 0 drifted workers');
+
+  const counts =
+    `aligned=${String(report.summary.repos.aligned)}, ` +
+    `template-only=${String(report.summary.repos.templateOnly)}, ` +
+    `drifted=${String(report.summary.repos.drifted)}`;
+  const suffix =
+    absentRepos.length > 0
+      ? `; absent siblings skipped in CI/isolated mode: ${absentRepos.join(', ')}`
+      : '';
+  return `repos=${selectedRepos.join(',')} (${counts})${suffix}`;
+}
+
+const TMP_PATH_TOKEN_RE = /(?:^|[\s"'=:(\[{]|file:\/\/)(\/tmp(?:\/[^\s"'`,;)\]}]+)?)/g;
+const WORKTREE_TMP_SEGMENT_RE = /(?:^|\/)(?:zw\d+-wt|[^/]*-wt|worktrees?)(?:\/|$)/i;
+
+function isAllowedHandshakeTmpToken(jsonPath, rawToken) {
+  const normalized = path.posix.normalize(rawToken);
+  if (WORKTREE_TMP_SEGMENT_RE.test(normalized)) {
+    return false;
+  }
+  if (jsonPath === 'stagingTopology.artifactPath') {
+    return normalized === '/tmp/aiapp-6repo-sync/staging-topology.json';
+  }
+  if (jsonPath === 'verification.evidenceDir') {
+    return (
+      normalized === '/tmp/aiapp-core-verify-evidence' ||
+      normalized.startsWith('/tmp/aiapp-core-verify-evidence/')
+    );
+  }
+  if (jsonPath === 'verification.coreTestCommand') {
+    return (
+      normalized === '/tmp/aiapp-core-verify-evidence' ||
+      normalized.startsWith('/tmp/aiapp-core-verify-evidence/') ||
+      normalized === '/tmp/aiapp-core-verify-run' ||
+      normalized.startsWith('/tmp/aiapp-core-verify-run/')
+    );
+  }
+  return false;
+}
+
+export function auditHandshakeNoTmpPaths(doc) {
+  if (typeof doc !== 'object' || doc === null || Array.isArray(doc)) {
+    throw new Error('core-contract-ready.json must be a JSON object');
+  }
+  const violations = [];
+  let scannedStrings = 0;
+  let allowedTmpMatches = 0;
+
+  const visit = (value, jsonPath) => {
+    if (typeof value === 'string') {
+      scannedStrings += 1;
+      TMP_PATH_TOKEN_RE.lastIndex = 0;
+      let match = TMP_PATH_TOKEN_RE.exec(value);
+      while (match !== null) {
+        const token = match[1];
+        if (isAllowedHandshakeTmpToken(jsonPath, token)) {
+          allowedTmpMatches += 1;
+        } else {
+          violations.push({ jsonPath, token, value });
+        }
+        match = TMP_PATH_TOKEN_RE.exec(value);
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i += 1) {
+        visit(value[i], `${jsonPath}[${String(i)}]`);
+      }
+      return;
+    }
+    if (typeof value === 'object' && value !== null) {
+      for (const [key, child] of Object.entries(value)) {
+        visit(child, jsonPath.length > 0 ? `${jsonPath}.${key}` : key);
+      }
+    }
+  };
+
+  visit(doc, '');
+  return { violations, scannedStrings, allowedTmpMatches };
+}
+
+export function checkHandshakeNoTmpPaths(handshakePath = null) {
+  const envPath = process.env.AIAPP_CORE_HANDSHAKE_PATH;
+  const targetPath =
+    handshakePath ??
+    (typeof envPath === 'string' && envPath.trim().length > 0
+      ? path.resolve(envPath.trim())
+      : path.join(tmpdir(), 'aiapp-6repo-sync', 'core-contract-ready.json'));
+
+  if (!existsSync(targetPath)) {
+    return 'core-contract-ready.json absent (CI/isolated mode)';
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(targetPath, 'utf8'));
+  } catch (err) {
+    throw new Error(
+      `Failed to parse ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  const { violations, scannedStrings, allowedTmpMatches } = auditHandshakeNoTmpPaths(parsed);
+  if (violations.length > 0) {
+    const lines = violations.map((v) => `${v.jsonPath}: ${v.token}`);
+    throw new Error(
+      `Temporary /tmp/ worktree or non-canonical path found in ${targetPath}:\n  - ${lines.join('\n  - ')}\n` +
+        'Refresh core-contract-ready.json from the canonical aiapp-core main checkout rather than a /tmp/ worktree.',
+    );
+  }
+
+  return (
+    `0 disallowed /tmp/ paths across ${String(scannedStrings)} fields in ${targetPath} ` +
+    `(${String(allowedTmpMatches)} allowlisted sync/evidence refs)`
+  );
+}
+
 function checkCoreAndRegressionSuites() {
   const stdout = runSubprocess(
     PLAYWRIGHT_BIN,
@@ -633,6 +848,8 @@ async function main() {
     { id: 'scoped-id-policy', run: () => checkScopedIdPolicy() },
     { id: 'shared-externals-dedup', run: () => checkSharedExternalsDeduplication() },
     { id: 'staging-topology-contract', run: () => checkStagingTopologyAndContract() },
+    { id: 'staging-audit-z-repos', run: () => checkStagingAuditZRepos() },
+    { id: 'handshake-no-tmp-paths', run: () => checkHandshakeNoTmpPaths() },
     { id: 'core-regression-suites', run: () => checkCoreAndRegressionSuites() },
   ];
 
@@ -673,7 +890,13 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  process.stderr.write(`check-all: ${err instanceof Error ? err.message : String(err)}\n`);
-  process.exit(1);
-});
+const isDirectCli =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isDirectCli) {
+  main().catch((err) => {
+    process.stderr.write(`check-all: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  });
+}
