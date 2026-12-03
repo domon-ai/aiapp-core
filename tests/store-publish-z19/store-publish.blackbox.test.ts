@@ -1020,6 +1020,38 @@ test.describe('store-publish/1 black-box acceptance (S195)', () => {
     expect(unknownOperation.status).toBe(404);
     expectSecurityHeaders('404 unknown-operation', unknownOperation.headers);
 
+    const authHeaders = {
+      'x-store-identity': fixture.identity,
+      'x-store-token': fixture.token,
+    };
+
+    const latin1Res = await fetch(`${fixture.baseUrl}/store-publish/1/publish`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json; charset=latin1' },
+      body: '{}',
+    });
+    expect(latin1Res.status).toBe(415);
+    expectSecurityHeaders('415 charset=latin1', latin1Res.headers);
+    await latin1Res.text();
+
+    const emptyJsonRes = await fetch(`${fixture.baseUrl}/store-publish/1/publish`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: '',
+    });
+    expect(emptyJsonRes.status).toBe(400);
+    expectSecurityHeaders('400 empty json', emptyJsonRes.headers);
+    await emptyJsonRes.text();
+
+    const protoRes = await fetch(`${fixture.baseUrl}/store-publish/1/publish`, {
+      method: 'POST',
+      headers: { ...authHeaders, 'content-type': 'application/json' },
+      body: '{"__proto__":{"polluted":true}}',
+    });
+    expect(protoRes.status).toBe(400);
+    expectSecurityHeaders('400 prototype-pollution', protoRes.headers);
+    await protoRes.text();
+
     await assertUnchangedAfterRejection({
       fixture,
       expectedActiveReleaseId: candidates.v1.releaseId,
