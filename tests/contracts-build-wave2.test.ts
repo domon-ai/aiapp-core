@@ -3,6 +3,10 @@ import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 
 import { ContractError } from '../src/contracts/index.js';
+import {
+  createDynamicPluginRuntimeSlot,
+  parsePluginLayerContract,
+} from '../src/contracts/plugin-layers.js';
 import { expectNonNegativeInt, expectObject } from '../src/contracts/validate.js';
 import { parseJsonText, stableJsonStringify } from '../src/build/repro-json.js';
 import { injectViewsManifest } from '../src/build/shell.js';
@@ -105,4 +109,37 @@ test('auditHandshakeNoTmpPaths rejects prototype-pollution keys in core-contract
     cwd: process.cwd(),
     stdio: 'pipe',
   });
+});
+
+test('createDynamicPluginRuntimeSlot isolates slot contract with structuredClone', () => {
+  const parsed = parsePluginLayerContract({
+    kind: 'layer2:runtime-dynamic-feature',
+    schemaVersion: 1,
+    layer: 2,
+    packageId: '@acme/widget',
+    version: '1.0.0',
+    exportName: 'widgetView',
+    exportKind: 'view',
+    assembly: {
+      via: 'assembledExports',
+      asRole: 'view',
+      artifactDigest: 'sha256:' + 'a'.repeat(64),
+      viewId: 'widget',
+      viewLabel: 'Widget',
+    },
+    loadStrategy: 'lazy-on-demand',
+    hotToggle: true,
+    faultIsolation: {
+      scope: 'single-plugin',
+      preservesHostState: true,
+      independentRetry: true,
+    },
+    sharedExternals: [{ specifier: 'react', versionRange: '^19.0.0', singleton: true, owner: 'host-shell' }],
+  });
+  if (parsed.layer !== 2) {
+    assert.fail('expected layer 2 contract');
+  }
+  const slot = createDynamicPluginRuntimeSlot(parsed);
+  Reflect.set(parsed.sharedExternals[0]!, 'specifier', 'mutated-external');
+  assert.equal(slot.contract.sharedExternals[0]?.specifier, 'react');
 });

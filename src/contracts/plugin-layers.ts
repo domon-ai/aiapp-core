@@ -1299,7 +1299,7 @@ export function createDynamicPluginRuntimeSlot(
 ): DynamicPluginRuntimeSlot {
   return {
     pluginKey: dynamicPluginKey(contract),
-    contract,
+    contract: structuredClone(contract),
     state: { kind: 'idle', epoch: 0, attempt: 0 },
     mountGeneration: 0,
   };
