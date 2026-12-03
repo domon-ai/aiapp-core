@@ -323,6 +323,28 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
       });
       expect(assetUnclosed200.status).toBe(200);
 
+      // 2d. HEAD / + Range: bytes=0-9 (206) and POST /service/greet >1MiB (413)
+      const headRange206 = await fetch(`${peerOrigin}/`, {
+        method: 'HEAD',
+        headers: { range: 'bytes=0-9' },
+      });
+      expect(headRange206.status).toBe(206);
+      expect(headRange206.headers.get('content-length')).toBe('10');
+      expect(headRange206.headers.get('content-range')).toBe(`bytes 0-9/${homeBody.byteLength}`);
+      expect((await headRange206.arrayBuffer()).byteLength).toBe(0);
+
+      const svc413 = await fetch(`${peerOrigin}/service/greet`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          cookie: `aiapp_session=${encodeURIComponent(token)}`,
+        },
+        body: JSON.stringify({ name: 'x'.repeat(1024 * 1024 + 64) }),
+      });
+      expect(svc413.status).toBe(413);
+      expect(svc413.headers.get('cache-control')).toBe('no-store');
+      expect(svc413.headers.get('x-content-type-options')).toBe('nosniff');
+
       const statsMid = parseJsonRecord(await (await fetch(`${peerOrigin}/_aiapp/stats`)).text(), 'stats mid');
       expect(statsMid['serviceDispatches']).toBe(dispatchesBefore);
 
