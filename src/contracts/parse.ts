@@ -185,6 +185,9 @@ export function parsePluginManifest(input: unknown): PluginManifest {
     if (name.length === 0) {
       throw new ContractError('plugin.json.exports: export names must be non-empty strings');
     }
+    if (name === '__proto__' || name === 'constructor' || name === 'prototype') {
+      throw new ContractError(`plugin.json.exports: forbidden export name ${JSON.stringify(name)}`);
+    }
     const where = `plugin.json.exports["${name}"]`;
     const declRaw = expectObject(exportsRaw[name], where);
     if (!isExportKind(declRaw.kind)) {
