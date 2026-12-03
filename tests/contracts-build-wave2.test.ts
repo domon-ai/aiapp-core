@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 
 import { ContractError } from '../src/contracts/index.js';
+import { resolveSharedExternals } from '../src/build/packaging.js';
 import {
   createDynamicPluginRuntimeSlot,
   parsePluginLayerContract,
@@ -159,4 +160,18 @@ test('parseJsonc rejects nested prototype-pollution keys and buildStagingTopolog
   const originalOrigin = DEFAULT_STAGING_TOPOLOGY.repos.core.primaryOrigin;
   Reflect.set(artifact.repos.core, 'primaryOrigin', 'https://mutated.example.test');
   assert.equal(DEFAULT_STAGING_TOPOLOGY.repos.core.primaryOrigin, originalOrigin);
+});
+
+test('resolveSharedExternals rejects non-enumerable prototype-pollution keys in hostProvidedExternals', () => {
+  const hostProvidedExternals: Record<string, string> = { react: '19.0.0' };
+  Object.defineProperty(hostProvidedExternals, 'constructor', { value: '1.0.0', enumerable: false });
+  assert.throws(
+    () =>
+      resolveSharedExternals({
+        manifestExternals: ['react'],
+        hostProvidedExternals,
+        where: 'test',
+      }),
+    ContractError,
+  );
 });

@@ -198,6 +198,14 @@ export function resolveSharedExternals(
     return deduped;
   }
 
+  for (const key of Object.getOwnPropertyNames(args.hostProvidedExternals)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new ContractError(
+        `${args.where}: hostProvidedExternals contains forbidden key "${key}" (prototype pollution)`,
+      );
+    }
+  }
+
   for (const [hostPkg, hostVersion] of Object.entries(args.hostProvidedExternals)) {
     if (typeof hostVersion !== 'string' || !SEMVER_RE.test(hostVersion)) {
       throw new ContractError(
