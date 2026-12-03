@@ -338,7 +338,7 @@ test.describe('advisory runtime wiring', () => {
     expect(health.status).toBe(200);
     expect(health.headers['cache-control']).toBe('no-store');
     expect(health.headers['x-aiapp-release']).toBe(f.releaseR1);
-    expect(JSON.parse(health.body)).toEqual({
+    expect(JSON.parse(health.body)).toMatchObject({
       status: 'ok',
       appId: APP_ID,
       environment: ENVIRONMENT,
@@ -375,12 +375,14 @@ test.describe('advisory runtime wiring', () => {
 
     const health = await probe(origin, '/_aiapp/health');
     expect(health.status).toBe(200);
-    expect(JSON.parse(health.body)).toEqual({
+    expect(JSON.parse(health.body)).toMatchObject({
       status: 'ok',
       appId: APP_ID,
       environment: ENVIRONMENT,
       releaseId: f.releaseR1,
-      advisories: [{ advisoryId: 'adv-routine-1', kind: 'routine-fix', impact: 'low', action: 'notify' }],
+      advisories: [
+        { advisoryId: 'adv-routine-1', kind: 'routine-fix', impact: 'low', action: 'notify', canaryPercent: 100 },
+      ],
     });
 
     const dispatch = await probe(origin, '/host/greet', { method: 'POST' });
@@ -427,7 +429,7 @@ test.describe('advisory runtime wiring', () => {
 
     const health = await probe(origin, '/_aiapp/health');
     expect(JSON.parse(health.body)['advisories']).toEqual([
-      { advisoryId: 'adv-forced-exit-1', kind: 'forced-exit', impact: 'high', action: 'block' },
+      { advisoryId: 'adv-forced-exit-1', kind: 'forced-exit', impact: 'high', action: 'block', canaryPercent: 100 },
     ]);
 
     const gated = await probe(origin, '/host/greet', { method: 'POST' });
@@ -465,7 +467,7 @@ test.describe('advisory runtime wiring', () => {
     const healthAfter = await probe(origin, '/_aiapp/health');
     expect(healthAfter.status).toBe(200);
     expect(JSON.parse(healthAfter.body)['advisories']).toEqual([
-      { advisoryId: 'adv-forced-exit-1', kind: 'forced-exit', impact: 'high', action: 'block' },
+      { advisoryId: 'adv-forced-exit-1', kind: 'forced-exit', impact: 'high', action: 'block', canaryPercent: 100 },
     ]);
   });
 
@@ -509,7 +511,7 @@ test.describe('advisory runtime wiring', () => {
     const health = await probe(origin, '/_aiapp/health');
     expect(health.status).toBe(200);
     expect(health.headers['x-aiapp-release']).toBe(f.releaseR2);
-    expect(JSON.parse(health.body)).toEqual({
+    expect(JSON.parse(health.body)).toMatchObject({
       status: 'ok',
       appId: APP_ID,
       environment: ENVIRONMENT,
@@ -560,7 +562,7 @@ test.describe('advisory runtime wiring', () => {
       expect(page.headers['x-aiapp-advisory']).toBeUndefined();
       const health = await probe(throwing.origin, '/_aiapp/health');
       expect(health.status).toBe(200);
-      expect(JSON.parse(health.body)).toEqual({
+      expect(JSON.parse(health.body)).toMatchObject({
         status: 'ok',
         appId: 'w15-advisory-robust',
         environment: ENVIRONMENT,
@@ -593,6 +595,7 @@ test.describe('advisory runtime wiring', () => {
           kind: 'routine-fix',
           impact: 'low',
           action: 'notify',
+          canaryPercent: 100,
         },
       ]);
     } finally {

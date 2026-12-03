@@ -44,6 +44,8 @@ export interface AdvisorySubjectRef {
   readonly releaseId: string;
   readonly pageReleaseId: string | null;
   readonly referencedExports: readonly AdvisoryReferencedExport[];
+  readonly canaryBucket?: number;
+  readonly canaryKey?: string;
 }
 
 export interface AdvisoryObservation {
@@ -51,6 +53,7 @@ export interface AdvisoryObservation {
   readonly kind: AdvisoryObservationKind;
   readonly impact: AdvisoryObservationImpact;
   readonly action: AdvisoryObservationAction;
+  readonly canaryPercent?: number;
 }
 
 export type AdvisoryObserver = (subject: AdvisorySubjectRef) => readonly AdvisoryObservation[];
@@ -116,6 +119,14 @@ function parseObservationAction(value: unknown): AdvisoryObservationAction {
   throw new ContractError(`advisory observation action is invalid: ${String(value)}`);
 }
 
+function parseOptionalCanaryPercent(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 100) {
+    throw new ContractError(`advisory observation canaryPercent is invalid: ${String(value)}`);
+  }
+  return value;
+}
+
 /**
  * Parse an unknown advisory observer payload once at the runtime boundary.
  * Rejects any non-array or malformed entry so the gate fails closed.
@@ -134,11 +145,13 @@ export function parseAdvisoryObservations(input: unknown): AdvisoryObservation[]
     if (typeof advisoryId !== 'string' || advisoryId.trim().length === 0) {
       throw new ContractError('advisory observation advisoryId must be a non-empty string');
     }
+    const canaryPercent = parseOptionalCanaryPercent(item['canaryPercent']);
     parsed.push({
       advisoryId,
       kind: parseObservationKind(item['kind']),
       impact: parseObservationImpact(item['impact']),
       action: parseObservationAction(item['action']),
+      ...(canaryPercent === undefined ? {} : { canaryPercent }),
     });
   }
   return parsed;
@@ -183,6 +196,135 @@ export function evaluateAdvisoryGate(input: unknown): AdvisoryGateVerdict {
     kind: match.kind,
     action,
     reason: `advisory blocked (${match.advisoryId}): ${match.kind} action ${action}`,
+  };
+}
+
+export interface AdvisoryDrainSummaryItem {
+  readonly advisoryId: string;
+  readonly kind: 'forced-exit' | 'deprecation-retirement';
+  readonly action: AdvisoryBlockingAction;
+  readonly canaryPercent: number;
+}
+
+export interface AdvisoryDrainBlockedCounts {
+  readonly total: number;
+  readonly forcedExit: number;
+  readonly stopNewReferences: number;
+  readonly stopRunning: number;
+  readonly invalidPayload: number;
+}
+
+export interface AdvisoryDrainTelemetry {
+  readonly activeSessions: number;
+  readonly blockedRequests: AdvisoryDrainBlockedCounts;
+  readonly activeEnforcement: readonly AdvisoryDrainSummaryItem[];
+  readonly canaryAveragePercent: number;
+}
+
+function parseNonNegativeInt(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new ContractError(`advisoryDrainTelemetry.${field} must be a non-negative integer, got ${String(value)}`);
+  }
+  return value;
+}
+
+function parsePercentValue(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 100) {
+    throw new ContractError(`advisoryDrainTelemetry.${field} must be in [0, 100], got ${String(value)}`);
+  }
+  return value;
+}
+
+function parseBlockingSummaryItem(input: unknown): AdvisoryDrainSummaryItem {
+  if (!isRecord(input)) {
+    throw new ContractError('advisoryDrainTelemetry.activeEnforcement items must be objects');
+  }
+  const advisoryId = input['advisoryId'];
+  if (typeof advisoryId !== 'string' || advisoryId.trim().length === 0) {
+    throw new ContractError('advisoryDrainTelemetry.activeEnforcement[].advisoryId must be a non-empty string');
+  }
+  const kind = input['kind'];
+  if (kind !== 'forced-exit' && kind !== 'deprecation-retirement') {
+    throw new ContractError(`advisoryDrainTelemetry.activeEnforcement[].kind is invalid: ${String(kind)}`);
+  }
+  const action = input['action'];
+  if (action !== 'stop-new-references' && action !== 'stop-running' && action !== 'block') {
+    throw new ContractError(`advisoryDrainTelemetry.activeEnforcement[].action is invalid: ${String(action)}`);
+  }
+  const canaryPercent = parsePercentValue(input['canaryPercent'], 'activeEnforcement[].canaryPercent');
+  return { advisoryId, kind, action, canaryPercent };
+}
+
+/** Parse and validate `advisoryDrainTelemetry` from an unknown payload. */
+export function parseAdvisoryDrainTelemetry(input: unknown): AdvisoryDrainTelemetry {
+  if (!isRecord(input)) {
+    throw new ContractError('advisoryDrainTelemetry must be an object');
+  }
+  const blockedRaw = input['blockedRequests'];
+  if (!isRecord(blockedRaw)) {
+    throw new ContractError('advisoryDrainTelemetry.blockedRequests must be an object');
+  }
+  const enforcementRaw = input['activeEnforcement'];
+  if (!Array.isArray(enforcementRaw)) {
+    throw new ContractError('advisoryDrainTelemetry.activeEnforcement must be an array');
+  }
+  const enforcementItems: unknown[] = enforcementRaw;
+  return {
+    activeSessions: parseNonNegativeInt(input['activeSessions'], 'activeSessions'),
+    blockedRequests: {
+      total: parseNonNegativeInt(blockedRaw['total'], 'blockedRequests.total'),
+      forcedExit: parseNonNegativeInt(blockedRaw['forcedExit'], 'blockedRequests.forcedExit'),
+      stopNewReferences: parseNonNegativeInt(blockedRaw['stopNewReferences'], 'blockedRequests.stopNewReferences'),
+      stopRunning: parseNonNegativeInt(blockedRaw['stopRunning'], 'blockedRequests.stopRunning'),
+      invalidPayload: parseNonNegativeInt(blockedRaw['invalidPayload'], 'blockedRequests.invalidPayload'),
+    },
+    activeEnforcement: enforcementItems.map(parseBlockingSummaryItem),
+    canaryAveragePercent: parsePercentValue(input['canaryAveragePercent'], 'canaryAveragePercent'),
+  };
+}
+
+/** Build validated `AdvisoryDrainTelemetry` from runtime counters and observations. */
+export function buildAdvisoryDrainTelemetry(opts: {
+  readonly activeSessions: unknown;
+  readonly blockedRequests: unknown;
+  readonly observations: unknown;
+}): AdvisoryDrainTelemetry {
+  const activeSessions = parseNonNegativeInt(opts.activeSessions, 'activeSessions');
+  if (!isRecord(opts.blockedRequests)) {
+    throw new ContractError('advisoryDrainTelemetry.blockedRequests must be an object');
+  }
+  const blockedRequests: AdvisoryDrainBlockedCounts = {
+    total: parseNonNegativeInt(opts.blockedRequests['total'], 'blockedRequests.total'),
+    forcedExit: parseNonNegativeInt(opts.blockedRequests['forcedExit'], 'blockedRequests.forcedExit'),
+    stopNewReferences: parseNonNegativeInt(
+      opts.blockedRequests['stopNewReferences'],
+      'blockedRequests.stopNewReferences',
+    ),
+    stopRunning: parseNonNegativeInt(opts.blockedRequests['stopRunning'], 'blockedRequests.stopRunning'),
+    invalidPayload: parseNonNegativeInt(opts.blockedRequests['invalidPayload'], 'blockedRequests.invalidPayload'),
+  };
+  const observations = parseAdvisoryObservations(opts.observations);
+  const activeEnforcement: AdvisoryDrainSummaryItem[] = [];
+  let canarySum = 0;
+  for (const match of observations) {
+    if (match.action === 'notify') continue;
+    if (match.kind !== 'forced-exit' && match.kind !== 'deprecation-retirement') continue;
+    const canaryPercent = match.canaryPercent ?? 100;
+    canarySum += canaryPercent;
+    activeEnforcement.push({
+      advisoryId: match.advisoryId,
+      kind: match.kind,
+      action: match.action,
+      canaryPercent,
+    });
+  }
+  const canaryAveragePercent =
+    activeEnforcement.length === 0 ? 0 : Math.round((canarySum / activeEnforcement.length) * 100) / 100;
+  return {
+    activeSessions,
+    blockedRequests,
+    activeEnforcement,
+    canaryAveragePercent,
   };
 }
 

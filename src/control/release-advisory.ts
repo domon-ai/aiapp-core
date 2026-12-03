@@ -28,6 +28,7 @@
 //   keep their disabled record until the separate explicit restoreDeactivation
 //   action flips it. "撤回公告" and "恢复停用" are two distinct operations and
 //   events are kept (disabled -> restored -> disabled again is one record).
+import { createHash } from 'node:crypto';
 import { ContractError, canonicalJson } from '../contracts/index.js';
 import type { ListedRelease } from './release-admin.js';
 
@@ -76,6 +77,7 @@ interface AdvisoryCommon {
   readonly impact: AdvisoryImpact;
   readonly affects: AffectedArtifacts;
   readonly effectiveAt: string;
+  readonly canaryPercent: number;
   readonly withdrawal: AdvisoryWithdrawal | null;
 }
 
@@ -128,6 +130,8 @@ export interface AdvisorySubject {
   readonly releaseId: string;
   readonly pageReleaseId: string | null;
   readonly referencedExports: readonly ReferencedExport[];
+  readonly canaryBucket?: number;
+  readonly canaryKey?: string;
 }
 
 export type AdvisoryAction = 'notify' | 'stop-new-references' | 'stop-running' | 'block';
@@ -138,6 +142,7 @@ export interface AdvisoryMatch {
   readonly impact: AdvisoryImpact;
   readonly action: AdvisoryAction;
   readonly matchedVia: 'release-id' | 'page-release-id' | 'export-name' | 'export-interface-version';
+  readonly canaryPercent: number;
 }
 
 export type DeactivationTarget =
@@ -198,6 +203,7 @@ export function parseAdvisory(input: unknown): ReleaseAdvisory {
   const impact = parseImpact(readField(input, 'impact'));
   const affects = parseAffectedArtifacts(readField(input, 'affects'));
   const effectiveAt = parseIsoTime(readField(input, 'effectiveAt'), 'effectiveAt');
+  const canaryPercent = parseCanaryPercent(readField(input, 'canaryPercent'));
   const kind = readField(input, 'kind');
   if (kind !== 'routine-fix' && kind !== 'security-fix' && kind !== 'deprecation-retirement' && kind !== 'forced-exit') {
     throw new ContractError(
@@ -213,6 +219,7 @@ export function parseAdvisory(input: unknown): ReleaseAdvisory {
         impact,
         affects,
         effectiveAt,
+        canaryPercent,
         withdrawal: null,
         kind,
         fixReleaseId: parseNullableText(readField(input, 'fixReleaseId'), 'fixReleaseId'),
@@ -226,6 +233,7 @@ export function parseAdvisory(input: unknown): ReleaseAdvisory {
         impact,
         affects,
         effectiveAt,
+        canaryPercent,
         withdrawal: null,
         kind,
         fixReleaseId: parseNullableText(readField(input, 'fixReleaseId'), 'fixReleaseId'),
@@ -239,6 +247,7 @@ export function parseAdvisory(input: unknown): ReleaseAdvisory {
         impact,
         affects,
         effectiveAt,
+        canaryPercent,
         withdrawal: null,
         kind,
         stopNewReferencesAt: parseNullableIsoTime(readField(input, 'stopNewReferencesAt'), 'stopNewReferencesAt'),
@@ -247,7 +256,18 @@ export function parseAdvisory(input: unknown): ReleaseAdvisory {
     case 'forced-exit': {
       const mode = readField(input, 'mode');
       if (mode === 'immediate-block') {
-        return { advisoryId, declaredBy, source, impact, affects, effectiveAt, withdrawal: null, kind: 'forced-exit', mode };
+        return {
+          advisoryId,
+          declaredBy,
+          source,
+          impact,
+          affects,
+          effectiveAt,
+          canaryPercent,
+          withdrawal: null,
+          kind: 'forced-exit',
+          mode,
+        };
       }
       if (mode === 'deadline') {
         return {
@@ -257,6 +277,7 @@ export function parseAdvisory(input: unknown): ReleaseAdvisory {
           impact,
           affects,
           effectiveAt,
+          canaryPercent,
           withdrawal: null,
           kind: 'forced-exit',
           mode,
@@ -327,10 +348,12 @@ function actionFor(advisory: ReleaseAdvisory, nowIso: string): AdvisoryAction {
 
 export function findAffected(store: AdvisoryStore, opts: { subject: AdvisorySubject; now: string }): AdvisoryMatch[] {
   const nowIso = parseIsoTime(opts.now, 'now');
+  const bucket = resolveCanaryBucket(opts.subject);
   const matches: AdvisoryMatch[] = [];
   for (const advisory of store.advisories.values()) {
     if (advisory.withdrawal !== null) continue;
     if (nowIso < advisory.effectiveAt) continue;
+    if (bucket !== null && bucket >= advisory.canaryPercent) continue;
     const matchedVia = matchAdvisory(advisory, opts.subject);
     if (matchedVia === null) continue;
     matches.push({
@@ -339,9 +362,24 @@ export function findAffected(store: AdvisoryStore, opts: { subject: AdvisorySubj
       impact: advisory.impact,
       action: actionFor(advisory, nowIso),
       matchedVia,
+      canaryPercent: advisory.canaryPercent,
     });
   }
   return matches;
+}
+
+function resolveCanaryBucket(subject: AdvisorySubject): number | null {
+  if (subject.canaryBucket !== undefined) {
+    if (!Number.isFinite(subject.canaryBucket) || subject.canaryBucket < 0 || subject.canaryBucket >= 100) {
+      throw new ContractError(`canaryBucket must be in [0, 100), got ${String(subject.canaryBucket)}`);
+    }
+    return Math.floor(subject.canaryBucket);
+  }
+  if (subject.canaryKey !== undefined && subject.canaryKey.length > 0) {
+    const hex = createHash('sha256').update(subject.canaryKey).digest('hex').slice(0, 8);
+    return Number.parseInt(hex, 16) % 100;
+  }
+  return null;
 }
 
 function matchAdvisory(advisory: ReleaseAdvisory, subject: AdvisorySubject): AdvisoryMatch['matchedVia'] | null {
@@ -529,6 +567,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function readField(record: Record<string, unknown>, field: string): unknown {
   return record[field];
+}
+
+function parseCanaryPercent(value: unknown): number {
+  if (value === undefined || value === null) return 100;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 100) {
+    throw new ContractError(`canaryPercent must be a finite number in [0, 100], got ${describeValue(value)}`);
+  }
+  return value;
 }
 
 function parseImpact(value: unknown): AdvisoryImpact {

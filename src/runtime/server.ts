@@ -68,6 +68,7 @@ import {
 import type { EntryResolution, ManagedServiceResolution } from './catalog.js';
 import {
   advisoryHeaderValues,
+  buildAdvisoryDrainTelemetry,
   evaluateAdvisoryGate,
   parseAdvisoryObservations,
   referencedExportsOf,
@@ -410,6 +411,18 @@ export interface RuntimeState {
   readonly resolveEntry?: typeof resolveActiveEntry;
   /** Optional trusted advisory observer (W15); observability only, never enforcement. */
   readonly findAdvisories?: AdvisoryObserver;
+  /** Verified session ids observed on live releases for drain telemetry. */
+  readonly activeSessionIds: Set<string>;
+  /** Number of currently executing host/service dispatches. */
+  inFlightDispatches: number;
+  /** Cumulative advisory gate block counters for /_aiapp/health drain telemetry. */
+  readonly advisoryDrainCounts: {
+    total: number;
+    forcedExit: number;
+    stopNewReferences: number;
+    stopRunning: number;
+    invalidPayload: number;
+  };
 }
 
 export function createRuntimeState(init: {
@@ -450,6 +463,15 @@ export function createRuntimeState(init: {
     onBeforeHostDispatch: init.onBeforeHostDispatch,
     resolveEntry: init.resolveEntry,
     findAdvisories: init.findAdvisories,
+    activeSessionIds: new Set<string>(),
+    inFlightDispatches: 0,
+    advisoryDrainCounts: {
+      total: 0,
+      forcedExit: 0,
+      stopNewReferences: 0,
+      stopRunning: 0,
+      invalidPayload: 0,
+    },
   };
 }
 
@@ -772,18 +794,19 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
 
   const { releaseId, lock } = resolution;
 
-  const advisoryResult = observeAdvisories(state, resolution, req, lock);
-  if (advisoryResult.kind === 'ok' && advisoryResult.observations.length > 0) {
-    const headerValues = advisoryHeaderValues(advisoryResult.observations);
-    if (headerValues.length > 0) res.setHeader('x-aiapp-advisory', headerValues);
-  }
-
   let pathname: string;
   try {
     pathname = new URL(req.url ?? '/', 'http://aiapp-core.invalid').pathname;
   } catch {
     sendEmpty(res, 404);
     return;
+  }
+
+  const canaryKey = pathname === '/_aiapp/health' ? null : headerValue(req, 'x-aiapp-canary-key');
+  const advisoryResult = observeAdvisories(state, resolution, req, lock, canaryKey);
+  if (advisoryResult.kind === 'ok' && advisoryResult.observations.length > 0) {
+    const headerValues = advisoryHeaderValues(advisoryResult.observations);
+    if (headerValues.length > 0) res.setHeader('x-aiapp-advisory', headerValues);
   }
   const byRole = new Map<string, CompositionLock['artifacts'][number]>(
     lock.artifacts.map((artifact) => [artifact.role, artifact] as const),
@@ -904,12 +927,17 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
                 releaseId: resolution.releaseId,
                 error: advisoryResult.reason,
                 advisories: [],
+                advisoryDrainTelemetry: buildAdvisoryDrainTelemetry({
+                  activeSessions: Math.max(state.activeSessionIds.size, state.inFlightDispatches),
+                  blockedRequests: state.advisoryDrainCounts,
+                  observations: [],
+                }),
               },
               releaseId,
             );
           } else {
             const gate = evaluateAdvisoryGate(advisoryResult.observations);
-            sendJson(res, 200, healthPayload(resolution, advisoryResult.observations, gate), releaseId);
+            sendJson(res, 200, healthPayload(state, resolution, advisoryResult.observations, gate), releaseId);
           }
         } else {
           sendEmpty(res, 404);
@@ -1013,9 +1041,11 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           resolution.environment,
         );
         if (bindingRefusal !== null) {
+          state.activeSessionIds.delete(verifiedUser.id);
           sendJsonError(res, 401, bindingRefusal);
           return;
         }
+        state.activeSessionIds.add(verifiedUser.id);
       }
 
       // Legacy-page compatibility (fail closed, BEFORE any dispatch, never
@@ -1047,7 +1077,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         return;
       }
 
-      const advisoryRefusal = advisoryDispatchRefusal(advisoryResult);
+      const advisoryRefusal = advisoryDispatchRefusal(state, advisoryResult);
       if (advisoryRefusal !== null) {
         sendJsonError(res, advisoryRefusal.status, advisoryRefusal.reason);
         return;
@@ -1200,6 +1230,7 @@ function observeAdvisories(
   resolution: Extract<EntryResolution, { status: 'ok' }>,
   req: IncomingMessage,
   lock: CompositionLock,
+  canaryKey: string | null,
 ): AdvisoryObservationResult {
   const observer = state.findAdvisories;
   if (observer === undefined) return { kind: 'ok', observations: [] };
@@ -1209,6 +1240,7 @@ function observeAdvisories(
     releaseId: resolution.releaseId,
     pageReleaseId: headerValue(req, PAGE_RELEASE_HEADER),
     referencedExports: referencedExportsOf(lock),
+    ...(canaryKey === null ? {} : { canaryKey }),
   };
   let raw: unknown;
   try {
@@ -1227,20 +1259,44 @@ function observeAdvisories(
 }
 
 function advisoryDispatchRefusal(
+  state: RuntimeState,
   result: AdvisoryObservationResult,
 ): { readonly status: 410 | 503; readonly reason: string } | null {
   if (result.kind === 'invalid') {
+    state.advisoryDrainCounts.total += 1;
+    state.advisoryDrainCounts.invalidPayload += 1;
     return { status: 503, reason: `advisory gate unavailable: ${result.reason}` };
   }
   const verdict = evaluateAdvisoryGate(result.observations);
   if (verdict.gate === 'block') {
+    state.advisoryDrainCounts.total += 1;
+    if (verdict.status === 503) {
+      state.advisoryDrainCounts.invalidPayload += 1;
+    } else {
+      switch (verdict.action) {
+        case 'block':
+          state.advisoryDrainCounts.forcedExit += 1;
+          break;
+        case 'stop-new-references':
+          state.advisoryDrainCounts.stopNewReferences += 1;
+          break;
+        case 'stop-running':
+          state.advisoryDrainCounts.stopRunning += 1;
+          break;
+        default: {
+          const _exhaustive: never = verdict.action;
+          return _exhaustive;
+        }
+      }
+    }
     return { status: verdict.status, reason: verdict.reason };
   }
   return null;
 }
 
-/** The readiness-probe payload: the serving tuple plus its advisory observations. */
+/** The readiness-probe payload: the serving tuple plus its advisory observations and drain telemetry. */
 function healthPayload(
+  state: RuntimeState,
   resolution: Extract<EntryResolution, { status: 'ok' }>,
   advisories: readonly AdvisoryObservation[],
   gate: AdvisoryGateVerdict,
@@ -1255,7 +1311,13 @@ function healthPayload(
       kind: match.kind,
       impact: match.impact,
       action: match.action,
+      ...(match.canaryPercent === undefined ? {} : { canaryPercent: match.canaryPercent }),
     })),
+    advisoryDrainTelemetry: buildAdvisoryDrainTelemetry({
+      activeSessions: Math.max(state.activeSessionIds.size, state.inFlightDispatches),
+      blockedRequests: state.advisoryDrainCounts,
+      observations: advisories,
+    }),
   };
 }
 
@@ -1395,9 +1457,11 @@ async function handleServiceDispatch(
   if (user !== null) {
     const bindingRefusal = sessionReleaseRefusal(state, user, releaseId, resolution.appId, resolution.environment);
     if (bindingRefusal !== null) {
+      state.activeSessionIds.delete(user.id);
       sendJsonError(res, 401, bindingRefusal);
       return;
     }
+    state.activeSessionIds.add(user.id);
   }
 
   // Legacy-page compatibility (fail closed, BEFORE any dispatch): the claimed
@@ -1454,7 +1518,7 @@ async function handleServiceDispatch(
     return;
   }
 
-  const advisoryRefusal = advisoryDispatchRefusal(advisoryResult);
+  const advisoryRefusal = advisoryDispatchRefusal(state, advisoryResult);
   if (advisoryRefusal !== null) {
     sendJsonError(res, advisoryRefusal.status, advisoryRefusal.reason);
     return;
