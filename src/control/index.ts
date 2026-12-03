@@ -503,3 +503,42 @@ export type {
   VerifyExecutionTargetOptions,
   VerifyExecutionTargetResult,
 } from './kernel-admin.js';
+
+// Release advisory & forced-exit model (SPEC "变更声明与强制退出"),
+// implemented in release-advisory.ts as a pure in-memory model: declarations
+// parse once from unknown JSON, subjects are judged by artifact summary, and
+// withdrawal never restores an enforced deactivation (that is the separate
+// restoreDeactivation action).
+export {
+  advisoryActionAt,
+  advisorySubjectFromListedRelease,
+  createAdvisoryStore,
+  enforceDeactivation,
+  findAffected,
+  parseAdvisory,
+  publishAdvisory,
+  restoreDeactivation,
+  withdrawAdvisory,
+} from './release-advisory.js';
+export type {
+  AffectedArtifacts,
+  AffectedExportNameItem,
+  AffectedExportNames,
+  AffectedInterfaceVersionItem,
+  AffectedInterfaceVersions,
+  AffectedReleaseIds,
+  AdvisoryAction,
+  AdvisoryImpact,
+  AdvisoryKind,
+  AdvisoryMatch,
+  AdvisoryStore,
+  AdvisorySubject,
+  AdvisoryWithdrawal,
+  DeactivationEvent,
+  DeactivationRecord,
+  DeactivationTarget,
+  EnforceDeactivationResult,
+  ReferencedExport,
+  ReleaseAdvisory,
+  RestoreDeactivationResult,
+} from './release-advisory.js';
