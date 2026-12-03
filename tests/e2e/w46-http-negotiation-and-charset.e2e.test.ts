@@ -325,6 +325,21 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
       expect(assetUnclosed200.status).toBe(200);
       const assetBody = Buffer.from(await assetUnclosed200.arrayBuffer());
 
+      const assetWeak304 = await fetch(`${peerOrigin}${assetPath}`, {
+        headers: { 'if-none-match': `W/${assetEtag}` },
+      });
+      expect(assetWeak304.status).toBe(304);
+
+      const assetListStar304 = await fetch(`${peerOrigin}${assetPath}`, {
+        headers: { 'if-none-match': '*, "other"' },
+      });
+      expect(assetListStar304.status).toBe(304);
+
+      const assetLowerWeak200 = await fetch(`${peerOrigin}${assetPath}`, {
+        headers: { 'if-none-match': `w/${assetEtag}` },
+      });
+      expect(assetLowerWeak200.status).toBe(200);
+
       const assetRange206 = await fetch(`${peerOrigin}${assetPath}`, {
         headers: { range: 'bytes=0-15', 'if-range': assetEtag },
       });
@@ -500,6 +515,25 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
         expect(stats405.headers.get('cache-control'), `${method} /_aiapp/stats`).toBe('no-store');
         expect(stats405.headers.get('x-content-type-options'), `${method} /_aiapp/stats`).toBe('nosniff');
       }
+
+      // 2i. OPTIONS /_aiapp/demo-session (405 Allow: POST) and HEAD /_aiapp/stats (404 never-HEAD) vs GET /_aiapp/stats (200)
+      const optDemo405 = await fetch(`${peerOrigin}/_aiapp/demo-session`, { method: 'OPTIONS' });
+      expect(optDemo405.status).toBe(405);
+      expect(optDemo405.headers.get('allow')).toBe('POST');
+      expect(optDemo405.headers.get('cache-control')).toBe('no-store');
+      expect(optDemo405.headers.get('x-content-type-options')).toBe('nosniff');
+
+      const headStats404 = await fetch(`${peerOrigin}/_aiapp/stats`, { method: 'HEAD' });
+      expect(headStats404.status).toBe(404);
+      expect(headStats404.headers.get('cache-control')).toBe('no-store');
+      expect(headStats404.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(headStats404.headers.get('content-length')).toBe('0');
+      expect((await headStats404.arrayBuffer()).byteLength).toBe(0);
+
+      const getStats200 = await fetch(`${peerOrigin}/_aiapp/stats`);
+      expect(getStats200.status).toBe(200);
+      expect(getStats200.headers.get('cache-control')).toBe('no-store');
+      expect(getStats200.headers.get('x-content-type-options')).toBe('nosniff');
 
       const statsMid = parseJsonRecord(await (await fetch(`${peerOrigin}/_aiapp/stats`)).text(), 'stats mid');
       expect(statsMid['serviceDispatches']).toBe(dispatchesBefore);
