@@ -1406,14 +1406,14 @@ function parseCanaryKey(
 
 /** Raw header value of `name` (comma-joined if repeated, preserving empty string), or null when absent. */
 function rawHeaderValue(req: IncomingMessage, name: string): string | null {
-  const value = req.headers[name];
+  const value = Object.hasOwn(req.headers, name) ? req.headers[name] : undefined;
   if (Array.isArray(value)) return value.join(', ');
   return typeof value === 'string' ? value : null;
 }
 
 /** First header value of `name`, or null when absent/empty. */
 function headerValue(req: IncomingMessage, name: string): string | null {
-  const value = req.headers[name];
+  const value = Object.hasOwn(req.headers, name) ? req.headers[name] : undefined;
   if (Array.isArray(value)) return value.length > 0 ? (value[0] ?? null) : null;
   return typeof value === 'string' && value.length > 0 ? value : null;
 }

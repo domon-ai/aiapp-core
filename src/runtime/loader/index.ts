@@ -429,13 +429,16 @@ export default {
         });
       }
       const { digest, byteSize } = await sha256Digest(src);
-      if (!expectedModuleDigests || expectedModuleDigests[name] !== digest) {
+      const expectedDigest = expectedModuleDigests && Object.hasOwn(expectedModuleDigests, name)
+        ? expectedModuleDigests[name]
+        : undefined;
+      if (!expectedModuleDigests || expectedDigest !== digest) {
         digestFailures += 1;
         return Response.json({
           status: 500,
           body: JSON.stringify({
             error: 'module_digest_verification_failed: module "' + name + '" expected ' +
-              String(expectedModuleDigests && expectedModuleDigests[name]) + ' got ' + digest,
+              String(expectedDigest) + ' got ' + digest,
           }),
           loaderGets,
           loaderBinds,
@@ -449,7 +452,7 @@ export default {
           actualAudit: null,
         });
       }
-      const role = (moduleRoles && moduleRoles[name]) || 'plugin-dep';
+      const role = (moduleRoles && Object.hasOwn(moduleRoles, name) ? moduleRoles[name] : undefined) || 'plugin-dep';
       workerModules[name] = { js: src };
       actualSnapshots.push({ name, role, sha256: digest, digest, byteSize });
     }
