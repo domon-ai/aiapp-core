@@ -211,6 +211,14 @@ function sendJson(res: ServerResponse, status: number, body: string): void {
 export async function startOfficialWebProfileAdapterServer(
   options?: StartOfficialWebProfileAdapterServerOptions,
 ): Promise<OfficialWebProfileAdapterServerHandle> {
+  if (
+    options?.port !== undefined &&
+    (!Number.isSafeInteger(options.port) || options.port < 0 || options.port > 65535)
+  ) {
+    throw new RangeError(
+      `Invalid adapter server port ${String(options.port)}: expected omitted, 0, or an integer in 1..65535.`,
+    );
+  }
   const staticShellHtml = readFileSync(join(ADAPTER_DIR, 'shell.html'), 'utf8');
   const shellHtml = injectStandaloneLoader(staticShellHtml);
   const [viewBundleJs, hostSource, inventoryPayload] = await Promise.all([

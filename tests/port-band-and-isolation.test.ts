@@ -102,4 +102,11 @@ test('startOfficialWebProfileAdapterServer respects AIAPP_TEST_PORT_BAND when po
     if (prevBand === undefined) delete process.env.AIAPP_TEST_PORT_BAND;
     else process.env.AIAPP_TEST_PORT_BAND = prevBand;
   }
+
+  for (const badPort of [-1, 65536, 1.5, Number.NaN]) {
+    await assert.rejects(
+      () => startOfficialWebProfileAdapterServer({ port: badPort }),
+      RangeError,
+    );
+  }
 });
