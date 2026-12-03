@@ -7,6 +7,7 @@ Workers staging config verifies the committed Cloudflare Workers staging manifes
 - `staging-template-shape` parses `config/wrangler-staging.jsonc` in `template` mode and verifies `CATALOG_DB` (`migrations_dir: "db/migrations"`), `ARTIFACTS_BUCKET`, `workers_dev: false`, observability logs plus traces, staging `vars`, and `secrets.required`.
 - `staging-deploy-fail-closed` rejects unprovisioned placeholder IDs (`REPLACE_WITH_*` or zero UUID) in default `deploy` mode, rejects missing D1 or R2 bindings, rejects loopback or HTTP origins in `AIAPP_ALLOWED_ORIGINS`, and rejects secret-like keys inside plaintext `vars`.
 - `staging-runtime-env` parses deployment environment variables from `unknown` input and rejects missing, placeholder, short, or account-mismatched credentials.
+- `staging-topology-contract` validates the 6-repo staging topology built by `buildStagingTopologyArtifact()` (`src/control/staging-config.ts`), verifies `computeStagingTopologyDigest()` parity, and checks `/tmp/aiapp-6repo-sync/staging-topology.json` when present.
 - `workers-dry-run` bundles an `aiapp-core` Worker entrypoint offline via `scripts/verify-workers-dry-run.mjs` (using local `wrangler deploy --dry-run --outdir` when installed or `esbuild` targeting `workerd` with `nodejs_compat`), executes `GET /_aiapp/worker-health` inside `Miniflare`, and removes its temporary output directory.
 
 ## How to get to it (user POV)
