@@ -970,7 +970,9 @@ function formatReleaseListResponse(
         .map((r) => ({
           releaseId: r.releaseId,
           hostInterfaceVersion:
-            typeof r.hostInterfaceVersion === 'number' && Number.isFinite(r.hostInterfaceVersion)
+            typeof r.hostInterfaceVersion === 'number' &&
+            Number.isSafeInteger(r.hostInterfaceVersion) &&
+            r.hostInterfaceVersion >= 1
               ? r.hostInterfaceVersion
               : null,
           createdAt: r.createdAt,
@@ -1032,7 +1034,7 @@ function validatePublishBody(
   if (!isPlainObject(parsed)) {
     return { ok: false, message: 'request body must be a JSON object' };
   }
-  for (const key of Object.keys(parsed)) {
+  for (const key of Object.getOwnPropertyNames(parsed)) {
     if (!PUBLISH_ALLOWED_KEYS.has(key)) {
       return { ok: false, message: `unexpected field: ${key}` };
     }
@@ -1100,7 +1102,7 @@ function validateRollbackBody(
   if (!isPlainObject(parsed)) {
     return { ok: false, message: 'request body must be a JSON object' };
   }
-  for (const key of Object.keys(parsed)) {
+  for (const key of Object.getOwnPropertyNames(parsed)) {
     if (!ROLLBACK_ALLOWED_KEYS.has(key)) {
       return { ok: false, message: `unexpected field: ${key}` };
     }
