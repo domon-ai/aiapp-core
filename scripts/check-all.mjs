@@ -1,0 +1,584 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const THIS_FILE = fileURLToPath(import.meta.url);
+const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '..');
+const DIST_DIR = path.join(REPO_ROOT, 'dist');
+const TSC_BIN = path.join(
+  REPO_ROOT,
+  'node_modules',
+  '.bin',
+  process.platform === 'win32' ? 'tsc.cmd' : 'tsc',
+);
+const PLAYWRIGHT_BIN = path.join(
+  REPO_ROOT,
+  'node_modules',
+  '.bin',
+  process.platform === 'win32' ? 'playwright.cmd' : 'playwright',
+);
+
+const GENERATED_BARREL_FILES = new Set([
+  'index.js',
+  'index.d.ts',
+  'control/store-publish/index.js',
+  'control/store-publish/index.d.ts',
+]);
+
+const CORE_PLAYWRIGHT_SUITES = [
+  'tests/plugin-layers/plugin-layers.contract.test.ts',
+  'tests/plugin-packaging/plugin-packaging.test.ts',
+  'tests/downstream-contracts/downstream-contracts.test.ts',
+  'tests/staging-config/staging-config.test.ts',
+  'tests/guide-decl-r9/public-pages-contract.test.ts',
+  'tests/session-verifier-za01/session-verifier.e2e.test.ts',
+  'tests/store-publish-z19/store-publish.blackbox.test.ts',
+  'tests/hello.e2e.test.ts',
+];
+
+function parseArgs(argv) {
+  let rebuildDist = false;
+  let jsonOutput = false;
+  for (const arg of argv) {
+    if (arg === '--build') {
+      rebuildDist = true;
+    } else if (arg === '--json') {
+      jsonOutput = true;
+    } else if (arg === '--help' || arg === '-h') {
+      process.stdout.write(
+        'Usage: node scripts/check-all.mjs [--build] [--json]\n' +
+          '  --build  Rebuild dist/ via scripts/build-package.mjs before checking dist/ parity\n' +
+          '  --json   Emit structured JSON summary to stdout\n',
+      );
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown option: ${arg}`);
+    }
+  }
+  return { rebuildDist, jsonOutput };
+}
+
+function runSubprocess(cmd, args, label) {
+  const result = spawnSync(cmd, args, {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+    env: process.env,
+    maxBuffer: 20 * 1024 * 1024,
+  });
+  if (result.error) {
+    throw new Error(`${label} failed to spawn: ${result.error.message}`);
+  }
+  if ((result.status ?? 1) !== 0) {
+    const tail = [result.stdout, result.stderr]
+      .filter((part) => typeof part === 'string' && part.trim().length > 0)
+      .join('\n')
+      .trim()
+      .split('\n')
+      .slice(-40)
+      .join('\n');
+    throw new Error(`${label} exited with code ${String(result.status ?? 1)}\n${tail}`);
+  }
+  return result.stdout ?? '';
+}
+
+function collectFiles(rootDir, predicate, baseDir = rootDir, out = []) {
+  if (!existsSync(rootDir)) return out;
+  for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
+    if (entry.name === 'node_modules' || entry.name === '.local' || entry.name === '.git') {
+      continue;
+    }
+    const absPath = path.join(rootDir, entry.name);
+    const relPath = path.relative(baseDir, absPath).split(path.sep).join('/');
+    if (entry.isDirectory()) {
+      collectFiles(absPath, predicate, baseDir, out);
+    } else if (entry.isFile() && predicate(relPath, absPath)) {
+      out.push(relPath);
+    }
+  }
+  return out.sort();
+}
+
+function checkTypecheck() {
+  runSubprocess(TSC_BIN, ['--noEmit'], 'tsc --noEmit');
+  return 'tsc --noEmit passed';
+}
+
+function checkDistAndExportsParity(rebuildDist) {
+  if (rebuildDist) {
+    runSubprocess(process.execPath, [path.join(REPO_ROOT, 'scripts', 'build-package.mjs')], 'build-package');
+  }
+
+  const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  const exportsMap = pkg.exports;
+  if (typeof exportsMap !== 'object' || exportsMap === null) {
+    throw new Error('package.json is missing an "exports" map.');
+  }
+
+  if (!existsSync(DIST_DIR) || !statSync(DIST_DIR).isDirectory()) {
+    throw new Error(
+      'dist/ directory is missing. Run "pnpm run build" (node scripts/build-package.mjs) before running check-all.',
+    );
+  }
+
+  const missingExports = [];
+  const checkTarget = (label, relPath) => {
+    if (typeof relPath !== 'string' || !relPath.startsWith('./dist/')) {
+      missingExports.push(`${label} must target ./dist/* (got ${JSON.stringify(relPath)})`);
+      return;
+    }
+    const abs = path.join(REPO_ROOT, relPath);
+    if (!existsSync(abs)) {
+      missingExports.push(`${label} -> ${relPath} is missing`);
+    }
+  };
+
+  checkTarget('package.json#main', pkg.main);
+  checkTarget('package.json#types', pkg.types);
+
+  for (const [subpath, target] of Object.entries(exportsMap)) {
+    if (typeof target !== 'object' || target === null) {
+      missingExports.push(`exports[${subpath}] must be a conditional { types, import } object`);
+      continue;
+    }
+    checkTarget(`exports[${subpath}].import`, target.import);
+    checkTarget(`exports[${subpath}].types`, target.types);
+  }
+
+  if (missingExports.length > 0) {
+    throw new Error(
+      `package.json exports / dist/ mismatch:\n  - ${missingExports.join('\n  - ')}\n` +
+        'Run "pnpm run build" (node scripts/build-package.mjs) or fix package.json exports.',
+    );
+  }
+
+  const tmpOutDir = mkdtempSync(path.join(tmpdir(), 'aiapp-core-dist-parity-'));
+  try {
+    runSubprocess(
+      TSC_BIN,
+      ['-p', path.join(REPO_ROOT, 'tsconfig.build.json'), '--outDir', tmpOutDir],
+      'tsc -p tsconfig.build.json (dist freshness verification)',
+    );
+
+    const isCompiledArtifact = (rel) => rel.endsWith('.js') || rel.endsWith('.d.ts');
+    const freshFiles = collectFiles(tmpOutDir, isCompiledArtifact);
+    const distFiles = collectFiles(DIST_DIR, isCompiledArtifact);
+    const freshSet = new Set(freshFiles);
+    const distSet = new Set(distFiles);
+
+    const staleFiles = [];
+    const missingFromDist = [];
+    for (const rel of freshFiles) {
+      if (!distSet.has(rel)) {
+        missingFromDist.push(rel);
+        continue;
+      }
+      const freshBytes = readFileSync(path.join(tmpOutDir, rel));
+      const distBytes = readFileSync(path.join(DIST_DIR, rel));
+      if (!freshBytes.equals(distBytes)) {
+        staleFiles.push(rel);
+      }
+    }
+
+    const orphanDistFiles = distFiles.filter(
+      (rel) => !freshSet.has(rel) && !GENERATED_BARREL_FILES.has(rel),
+    );
+    const missingBarrels = [...GENERATED_BARREL_FILES].filter((rel) => !distSet.has(rel));
+
+    const problems = [];
+    if (missingFromDist.length > 0) {
+      problems.push(`missing in dist/: ${missingFromDist.slice(0, 10).join(', ')}`);
+    }
+    if (staleFiles.length > 0) {
+      problems.push(
+        `stale dist/ files (${String(staleFiles.length)}): ${staleFiles.slice(0, 10).join(', ')}`,
+      );
+    }
+    if (orphanDistFiles.length > 0) {
+      problems.push(`orphan dist/ files: ${orphanDistFiles.slice(0, 10).join(', ')}`);
+    }
+    if (missingBarrels.length > 0) {
+      problems.push(`missing generated barrel files: ${missingBarrels.join(', ')}`);
+    }
+
+    if (problems.length > 0) {
+      throw new Error(
+        `dist/ is out of sync with src/:\n  - ${problems.join('\n  - ')}\n` +
+          'Run "pnpm run build" (node scripts/build-package.mjs) to regenerate dist/.',
+      );
+    }
+  } finally {
+    rmSync(tmpOutDir, { recursive: true, force: true });
+  }
+
+  runSubprocess(
+    process.execPath,
+    ['--test', path.join(REPO_ROOT, 'tests', 'package-exports', 'package-exports.test.mjs')],
+    'node --test tests/package-exports/package-exports.test.mjs',
+  );
+
+  return `${String(Object.keys(exportsMap).length)} exports verified against fresh dist/ build`;
+}
+
+async function checkScopedIdPolicy() {
+  const manifestMod = await import(
+    pathToFileURL(path.join(DIST_DIR, 'contracts', 'plugin-manifest.js')).href
+  );
+  const layersMod = await import(
+    pathToFileURL(path.join(DIST_DIR, 'contracts', 'plugin-layers.js')).href
+  );
+
+  const validIds = [
+    'hello-plugin',
+    '@domon-ai/store-plugin',
+    '@deepseek-ai/dsh-web',
+    '@comfy-org/comfyui-frontend',
+  ];
+  for (const id of validIds) {
+    assert.equal(
+      manifestMod.isManifestPackageId(id),
+      true,
+      `expected isManifestPackageId(${JSON.stringify(id)}) to be true`,
+    );
+    assert.equal(manifestMod.parseManifestPackageId(id, 'check-all'), id);
+    assert.equal(layersMod.parsePluginPackageId(id, 'check-all'), id);
+  }
+
+  const invalidIds = [
+    '@UPPER/store-plugin',
+    '@domon-ai/',
+    '@/store-plugin',
+    '../escape',
+    '123-bad',
+    '@a/b/c',
+    'bad id',
+  ];
+  for (const id of invalidIds) {
+    assert.equal(
+      manifestMod.isManifestPackageId(id),
+      false,
+      `expected isManifestPackageId(${JSON.stringify(id)}) to be false`,
+    );
+    assert.throws(() => manifestMod.parseManifestPackageId(id, 'check-all'));
+    assert.throws(() => layersMod.parsePluginPackageId(id, 'check-all'));
+  }
+
+  const key = manifestMod.formatCatalogExportKey({
+    packageId: '@domon-ai/store-plugin',
+    version: '0.1.6',
+    exportName: 'market',
+  });
+  assert.equal(key, '@domon-ai/store-plugin@0.1.6#market');
+  assert.deepEqual(manifestMod.parseCatalogExportKey(key), {
+    packageId: '@domon-ai/store-plugin',
+    version: '0.1.6',
+    exportName: 'market',
+  });
+
+  const depSpec = manifestMod.formatDepImportSpecifier({
+    packageId: '@domon-ai/store-plugin',
+    exportName: 'market',
+  });
+  assert.equal(depSpec, 'aiapp:dep/@domon-ai/store-plugin/market');
+  assert.deepEqual(manifestMod.parseDepImportSpecifier(depSpec), {
+    packageId: '@domon-ai/store-plugin',
+    exportName: 'market',
+  });
+
+  const packScriptPath = path.join(REPO_ROOT, 'scripts', 'pack-app-candidate.mjs');
+  const packScriptSrc = readFileSync(packScriptPath, 'utf8');
+  if (!packScriptSrc.includes('parseManifestPackageId')) {
+    throw new Error(
+      'scripts/pack-app-candidate.mjs must validate --plugin-dir IDs with parseManifestPackageId from src/contracts/plugin-manifest.ts so scoped IDs (@scope/name) are accepted.',
+    );
+  }
+
+  const examplesDir = path.join(REPO_ROOT, 'examples');
+  const manifestFiles = collectFiles(
+    examplesDir,
+    (rel) => rel.endsWith('/plugin.json') || rel === 'plugin.json' || rel.endsWith('/app.json') || rel === 'app.json',
+  );
+  const violations = [];
+  for (const rel of manifestFiles) {
+    const abs = path.join(examplesDir, rel);
+    const doc = JSON.parse(readFileSync(abs, 'utf8'));
+    if (rel.endsWith('plugin.json')) {
+      if (!manifestMod.isManifestPackageId(doc.id)) {
+        violations.push(`examples/${rel}: invalid plugin id ${JSON.stringify(doc.id)}`);
+      }
+      for (const [expName, expDecl] of Object.entries(doc.exports ?? {})) {
+        for (const dep of expDecl?.dependencies ?? []) {
+          if (!manifestMod.isManifestPackageId(dep?.packageId)) {
+            violations.push(
+              `examples/${rel} exports.${expName}: invalid dependency packageId ${JSON.stringify(dep?.packageId)}`,
+            );
+          }
+        }
+      }
+    } else {
+      for (const pluginRef of doc.plugins ?? []) {
+        if (!manifestMod.isManifestPackageId(pluginRef?.id)) {
+          violations.push(`examples/${rel}: invalid plugins[].id ${JSON.stringify(pluginRef?.id)}`);
+        }
+      }
+      for (const assembledRef of doc.assembledExports ?? []) {
+        if (!manifestMod.isManifestPackageId(assembledRef?.packageId)) {
+          violations.push(
+            `examples/${rel}: invalid assembledExports[].packageId ${JSON.stringify(assembledRef?.packageId)}`,
+          );
+        }
+      }
+    }
+  }
+  if (violations.length > 0) {
+    throw new Error(
+      `Invalid plugin/package IDs found in examples/ (use PLUGIN_ID_PATTERN from src/contracts/plugin-manifest.ts):\n  - ${violations.join('\n  - ')}`,
+    );
+  }
+
+  const scopedPackTest = path.join(
+    REPO_ROOT,
+    'tests',
+    'pack-candidate-scoped',
+    'pack-candidate-scoped.test.mjs',
+  );
+  if (existsSync(scopedPackTest)) {
+    runSubprocess(
+      process.execPath,
+      ['--test', scopedPackTest],
+      'node --test tests/pack-candidate-scoped/pack-candidate-scoped.test.mjs',
+    );
+  }
+
+  return `canonical scoped ID policy and ${String(manifestFiles.length)} example manifests verified`;
+}
+
+async function checkSharedExternalsDeduplication() {
+  const manifestMod = await import(
+    pathToFileURL(path.join(DIST_DIR, 'contracts', 'plugin-manifest.js')).href
+  );
+  const layersMod = await import(
+    pathToFileURL(path.join(DIST_DIR, 'contracts', 'plugin-layers.js')).href
+  );
+
+  const deduped = manifestMod.dedupeSharedExternalEntries([
+    ...manifestMod.DEFAULT_HOST_SHARED_EXTERNALS,
+    'react',
+    { specifier: 'react', provider: 'host', version: '19.3.1' },
+    { specifier: 'react-dom', provider: 'host', version: '19.3.1' },
+    '@deepseek-ai/dsh-client-*',
+    '@deepseek-ai/dsh-client-locale',
+    '@deepseek-ai/dsh-client-locale',
+  ]);
+  const reactMatches = deduped.filter((entry) => entry.specifier === 'react');
+  assert.equal(reactMatches.length, 1, 'react must appear exactly once after deduplication');
+  assert.equal(reactMatches[0].version, '19.3.1');
+
+  assert.throws(
+    () =>
+      manifestMod.dedupeSharedExternalEntries([
+        { specifier: 'react', provider: 'host', version: '19.2.0' },
+        { specifier: 'react', provider: 'host', version: '19.3.1' },
+      ]),
+    /conflicting version/i,
+    'conflicting shared external versions must fail closed',
+  );
+
+  const resolvedExact = manifestMod.resolveSharedExternalTarget(
+    '@deepseek-ai/dsh-client-locale',
+    deduped,
+  );
+  assert.equal(resolvedExact?.entry.specifier, '@deepseek-ai/dsh-client-locale');
+  assert.equal(resolvedExact?.resolvedPath, '@deepseek-ai/dsh-client-locale');
+  const resolvedWildcard = manifestMod.resolveSharedExternalTarget(
+    '@deepseek-ai/dsh-client-ui-primitives',
+    deduped,
+  );
+  assert.equal(resolvedWildcard?.entry.specifier, '@deepseek-ai/dsh-client-*');
+  assert.equal(resolvedWildcard?.resolvedPath, '@deepseek-ai/dsh-client-ui-primitives');
+
+  const contractsMod = await import(
+    pathToFileURL(path.join(DIST_DIR, 'contracts', 'index.js')).href
+  );
+  const marketDigest = contractsMod.digestOf('check-all-store-market');
+  const composerDigest = contractsMod.digestOf('check-all-dsh-composer');
+  const comfyDigest = contractsMod.digestOf('check-all-comfy-view');
+
+  const layer2A = layersMod.parsePluginLayerContract({
+    kind: 'layer2:runtime-dynamic-feature',
+    schemaVersion: 1,
+    layer: 2,
+    packageId: '@domon-ai/store-plugin',
+    version: '0.1.0',
+    exportName: 'market',
+    exportKind: 'view',
+    assembly: {
+      via: 'assembledExports',
+      asRole: 'view',
+      artifactDigest: marketDigest,
+      viewId: 'market',
+      viewLabel: 'Market',
+    },
+    loadStrategy: 'lazy-on-demand',
+    hotToggle: true,
+    faultIsolation: {
+      scope: 'single-plugin',
+      preservesHostState: true,
+      independentRetry: true,
+    },
+    sharedExternals: [
+      { specifier: 'react', versionRange: '^19.0.0', singleton: true, owner: 'host-shell' },
+    ],
+  });
+  const layer2B = layersMod.parsePluginLayerContract({
+    kind: 'layer2:runtime-dynamic-feature',
+    schemaVersion: 1,
+    layer: 2,
+    packageId: '@deepseek-ai/dsh-composer',
+    version: '0.1.0',
+    exportName: 'composer',
+    exportKind: 'view',
+    assembly: {
+      via: 'assembledExports',
+      asRole: 'view',
+      artifactDigest: composerDigest,
+      viewId: 'composer',
+      viewLabel: 'Composer',
+    },
+    loadStrategy: 'lazy-on-demand',
+    hotToggle: true,
+    faultIsolation: {
+      scope: 'single-plugin',
+      preservesHostState: true,
+      independentRetry: true,
+    },
+    sharedExternals: [
+      { specifier: 'react', versionRange: '^19.0.0', singleton: true, owner: 'host-shell' },
+    ],
+  });
+  const merged = layersMod.deduplicateSharedExternals([layer2A, layer2B]);
+  assert.equal(merged.kind, 'resolved');
+  assert.equal(merged.entries.length, 1);
+  assert.deepEqual(merged.entries[0].consumers, [
+    '@domon-ai/store-plugin',
+    '@deepseek-ai/dsh-composer',
+  ]);
+
+  const conflictingLayer2 = layersMod.parsePluginLayerContract({
+    ...layer2B,
+    packageId: '@comfy-org/comfy-view',
+    assembly: {
+      via: 'assembledExports',
+      asRole: 'view',
+      artifactDigest: comfyDigest,
+      viewId: 'comfy',
+      viewLabel: 'Comfy',
+    },
+    sharedExternals: [
+      { specifier: 'react', versionRange: '^18.0.0', singleton: true, owner: 'host-shell' },
+    ],
+  });
+  const conflict = layersMod.deduplicateSharedExternals([layer2A, conflictingLayer2]);
+  assert.equal(conflict.kind, 'conflict');
+
+  const examplesDir = path.join(REPO_ROOT, 'examples');
+  const pluginFiles = collectFiles(
+    examplesDir,
+    (rel) => rel.endsWith('/plugin.json') || rel === 'plugin.json',
+  );
+  let auditedExternals = 0;
+  for (const rel of pluginFiles) {
+    const doc = JSON.parse(readFileSync(path.join(examplesDir, rel), 'utf8'));
+    const manifestExternals = Array.isArray(doc.sharedExternals) ? doc.sharedExternals : [];
+    for (const [expName, expDecl] of Object.entries(doc.exports ?? {})) {
+      const exportExternals = Array.isArray(expDecl?.sharedExternals)
+        ? expDecl.sharedExternals
+        : [];
+      if (manifestExternals.length > 0 || exportExternals.length > 0) {
+        manifestMod.dedupeSharedExternalEntries(
+          [...manifestExternals, ...exportExternals],
+          `examples/${rel}#${expName}.sharedExternals`,
+        );
+        auditedExternals += 1;
+      }
+    }
+  }
+
+  return `shared externals deduplication, precedence, and conflict fail-closed verified (${String(auditedExternals)} example export rules audited)`;
+}
+
+function checkCoreAndRegressionSuites() {
+  const stdout = runSubprocess(
+    PLAYWRIGHT_BIN,
+    ['test', ...CORE_PLAYWRIGHT_SUITES],
+    'playwright core/downstream/staging suites',
+  );
+  const summaryLine = stdout
+    .trim()
+    .split('\n')
+    .reverse()
+    .find((line) => /\bpassed\b/.test(line));
+  return summaryLine ? summaryLine.trim() : `${String(CORE_PLAYWRIGHT_SUITES.length)} suites passed`;
+}
+
+async function main() {
+  const { rebuildDist, jsonOutput } = parseArgs(process.argv.slice(2));
+  const checks = [
+    { id: 'typecheck', run: () => checkTypecheck() },
+    { id: 'dist-exports-parity', run: () => checkDistAndExportsParity(rebuildDist) },
+    { id: 'scoped-id-policy', run: () => checkScopedIdPolicy() },
+    { id: 'shared-externals-dedup', run: () => checkSharedExternalsDeduplication() },
+    { id: 'core-regression-suites', run: () => checkCoreAndRegressionSuites() },
+  ];
+
+  const results = [];
+  let failed = false;
+
+  for (const check of checks) {
+    const started = Date.now();
+    try {
+      const detail = await check.run();
+      const durationMs = Date.now() - started;
+      results.push({ id: check.id, ok: true, durationMs, detail });
+      if (!jsonOutput) {
+        process.stdout.write(`[PASS] ${check.id} (${String(durationMs)}ms): ${detail}\n`);
+      }
+    } catch (err) {
+      const durationMs = Date.now() - started;
+      const error = err instanceof Error ? err.message : String(err);
+      results.push({ id: check.id, ok: false, durationMs, error });
+      failed = true;
+      if (!jsonOutput) {
+        process.stderr.write(`[FAIL] ${check.id} (${String(durationMs)}ms):\n${error}\n`);
+      }
+      if (check.id === 'dist-exports-parity') {
+        break;
+      }
+    }
+  }
+
+  if (jsonOutput) {
+    process.stdout.write(
+      `${JSON.stringify({ ok: !failed, results }, null, 2)}\n`,
+    );
+  }
+
+  if (failed) {
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  process.stderr.write(`check-all: ${err instanceof Error ? err.message : String(err)}\n`);
+  process.exit(1);
+});
