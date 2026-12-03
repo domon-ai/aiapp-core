@@ -715,8 +715,8 @@ export function validateAssembledShellHtml(
         });
       } else {
         marker = {
-          sourceDigest: match[1]! as Digest,
-          assetsDigest: match[2]! as Digest,
+          sourceDigest: match[1]!,
+          assetsDigest: match[2]!,
           count,
           index: c.start,
           length: c.end - c.start,
@@ -2434,7 +2434,6 @@ export function injectClientScript(html: string, clientHex: string, ctx: ShellSo
     );
   }
   const tag = `<script type="module" src="/assets/${clientHex}.js"></script>`;
-  // Insert before the closing tag, keeping the tag itself intact.
   return `${html.slice(0, last.index)}${tag}${html.slice(last.index)}`;
 }
 
@@ -2500,7 +2499,6 @@ function scanHtml(html: string): {
       continue;
     }
 
-    // Scan tag name
     let i = lt + 1;
     while (i < len && !isWhitespace(html[i]!) && html[i] !== '>' && html[i] !== '/') {
       i += 1;

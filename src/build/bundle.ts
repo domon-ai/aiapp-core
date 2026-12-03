@@ -414,17 +414,24 @@ function createDshHostExternalsPlugin(buildTarget: BuildTarget): Plugin {
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function describeEsbuildError(error: unknown): string {
-  if (typeof error === 'object' && error !== null && 'errors' in error) {
-    const errors = (error as { errors?: unknown }).errors;
+  if (isRecord(error) && 'errors' in error) {
+    const errors = error['errors'];
     if (Array.isArray(errors) && errors.length > 0) {
       const messages = errors.slice(0, MAX_ESBUILD_ERRORS).map((item) => {
-        const e = item as { text?: unknown; location?: { file?: unknown; line?: unknown; column?: unknown } };
-        const text = typeof e.text === 'string' ? e.text : String(e.text);
-        const loc = e.location;
+        if (!isRecord(item)) {
+          return String(item);
+        }
+        const rawText = item['text'];
+        const text = typeof rawText === 'string' ? rawText : String(rawText);
+        const loc = item['location'];
         const where =
-          loc && typeof loc.file === 'string'
-            ? ` (${loc.file}:${String(loc.line)}:${String(loc.column)})`
+          isRecord(loc) && typeof loc['file'] === 'string'
+            ? ` (${loc['file']}:${String(loc['line'])}:${String(loc['column'])})`
             : '';
         return `${text}${where}`;
       });

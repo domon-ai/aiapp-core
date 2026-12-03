@@ -245,9 +245,9 @@ const PUBLIC_DETAIL_KIND = 'public-detail' as const;
 const PUBLIC_PAGE_ASSEMBLED_ROLE = 'public-page' as const;
 /** Maximum number of author-selected public pages per app declaration (aligned with Z27). */
 export const MAX_PUBLIC_PAGES = 4;
-export const PUBLIC_PAGE_ROLE_PREFIX = 'public-page:';
-const PUBLIC_DETAIL_EXPORT_KIND = PUBLIC_DETAIL_KIND as string as ExportKind;
-const PUBLIC_DETAIL_ROLE = PUBLIC_DETAIL_KIND as string as ArtifactRole;
+export const PUBLIC_PAGE_ROLE_PREFIX = 'public-page:' as const;
+const PUBLIC_DETAIL_EXPORT_KIND: ExportKind = PUBLIC_DETAIL_KIND;
+const PUBLIC_DETAIL_ROLE: ArtifactRole = PUBLIC_DETAIL_KIND;
 const PUBLIC_PAGE_SEGMENT_RE = /^[a-z0-9-]+$/;
 const RESERVED_PUBLIC_PAGE_EXACT = new Set(['/detail', '/sitemap.xml']);
 const RESERVED_PUBLIC_PAGE_PREFIX_SEGMENTS = new Set(['assets', '_aiapp', 'host', 'service']);
@@ -258,7 +258,7 @@ function isPublicDetailKind(kind: ExportKind | string): boolean {
 
 /** Format the canonical artifact role for a normalized public page route path. */
 export function publicPageArtifactRole(normalizedPath: string): ArtifactRole {
-  return `${PUBLIC_PAGE_ROLE_PREFIX}${normalizedPath}` as ArtifactRole;
+  return `${PUBLIC_PAGE_ROLE_PREFIX}${normalizedPath}`;
 }
 
 /**
@@ -779,7 +779,6 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
       allowedNavigationPaths !== undefined ? { allowedNavigationPaths } : undefined,
     );
   } else {
-    // Unreachable: enforceSlotConstraints guarantees exactly one shell.
     throw new ContractError(`app "${app.id}": internal error, shell slot empty after validation`);
   }
 
@@ -1006,7 +1005,6 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
         });
         continue;
       }
-      // Unreachable: enforceSlotConstraints verified every view item.
       throw new ContractError(
         `app "${app.id}": internal error, view "${item.id}" export missing after validation`,
       );
@@ -2221,6 +2219,10 @@ async function readFileOrContractError(file: string, intro: string): Promise<str
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 /**
  * Kernel version: the version field of the repository root package.json,
  * located relative to this module's own file so the value never depends on
@@ -2229,8 +2231,7 @@ async function readFileOrContractError(file: string, intro: string): Promise<str
 async function readKernelVersion(): Promise<string> {
   const pkgPath = path.join(REPO_ROOT, 'package.json');
   const pkg = await readJsonFile(pkgPath, 'kernel package.json').catch(() => undefined);
-  const version =
-    typeof pkg === 'object' && pkg !== null ? (pkg as Record<string, unknown>).version : undefined;
+  const version = isPlainRecord(pkg) ? pkg['version'] : undefined;
   if (typeof version !== 'string' || version.length === 0) {
     throw new ContractError(`cannot determine kernel version: ${pkgPath} has no version field`);
   }
