@@ -12,12 +12,12 @@
  */
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { launchDev, type LaunchResult } from '../../../src/launcher/index.js';
+import { allocateLoopbackPort } from '../reference/runner.js';
 
 const CONSUMER_DIR = dirname(fileURLToPath(import.meta.url));
 const WEB_PROFILE_DIR = resolve(CONSUMER_DIR, '..');
@@ -185,24 +185,6 @@ export function runRepoTsxCli(
   return result;
 }
 
-async function pickLoopbackPort(): Promise<number> {
-  return await new Promise<number>((resolvePort, rejectPort) => {
-    const probe = createServer();
-    probe.once('error', rejectPort);
-    probe.listen(0, '127.0.0.1', () => {
-      const address = probe.address() as AddressInfo | null;
-      const picked = address?.port ?? 0;
-      probe.close(() => {
-        if (picked > 0) {
-          resolvePort(picked);
-        } else {
-          rejectPort(new Error('Failed to pick ephemeral loopback port'));
-        }
-      });
-    });
-  });
-}
-
 function extractReleaseIdFromBuildStdout(stdout: string): string | null {
   const match = /^\s*releaseId:\s*(sha256:[0-9a-f]{64})\s*$/m.exec(stdout);
   return match?.[1] ?? null;
@@ -272,7 +254,7 @@ export async function launchStandardWebProfileConsumer(options?: {
 
   try {
     mkdirSync(workDir, { recursive: true });
-    const port = options?.port ?? (await pickLoopbackPort());
+    const port = options?.port ?? (await allocateLoopbackPort());
     const origin = `http://127.0.0.1:${port}`;
 
     const baseApp = JSON.parse(readFileSync(STANDARD_CONSUMER_APP_JSON, 'utf8')) as Record<

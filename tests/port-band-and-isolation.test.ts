@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import {
+  isReserved1975xPort,
+  parseConfiguredPortBand,
+  pickPort,
+  RESERVED_1975X_MAX,
+  RESERVED_1975X_MIN,
+} from './helpers/pickPort.js';
+import { resolveWranglerEnvironmentConfig } from '../src/control/staging-config.js';
+import {
+  allocateLoopbackPort,
+  resolveRunnerLoopbackEndpoint,
+} from '../examples/official-web-profile/reference/runner.js';
+
+test('parseConfiguredPortBand parses AIAPP_TEST_PORT_BAND and MIN/MAX, and rejects invalid bands', () => {
+  assert.equal(parseConfiguredPortBand({}), null);
+  assert.deepEqual(
+    parseConfiguredPortBand({ AIAPP_TEST_PORT_BAND: '19700-19709' }),
+    { min: 19700, max: 19709 },
+  );
+  assert.deepEqual(
+    parseConfiguredPortBand({ AIAPP_TEST_PORT_MIN: '19720', AIAPP_TEST_PORT_MAX: '19729' }),
+    { min: 19720, max: 19729 },
+  );
+  assert.throws(() => parseConfiguredPortBand({ AIAPP_TEST_PORT_BAND: 'bad' }), RangeError);
+  assert.throws(() => parseConfiguredPortBand({ AIAPP_TEST_PORT_BAND: '19709-19700' }), RangeError);
+  assert.throws(() => parseConfiguredPortBand({ AIAPP_TEST_PORT_MIN: '19700' }), RangeError);
+});
+
+test('pickPort respects configured port band and skips 1975x unless explicitly requested', async () => {
+  const prevBand = process.env.AIAPP_TEST_PORT_BAND;
+  try {
+    process.env.AIAPP_TEST_PORT_BAND = '19700-19709';
+    const bandPort = await pickPort();
+    assert.ok(bandPort >= 19700 && bandPort <= 19709, `expected port in 19700..19709, got ${bandPort}`);
+    assert.equal(isReserved1975xPort(bandPort), false);
+
+    // Band spanning 19750..19759 via env must skip 1975x when not explicitly requested
+    process.env.AIAPP_TEST_PORT_BAND = `${RESERVED_1975X_MIN}-${RESERVED_1975X_MAX + 1}`;
+    const nonReserved = await pickPort();
+    assert.equal(nonReserved, RESERVED_1975X_MAX + 1);
+
+    // Explicit options.min/max inside 1975x allows 1975x
+    const explicit = await pickPort({ min: RESERVED_1975X_MIN, max: RESERVED_1975X_MIN });
+    assert.equal(explicit, RESERVED_1975X_MIN);
+  } finally {
+    if (prevBand === undefined) delete process.env.AIAPP_TEST_PORT_BAND;
+    else process.env.AIAPP_TEST_PORT_BAND = prevBand;
+  }
+});
+
+test('runner allocateLoopbackPort respects AIAPP_TEST_PORT_BAND while preserving explicit port', async () => {
+  const prevBand = process.env.AIAPP_TEST_PORT_BAND;
+  try {
+    process.env.AIAPP_TEST_PORT_BAND = '19700-19709';
+    const allocated = await allocateLoopbackPort();
+    assert.ok(allocated >= 19700 && allocated <= 19709, `expected 19700..19709, got ${allocated}`);
+
+    const explicit = await resolveRunnerLoopbackEndpoint({ port: 19755 });
+    assert.equal(explicit.port, 19755);
+    assert.equal(explicit.source, 'explicit');
+  } finally {
+    if (prevBand === undefined) delete process.env.AIAPP_TEST_PORT_BAND;
+    else process.env.AIAPP_TEST_PORT_BAND = prevBand;
+  }
+});
+
+test('resolveWranglerEnvironmentConfig returns structuredClone-isolated nested objects', () => {
+  const input = {
+    name: 'aiapp-staging',
+    vars: { ORIGIN: 'https://example.test' },
+    env: {
+      staging: {
+        vars: { ORIGIN: 'https://staging.example.test' },
+        d1_databases: [{ binding: 'DB', database_name: 'app-db', database_id: '0000' }],
+      },
+    },
+  };
+
+  const resolved = resolveWranglerEnvironmentConfig(input, 'staging');
+  const vars = resolved['vars'];
+  assert.ok(typeof vars === 'object' && vars !== null && !Array.isArray(vars));
+  Reflect.set(vars, 'ORIGIN', 'https://mutated.example.test');
+  assert.equal(input.env.staging.vars.ORIGIN, 'https://staging.example.test');
+});

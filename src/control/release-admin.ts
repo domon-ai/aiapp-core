@@ -839,7 +839,7 @@ function readHostInterfaceVersion(lockJson: string): number | null {
   } catch {
     return null;
   }
-  if (!isRecord(parsed)) return null;
+  if (!isRecord(parsed) || !Object.hasOwn(parsed, 'hostInterfaceVersion')) return null;
   const value = parsed['hostInterfaceVersion'];
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
   return value;

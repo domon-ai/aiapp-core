@@ -342,9 +342,11 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 function isVendorKernelManifest(value: unknown): value is VendorKernelManifest {
   if (!isPlainRecord(value)) return false;
-  if (value['schemaVersion'] !== 1 || typeof value['version'] !== 'string') return false;
-  if (!isPlainRecord(value['upstream']) || !isPlainRecord(value['kernelBase'])) return false;
-  return isPlainRecord(value['targets']);
+  if (!Object.hasOwn(value, 'schemaVersion') || value['schemaVersion'] !== 1) return false;
+  if (!Object.hasOwn(value, 'version') || typeof value['version'] !== 'string') return false;
+  if (!Object.hasOwn(value, 'upstream') || !isPlainRecord(value['upstream'])) return false;
+  if (!Object.hasOwn(value, 'kernelBase') || !isPlainRecord(value['kernelBase'])) return false;
+  return Object.hasOwn(value, 'targets') && isPlainRecord(value['targets']);
 }
 
 function errText(err: unknown): string {

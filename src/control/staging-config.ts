@@ -470,7 +470,7 @@ export function resolveWranglerEnvironmentConfig(
         if (key === 'env' || value === undefined) {
           continue;
         }
-        resolved[key] = value;
+        resolved[key] = structuredClone(value);
       }
       return resolved;
     }
@@ -483,7 +483,7 @@ export function resolveWranglerEnvironmentConfig(
         const policy = classifyWranglerTopLevelKey(key);
         switch (policy) {
           case 'inheritable':
-            resolved[key] = value;
+            resolved[key] = structuredClone(value);
             break;
           case 'non-inheritable':
           case 'env-container':
@@ -503,7 +503,7 @@ export function resolveWranglerEnvironmentConfig(
         } else if (key === 'route') {
           delete resolved['routes'];
         }
-        resolved[key] = value;
+        resolved[key] = structuredClone(value);
       }
       return resolved;
     }
