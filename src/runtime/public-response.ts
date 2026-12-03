@@ -113,10 +113,10 @@ export function ifNoneMatchSatisfies(header: string | null | undefined, etag: st
   if (header === null || header === undefined || header.length === 0 || etag.length === 0) {
     return false;
   }
-  if (header.trim() === '*') return true;
   for (const token of splitEtagListTokens(header)) {
     const candidate = token.trim();
-    if (candidate.length === 0 || candidate === '*') continue;
+    if (candidate.length === 0) continue;
+    if (candidate === '*') return true;
     const opaque = candidate.startsWith('W/') ? candidate.slice(2) : candidate;
     if (opaque === etag) return true;
   }

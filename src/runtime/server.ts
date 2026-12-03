@@ -577,6 +577,9 @@ export type StartDevServerOptions = DevServerOptions & {
 };
 
 export async function startDevServer(opts: StartDevServerOptions): Promise<DevServer> {
+  if (opts.port !== undefined && (!Number.isSafeInteger(opts.port) || opts.port < 0 || opts.port > 65535)) {
+    throw new Error(`aiapp-core: port must be an integer in 0..65535, got ${String(opts.port)}`);
+  }
   const dbPath = path.resolve(opts.dbPath);
   const workDir = path.resolve(opts.workDir);
   const maxHostBodyBytes = opts.maxHostBodyBytes ?? DEFAULT_MAX_HOST_BODY_BYTES;
@@ -1280,7 +1283,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       await state.onBeforeHostDispatch?.({ releaseId, hostKey, service });
 
       const callContext: HostCallContext = {
-        user: verifiedUser,
+        user: verifiedUser === null ? null : { ...verifiedUser, scopes: [...verifiedUser.scopes] },
         caller: null,
         provider: {
           appId: resolution.appId,
@@ -1826,7 +1829,7 @@ async function handleServiceDispatch(
   }
 
   const callContext: HostCallContext = {
-    user,
+    user: { ...user, scopes: [...user.scopes] },
     caller: {
       appId: resolution.appId,
       environment: resolution.environment,
