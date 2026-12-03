@@ -66,6 +66,18 @@
  * - `GET /store-publish/1/status?appId=<id>&environment=<env>`
  *     Read-only catalog snapshot (`activeReleaseId`, `releaseGeneration`,
  *     `generation`, `releases`, `entries`). Out-of-scope app/env -> 403.
+ * - `GET /v1/apps/:appId/releases?environment=<env>&limit=<1..100>`
+ *     Newest-first release list via the Wave 11 `listReleases` snapshot, each
+ *     record flagged `revoked`/`active`. Every 200 carries a deterministic weak
+ *     `ETag` (sha256 of the exact response payload) and honors `If-None-Match`
+ *     with 304. Invalid `limit` or query parameters -> 400; out-of-scope
+ *     app/environment -> 403. Responses: 200 | 304 | 400 | 401 | 403 | 405 | 500
+ * - `POST /v1/apps/:appId/rollback`
+ *     Body JSON (strict, `unknown`-parsed): `{ environment, expectedGeneration,
+ *     targetReleaseId? }`. Calls the Wave 11 `rollbackRelease` guarded CAS.
+ *     Responses: 200 (`rolled-back` | idempotent `already-at-target`) | 400
+ *     (revoked target, no default target available) | 401 | 403 | 404 (unknown
+ *     target) | 405 | 409 (`generation-conflict`) | 413 | 422 | 500
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
@@ -74,6 +86,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { StorePublishListedRelease, StorePublishReleaseList, StoreRollbackResult } from './types.js';
 
 export const STORE_PUBLISH_API_VERSION = 'store-publish/1' as const;
 export const STORE_PUBLISH_LOOPBACK_HOST = '127.0.0.1' as const;
@@ -90,6 +103,12 @@ const DEFAULT_OPERATE_MODULE_SPECIFIER: string = './operate.js';
 const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const OPERATIONS_ROUTE_RE = /^\/store-publish\/1\/operations\/([^/]+)$/;
+const RELEASES_ROUTE_RE = /^\/v1\/apps\/([^/]+)\/releases$/;
+const ROLLBACK_ROUTE_RE = /^\/v1\/apps\/([^/]+)\/rollback$/;
+const RELEASE_LIST_QUERY_KEYS = new Set(['environment', 'limit']);
+const RELEASE_LIST_LIMIT_RE = /^\d+$/;
+const RELEASE_LIST_MIN_LIMIT = 1;
+const RELEASE_LIST_MAX_LIMIT = 100;
 const PUBLISH_ALLOWED_KEYS = new Set([
   'operationId',
   'appId',
@@ -97,6 +116,7 @@ const PUBLISH_ALLOWED_KEYS = new Set([
   'candidateReleaseId',
   'expectedGeneration',
 ]);
+const ROLLBACK_ALLOWED_KEYS = new Set(['environment', 'expectedGeneration', 'targetReleaseId']);
 const CONFIG_ALLOWED_KEYS = new Set([
   'appId',
   'environment',
@@ -194,6 +214,23 @@ export interface StoreStatusResult {
   entries: StoreStatusEntry[];
 }
 
+export interface StoreReleaseListQuery {
+  dbPath: string;
+  appId: string;
+  environment: string;
+  /** Bounded 1..100; omitted reads as the operate-layer default (20). */
+  limit?: number;
+}
+
+export interface StoreRollbackCommand {
+  dbPath: string;
+  appId: string;
+  environment: string;
+  expectedGeneration: number;
+  /** Explicit target release; omitted selects the newest unrevoked release that is not active. */
+  targetReleaseId?: string;
+}
+
 export interface StorePublishFailStage {
   stage: string;
   reason?: string;
@@ -203,6 +240,10 @@ export interface StorePublishBackend {
   publish(input: StorePublishInput): Promise<StorePublishSuccess> | StorePublishSuccess;
   getResult(input: StoreGetResultInput): Promise<StorePublishSuccess | null | undefined> | StorePublishSuccess | null | undefined;
   status(input: StoreStatusInput): Promise<StoreStatusResult> | StoreStatusResult;
+  /** Optional: without it the `/v1/apps/:appId/releases` route fails closed (500). */
+  listReleases?(input: StoreReleaseListQuery): Promise<StorePublishReleaseList> | StorePublishReleaseList;
+  /** Optional: without it the `/v1/apps/:appId/rollback` route fails closed (500). */
+  rollback?(input: StoreRollbackCommand): Promise<StoreRollbackResult> | StoreRollbackResult;
 }
 
 export interface StorePublishScopeSummary {
@@ -458,7 +499,8 @@ export async function loadOperateBackend(operateModulePath?: string): Promise<St
   // storePublishOperation nests the flat publish fields into `scope` and
   // takes a candidateWorkDirResolver; getOperation is positional and reports
   // unknown operations as a typed result instead of null; getStorePublishStatus
-  // already matches StoreStatusResult.
+  // already matches StoreStatusResult. listStoreReleases/rollbackStoreRelease
+  // bridge the Wave 11 list/rollback operations when the module exports them.
   const canonicalPublish = root['storePublishOperation'];
   const canonicalGetOperation = root['getOperation'];
   const canonicalStatus = root['getStorePublishStatus'];
@@ -503,6 +545,29 @@ export async function loadOperateBackend(operateModulePath?: string): Promise<St
           appId: input.appId,
           environment: input.environment,
         }),
+      ...(typeof root['listStoreReleases'] === 'function'
+        ? {
+            listReleases: (input: StoreReleaseListQuery) =>
+              (root['listStoreReleases'] as (q: unknown) => StorePublishReleaseList)({
+                dbPath: input.dbPath,
+                appId: input.appId,
+                environment: input.environment,
+                limit: input.limit,
+              }),
+          }
+        : {}),
+      ...(typeof root['rollbackStoreRelease'] === 'function'
+        ? {
+            rollback: (input: StoreRollbackCommand) =>
+              (root['rollbackStoreRelease'] as (c: unknown) => StoreRollbackResult)({
+                dbPath: input.dbPath,
+                appId: input.appId,
+                environment: input.environment,
+                expectedGeneration: input.expectedGeneration,
+                targetReleaseId: input.targetReleaseId,
+              }),
+          }
+        : {}),
     };
   }
 
@@ -514,6 +579,12 @@ export async function loadOperateBackend(operateModulePath?: string): Promise<St
     | undefined;
   const statusFn = pickFn(root, ['status', 'getStatus', 'getStoreStatus']) as
     | StorePublishBackend['status']
+    | undefined;
+  const listFn = pickFn(root, ['listReleases', 'listStoreReleases']) as
+    | StorePublishBackend['listReleases']
+    | undefined;
+  const rollbackFn = pickFn(root, ['rollback', 'rollbackStoreRelease']) as
+    | StorePublishBackend['rollback']
     | undefined;
 
   const missing: string[] = [];
@@ -528,6 +599,8 @@ export async function loadOperateBackend(operateModulePath?: string): Promise<St
     publish: (input) => publishFn!(input),
     getResult: (input) => getResultFn!(input),
     status: (input) => statusFn!(input),
+    ...(listFn ? { listReleases: (input: StoreReleaseListQuery) => listFn(input) } : {}),
+    ...(rollbackFn ? { rollback: (input: StoreRollbackCommand) => rollbackFn(input) } : {}),
   };
 }
 
@@ -574,6 +647,29 @@ function sendJson(
   };
   res.writeHead(statusCode, headers);
   res.end(payload);
+}
+
+/** Deterministic weak ETag over the exact serialized response payload. */
+function weakEtagFor(payload: string): string {
+  const digest = createHash('sha256').update(payload, 'utf8').digest('hex');
+  return `W/"${digest}"`;
+}
+
+function ifNoneMatchMatches(headerValue: string | null, etag: string): boolean {
+  if (headerValue === null) return false;
+  const bare = etag.replace(/^W\//, '');
+  for (const part of headerValue.split(',')) {
+    const candidate = part.trim();
+    if (candidate === '*') return true;
+    if (candidate.replace(/^W\//, '') === bare) return true;
+  }
+  return false;
+}
+
+function sendNotModified(res: ServerResponse, etag: string): void {
+  if (res.writableEnded) return;
+  res.writeHead(304, { etag, ...STORE_PUBLISH_SECURITY_HEADERS });
+  res.end();
 }
 
 class PayloadTooLargeError extends Error {
@@ -665,7 +761,10 @@ function readErrorField(err: unknown, key: string): unknown {
   return (err as Record<string, unknown>)[key];
 }
 
-function mapOperateError(err: unknown, op: 'publish' | 'getResult' | 'status'): MappedHttpError {
+function mapOperateError(
+  err: unknown,
+  op: 'publish' | 'getResult' | 'status' | 'listReleases' | 'rollback',
+): MappedHttpError {
   const name = err instanceof Error ? err.name : typeof readErrorField(err, 'name') === 'string' ? String(readErrorField(err, 'name')) : '';
   const code = typeof readErrorField(err, 'code') === 'string' ? String(readErrorField(err, 'code')) : '';
   const rawStatus = readErrorField(err, 'statusCode') ?? readErrorField(err, 'httpStatus');
@@ -684,6 +783,35 @@ function mapOperateError(err: unknown, op: 'publish' | 'getResult' | 'status'): 
         message: 'expectedGeneration does not match current catalog generation',
         currentGeneration,
         currentPointer,
+      },
+    };
+  }
+
+  // 400/404 rollback target gates
+  if (code === 'rollback-target-revoked') {
+    return {
+      statusCode: 400,
+      body: {
+        error: 'target-revoked',
+        message: 'target release is revoked and cannot be rolled back to',
+      },
+    };
+  }
+  if (code === 'rollback-target-not-found') {
+    return {
+      statusCode: 404,
+      body: {
+        error: 'target-not-found',
+        message: 'target release is not registered for this app environment',
+      },
+    };
+  }
+  if (code === 'rollback-target-unavailable') {
+    return {
+      statusCode: 400,
+      body: {
+        error: 'rollback-target-unavailable',
+        message: 'no unrevoked release is available to roll back to',
       },
     };
   }
@@ -820,6 +948,72 @@ function formatStatusResponse(
   };
 }
 
+function formatReleaseListResponse(
+  appId: string,
+  environment: string,
+  raw: StorePublishReleaseList,
+): Record<string, unknown> {
+  if (!isPlainObject(raw)) {
+    throw new Error('operate backend returned malformed release list response');
+  }
+  const gen = raw.releaseGeneration;
+  if (typeof gen !== 'number' || !Number.isSafeInteger(gen) || gen < 0) {
+    throw new Error('operate backend returned malformed releaseGeneration');
+  }
+  const activeReleaseId = typeof raw.activeReleaseId === 'string' ? raw.activeReleaseId : null;
+  const releases = Array.isArray(raw.releases)
+    ? raw.releases
+        .filter(
+          (r): r is StorePublishListedRelease =>
+            isPlainObject(r) && typeof r['releaseId'] === 'string' && typeof r['createdAt'] === 'string',
+        )
+        .map((r) => ({
+          releaseId: r.releaseId,
+          hostInterfaceVersion:
+            typeof r.hostInterfaceVersion === 'number' && Number.isFinite(r.hostInterfaceVersion)
+              ? r.hostInterfaceVersion
+              : null,
+          createdAt: r.createdAt,
+          revoked: Boolean(r.revoked),
+          active: Boolean(r.active),
+        }))
+    : [];
+  return {
+    appId,
+    environment,
+    activeReleaseId,
+    releaseGeneration: gen,
+    releases,
+  };
+}
+
+function formatRollbackResponse(raw: StoreRollbackResult): Record<string, unknown> {
+  const malformed = (): Error => new Error('operate backend returned malformed rollback response');
+  if (!isPlainObject(raw)) throw malformed();
+  const isGeneration = (value: unknown): value is number =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+  if (raw['status'] === 'rolled-back') {
+    const previous = raw['previousActiveReleaseId'];
+    if (typeof raw['releaseId'] !== 'string' || !isGeneration(raw['releaseGeneration'])) throw malformed();
+    if (previous !== null && typeof previous !== 'string') throw malformed();
+    return {
+      status: 'rolled-back',
+      releaseId: raw['releaseId'],
+      releaseGeneration: raw['releaseGeneration'],
+      previousActiveReleaseId: typeof previous === 'string' ? previous : null,
+    };
+  }
+  if (raw['status'] === 'already-at-target') {
+    if (typeof raw['releaseId'] !== 'string' || !isGeneration(raw['releaseGeneration'])) throw malformed();
+    return {
+      status: 'already-at-target',
+      releaseId: raw['releaseId'],
+      releaseGeneration: raw['releaseGeneration'],
+    };
+  }
+  throw malformed();
+}
+
 // ---------------------------------------------------------------------------
 // Request payload validation
 // ---------------------------------------------------------------------------
@@ -894,6 +1088,90 @@ function validatePublishBody(
   };
 }
 
+interface ValidatedRollbackRequest {
+  environment: string;
+  expectedGeneration: number;
+  targetReleaseId?: string;
+}
+
+function validateRollbackBody(
+  parsed: unknown,
+): { ok: true; value: ValidatedRollbackRequest } | { ok: false; message: string } {
+  if (!isPlainObject(parsed)) {
+    return { ok: false, message: 'request body must be a JSON object' };
+  }
+  for (const key of Object.keys(parsed)) {
+    if (!ROLLBACK_ALLOWED_KEYS.has(key)) {
+      return { ok: false, message: `unexpected field: ${key}` };
+    }
+  }
+
+  const environment = parsed['environment'];
+  if (typeof environment !== 'string' || environment.trim().length === 0 || CONTROL_CHAR_RE.test(environment)) {
+    return { ok: false, message: 'environment must be a non-empty string' };
+  }
+
+  const expectedGeneration = parsed['expectedGeneration'];
+  if (
+    typeof expectedGeneration !== 'number' ||
+    !Number.isSafeInteger(expectedGeneration) ||
+    expectedGeneration < 0
+  ) {
+    return { ok: false, message: 'expectedGeneration must be a non-negative integer' };
+  }
+
+  const rawTargetReleaseId = parsed['targetReleaseId'];
+  if (rawTargetReleaseId === undefined) {
+    return {
+      ok: true,
+      value: { environment: environment.trim(), expectedGeneration },
+    };
+  }
+  if (typeof rawTargetReleaseId !== 'string' || !SHA256_DIGEST_RE.test(rawTargetReleaseId)) {
+    return { ok: false, message: 'targetReleaseId must match sha256:<64 lowercase hex>' };
+  }
+
+  return {
+    ok: true,
+    value: {
+      environment: environment.trim(),
+      expectedGeneration,
+      targetReleaseId: rawTargetReleaseId,
+    },
+  };
+}
+
+type PathScopeCheck = { ok: true } | { ok: false; statusCode: number; body: Record<string, unknown> };
+
+/** Validate the decoded `:appId` path segment against the pinned server scope. */
+function checkPathAppId(match: RegExpExecArray, configAppId: string): PathScopeCheck {
+  let appId: string;
+  try {
+    appId = decodeURIComponent(match[1] ?? '');
+  } catch {
+    return {
+      ok: false,
+      statusCode: 400,
+      body: { error: 'invalid-request', message: 'invalid appId encoding' },
+    };
+  }
+  if (appId.length === 0 || appId.includes('/') || CONTROL_CHAR_RE.test(appId)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      body: { error: 'invalid-request', message: 'invalid appId' },
+    };
+  }
+  if (appId !== configAppId) {
+    return {
+      ok: false,
+      statusCode: 403,
+      body: { error: 'scope-forbidden', message: 'appId is outside server scope' },
+    };
+  }
+  return { ok: true };
+}
+
 // ---------------------------------------------------------------------------
 // Server startup & route dispatch
 // ---------------------------------------------------------------------------
@@ -938,8 +1216,10 @@ export async function startStorePublishServer(
     const isPublishRoute = pathname === '/store-publish/1/publish';
     const isStatusRoute = pathname === '/store-publish/1/status';
     const opMatch = OPERATIONS_ROUTE_RE.exec(pathname);
+    const releasesMatch = RELEASES_ROUTE_RE.exec(pathname);
+    const rollbackMatch = ROLLBACK_ROUTE_RE.exec(pathname);
 
-    if (!isPublishRoute && !isStatusRoute && !opMatch) {
+    if (!isPublishRoute && !isStatusRoute && !opMatch && releasesMatch === null && rollbackMatch === null) {
       sendJson(res, 404, { error: 'not-found', message: 'route not found' });
       return;
     }
@@ -948,7 +1228,11 @@ export async function startStorePublishServer(
       sendJson(res, 405, { error: 'method-not-allowed', message: 'POST required' }, { allow: 'POST' });
       return;
     }
-    if ((isStatusRoute || opMatch) && method !== 'GET') {
+    if (rollbackMatch !== null && method !== 'POST') {
+      sendJson(res, 405, { error: 'method-not-allowed', message: 'POST required' }, { allow: 'POST' });
+      return;
+    }
+    if ((isStatusRoute || opMatch !== null || releasesMatch !== null) && method !== 'GET') {
       sendJson(res, 405, { error: 'method-not-allowed', message: 'GET required' }, { allow: 'GET' });
       return;
     }
@@ -1084,6 +1368,175 @@ export async function startStorePublishServer(
         sendJson(res, 200, formatPublishResponse(result));
       } catch (err) {
         const mapped = mapOperateError(err, 'getResult');
+        sendJson(res, mapped.statusCode, mapped.body);
+      }
+      return;
+    }
+
+    // --- GET /v1/apps/:appId/releases?environment=&limit= ---
+    if (releasesMatch !== null) {
+      const scope = checkPathAppId(releasesMatch, config.appId);
+      if (!scope.ok) {
+        sendJson(res, scope.statusCode, scope.body);
+        return;
+      }
+
+      const envs = url.searchParams.getAll('environment');
+      if (envs.length !== 1) {
+        sendJson(res, 400, {
+          error: 'invalid-request',
+          message: 'query parameter environment is required exactly once',
+        });
+        return;
+      }
+      const qEnv = envs[0]!.trim();
+      if (qEnv.length === 0 || CONTROL_CHAR_RE.test(qEnv)) {
+        sendJson(res, 400, {
+          error: 'invalid-request',
+          message: 'query parameter environment must be a non-empty string',
+        });
+        return;
+      }
+      if (qEnv !== config.environment) {
+        sendJson(res, 403, {
+          error: 'scope-forbidden',
+          message: 'environment is outside server scope',
+        });
+        return;
+      }
+      for (const key of url.searchParams.keys()) {
+        if (!RELEASE_LIST_QUERY_KEYS.has(key)) {
+          sendJson(res, 400, {
+            error: 'invalid-request',
+            message: `unexpected query parameter: ${key}`,
+          });
+          return;
+        }
+      }
+
+      const limits = url.searchParams.getAll('limit');
+      let limit: number | undefined;
+      if (limits.length > 1) {
+        sendJson(res, 400, {
+          error: 'invalid-request',
+          message: 'query parameter limit must appear at most once',
+        });
+        return;
+      }
+      if (limits.length === 1) {
+        const rawLimit = limits[0]!;
+        const parsedLimit = RELEASE_LIST_LIMIT_RE.test(rawLimit) ? Number(rawLimit) : Number.NaN;
+        if (
+          !Number.isSafeInteger(parsedLimit) ||
+          parsedLimit < RELEASE_LIST_MIN_LIMIT ||
+          parsedLimit > RELEASE_LIST_MAX_LIMIT
+        ) {
+          sendJson(res, 400, {
+            error: 'invalid-request',
+            message: `limit must be an integer between ${RELEASE_LIST_MIN_LIMIT} and ${RELEASE_LIST_MAX_LIMIT}`,
+          });
+          return;
+        }
+        limit = parsedLimit;
+      }
+
+      if (typeof backend.listReleases !== 'function') {
+        sendJson(res, 500, {
+          error: 'internal-error',
+          message: 'release listing is not available in this backend',
+        });
+        return;
+      }
+
+      try {
+        const result = await backend.listReleases({
+          dbPath,
+          appId: config.appId,
+          environment: config.environment,
+          limit,
+        });
+        const body = formatReleaseListResponse(config.appId, config.environment, result);
+        const etag = weakEtagFor(JSON.stringify(body));
+        if (ifNoneMatchMatches(readSingleHeader(req, 'if-none-match'), etag)) {
+          sendNotModified(res, etag);
+          return;
+        }
+        sendJson(res, 200, body, { etag });
+      } catch (err) {
+        const mapped = mapOperateError(err, 'listReleases');
+        sendJson(res, mapped.statusCode, mapped.body);
+      }
+      return;
+    }
+
+    // --- POST /v1/apps/:appId/rollback ---
+    if (rollbackMatch !== null) {
+      const scope = checkPathAppId(rollbackMatch, config.appId);
+      if (!scope.ok) {
+        sendJson(res, scope.statusCode, scope.body);
+        return;
+      }
+
+      let bodyText: string;
+      try {
+        bodyText = await readRequestBody(req, STORE_PUBLISH_MAX_BODY_BYTES);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          sendJson(
+            res,
+            413,
+            {
+              error: 'payload-too-large',
+              message: `request body exceeds ${STORE_PUBLISH_MAX_BODY_BYTES} bytes limit`,
+            },
+            { connection: 'close' },
+          );
+          return;
+        }
+        sendJson(res, 400, { error: 'invalid-request', message: 'failed to read request body' });
+        return;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(bodyText);
+      } catch {
+        sendJson(res, 400, { error: 'invalid-json', message: 'request body must be valid JSON' });
+        return;
+      }
+
+      const validated = validateRollbackBody(parsed);
+      if (!validated.ok) {
+        sendJson(res, 400, { error: 'invalid-request', message: validated.message });
+        return;
+      }
+      if (validated.value.environment !== config.environment) {
+        sendJson(res, 403, {
+          error: 'scope-forbidden',
+          message: 'environment is outside server scope',
+        });
+        return;
+      }
+
+      if (typeof backend.rollback !== 'function') {
+        sendJson(res, 500, {
+          error: 'internal-error',
+          message: 'rollback is not available in this backend',
+        });
+        return;
+      }
+
+      try {
+        const result = await backend.rollback({
+          dbPath,
+          appId: config.appId,
+          environment: config.environment,
+          expectedGeneration: validated.value.expectedGeneration,
+          targetReleaseId: validated.value.targetReleaseId,
+        });
+        sendJson(res, 200, formatRollbackResponse(result));
+      } catch (err) {
+        const mapped = mapOperateError(err, 'rollback');
         sendJson(res, mapped.statusCode, mapped.body);
       }
       return;
