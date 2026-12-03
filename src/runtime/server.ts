@@ -2155,10 +2155,34 @@ function sendMethodNotAllowed(res: ServerResponse, allow: string): void {
   sendJson(res, 405, { error: 'method-not-allowed', message: `${allow} required` });
 }
 
+function validateJsonContentTypeCharset(declared: string): { ok: true } | { ok: false; reason: string } {
+  const parts = declared.split(';');
+  for (let i = 1; i < parts.length; i += 1) {
+    const param = (parts[i] ?? '').trim();
+    if (param.length === 0) {
+      return { ok: false, reason: `malformed Content-Type "${declared}"` };
+    }
+    const eqIdx = param.indexOf('=');
+    if (eqIdx <= 0) {
+      return { ok: false, reason: `malformed Content-Type parameter in "${declared}"` };
+    }
+    const key = param.slice(0, eqIdx).trim().toLowerCase();
+    let val = param.slice(eqIdx + 1).trim();
+    if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+      val = val.slice(1, -1).trim();
+    }
+    if (key === 'charset' && val.toLowerCase() !== 'utf-8') {
+      return { ok: false, reason: `unsupported Content-Type charset "${val}"; expected utf-8` };
+    }
+  }
+  return { ok: true };
+}
+
 /** Unknown-boundary read of a request's declared body presence and media
  * type: a `/_aiapp/*` POST must declare `application/json` (parameters
- * allowed) and must declare it at all whenever a body rides along. A
- * zero-length body carries no data and keeps the header-less acceptance. */
+ * allowed, with `charset=utf-8` if specified) and must declare it at all
+ * whenever a body rides along. A zero-length body carries no data and keeps
+ * the header-less acceptance. */
 function controlPlaneJsonContentType(req: IncomingMessage): { ok: true } | { ok: false; reason: string } {
   const declared = rawHeaderValue(req, 'content-type');
   const contentLength = rawHeaderValue(req, 'content-length');
@@ -2171,7 +2195,9 @@ function controlPlaneJsonContentType(req: IncomingMessage): { ok: true } | { ok:
     return { ok: false, reason: 'a request body requires a Content-Type of application/json' };
   }
   const mediaType = (declared.split(';', 1)[0] ?? '').trim().toLowerCase();
-  if (mediaType === 'application/json') return { ok: true };
+  if (mediaType === 'application/json') {
+    return validateJsonContentTypeCharset(declared);
+  }
   return { ok: false, reason: `unsupported Content-Type "${declared}"; control-plane requests accept application/json` };
 }
 
@@ -2202,6 +2228,14 @@ async function readJsonRequestBody(
   if (hasDuplicateContentType(req)) {
     sendDuplicateHeader(res, 'content-type');
     return { ok: false };
+  }
+  const declaredCt = rawHeaderValue(req, 'content-type');
+  if (declaredCt !== null) {
+    const charsetCheck = validateJsonContentTypeCharset(declaredCt);
+    if (!charsetCheck.ok) {
+      sendJson(res, 415, { error: 'unsupported-media-type', message: charsetCheck.reason });
+      return { ok: false };
+    }
   }
   try {
     const raw = await readBody(req, maxBytes);

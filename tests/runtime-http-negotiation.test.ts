@@ -554,4 +554,76 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       await expectPortBindable(PORT_WAVE4);
     }
   });
+
+  test('Wave 5: non-UTF-8 Content-Type charset (415) on /_aiapp/demo-session and /host/*', async () => {
+    const PORT_WAVE5 = 19719;
+    const scratch = createScratchDir('ep4-wave5-');
+    const workDir = join(scratch, 'work');
+    const dbPath = join(scratch, 'catalog.sqlite');
+    const origin = `http://127.0.0.1:${PORT_WAVE5}`;
+
+    const appJson = join(scratch, 'hello.app.json');
+    const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
+    writeFileSync(appJson, `${JSON.stringify({ ...baseApp, domains: [origin] }, null, 2)}\n`, 'utf8');
+
+    await buildApp({
+      appJsonPath: appJson,
+      workDir,
+      pluginDirs: { 'hello-plugin': HELLO_PLUGIN_DIR },
+    });
+    runMigrations(dbPath);
+    prepareDshKernel({ dbPath, workDir, version: '0.2.2-rc.4' });
+    initHello({ dbPath, workDir, allowedOrigins: [origin] });
+
+    let server: DevServer | undefined;
+    try {
+      server = await startDevServer({
+        dbPath,
+        workDir,
+        port: PORT_WAVE5,
+        demoSessionUser: { id: 'demo-user', scopes: ['greet'] },
+      });
+
+      for (const badCt of [
+        'application/json; charset=latin1',
+        'application/json; charset="iso-8859-1"',
+        'application/json;',
+      ]) {
+        const demoRes = await httpProbe(origin, '/_aiapp/demo-session', {
+          method: 'POST',
+          headers: { 'content-type': badCt },
+          body: '{}',
+        });
+        expect(demoRes.status, `demo ${badCt}`).toBe(415);
+        expect(demoRes.headers['cache-control'], `demo ${badCt}`).toBe('no-store');
+        expect(demoRes.headers['x-content-type-options'], `demo ${badCt}`).toBe('nosniff');
+        expect(demoRes.headers['set-cookie'], `demo ${badCt}`).toBeUndefined();
+
+        const hostRes = await httpProbe(origin, '/host/greet', {
+          method: 'POST',
+          headers: { 'content-type': badCt },
+          body: JSON.stringify({ name: 'alice' }),
+        });
+        expect(hostRes.status, `host ${badCt}`).toBe(415);
+        expect(hostRes.headers['cache-control'], `host ${badCt}`).toBe('no-store');
+        expect(hostRes.headers['x-content-type-options'], `host ${badCt}`).toBe('nosniff');
+      }
+
+      const validUtf8Quoted = await httpProbe(origin, '/_aiapp/demo-session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json; charset="UTF-8"' },
+        body: '{}',
+      });
+      expect(validUtf8Quoted.status).toBe(200);
+      expect(validUtf8Quoted.headers['cache-control']).toBe('no-store');
+      expect(validUtf8Quoted.headers['set-cookie']).toBeDefined();
+
+      const statsRes = await httpProbe(origin, '/_aiapp/stats');
+      expect(statsRes.status).toBe(200);
+      expect(JSON.parse(statsRes.rawBody.toString('utf8'))).toMatchObject({ hostDispatches: 0 });
+    } finally {
+      if (server) await server.close();
+      await expectPortBindable(PORT_WAVE5);
+    }
+  });
 });
