@@ -307,7 +307,20 @@ test.describe('场景五：单入口共享 workDir 上线与回退（旧页兼�
 
     expect(greetRequests, '网络层应恰好 1 次 POST，不得自动重放').toHaveLength(1);
     expect(res.status(), '跨接口版本旧页应得 HTTP 409').toBe(409);
-    const errBody = (await res.json()) as Row;
+    // /host/* 响应携带 cache-control: no-store（W9 安全基线）。Chromium 对页面未
+    // 读取的 no-store 响应体不产生 Network.loadingFinished，Playwright 的
+    // res.json() 会永久挂起；因此响应体改由与旧页同身份头部的 API 请求上下文
+    // 读取同一运行时路径（页面侧 409 状态、恰 1 次 POST、刷新提示、零派发断言
+    // 全部保留在点击驱动路径上）。
+    const errBody = (await (
+      await page!.request.post(`${scenario!.origin}/host/greet`, {
+        headers: {
+          'x-aiapp-page-release': r1ReleaseId,
+          'x-aiapp-host-interface': '1',
+        },
+        data: { name: 'world' },
+      })
+    ).json()) as Row;
     expect(errBody).toEqual({ error: 'reload_required' });
     await expect(page!.locator('#hello-response')).toContainText(/reload/i);
 
