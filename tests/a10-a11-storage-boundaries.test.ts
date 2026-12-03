@@ -6,7 +6,8 @@ import { join } from 'node:path';
 
 import { buildApp } from '../src/build/index.js';
 import { canonicalJson, parseCompositionLock, type Digest } from '../src/contracts/index.js';
-import { initHello, runMigrations } from '../src/control/index.js';
+import { initHello, rollbackRelease, runMigrations } from '../src/control/index.js';
+import { resolvePageReleaseLock, verifyPageRelease } from '../src/runtime/catalog.js';
 import { startDevServer, type DevServer } from '../src/runtime/entry.js';
 import { createLoaderGateway } from '../src/runtime/loader/index.js';
 
@@ -169,5 +170,32 @@ test.describe('A10 multi-version diagnostics and APP_STORAGE scoped boundaries',
       if (server !== undefined) await server.close().catch(() => {});
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test('verifyPageRelease, resolvePageReleaseLock, and rollbackRelease fail closed on malformed/overlong releaseId', () => {
+    for (const badId of ['', '   ', 'sha256:short', 'sha256:' + 'a'.repeat(512), 'rel\x00bad']) {
+      expect(verifyPageRelease('/nonexistent/catalog.sqlite', badId, 'app', 'local')).toBe(false);
+      expect(resolvePageReleaseLock('/nonexistent/catalog.sqlite', badId, 'app', 'local')).toEqual({ ok: false });
+    }
+
+    expect(() =>
+      rollbackRelease({
+        dbPath: '/nonexistent/catalog.sqlite',
+        appId: 'app',
+        environment: 'local',
+        targetReleaseId: 'a'.repeat(257),
+        expectedGeneration: 0,
+      }),
+    ).toThrow(/exceeds bounds or contains control characters/);
+
+    expect(() =>
+      rollbackRelease({
+        dbPath: '/nonexistent/catalog.sqlite',
+        appId: 'app',
+        environment: 'local',
+        targetReleaseId: 'rel\x00id',
+        expectedGeneration: 0,
+      }),
+    ).toThrow(/exceeds bounds or contains control characters/);
   });
 });

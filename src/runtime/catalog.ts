@@ -320,7 +320,12 @@ export function resolveActiveEntry(dbPath: string, origin: string): EntryResolut
  * release, malformed query result) answers `false`, which the caller maps to
  * 409 reload_required (fail closed, never dispatch on doubt).
  */
+function isValidReleaseDigest(releaseId: string): boolean {
+  return /^sha256:[0-9a-f]{64}$/.test(releaseId);
+}
+
 export function verifyPageRelease(dbPath: string, releaseId: string, appId: string, environment: string): boolean {
+  if (!isValidReleaseDigest(releaseId)) return false;
   let db: DatabaseSync;
   try {
     db = openRuntimeReadOnly(dbPath);
@@ -352,6 +357,7 @@ export function resolvePageReleaseLock(
   appId: string,
   environment: string,
 ): { ok: true; lock: CompositionLock } | { ok: false } {
+  if (!isValidReleaseDigest(releaseId)) return { ok: false };
   let db: DatabaseSync;
   try {
     db = openRuntimeReadOnly(dbPath);
