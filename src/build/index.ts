@@ -1562,7 +1562,7 @@ async function resolvePublicPageTargets(
   for (const decl of publicPageDecls) {
     const localMatches: { plugin: ResolvedPlugin; entry: NonNullable<PluginManifest['exports'][string]> }[] = [];
     for (const plugin of plugins) {
-      if (Object.prototype.hasOwnProperty.call(plugin.manifest.exports, decl.exportName)) {
+      if (Object.hasOwn(plugin.manifest.exports, decl.exportName)) {
         localMatches.push({ plugin, entry: plugin.manifest.exports[decl.exportName]! });
       }
     }

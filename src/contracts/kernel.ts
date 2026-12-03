@@ -383,7 +383,7 @@ export function parseKernelIdentity(
   where = 'kernelIdentity',
 ): KernelIdentity {
   const root = expectObject(input, where);
-  if ('releaseId' in root && root.releaseId !== undefined) {
+  if (Object.hasOwn(root, 'releaseId') && root.releaseId !== undefined) {
     throw new ContractError(
       `${where}.releaseId: releaseId is forbidden inside KernelIdentity (execution identity must not self-reference releaseId)`,
     );
@@ -468,7 +468,7 @@ export function parseKernelIdentity(
 
   const targetWhere = `${where}.executionTarget`;
   const targetRaw = expectObject(root.executionTarget, targetWhere);
-  if ('releaseId' in targetRaw && targetRaw.releaseId !== undefined) {
+  if (Object.hasOwn(targetRaw, 'releaseId') && targetRaw.releaseId !== undefined) {
     throw new ContractError(
       `${targetWhere}.releaseId: releaseId is forbidden inside executionTarget (no self-reference)`,
     );
