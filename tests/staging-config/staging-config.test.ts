@@ -6,6 +6,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -38,6 +39,7 @@ import {
   parseStagingTopology,
   parseStagingTopologyArtifact,
   parseWranglerStagingConfig,
+  resolveWranglerEnvironmentConfig,
   safeLoadStagingTopologyArtifact,
   safeParseStagingTopology,
   safeParseStagingTopologyArtifact,
@@ -1392,5 +1394,452 @@ test.describe('staging-config: 6-repo unified staging topology contract', () => 
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  test('audits real aiapp-gitcell and aiapp-comfyui wrangler.jsonc with env.staging blocks without false drift', () => {
+    const resolveSiblingWorkspaceDir = (): string | null => {
+      const directParent = path.resolve(REPO_ROOT, '..');
+      if (existsSync(path.join(directParent, 'aiapp-gitcell', 'wrangler.jsonc'))) {
+        return directParent;
+      }
+      const dotGitPath = path.join(REPO_ROOT, '.git');
+      if (!existsSync(dotGitPath) || !statSync(dotGitPath).isFile()) {
+        return null;
+      }
+      const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGitPath, 'utf8'));
+      if (!match?.[1]) {
+        return null;
+      }
+      const gitDir = path.resolve(REPO_ROOT, match[1].trim());
+      const commonDirFile = path.join(gitDir, 'commondir');
+      if (existsSync(commonDirFile)) {
+        const commonDir = path.resolve(gitDir, readFileSync(commonDirFile, 'utf8').trim());
+        if (path.basename(commonDir) === '.git') {
+          const mainParent = path.resolve(path.dirname(commonDir), '..');
+          if (existsSync(path.join(mainParent, 'aiapp-gitcell', 'wrangler.jsonc'))) {
+            return mainParent;
+          }
+        }
+      }
+      return null;
+    };
+
+    const siblingWorkspace = resolveSiblingWorkspaceDir();
+    const gitcellPath =
+      siblingWorkspace !== null
+        ? path.join(siblingWorkspace, 'aiapp-gitcell', 'wrangler.jsonc')
+        : null;
+    const comfyuiPath =
+      siblingWorkspace !== null
+        ? path.join(siblingWorkspace, 'aiapp-comfyui', 'wrangler.jsonc')
+        : null;
+
+    const gitcellRaw =
+      gitcellPath !== null && existsSync(gitcellPath)
+        ? parseJsonc(readFileSync(gitcellPath, 'utf8'), gitcellPath)
+        : {
+            name: 'aiapp-gitcell',
+            main: 'src/backend/worker.ts',
+            compatibility_date: '2026-10-23',
+            compatibility_flags: ['nodejs_compat'],
+            vars: {
+              GITCELL_APP_URL: 'http://127.0.0.1:19620',
+              CF_GITEA_PINNED_COMMIT: '36069209b551c287900c0c3d4cf19c766af14c57',
+              DOMON_ISSUER_ORIGIN: 'http://127.0.0.1:19740',
+              GITCELL_OAUTH_CLIENT_SOURCES: 'domon-git',
+              GITCELL_OAUTH_CALLBACKS: 'http://127.0.0.1:19620/user/oauth2/domon-git/callback',
+              GITCELL_LOCAL_DEV: 'false',
+              REQUIRE_SIGNIN_VIEW: 'false',
+              OAUTH2_ENABLED: 'true',
+            },
+            d1_databases: [
+              {
+                binding: 'DB',
+                database_name: 'gitcell-db',
+                database_id: '00000000-0000-0000-0000-000000000000',
+              },
+            ],
+            r2_buckets: [{ binding: 'REPO_PACKS', bucket_name: 'gitcell-packs' }],
+            durable_objects: {
+              bindings: [
+                { name: 'REPO', class_name: 'RepoCell' },
+                { name: 'REGISTRY', class_name: 'Registry' },
+              ],
+            },
+            migrations: [{ tag: 'v1', new_sqlite_classes: ['RepoCell', 'Registry'] }],
+            env: {
+              staging: {
+                name: 'aiapp-gitcell-staging',
+                workers_dev: false,
+                routes: [{ pattern: 'staging-git.aiapp.run', custom_domain: true }],
+                vars: {
+                  GITCELL_APP_URL: 'https://staging-git.aiapp.run',
+                  CF_GITEA_PINNED_COMMIT: '36069209b551c287900c0c3d4cf19c766af14c57',
+                  DOMON_ISSUER_ORIGIN: 'https://staging-auth.aiapp.run',
+                  GITCELL_OAUTH_CLIENT_SOURCES: 'domon-git',
+                  GITCELL_OAUTH_CALLBACKS:
+                    'https://staging-git.aiapp.run/user/oauth2/domon-git/callback',
+                  GITCELL_LOCAL_DEV: 'false',
+                  REQUIRE_SIGNIN_VIEW: 'false',
+                  OAUTH2_ENABLED: 'true',
+                },
+                d1_databases: [
+                  {
+                    binding: 'DB',
+                    database_name: 'gitcell-db-staging',
+                    database_id: '00000000-0000-0000-0000-000000000000',
+                  },
+                ],
+                r2_buckets: [{ binding: 'REPO_PACKS', bucket_name: 'gitcell-packs-staging' }],
+                durable_objects: {
+                  bindings: [
+                    { name: 'REPO', class_name: 'RepoCell' },
+                    { name: 'REGISTRY', class_name: 'Registry' },
+                  ],
+                },
+                secrets: {
+                  required: ['GITCELL_OAUTH_CLIENT_SECRET', 'GITCELL_SESSION_SECRET'],
+                },
+              },
+            },
+          };
+
+    const comfyuiRaw =
+      comfyuiPath !== null && existsSync(comfyuiPath)
+        ? parseJsonc(readFileSync(comfyuiPath, 'utf8'), comfyuiPath)
+        : {
+            name: 'aiapp-comfyui-worker',
+            main: 'src/backend/worker.ts',
+            compatibility_date: '2026-07-12',
+            compatibility_flags: ['nodejs_compat'],
+            observability: { enabled: true },
+            d1_databases: [
+              {
+                binding: 'DATABASE',
+                database_name: 'aiapp-comfyui-db',
+                database_id: '00000000-0000-0000-0000-000000000000',
+              },
+            ],
+            r2_buckets: [{ binding: 'STORAGE', bucket_name: 'aiapp-comfyui-storage' }],
+            vars: {
+              DOMON_SSO_ISSUER: '',
+              COMFYUI_SSO_CLIENT_ID: 'comfyui_domon-comfyui',
+              COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER: '0',
+              COMFYUI_SSO_TIMEOUT_MS: '5000',
+              COMFY_QUEUE_ENDPOINT: '',
+              COMFY_QUEUE_ALLOW_INSECURE_HTTP: '0',
+              COMFY_QUEUE_TIMEOUT_MS: '15000',
+            },
+            env: {
+              staging: {
+                name: 'aiapp-comfyui-worker-staging',
+                workers_dev: false,
+                routes: [{ pattern: 'staging-comfyui.aiapp.run', custom_domain: true }],
+                d1_databases: [
+                  {
+                    binding: 'DATABASE',
+                    database_name: 'aiapp-comfyui-db-staging',
+                    database_id: '00000000-0000-0000-0000-000000000000',
+                  },
+                ],
+                r2_buckets: [{ binding: 'STORAGE', bucket_name: 'aiapp-comfyui-storage-staging' }],
+                vars: {
+                  DOMON_SSO_ISSUER: 'https://staging-auth.aiapp.run',
+                  COMFYUI_SSO_CLIENT_ID: 'comfyui_domon-comfyui',
+                  COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER: '0',
+                  COMFYUI_SSO_TIMEOUT_MS: '5000',
+                  COMFY_QUEUE_ENDPOINT: '',
+                  COMFY_QUEUE_ALLOW_INSECURE_HTTP: '0',
+                  COMFY_QUEUE_TIMEOUT_MS: '15000',
+                },
+              },
+            },
+          };
+
+    expect(
+      auditRepoConfigAgainstTopology({
+        repoId: 'gitcell',
+        configInput: gitcellRaw,
+        mode: 'template',
+      }),
+    ).toEqual({
+      kind: 'template-only',
+      repoId: 'gitcell',
+      workerName: 'aiapp-gitcell-staging',
+      origin: 'https://staging-git.aiapp.run',
+      pendingPlaceholders: ['d1_databases[DB].database_id=00000000-0000-0000-0000-000000000000'],
+    });
+
+    expect(
+      auditRepoConfigAgainstTopology({
+        repoId: 'comfyui',
+        configInput: comfyuiRaw,
+        mode: 'template',
+      }),
+    ).toEqual({
+      kind: 'template-only',
+      repoId: 'comfyui',
+      workerName: 'aiapp-comfyui-worker-staging',
+      origin: 'https://staging-comfyui.aiapp.run',
+      pendingPlaceholders: [
+        'd1_databases[DATABASE].database_id=00000000-0000-0000-0000-000000000000',
+      ],
+    });
+
+    expect(
+      auditRepoConfigAgainstTopology({
+        repoId: 'gitcell',
+        configInput: gitcellRaw,
+        mode: 'deploy',
+      }).kind,
+    ).toBe('drifted');
+
+    expect(
+      auditRepoConfigAgainstTopology({
+        repoId: 'gitcell',
+        configInput: gitcellRaw,
+        mode: 'template',
+        wranglerEnv: null,
+      }).kind,
+    ).toBe('drifted');
+
+    const resolvedGitcell = resolveWranglerEnvironmentConfig(gitcellRaw);
+    expect(resolvedGitcell['name']).toBe('aiapp-gitcell-staging');
+    expect(resolvedGitcell['main']).toBe('src/backend/worker.ts');
+    expect(resolvedGitcell['compatibility_date']).toBe('2026-10-23');
+    expect(resolvedGitcell['compatibility_flags']).toEqual(['nodejs_compat']);
+    expect(resolvedGitcell['migrations']).toEqual([
+      { tag: 'v1', new_sqlite_classes: ['RepoCell', 'Registry'] },
+    ]);
+    expect(Object.hasOwn(resolvedGitcell, 'env')).toBe(false);
+
+    const resolvedComfyui = resolveWranglerEnvironmentConfig(comfyuiRaw);
+    expect(resolvedComfyui['name']).toBe('aiapp-comfyui-worker-staging');
+    expect(resolvedComfyui['main']).toBe('src/backend/worker.ts');
+    expect(resolvedComfyui['compatibility_date']).toBe('2026-07-12');
+    expect(resolvedComfyui['compatibility_flags']).toEqual(['nodejs_compat']);
+    expect(resolvedComfyui['observability']).toEqual({ enabled: true });
+    expect(Object.hasOwn(resolvedComfyui, 'env')).toBe(false);
+  });
+
+  test('resolveWranglerEnvironmentConfig enforces Cloudflare Wrangler inheritance, overrides, fallback, and fail-closed validation', () => {
+    const baseConfig: Record<string, unknown> = {
+      $schema: 'node_modules/wrangler/config-schema.json',
+      name: 'sample-worker',
+      account_id: VALID_ACCOUNT_ID,
+      main: 'src/worker.ts',
+      compatibility_date: '2026-12-03',
+      compatibility_flags: ['nodejs_compat'],
+      workers_dev: true,
+      route: 'sample.aiapp.run/*',
+      observability: { enabled: true },
+      migrations: [{ tag: 'v1', new_sqlite_classes: ['RepoCell'] }],
+      d1_databases: [{ binding: 'DB', database_name: 'local-db', database_id: VALID_D1_UUID }],
+      r2_buckets: [{ binding: 'PACKS', bucket_name: 'local-packs' }],
+      kv_namespaces: [{ binding: 'KV', id: VALID_ACCOUNT_ID }],
+      durable_objects: { bindings: [{ name: 'REPO', class_name: 'RepoCell' }] },
+      vars: {
+        LOCAL_ONLY_VAR: '1',
+        SYNTHETIC_AUTH_SECRET: 'local-only-secret',
+      },
+      secrets: { required: ['LOCAL_SECRET'] },
+      env: {
+        staging: {
+          name: 'sample-worker-staging',
+          workers_dev: false,
+          routes: [{ pattern: 'staging-sample.aiapp.run', custom_domain: true }],
+          migrations: [{ tag: 'v2', new_sqlite_classes: ['RepoCell', 'Registry'] }],
+          d1_databases: [
+            { binding: 'DB', database_name: 'staging-db', database_id: VALID_D1_UUID },
+          ],
+          r2_buckets: [{ binding: 'PACKS', bucket_name: 'staging-packs' }],
+          kv_namespaces: [{ binding: 'KV', id: VALID_ACCOUNT_ID }],
+          durable_objects: { bindings: [{ name: 'REGISTRY', class_name: 'Registry' }] },
+          vars: { APP_ENV: 'staging' },
+          secrets: { required: ['STAGING_SECRET'] },
+        },
+        preview: {
+          name: 'sample-worker-preview',
+          vars: { APP_ENV: 'preview' },
+        },
+      },
+    };
+    const inputBefore = JSON.stringify(baseConfig);
+
+    const staging = resolveWranglerEnvironmentConfig(baseConfig);
+    expect(staging).toEqual({
+      $schema: 'node_modules/wrangler/config-schema.json',
+      name: 'sample-worker-staging',
+      account_id: VALID_ACCOUNT_ID,
+      main: 'src/worker.ts',
+      compatibility_date: '2026-12-03',
+      compatibility_flags: ['nodejs_compat'],
+      workers_dev: false,
+      routes: [{ pattern: 'staging-sample.aiapp.run', custom_domain: true }],
+      observability: { enabled: true },
+      migrations: [{ tag: 'v2', new_sqlite_classes: ['RepoCell', 'Registry'] }],
+      d1_databases: [{ binding: 'DB', database_name: 'staging-db', database_id: VALID_D1_UUID }],
+      r2_buckets: [{ binding: 'PACKS', bucket_name: 'staging-packs' }],
+      kv_namespaces: [{ binding: 'KV', id: VALID_ACCOUNT_ID }],
+      durable_objects: { bindings: [{ name: 'REGISTRY', class_name: 'Registry' }] },
+      vars: { APP_ENV: 'staging' },
+      secrets: { required: ['STAGING_SECRET'] },
+    });
+    expect(Object.hasOwn(staging, 'route')).toBe(false);
+    expect(Object.hasOwn(staging, 'env')).toBe(false);
+    expect(resolveWranglerEnvironmentConfig(staging)).toEqual(staging);
+    expect(JSON.stringify(baseConfig)).toBe(inputBefore);
+
+    const preview = resolveWranglerEnvironmentConfig(baseConfig, 'preview');
+    expect(preview['name']).toBe('sample-worker-preview');
+    expect(preview['main']).toBe('src/worker.ts');
+    expect(preview['migrations']).toEqual([{ tag: 'v1', new_sqlite_classes: ['RepoCell'] }]);
+    expect(preview['vars']).toEqual({ APP_ENV: 'preview' });
+    expect(Object.hasOwn(preview, 'd1_databases')).toBe(false);
+    expect(Object.hasOwn(preview, 'r2_buckets')).toBe(false);
+    expect(Object.hasOwn(preview, 'kv_namespaces')).toBe(false);
+    expect(Object.hasOwn(preview, 'durable_objects')).toBe(false);
+    expect(Object.hasOwn(preview, 'secrets')).toBe(false);
+
+    const fallbackToTopLevel = resolveWranglerEnvironmentConfig(baseConfig, 'production');
+    expect(fallbackToTopLevel['name']).toBe('sample-worker');
+    expect(fallbackToTopLevel['d1_databases']).toEqual(baseConfig['d1_databases']);
+    expect(fallbackToTopLevel['vars']).toEqual(baseConfig['vars']);
+    expect(Object.hasOwn(fallbackToTopLevel, 'env')).toBe(false);
+
+    const coreRaw = parseJsonc(readFileSync(STAGING_CONFIG_PATH, 'utf8'), STAGING_CONFIG_PATH);
+    expect(resolveWranglerEnvironmentConfig(coreRaw)).toEqual(coreRaw);
+
+    const missingD1InStaging = auditRepoConfigAgainstTopology({
+      repoId: 'comfyui',
+      configInput: {
+        name: 'aiapp-comfyui-worker',
+        main: 'src/backend/worker.ts',
+        compatibility_date: '2026-07-12',
+        d1_databases: [
+          {
+            binding: 'DATABASE',
+            database_name: 'aiapp-comfyui-db-staging',
+            database_id: VALID_D1_UUID,
+          },
+        ],
+        r2_buckets: [{ binding: 'STORAGE', bucket_name: 'aiapp-comfyui-storage-staging' }],
+        vars: {
+          SYNTHETIC_AUTH_SECRET: 'local-only-secret',
+        },
+        env: {
+          staging: {
+            name: 'aiapp-comfyui-worker-staging',
+            workers_dev: false,
+            routes: [{ pattern: 'staging-comfyui.aiapp.run', custom_domain: true }],
+            r2_buckets: [{ binding: 'STORAGE', bucket_name: 'aiapp-comfyui-storage-staging' }],
+            vars: {
+              DOMON_SSO_ISSUER: 'https://staging-auth.aiapp.run',
+              COMFYUI_SSO_CLIENT_ID: 'comfyui_domon-comfyui',
+              COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER: '0',
+              COMFY_QUEUE_ALLOW_INSECURE_HTTP: '0',
+            },
+          },
+        },
+      },
+      mode: 'deploy',
+    });
+    expect(missingD1InStaging.kind).toBe('drifted');
+    if (missingD1InStaging.kind === 'drifted') {
+      expect(
+        missingD1InStaging.issues.some(
+          (issue) => issue.kind === 'missing-binding' && issue.resourceType === 'd1',
+        ),
+      ).toBe(true);
+      expect(
+        missingD1InStaging.issues.some((issue) => issue.kind === 'forbidden-plaintext-var'),
+      ).toBe(false);
+    }
+
+    const customWranglerEnvAligned = auditRepoConfigAgainstTopology({
+      repoId: 'comfyui',
+      wranglerEnv: 'custom_staging',
+      configInput: {
+        name: 'aiapp-comfyui-worker',
+        main: 'src/backend/worker.ts',
+        env: {
+          custom_staging: {
+            name: 'aiapp-comfyui-worker-staging',
+            workers_dev: false,
+            routes: [{ pattern: 'staging-comfyui.aiapp.run', custom_domain: true }],
+            d1_databases: [
+              {
+                binding: 'DATABASE',
+                database_name: 'aiapp-comfyui-db-staging',
+                database_id: VALID_D1_UUID,
+              },
+            ],
+            r2_buckets: [{ binding: 'STORAGE', bucket_name: 'aiapp-comfyui-storage-staging' }],
+            vars: {
+              DOMON_SSO_ISSUER: 'https://staging-auth.aiapp.run',
+              COMFYUI_SSO_CLIENT_ID: 'comfyui_domon-comfyui',
+              COMFYUI_SSO_ALLOW_LOOPBACK_ISSUER: '0',
+              COMFY_QUEUE_ALLOW_INSECURE_HTTP: '0',
+            },
+          },
+        },
+      },
+      mode: 'deploy',
+    });
+    expect(customWranglerEnvAligned).toEqual({
+      kind: 'aligned',
+      repoId: 'comfyui',
+      workerName: 'aiapp-comfyui-worker-staging',
+      origin: 'https://staging-comfyui.aiapp.run',
+    });
+
+    expect(resolveWranglerEnvironmentConfig({ name: 'ok', env: {} }, 'constructor')).toEqual({
+      name: 'ok',
+    });
+
+    expect(() => resolveWranglerEnvironmentConfig(null)).toThrow(ContractError);
+    expect(() => resolveWranglerEnvironmentConfig([])).toThrow(ContractError);
+    expect(() => resolveWranglerEnvironmentConfig({ name: 'ok' }, '')).toThrow(ContractError);
+    expect(() => resolveWranglerEnvironmentConfig({ name: 'ok' }, '__proto__')).toThrow(
+      ContractError,
+    );
+    expect(() => resolveWranglerEnvironmentConfig({ name: 'ok', env: 'bad' })).toThrow(
+      ContractError,
+    );
+    expect(() =>
+      resolveWranglerEnvironmentConfig({ name: 'ok', env: { staging: null } }),
+    ).toThrow(ContractError);
+    expect(() =>
+      resolveWranglerEnvironmentConfig({ name: 'ok', env: { staging: { env: {} } } }),
+    ).toThrow(ContractError);
+
+    const malformedEnvAudit = auditRepoConfigAgainstTopology({
+      repoId: 'gitcell',
+      configInput: { name: 'aiapp-gitcell', env: { staging: 'invalid' } },
+      mode: 'template',
+    });
+    expect(malformedEnvAudit.kind).toBe('drifted');
+    if (malformedEnvAudit.kind === 'drifted') {
+      expect(malformedEnvAudit.issues[0].kind).toBe('invalid-config');
+    }
+
+    const emptyWranglerEnvAudit = auditRepoConfigAgainstTopology({
+      repoId: 'gitcell',
+      configInput: { name: 'aiapp-gitcell-staging' },
+      wranglerEnv: '',
+      mode: 'template',
+    });
+    expect(emptyWranglerEnvAudit.kind).toBe('drifted');
+    if (emptyWranglerEnvAudit.kind === 'drifted') {
+      expect(emptyWranglerEnvAudit.issues[0].kind).toBe('invalid-config');
+    }
+
+    const singleRouteOverride = resolveWranglerEnvironmentConfig({
+      name: 'sample',
+      routes: [{ pattern: 'sample.aiapp.run', custom_domain: true }],
+      env: { staging: { route: 'staging-sample.aiapp.run/*' } },
+    });
+    expect(singleRouteOverride['route']).toBe('staging-sample.aiapp.run/*');
+    expect(Object.hasOwn(singleRouteOverride, 'routes')).toBe(false);
   });
 });

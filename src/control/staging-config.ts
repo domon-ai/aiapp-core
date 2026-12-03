@@ -372,6 +372,148 @@ export function parseJsonc(raw: string, where = 'wrangler-staging.jsonc'): unkno
   }
 }
 
+const WRANGLER_ENV_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
+
+const WRANGLER_NON_INHERITABLE_KEYS = new Set<string>([
+  'define',
+  'vars',
+  'd1_databases',
+  'r2_buckets',
+  'kv_namespaces',
+  'durable_objects',
+  'secrets',
+  'secrets_store_secrets',
+  'services',
+  'queues',
+  'workflows',
+  'vectorize',
+  'hyperdrive',
+  'analytics_engine_datasets',
+  'analytics',
+  'ai',
+  'ai_search',
+  'ai_search_namespaces',
+  'browser',
+  'dispatch_namespaces',
+  'mtls_certificates',
+  'send_email',
+  'pipelines',
+  'tail_consumers',
+  'unsafe',
+  'version_metadata',
+  'ratelimits',
+  'images',
+  'media',
+  'flagship',
+  'vpc_services',
+  'vpc_networks',
+]);
+
+type WranglerKeyInheritance = 'inheritable' | 'non-inheritable' | 'env-container';
+
+type WranglerEnvironmentSource =
+  | {
+      readonly kind: 'top-level';
+      readonly base: Readonly<Record<string, unknown>>;
+    }
+  | {
+      readonly kind: 'env-override';
+      readonly envName: string;
+      readonly base: Readonly<Record<string, unknown>>;
+      readonly envBlock: Readonly<Record<string, unknown>>;
+    };
+
+function classifyWranglerTopLevelKey(key: string): WranglerKeyInheritance {
+  if (key === 'env') {
+    return 'env-container';
+  }
+  if (WRANGLER_NON_INHERITABLE_KEYS.has(key)) {
+    return 'non-inheritable';
+  }
+  return 'inheritable';
+}
+
+function parseWranglerEnvironmentSource(
+  configInput: unknown,
+  envName: string,
+  where: string,
+): WranglerEnvironmentSource {
+  if (typeof envName !== 'string' || !WRANGLER_ENV_NAME_RE.test(envName)) {
+    throw new ContractError(
+      `${where}.envName: expected valid Wrangler environment name matching /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/, got ${fmt(envName)}`,
+    );
+  }
+  const base = expectObject(configInput, where);
+  if (!Object.hasOwn(base, 'env') || base['env'] === undefined) {
+    return { kind: 'top-level', base };
+  }
+  const envMap = expectObject(base['env'], `${where}.env`);
+  if (!Object.hasOwn(envMap, envName) || envMap[envName] === undefined) {
+    return { kind: 'top-level', base };
+  }
+  const envBlock = expectObject(envMap[envName], `${where}.env.${envName}`);
+  if (Object.hasOwn(envBlock, 'env') && envBlock['env'] !== undefined) {
+    throw new ContractError(`${where}.env.${envName}.env: nested environments are not allowed`);
+  }
+  return { kind: 'env-override', envName, base, envBlock };
+}
+
+export function resolveWranglerEnvironmentConfig(
+  configInput: unknown,
+  envName = 'staging',
+): Record<string, unknown> {
+  const source = parseWranglerEnvironmentSource(configInput, envName, 'wranglerConfig');
+  switch (source.kind) {
+    case 'top-level': {
+      const resolved: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(source.base)) {
+        if (key === 'env' || value === undefined) {
+          continue;
+        }
+        resolved[key] = value;
+      }
+      return resolved;
+    }
+    case 'env-override': {
+      const resolved: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(source.base)) {
+        if (value === undefined) {
+          continue;
+        }
+        const policy = classifyWranglerTopLevelKey(key);
+        switch (policy) {
+          case 'inheritable':
+            resolved[key] = value;
+            break;
+          case 'non-inheritable':
+          case 'env-container':
+            break;
+          default: {
+            const _exhaustivePolicy: never = policy;
+            return _exhaustivePolicy;
+          }
+        }
+      }
+      for (const [key, value] of Object.entries(source.envBlock)) {
+        if (value === undefined) {
+          continue;
+        }
+        if (key === 'routes') {
+          delete resolved['route'];
+        } else if (key === 'route') {
+          delete resolved['routes'];
+        }
+        resolved[key] = value;
+      }
+      return resolved;
+    }
+    default: {
+      const _exhaustiveSource: never = source;
+      return _exhaustiveSource;
+    }
+  }
+}
+
 function parseD1Binding(
   raw: unknown,
   mode: StagingValidationMode,
@@ -2826,6 +2968,7 @@ export function auditRepoConfigAgainstTopology(args: {
   readonly workerName?: WorkerName;
   readonly configPath?: string;
   readonly envInput?: unknown;
+  readonly wranglerEnv?: string | null;
 }): StagingTopologyAuditVerdict {
   const topology = args.topology ?? DEFAULT_STAGING_TOPOLOGY;
   const mode: StagingValidationMode = args.mode ?? 'deploy';
@@ -2833,7 +2976,14 @@ export function auditRepoConfigAgainstTopology(args: {
   const issues: StagingTopologyAuditIssue[] = [];
   const pendingPlaceholders: string[] = [];
 
-  if (typeof args.configInput !== 'object' || args.configInput === null || Array.isArray(args.configInput)) {
+  let root: Record<string, unknown>;
+  try {
+    root =
+      args.wranglerEnv === null
+        ? expectObject(args.configInput, `${args.repoId}.wrangler`)
+        : resolveWranglerEnvironmentConfig(args.configInput, args.wranglerEnv ?? 'staging');
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
     return {
       kind: 'drifted',
       repoId: args.repoId,
@@ -2843,12 +2993,11 @@ export function auditRepoConfigAgainstTopology(args: {
           kind: 'invalid-config',
           repoId: args.repoId,
           ...(args.workerName !== undefined ? { workerName: args.workerName } : {}),
-          detail: 'config must be an object',
+          detail,
         },
       ],
     };
   }
-  const root = expectObject(args.configInput, `${args.repoId}.wrangler`);
   const rawName = root['name'];
   const expectedWorker = resolveExpectedWorker({
     repo,
