@@ -1220,8 +1220,8 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     `${JSON.stringify(buildInfo, null, 2)}\n`,
     'utf8',
   );
-  await writeFile(path.join(workDir, 'lock.json'), `${JSON.stringify(lock, null, 2)}\n`, 'utf8');
   await verifyWrittenArtifacts(artifactsDir, lock.artifacts);
+  await writeFile(path.join(workDir, 'lock.json'), `${JSON.stringify(lock, null, 2)}\n`, 'utf8');
 
   const moduleMap =
     target === 'workerd' && hostBytes !== undefined
