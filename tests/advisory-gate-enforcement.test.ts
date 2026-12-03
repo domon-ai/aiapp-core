@@ -430,7 +430,43 @@ test.describe('advisory phased enforcement gate', () => {
       }),
     ).toThrow();
 
+    expect(() =>
+      parseAdvisory({
+        advisoryId: 'adv-canary-nan',
+        declaredBy: 'platform',
+        source: 'audit',
+        impact: 'high',
+        kind: 'forced-exit',
+        mode: 'immediate-block',
+        affects: { selector: 'release-ids', releaseIds: ['rel-1'] },
+        effectiveAt: EFFECTIVE_PAST,
+        canaryPercent: Number.NaN,
+      }),
+    ).toThrow();
+
     let store = createAdvisoryStore();
+    store = publishAdvisory(store, {
+      advisoryId: 'adv-canary-0',
+      declaredBy: 'platform',
+      source: 'audit',
+      impact: 'high',
+      kind: 'forced-exit',
+      mode: 'immediate-block',
+      affects: { selector: 'release-ids', releaseIds: ['rel-0'] },
+      effectiveAt: EFFECTIVE_PAST,
+      canaryPercent: 0,
+    });
+    store = publishAdvisory(store, {
+      advisoryId: 'adv-canary-100',
+      declaredBy: 'platform',
+      source: 'audit',
+      impact: 'high',
+      kind: 'forced-exit',
+      mode: 'immediate-block',
+      affects: { selector: 'release-ids', releaseIds: ['rel-100'] },
+      effectiveAt: EFFECTIVE_PAST,
+      canaryPercent: 100,
+    });
     store = publishAdvisory(store, {
       advisoryId: 'adv-canary-25',
       declaredBy: 'platform',
@@ -450,10 +486,16 @@ test.describe('advisory phased enforcement gate', () => {
       pageReleaseId: null,
       referencedExports: [],
     };
+    expect(findAffected(store, { subject: { ...baseSubject, releaseId: 'rel-0', canaryBucket: 0 }, now: T_NOTIFY })).toHaveLength(0);
+    expect(findAffected(store, { subject: { ...baseSubject, releaseId: 'rel-100', canaryBucket: 99 }, now: T_NOTIFY })).toHaveLength(1);
     expect(findAffected(store, { subject: { ...baseSubject, canaryBucket: 10 }, now: T_NOTIFY })).toHaveLength(1);
     expect(findAffected(store, { subject: { ...baseSubject, canaryBucket: 25 }, now: T_NOTIFY })).toHaveLength(0);
     expect(findAffected(store, { subject: { ...baseSubject, canaryBucket: 80 }, now: T_NOTIFY })).toHaveLength(0);
     expect(findAffected(store, { subject: baseSubject, now: T_NOTIFY })[0]?.canaryPercent).toBe(25);
+    // Deterministic canaryKey bucketing: repeated calls with the same key produce identical verdicts
+    const keyMatchesA = findAffected(store, { subject: { ...baseSubject, canaryKey: 'stable-user-42' }, now: T_NOTIFY });
+    const keyMatchesB = findAffected(store, { subject: { ...baseSubject, canaryKey: 'stable-user-42' }, now: T_NOTIFY });
+    expect(keyMatchesA).toEqual(keyMatchesB);
   });
 
   test('parseAdvisoryDrainTelemetry validates unknown telemetry payloads and health exposes canary + drain telemetry', async () => {

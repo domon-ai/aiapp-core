@@ -122,19 +122,22 @@ function validateBusyTimeoutMs(busyTimeoutMs: number | undefined, operation: str
   return busyTimeoutMs;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function isSqliteBusyError(err: unknown): boolean {
   if (err === null || typeof err !== 'object') return false;
-  const record = err as Record<string, unknown>;
-  const errcode = record['errcode'];
+  const errcode = 'errcode' in err ? err.errcode : undefined;
   if (typeof errcode === 'number' && (errcode === 5 || (errcode & 0xff) === 5)) {
     return true;
   }
-  if (record['code'] === 'SQLITE_BUSY') return true;
-  const errstr = record['errstr'];
+  if ('code' in err && err.code === 'SQLITE_BUSY') return true;
+  const errstr = 'errstr' in err ? err.errstr : undefined;
   if (typeof errstr === 'string' && /database is locked/i.test(errstr)) {
     return true;
   }
-  const message = err instanceof Error ? err.message : record['message'];
+  const message = err instanceof Error ? err.message : 'message' in err ? err.message : undefined;
   if (typeof message === 'string' && (/database is locked/i.test(message) || /SQLITE_BUSY/i.test(message))) {
     return true;
   }
@@ -823,8 +826,8 @@ function readHostInterfaceVersion(lockJson: string): number | null {
   } catch {
     return null;
   }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-  const value = (parsed as Record<string, unknown>)['hostInterfaceVersion'];
+  if (!isRecord(parsed)) return null;
+  const value = parsed['hostInterfaceVersion'];
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
   return value;
 }

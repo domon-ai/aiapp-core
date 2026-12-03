@@ -112,21 +112,67 @@ function requireNonEmptyString(value: unknown, label: string, operation: string)
 
 function isSqliteBusyError(err: unknown): boolean {
   if (err === null || typeof err !== 'object') return false;
-  const record = err as Record<string, unknown>;
-  const errcode = record['errcode'];
+  const errcode = 'errcode' in err ? err.errcode : undefined;
   if (typeof errcode === 'number' && (errcode === 5 || (errcode & 0xff) === 5)) {
     return true;
   }
-  if (record['code'] === 'SQLITE_BUSY') return true;
-  const errstr = record['errstr'];
+  if ('code' in err && err.code === 'SQLITE_BUSY') return true;
+  const errstr = 'errstr' in err ? err.errstr : undefined;
   if (typeof errstr === 'string' && /database is locked/i.test(errstr)) {
     return true;
   }
-  const message = err instanceof Error ? err.message : record['message'];
+  const message = err instanceof Error ? err.message : 'message' in err ? err.message : undefined;
   if (typeof message === 'string' && (/database is locked/i.test(message) || /SQLITE_BUSY/i.test(message))) {
     return true;
   }
   return false;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseExportKind(value: unknown): ExportKind {
+  if (
+    value === 'shell' ||
+    value === 'public-detail' ||
+    value === 'client' ||
+    value === 'host' ||
+    value === 'view' ||
+    value === 'library'
+  ) {
+    return value;
+  }
+  throw new ContractError(`readPublishedExport: invalid exportKind ${String(value)}`);
+}
+
+function parseDependenciesJson(raw: unknown): ExportDependencyDecl[] {
+  if (!Array.isArray(raw)) {
+    throw new Error('dependencies_json is not an array');
+  }
+  const items: unknown[] = raw;
+  const result: ExportDependencyDecl[] = [];
+  for (const item of items) {
+    if (!isRecord(item)) {
+      throw new Error('dependencies_json entry is not an object');
+    }
+    const packageId = item['packageId'];
+    const version = item['version'];
+    const exportName = item['exportName'];
+    const artifactDigest = item['artifactDigest'];
+    if (typeof packageId !== 'string' || typeof version !== 'string' || typeof exportName !== 'string') {
+      throw new Error('dependencies_json entry has non-string packageId/version/exportName');
+    }
+    if (artifactDigest !== undefined) {
+      if (typeof artifactDigest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(artifactDigest)) {
+        throw new Error('dependencies_json entry has invalid artifactDigest');
+      }
+      result.push({ packageId, version, exportName, artifactDigest: `sha256:${artifactDigest.slice('sha256:'.length)}` });
+    } else {
+      result.push({ packageId, version, exportName });
+    }
+  }
+  return result;
 }
 
 function openWritableDb(dbPath: string, busyTimeoutMs: number, operation: string): DatabaseSync {
@@ -512,11 +558,8 @@ export function readPublishedExport(opts: ReadPublishedExportOptions): Published
 
     let dependencies: ExportDependencyDecl[];
     try {
-      const parsed = JSON.parse(depsRaw);
-      if (!Array.isArray(parsed)) {
-        throw new Error('dependencies_json is not an array');
-      }
-      dependencies = parsed as ExportDependencyDecl[];
+      const parsed: unknown = JSON.parse(depsRaw);
+      dependencies = parseDependenciesJson(parsed);
     } catch (err) {
       throw new ContractError(
         `readPublishedExport: invalid dependencies_json for ${packageId}@${version}#${exportName}: ${errText(err)}`,
@@ -586,7 +629,7 @@ export function readPublishedExport(opts: ReadPublishedExportOptions): Published
       packageId,
       version,
       exportName,
-      exportKind: exportKind as ExportKind,
+      exportKind: parseExportKind(exportKind),
       interfaceVersion,
       artifactDigest,
       mediaType,
