@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 import { buildApp } from '../src/build/index.js';
 import { canonicalJson, parseCompositionLock, type Digest } from '../src/contracts/index.js';
-import { initHello, rollbackRelease, runMigrations } from '../src/control/index.js';
+import { activateRelease, initHello, prepareActivation, rollbackRelease, runMigrations } from '../src/control/index.js';
 import { resolvePageReleaseLock, verifyPageRelease } from '../src/runtime/catalog.js';
 import { startDevServer, type DevServer } from '../src/runtime/entry.js';
 import { createLoaderGateway } from '../src/runtime/loader/index.js';
@@ -197,5 +197,99 @@ test.describe('A10 multi-version diagnostics and APP_STORAGE scoped boundaries',
         expectedGeneration: 0,
       }),
     ).toThrow(/exceeds bounds or contains control characters/);
+  });
+
+  test('dynamic /_aiapp/* routes carry no-store + security headers and publicPages ETag isolates across releaseId', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'aiapp-ep2-w21-headers-etag-'));
+    const workDir = join(root, 'work');
+    const dbPath = join(root, 'catalog.sqlite');
+    let server: DevServer | undefined;
+
+    try {
+      runMigrations(dbPath);
+      const port = 19703;
+      const origin = `http://127.0.0.1:${port}`;
+      const shell = sha256('<!doctype html><html><body>shell</body></html>\n');
+      const guide = sha256('<!doctype html><html><body>guide</body></html>\n');
+      mkdirSync(join(workDir, 'artifacts'), { recursive: true });
+      writeFileSync(join(workDir, 'artifacts', shell.digest.slice('sha256:'.length)), shell.bytes);
+      writeFileSync(join(workDir, 'artifacts', guide.digest.slice('sha256:'.length)), guide.bytes);
+
+      const lockR1 = parseCompositionLock({
+        schemaVersion: 1,
+        kernel: { name: 'aiapp-core', version: '0.1.0' },
+        app: { id: 'w21-app', environment: 'local', domains: [origin] },
+        plugins: [{ id: 'w21-plugin', version: '1.0.0', source: { kind: 'local' }, selectedExports: ['shell'] }],
+        hostInterfaceVersion: null,
+        publicPages: [{ path: '/guide', exportName: 'guide', artifactDigest: guide.digest }],
+        artifacts: [
+          { role: 'index-html', digest: shell.digest, mediaType: 'text/html', byteSize: shell.bytes.byteLength },
+          { role: 'public-page:/guide', digest: guide.digest, mediaType: 'text/html', byteSize: guide.bytes.byteLength },
+        ],
+      });
+      writeFileSync(join(workDir, 'lock.json'), `${canonicalJson(lockR1)}\n`, 'utf8');
+      initHello({ dbPath, workDir, allowedOrigins: [origin] });
+
+      const gateway = await createLoaderGateway();
+      server = await startDevServer({ dbPath, workDir, port, gateway });
+
+      for (const route of ['/_aiapp/health', '/_aiapp/stats']) {
+        const res = await fetch(`${server.origin}${route}`);
+        expect(res.status).toBe(200);
+        expect(res.headers.get('cache-control')).toBe('no-store');
+        expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+        expect(res.headers.get('x-frame-options')).toBe('DENY');
+      }
+
+      const g1 = await fetch(`${server.origin}/guide`);
+      expect(g1.status).toBe(200);
+      expect(g1.headers.get('x-content-type-options')).toBe('nosniff');
+      const etagR1 = g1.headers.get('etag');
+      expect(etagR1).toBeTruthy();
+
+      // Register & activate R2 with updated shell, keeping identical /guide bytes
+      const shellR2 = sha256('<!doctype html><html><body>shell-v2</body></html>\n');
+      writeFileSync(join(workDir, 'artifacts', shellR2.digest.slice('sha256:'.length)), shellR2.bytes);
+      const lockR2 = parseCompositionLock({
+        schemaVersion: 1,
+        kernel: { name: 'aiapp-core', version: '0.1.0' },
+        app: { id: 'w21-app', environment: 'local', domains: [origin] },
+        plugins: [{ id: 'w21-plugin', version: '2.0.0', source: { kind: 'local' }, selectedExports: ['shell'] }],
+        hostInterfaceVersion: null,
+        publicPages: [{ path: '/guide', exportName: 'guide', artifactDigest: guide.digest }],
+        artifacts: [
+          { role: 'index-html', digest: shellR2.digest, mediaType: 'text/html', byteSize: shellR2.bytes.byteLength },
+          { role: 'public-page:/guide', digest: guide.digest, mediaType: 'text/html', byteSize: guide.bytes.byteLength },
+        ],
+      });
+      writeFileSync(join(workDir, 'lock.json'), `${canonicalJson(lockR2)}\n`, 'utf8');
+      const { releaseId: r2 } = initHello({ dbPath, workDir, allowedOrigins: [origin] });
+      const prep = prepareActivation({ dbPath, workDir, appId: 'w21-app', environment: 'local', targetReleaseId: r2 });
+      activateRelease({
+        dbPath,
+        workDir,
+        appId: 'w21-app',
+        environment: 'local',
+        targetReleaseId: prep.targetReleaseId,
+        expectedReleaseGeneration: prep.expectedReleaseGeneration,
+      });
+
+      // R1 ETag must NOT 304 under R2; R2's own ETag returns 304
+      const g2WithR1Etag = await fetch(`${server.origin}/guide`, {
+        headers: { 'if-none-match': etagR1! },
+      });
+      expect(g2WithR1Etag.status).toBe(200);
+      const etagR2 = g2WithR1Etag.headers.get('etag');
+      expect(etagR2).toBeTruthy();
+      expect(etagR2).not.toBe(etagR1);
+
+      const g2WithR2Etag = await fetch(`${server.origin}/guide`, {
+        headers: { 'if-none-match': etagR2! },
+      });
+      expect(g2WithR2Etag.status).toBe(304);
+    } finally {
+      if (server !== undefined) await server.close().catch(() => {});
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

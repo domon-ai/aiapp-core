@@ -958,6 +958,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       // GET /_aiapp/stats -> kernel counters (internal diagnostics; strictly GET-only, never HEAD)
       if (pathname === '/_aiapp/stats') {
         if (method === 'GET') {
+          res.setHeader('cache-control', 'no-store');
           sendJson(res, 200, aggregateStats(state), releaseId);
         } else {
           sendEmpty(res, 404);
