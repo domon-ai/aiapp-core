@@ -254,7 +254,17 @@ export async function launchStandardWebProfileConsumer(options?: {
 
   try {
     mkdirSync(workDir, { recursive: true });
-    const port = options?.port ?? (await allocateLoopbackPort());
+    let port: number;
+    if (options?.port === undefined || options.port === 0) {
+      port = await allocateLoopbackPort();
+    } else {
+      if (!Number.isSafeInteger(options.port) || options.port < 1 || options.port > 65535) {
+        throw new RangeError(
+          `Invalid standard consumer port ${String(options.port)}: expected omitted, 0, or an integer in 1..65535.`,
+        );
+      }
+      port = options.port;
+    }
     const origin = `http://127.0.0.1:${port}`;
 
     const baseApp = JSON.parse(readFileSync(STANDARD_CONSUMER_APP_JSON, 'utf8')) as Record<
