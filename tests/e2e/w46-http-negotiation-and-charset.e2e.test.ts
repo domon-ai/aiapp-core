@@ -267,6 +267,62 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
       expect(svc403.headers.get('x-content-type-options')).toBe('nosniff');
       expect(svc403.headers.get('access-control-allow-origin')).toBeNull();
 
+      // 2c. HEAD parity & never-HEAD posture, duplicate/valueless Cookie 401, and asset quoted-comma vs unclosed-quote If-None-Match
+      const headHome = await fetch(`${peerOrigin}/`, { method: 'HEAD' });
+      expect(headHome.status).toBe(200);
+      expect(headHome.headers.get('content-length')).toBe(String(homeBody.byteLength));
+      expect((await headHome.arrayBuffer()).byteLength).toBe(0);
+
+      for (const path of ['/_aiapp/health', '/service/greet']) {
+        const headRes = await fetch(`${peerOrigin}${path}`, { method: 'HEAD' });
+        expect(headRes.status, `HEAD ${path}`).toBe(404);
+        expect(headRes.headers.get('cache-control'), `HEAD ${path}`).toBe('no-store');
+        expect(headRes.headers.get('content-length'), `HEAD ${path}`).toBe('0');
+        expect((await headRes.arrayBuffer()).byteLength, `HEAD ${path}`).toBe(0);
+      }
+
+      for (const badCookie of [
+        `aiapp_session=${encodeURIComponent(token)}; aiapp_session=${encodeURIComponent(token)}`,
+        `aiapp_session; aiapp_session=${encodeURIComponent(token)}`,
+      ]) {
+        const dupCookie401 = await fetch(`${peerOrigin}/service/greet`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: badCookie },
+          body: JSON.stringify({ name: 'w46-cookie' }),
+        });
+        expect(dupCookie401.status, badCookie).toBe(401);
+        expect(dupCookie401.headers.get('cache-control'), badCookie).toBe('no-store');
+      }
+
+      const emptySessionNoFallback = await fetch(`${peerOrigin}/service/greet`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-aiapp-session': '',
+          cookie: `aiapp_session=${encodeURIComponent(token)}`,
+        },
+        body: JSON.stringify({ name: 'w46-no-fallback' }),
+      });
+      expect(emptySessionNoFallback.status).toBe(401);
+
+      const assetMatch = /\/assets\/[0-9a-f]+\.js/.exec(homeBody.toString('utf8'));
+      expect(assetMatch).not.toBeNull();
+      const assetPath = assetMatch![0];
+      const asset200 = await fetch(`${peerOrigin}${assetPath}`);
+      expect(asset200.status).toBe(200);
+      const assetEtag = asset200.headers.get('etag') ?? '';
+      expect(assetEtag.startsWith('"')).toBe(true);
+
+      const assetQuoted304 = await fetch(`${peerOrigin}${assetPath}`, {
+        headers: { 'if-none-match': `"a,b", ${assetEtag}` },
+      });
+      expect(assetQuoted304.status).toBe(304);
+
+      const assetUnclosed200 = await fetch(`${peerOrigin}${assetPath}`, {
+        headers: { 'if-none-match': `"unclosed, ${assetEtag}` },
+      });
+      expect(assetUnclosed200.status).toBe(200);
+
       const statsMid = parseJsonRecord(await (await fetch(`${peerOrigin}/_aiapp/stats`)).text(), 'stats mid');
       expect(statsMid['serviceDispatches']).toBe(dispatchesBefore);
 
