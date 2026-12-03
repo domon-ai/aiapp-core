@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { test } from 'node:test';
 
 import { ContractError } from '../src/contracts/index.js';
@@ -88,4 +89,20 @@ test('parseAdvisory rejects non-positive, float, or unsafe-integer interfaceVers
   const valid = parseAdvisory(baseAdvisory([1, 2]));
   assert.equal(valid.advisoryId, 'adv-wave2-1');
   assert.equal(valid.kind, 'deprecation-retirement');
+});
+
+test('auditHandshakeNoTmpPaths rejects prototype-pollution keys in core-contract-ready docs', () => {
+  const script = `
+    import assert from 'node:assert/strict';
+    import { auditHandshakeNoTmpPaths } from './scripts/check-all.mjs';
+    const polluted = JSON.parse('{"nested":{"__proto__":{"evil":true}}}');
+    assert.throws(() => auditHandshakeNoTmpPaths(polluted), /forbidden key "__proto__"/);
+    const nonEnum = { ok: 'value' };
+    Object.defineProperty(nonEnum, 'constructor', { value: {}, enumerable: false });
+    assert.throws(() => auditHandshakeNoTmpPaths(nonEnum), /forbidden key "constructor"/);
+  `;
+  execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: process.cwd(),
+    stdio: 'pipe',
+  });
 });

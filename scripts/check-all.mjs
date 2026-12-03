@@ -778,6 +778,11 @@ export function auditHandshakeNoTmpPaths(doc) {
       return;
     }
     if (typeof value === 'object' && value !== null) {
+      for (const key of Object.getOwnPropertyNames(value)) {
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+          throw new Error(`core-contract-ready.json contains forbidden key "${key}" at ${jsonPath || 'root'}`);
+        }
+      }
       for (const [key, child] of Object.entries(value)) {
         visit(child, jsonPath.length > 0 ? `${jsonPath}.${key}` : key);
       }

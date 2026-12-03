@@ -898,6 +898,7 @@ function formatPublishResponse(raw: StorePublishSuccess): Record<string, unknown
     typeof raw.releaseId !== 'string' ||
     typeof raw.generation !== 'number' ||
     !Number.isSafeInteger(raw.generation) ||
+    raw.generation < 0 ||
     typeof raw.origin !== 'string' ||
     typeof raw.activatedAt !== 'string'
   ) {
