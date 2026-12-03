@@ -906,7 +906,6 @@ function parseLayer3Contract(
   };
 }
 
-/** Parse and validate one plugin layer contract from untrusted external input. */
 export function parsePluginLayerContract(
   input: unknown,
   where = 'pluginLayerContract',
@@ -927,7 +926,6 @@ export function parsePluginLayerContract(
   );
 }
 
-/** Non-throwing boundary parser returning a discriminated parse result. */
 export function safeParsePluginLayerContract(
   input: unknown,
   where = 'pluginLayerContract',
@@ -961,7 +959,6 @@ export type SharedExternalDeduplicationResult =
   | { readonly kind: 'resolved'; readonly entries: readonly DeduplicatedExternalEntry[] }
   | { readonly kind: 'conflict'; readonly conflicts: NonEmpty<SharedExternalConflict> };
 
-/** Deduplicate shared external dependencies declared across Layer 2 dynamic plugins. */
 export function deduplicateSharedExternals(
   plugins: readonly DynamicFeaturePluginContract[],
 ): SharedExternalDeduplicationResult {
@@ -1041,7 +1038,6 @@ export function deduplicateSharedExternals(
   return { kind: 'resolved', entries };
 }
 
-/** Parse and cross-validate a full application plugin layer set from untrusted input. */
 export function parsePluginLayerRegistry(
   input: unknown,
   where = 'pluginLayers',
@@ -1124,7 +1120,6 @@ export function parsePluginLayerRegistry(
   return contracts;
 }
 
-/** Exhaustive summary projection for any validated plugin layer contract. */
 export function describePluginLayer(contract: PluginLayerContract): PluginLayerSummary {
   switch (contract.kind) {
     case 'layer1:static-first-screen':
@@ -1177,7 +1172,6 @@ export function describePluginLayer(contract: PluginLayerContract): PluginLayerS
   }
 }
 
-/** Compute a portable content digest over a validated plugin layer contract. */
 export function computePluginLayerDigest(contract: PluginLayerContract): ContentDigest {
   const digest = digestOfJson(contract);
   return parseContentDigest(digest, 'pluginLayerDigest');
@@ -1196,7 +1190,6 @@ const SCRIPT_TAG_RE = /<\s*script\b/i;
 const INLINE_HANDLER_RE = /\son[a-z]+\s*=/i;
 const JAVASCRIPT_URL_RE = /\bjavascript\s*:/i;
 
-/** Verify that Layer 1 HTML stays JS-independent and free of private/session markers. */
 export function auditLayer1StaticFirstScreen(args: {
   readonly html: string;
   readonly contract: StaticFirstScreenPluginContract;
@@ -1965,7 +1958,6 @@ export function evaluateStorePublishAdmission(args: {
   };
 }
 
-/** Deterministic canonical JSON serialization of any validated plugin layer contract. */
 export function serializePluginLayerContract(contract: PluginLayerContract): string {
   return canonicalJson(contract);
 }

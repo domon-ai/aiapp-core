@@ -39,7 +39,6 @@ export interface BundleContext {
   publishedDeps?: ReadonlyMap<string, PublishedExportInput>;
   /** Deduplicated host-provided shared external dependencies excluded from plugin bundles. */
   sharedExternals?: readonly SharedExternalEntry[];
-  /** Optional observer called when a shared external specifier is matched during bundling. */
   onExternalMatched?: (importSpecifier: string, resolvedPath: string) => void;
   /** Target host platform for bundling (defaults to `'workerd'`). */
   target?: BuildTarget;

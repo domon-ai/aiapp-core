@@ -101,7 +101,6 @@ export const DEFAULT_HOST_SHARED_EXTERNALS: readonly SharedExternalEntry[] = Obj
   Object.freeze({ specifier: 'react/jsx-runtime', provider: 'host' as const }),
 ]);
 
-/** Type guard verifying an unscoped or scoped plugin/package identifier. */
 export function isManifestPackageId(input: unknown): input is ManifestPackageId {
   return (
     typeof input === 'string' &&
@@ -111,7 +110,6 @@ export function isManifestPackageId(input: unknown): input is ManifestPackageId 
   );
 }
 
-/** Parse and validate an unscoped or scoped plugin/package identifier. */
 export function parseManifestPackageId(
   input: unknown,
   where = 'packageId',
@@ -124,7 +122,6 @@ export function parseManifestPackageId(
   return input;
 }
 
-/** Parse a plugin/package id into its structured scoped or unscoped identity. */
 export function parsePackageIdentity(
   input: unknown,
   where = 'packageId',
@@ -275,7 +272,6 @@ export function normalizeSharedExternalSpecifier(
   return raw;
 }
 
-/** Parse one shared external specification from shorthand string or object form. */
 export function parseSharedExternalEntry(
   input: unknown,
   where = 'sharedExternal',
@@ -365,7 +361,6 @@ export function dedupeSharedExternalEntries(
   );
 }
 
-/** Extract the owning npm package name from a bare or subpath module specifier. */
 export function packageNameOfSpecifier(specifier: string): string {
   if (specifier.startsWith('@')) {
     const firstSlash = specifier.indexOf('/');
@@ -377,7 +372,6 @@ export function packageNameOfSpecifier(specifier: string): string {
   return firstSlash === -1 ? specifier : specifier.slice(0, firstSlash);
 }
 
-/** Check whether an import specifier is matched by a host shared external rule. */
 export function matchesSharedExternalSpecifier(
   importSpecifier: string,
   externalRule: string,
@@ -569,7 +563,6 @@ function parseLockBodyFields(
   };
 }
 
-/** Construct a content-addressed PackageDependencyLock with deterministic SHA-256 lockDigest. */
 export function createPackageDependencyLock(
   body: PackageDependencyLockBody,
 ): PackageDependencyLock {
@@ -581,7 +574,6 @@ export function createPackageDependencyLock(
   };
 }
 
-/** Parse a PackageDependencyLock from unknown input and verify its canonical lockDigest. */
 export function parsePackageDependencyLock(
   input: unknown,
   where = 'package-dependency-lock',
