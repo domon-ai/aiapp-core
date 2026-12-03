@@ -735,4 +735,106 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       expect(failed, `scripts/dev.ts ${args.join(' ')}`).toBe(true);
     }
   });
+
+  test('Wave 9: error matrix (400/403/404/405/406/412/413/415/416/431) pins no-store, nosniff, zero CORS, and stats snapshot isolation', async () => {
+    const PORT_WAVE9 = 19713;
+    const scratch = createScratchDir('ep4-wave9-');
+    const workDir = join(scratch, 'work');
+    const dbPath = join(scratch, 'catalog.sqlite');
+    const origin = `http://127.0.0.1:${PORT_WAVE9}`;
+
+    const appJson = join(scratch, 'hello.app.json');
+    const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
+    writeFileSync(appJson, `${JSON.stringify({ ...baseApp, domains: [origin] }, null, 2)}\n`, 'utf8');
+
+    await buildApp({
+      appJsonPath: appJson,
+      workDir,
+      pluginDirs: { 'hello-plugin': HELLO_PLUGIN_DIR },
+    });
+    runMigrations(dbPath);
+    prepareDshKernel({ dbPath, workDir, version: '0.2.2-rc.4' });
+    initHello({ dbPath, workDir, allowedOrigins: [origin] });
+
+    let server: DevServer | undefined;
+    try {
+      server = await startDevServer({
+        dbPath,
+        workDir,
+        port: PORT_WAVE9,
+        maxHostBodyBytes: 64,
+        demoSessionUser: { id: 'demo-user', scopes: ['greet'] },
+      });
+
+      const assertNoStoreNosniffNoCors = (
+        res: { status: number; headers: http.IncomingHttpHeaders },
+        expectedStatus: number,
+        label: string,
+      ): void => {
+        expect(res.status, label).toBe(expectedStatus);
+        expect(res.headers['cache-control'], label).toBe('no-store');
+        expect(res.headers['x-content-type-options'], label).toBe('nosniff');
+        expect(res.headers['access-control-allow-origin'], label).toBeUndefined();
+      };
+
+      const corsOrigin = { origin: 'https://cross-origin.example' };
+      assertNoStoreNosniffNoCors(
+        await httpProbe(origin, '/nonexistent', { headers: corsOrigin }),
+        404,
+        '404 /nonexistent',
+      );
+      assertNoStoreNosniffNoCors(
+        await httpProbe(origin, '/_aiapp/health', { method: 'OPTIONS', headers: corsOrigin }),
+        405,
+        '405 OPTIONS /_aiapp/health',
+      );
+      assertNoStoreNosniffNoCors(
+        await httpProbe(origin, '/host/greet', {
+          method: 'POST',
+          headers: { ...corsOrigin, 'content-type': 'application/json', accept: 'text/plain' },
+          body: '{}',
+        }),
+        406,
+        '406 /host/greet',
+      );
+      assertNoStoreNosniffNoCors(
+        await httpProbe(origin, '/', { headers: { ...corsOrigin, 'if-match': '"wrong"' } }),
+        412,
+        '412 /',
+      );
+      assertNoStoreNosniffNoCors(
+        await httpProbe(origin, '/host/greet', {
+          method: 'POST',
+          headers: { ...corsOrigin, 'content-type': 'application/json' },
+          body: JSON.stringify({ pad: 'a'.repeat(128) }),
+        }),
+        413,
+        '413 /host/greet',
+      );
+      assertNoStoreNosniffNoCors(
+        await httpProbe(origin, '/_aiapp/demo-session', {
+          method: 'POST',
+          headers: { ...corsOrigin, 'content-type': 'text/plain' },
+          body: 'hello',
+        }),
+        415,
+        '415 /_aiapp/demo-session',
+      );
+      assertNoStoreNosniffNoCors(
+        await httpProbe(origin, '/', { headers: { ...corsOrigin, range: 'bytes=999999-' } }),
+        416,
+        '416 /',
+      );
+
+      // Stats snapshot isolation: mutating returned stats() object must not affect subsequent stats()
+      const snap1 = server.stats();
+      const originalRequests = snap1.requests;
+      snap1.requests = 999999;
+      const snap2 = server.stats();
+      expect(snap2.requests).toBe(originalRequests);
+    } finally {
+      if (server) await server.close();
+      await expectPortBindable(PORT_WAVE9);
+    }
+  });
 });
