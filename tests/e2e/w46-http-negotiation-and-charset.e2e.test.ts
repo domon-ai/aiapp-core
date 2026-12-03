@@ -146,6 +146,7 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
       dbPath,
       workDir,
       ports: [PORT_PROVIDER, PORT_PEER],
+      demoSessionUser: { id: 'w46-demo', scopes: ['greet'] },
     });
     const context = await browser.newContext();
     try {
@@ -344,6 +345,47 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
       expect(svc413.status).toBe(413);
       expect(svc413.headers.get('cache-control')).toBe('no-store');
       expect(svc413.headers.get('x-content-type-options')).toBe('nosniff');
+
+      // 2e. POST /_aiapp/demo-session: 415 charset=latin1, 413 oversized, 400 prototype-pollution (zero set-cookie), and 200 UTF-8 mint (no-store)
+      const demo415 = await fetch(`${peerOrigin}/_aiapp/demo-session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json; charset=latin1' },
+        body: '{}',
+      });
+      expect(demo415.status).toBe(415);
+      expect(demo415.headers.get('cache-control')).toBe('no-store');
+      expect(demo415.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(demo415.headers.get('set-cookie')).toBeNull();
+
+      const demo413 = await fetch(`${peerOrigin}/_aiapp/demo-session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ pad: 'x'.repeat(1024 * 1024 + 64) }),
+      });
+      expect(demo413.status).toBe(413);
+      expect(demo413.headers.get('cache-control')).toBe('no-store');
+      expect(demo413.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(demo413.headers.get('set-cookie')).toBeNull();
+
+      const demo400 = await fetch(`${peerOrigin}/_aiapp/demo-session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{"__proto__":{"polluted":true}}',
+      });
+      expect(demo400.status).toBe(400);
+      expect(demo400.headers.get('cache-control')).toBe('no-store');
+      expect(demo400.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(demo400.headers.get('set-cookie')).toBeNull();
+
+      const demo200 = await fetch(`${peerOrigin}/_aiapp/demo-session`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json; charset="UTF-8"' },
+        body: '{}',
+      });
+      expect(demo200.status).toBe(200);
+      expect(demo200.headers.get('cache-control')).toBe('no-store');
+      expect(demo200.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(demo200.headers.get('set-cookie')?.startsWith('aiapp_session=')).toBe(true);
 
       const statsMid = parseJsonRecord(await (await fetch(`${peerOrigin}/_aiapp/stats`)).text(), 'stats mid');
       expect(statsMid['serviceDispatches']).toBe(dispatchesBefore);
