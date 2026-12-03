@@ -191,7 +191,9 @@ test.describe('W13 artifact hygiene gate: control-plane verifyWorkDirArtifacts',
       pluginDirs: { 'public-guide-plugin': PUBLIC_GUIDE_PLUGIN_DIR },
     });
     const firstArtifact = built.lock.artifacts[0];
-    expect(firstArtifact).toBeTruthy();
+    if (firstArtifact === undefined) {
+      throw new Error('expected the built lock to declare at least one artifact');
+    }
     const hex = firstArtifact.digest.slice('sha256:'.length);
     const bytes = readFileSync(join(workDir, 'artifacts', hex));
     bytes[0] = (bytes[0] ?? 0) ^ 0xff;

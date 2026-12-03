@@ -15,6 +15,17 @@ import type {
 } from '../contracts/index.js';
 import { verifyPublishedExport } from './bundle.js';
 
+export {
+  assertArtifactTreeHygiene,
+  auditArtifactTree,
+  formatArtifactHygieneViolation,
+} from './artifact-hygiene.js';
+export type {
+  ArtifactHygieneReport,
+  ArtifactHygieneViolation,
+  AuditArtifactTreeArgs,
+} from './artifact-hygiene.js';
+
 export interface ResolvePluginExportDepsArgs {
   readonly rootPackageId: string;
   readonly rootVersion: string;

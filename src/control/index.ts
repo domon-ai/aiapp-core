@@ -24,6 +24,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, canonicalJson, digestOf, digestOfJson, parseCompositionLock } from '../contracts/index.js';
+import { assertArtifactTreeHygiene } from '../build/artifact-hygiene.js';
 import { requireVerifiedDshKernelBaseForLock } from './kernel-admin.js';
 import type { CompositionLock, Digest } from '../contracts/index.js';
 
@@ -330,9 +331,11 @@ export function verifyLockArtifacts(workDir: string, lock: CompositionLock): voi
 /**
  * Parse and verify a build workDir's composition artifacts, shared by
  * initHello (registration) and release-admin (activation/rollback gating):
- * lock.json must parse as a composition lock, and every artifact file must
+ * lock.json must parse as a composition lock, every artifact file must
  * exist under artifacts/<hex> with the exact byte size and digest the lock
- * records. Purely read-only, no database access, no origin admission —
+ * records, and the artifact tree must pass the hygiene audit (no sourcemaps,
+ * env files, raw build reports, Python bytecode, or host path leaks).
+ * Purely read-only, no database access, no origin admission —
  * callers layer their own admission rules on top of the returned lock.
  */
 export function verifyWorkDirArtifacts(workDir: string): CompositionLock {
@@ -351,6 +354,7 @@ export function verifyWorkDirArtifacts(workDir: string): CompositionLock {
   }
   const lock = parseCompositionLock(parsed);
   verifyLockArtifacts(workDir, lock);
+  assertArtifactTreeHygiene({ rootDir: join(workDir, 'artifacts') });
   return lock;
 }
 
