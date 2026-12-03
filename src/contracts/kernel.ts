@@ -754,7 +754,7 @@ export function verifyExecutionModulesAgainstIdentity(
 
   const measured: KernelExecutionModule[] = [];
   for (const expected of validated.finalModules) {
-    if (!Object.prototype.hasOwnProperty.call(actualRecord, expected.name)) {
+    if (!Object.hasOwn(actualRecord, expected.name)) {
       throw new ContractError(
         `verifyExecutionModules: missing required module ${JSON.stringify(expected.name)} (role "${expected.role}") from runtime module map`,
       );

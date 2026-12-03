@@ -418,7 +418,7 @@ export function resolvePublicDetailSelection(
     }
     assertExactVersionMatch(ref.version, manifest.version, `app "${app.id}" plugin "${ref.id}"`);
     for (const exportName of ref.exports) {
-      if (!Object.prototype.hasOwnProperty.call(manifest.exports, exportName)) {
+      if (!Object.hasOwn(manifest.exports, exportName)) {
         throw new ContractError(
           `app "${app.id}": plugin "${ref.id}" (version ${ref.version}) does not declare export "${exportName}"`,
         );
@@ -503,7 +503,7 @@ export function resolvePublicPages(
   return declared.map((page, index) => {
     const where = `app "${app.id}".publicPages[${index}] (${JSON.stringify(page.path)})`;
     const matches = resolvedPlugins.filter(({ manifest }) =>
-      Object.prototype.hasOwnProperty.call(manifest.exports, page.exportName),
+      Object.hasOwn(manifest.exports, page.exportName),
     );
     if (matches.length === 0) {
       throw new ContractError(

@@ -156,10 +156,10 @@ function parseDependenciesJson(raw: unknown): ExportDependencyDecl[] {
     if (!isRecord(item)) {
       throw new Error('dependencies_json entry is not an object');
     }
-    const packageId = item['packageId'];
-    const version = item['version'];
-    const exportName = item['exportName'];
-    const artifactDigest = item['artifactDigest'];
+    const packageId = Object.hasOwn(item, 'packageId') ? item['packageId'] : undefined;
+    const version = Object.hasOwn(item, 'version') ? item['version'] : undefined;
+    const exportName = Object.hasOwn(item, 'exportName') ? item['exportName'] : undefined;
+    const artifactDigest = Object.hasOwn(item, 'artifactDigest') ? item['artifactDigest'] : undefined;
     if (typeof packageId !== 'string' || typeof version !== 'string' || typeof exportName !== 'string') {
       throw new Error('dependencies_json entry has non-string packageId/version/exportName');
     }

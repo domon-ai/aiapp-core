@@ -411,12 +411,61 @@ export function buildLoopbackReadinessUrl(host: string, port: number): string {
   return `http://${formattedHost}:${port}/`;
 }
 
-export async function allocateLoopbackPort(host: string = DEFAULT_LOOPBACK_HOST): Promise<number> {
-  return await new Promise<number>((resolvePort, rejectPort) => {
+const RESERVED_1975X_MIN = 19750;
+const RESERVED_1975X_MAX = 19759;
+
+function isReserved1975xPort(port: number): boolean {
+  return Number.isInteger(port) && port >= RESERVED_1975X_MIN && port <= RESERVED_1975X_MAX;
+}
+
+function parseConfiguredRunnerPortBand(env: NodeJS.ProcessEnv = process.env): { min: number; max: number } | null {
+  const bandRaw = env.AIAPP_TEST_PORT_BAND?.trim();
+  if (bandRaw !== undefined && bandRaw.length > 0) {
+    const match = /^(\d+)\s*[-:]\s*(\d+)$/.exec(bandRaw);
+    if (!match) {
+      throw new RangeError(
+        `AIAPP_TEST_PORT_BAND: expected "min-max" in 1..65535, got ${JSON.stringify(bandRaw)}`,
+      );
+    }
+    const min = Number(match[1]);
+    const max = Number(match[2]);
+    assertValidExplicitPort(min);
+    assertValidExplicitPort(max);
+    if (min > max) {
+      throw new RangeError(`AIAPP_TEST_PORT_BAND: min (${min}) must be <= max (${max})`);
+    }
+    return { min, max };
+  }
+  const minRaw = env.AIAPP_TEST_PORT_MIN?.trim();
+  const maxRaw = env.AIAPP_TEST_PORT_MAX?.trim();
+  if ((minRaw !== undefined && minRaw.length > 0) || (maxRaw !== undefined && maxRaw.length > 0)) {
+    if (!minRaw || !maxRaw || !/^\d+$/.test(minRaw) || !/^\d+$/.test(maxRaw)) {
+      throw new RangeError('AIAPP_TEST_PORT_MIN and AIAPP_TEST_PORT_MAX must both be valid integer ports');
+    }
+    const min = Number(minRaw);
+    const max = Number(maxRaw);
+    assertValidExplicitPort(min);
+    assertValidExplicitPort(max);
+    if (min > max) {
+      throw new RangeError(`AIAPP_TEST_PORT_MIN (${min}) must be <= AIAPP_TEST_PORT_MAX (${max})`);
+    }
+    return { min, max };
+  }
+  return null;
+}
+
+async function tryAllocateSpecificLoopbackPort(port: number, host: string): Promise<number | null> {
+  return await new Promise<number | null>((resolvePort, rejectPort) => {
     const server = createServer();
     server.unref();
-    server.on('error', rejectPort);
-    server.listen(0, host, () => {
+    server.on('error', (err: NodeJS.ErrnoException) => {
+      if (port !== 0 && (err.code === 'EADDRINUSE' || err.code === 'EACCES')) {
+        resolvePort(null);
+        return;
+      }
+      rejectPort(err);
+    });
+    server.listen(port, host, () => {
       const address = server.address();
       if (!address || typeof address === 'string' || address.port <= 0) {
         server.close(() =>
@@ -424,13 +473,38 @@ export async function allocateLoopbackPort(host: string = DEFAULT_LOOPBACK_HOST)
         );
         return;
       }
-      const { port } = address;
+      const boundPort = address.port;
       server.close((err) => {
         if (err) rejectPort(err);
-        else resolvePort(port);
+        else resolvePort(boundPort);
       });
     });
   });
+}
+
+export async function allocateLoopbackPort(host: string = DEFAULT_LOOPBACK_HOST): Promise<number> {
+  const configuredBand = parseConfiguredRunnerPortBand();
+  if (configuredBand !== null) {
+    const span = configuredBand.max - configuredBand.min + 1;
+    const startOffset = Math.floor(Math.random() * span);
+    for (let i = 0; i < span; i += 1) {
+      const candidate = configuredBand.min + ((startOffset + i) % span);
+      if (isReserved1975xPort(candidate)) continue;
+      const bound = await tryAllocateSpecificLoopbackPort(candidate, host);
+      if (bound !== null) return bound;
+    }
+    throw new Error(
+      `Failed to allocate non-reserved loopback port in band ${configuredBand.min}..${configuredBand.max} on ${host}`,
+    );
+  }
+
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    const bound = await tryAllocateSpecificLoopbackPort(0, host);
+    if (bound !== null && !isReserved1975xPort(bound)) {
+      return bound;
+    }
+  }
+  throw new Error(`Failed to allocate non-reserved ephemeral loopback port on ${host}`);
 }
 
 /**
