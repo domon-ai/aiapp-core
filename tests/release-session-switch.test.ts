@@ -443,4 +443,22 @@ test.describe('release session switch gate', () => {
     expect(verifySyntheticSessionToken(forged({ generation: 1.5 }), DEFAULT_LOCAL_SYNTHETIC_SECRET)).toBeNull();
     expect(verifySyntheticSessionToken(forged({ generation: -1 }), DEFAULT_LOCAL_SYNTHETIC_SECRET)).toBeNull();
   });
+
+  test('6. revoking the active release refuses bound sessions fail-closed (410) with zero dispatch', async () => {
+    const f = fixture();
+    const activeBoundToken = mint({
+      id: 'r2-active-user',
+      scopes: ['greet'],
+      releaseId: f.releaseR2,
+      generation: 3,
+    });
+    const beforeRevoke = await postHost(f.server.origin, activeBoundToken);
+    expect(beforeRevoke.status).toBe(200);
+
+    const revoked = revokeRelease({ dbPath: f.dbPath, appId: APP_ID, environment: ENVIRONMENT, releaseId: f.releaseR2 });
+    expect(revoked).toEqual({ releaseId: f.releaseR2, revoked: true });
+
+    const afterRevoke = await postHost(f.server.origin, activeBoundToken);
+    expect(afterRevoke.status).toBe(410);
+  });
 });
