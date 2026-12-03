@@ -2040,22 +2040,21 @@ export function requireVerifiedDshKernelBaseForLock(
     hasTable(db, 'kernel_execution_targets') &&
     hasTable(db, 'kernel_execution_modules')
   ) {
-    const extPin = pin as unknown as Record<string, unknown>;
     const requestedTargetHost =
-      typeof extPin['targetHost'] === 'string'
-        ? extPin['targetHost']
-        : typeof extPin['executionTarget'] === 'string'
-          ? extPin['executionTarget']
+      'targetHost' in pin && typeof pin['targetHost'] === 'string'
+        ? pin['targetHost']
+        : 'executionTarget' in pin && typeof pin['executionTarget'] === 'string'
+          ? pin['executionTarget']
           : 'cloudflare-workers';
     const requestedExecSha =
-      typeof extPin['executionArtifactSha256'] === 'string'
-        ? extPin['executionArtifactSha256']
-        : typeof extPin['executionSha256'] === 'string'
-          ? extPin['executionSha256']
+      'executionArtifactSha256' in pin && typeof pin['executionArtifactSha256'] === 'string'
+        ? pin['executionArtifactSha256']
+        : 'executionSha256' in pin && typeof pin['executionSha256'] === 'string'
+          ? pin['executionSha256']
           : undefined;
     const requestedGraphDigest =
-      typeof extPin['moduleGraphDigest'] === 'string'
-        ? extPin['moduleGraphDigest']
+      'moduleGraphDigest' in pin && typeof pin['moduleGraphDigest'] === 'string'
+        ? pin['moduleGraphDigest']
         : undefined;
 
     if (requestedExecSha !== undefined) {
