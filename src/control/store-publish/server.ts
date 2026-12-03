@@ -49,8 +49,11 @@
  * ---------------------------------------------------------------------------
  * Every endpoint requires matching `X-Store-Identity` and `X-Store-Token`
  * headers (constant-time verified; mismatch -> 401). Non-whitelisted paths
- * return 404. Request body size limit is 64 KiB (65536 bytes). Internal SQL,
- * file paths, stack traces, and database handles are never exposed.
+ * return 404. Every response carries the four headers in
+ * `STORE_PUBLISH_SECURITY_HEADERS` (`nosniff`, `DENY`, `no-referrer`,
+ * `no-store`); they cannot be overridden by route-specific headers. Request
+ * body size limit is 64 KiB (65536 bytes). Internal SQL, file paths, stack
+ * traces, and database handles are never exposed.
  *
  * - `POST /store-publish/1/publish`
  *     Body JSON (exact 5 fields):
@@ -75,6 +78,13 @@ import { pathToFileURL } from 'node:url';
 export const STORE_PUBLISH_API_VERSION = 'store-publish/1' as const;
 export const STORE_PUBLISH_LOOPBACK_HOST = '127.0.0.1' as const;
 export const STORE_PUBLISH_MAX_BODY_BYTES = 64 * 1024;
+
+export const STORE_PUBLISH_SECURITY_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+  'cache-control': 'no-store',
+  'referrer-policy': 'no-referrer',
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+});
 
 const DEFAULT_OPERATE_MODULE_SPECIFIER: string = './operate.js';
 const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
@@ -559,9 +569,8 @@ function sendJson(
   const headers: Record<string, string | number> = {
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(payload, 'utf8'),
-    'cache-control': 'no-store',
-    'x-content-type-options': 'nosniff',
     ...extraHeaders,
+    ...STORE_PUBLISH_SECURITY_HEADERS,
   };
   res.writeHead(statusCode, headers);
   res.end(payload);
