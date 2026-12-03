@@ -86,7 +86,7 @@ export function publicEtag(releaseId: string, body: Buffer): string {
   return `"${createHash('sha256').update(releaseId, 'utf8').update(body).digest('hex')}"`;
 }
 
-function splitIfNoneMatchTokens(header: string): string[] {
+function splitEtagListTokens(header: string): string[] {
   const tokens: string[] = [];
   let start = 0;
   let inQuotes = false;
@@ -113,7 +113,7 @@ export function ifNoneMatchSatisfies(header: string | null | undefined, etag: st
   if (header === null || header === undefined || header.length === 0 || etag.length === 0) {
     return false;
   }
-  for (const token of splitIfNoneMatchTokens(header)) {
+  for (const token of splitEtagListTokens(header)) {
     const candidate = token.trim();
     if (candidate.length === 0) continue;
     if (candidate === '*') return true;
@@ -121,6 +121,138 @@ export function ifNoneMatchSatisfies(header: string | null | undefined, etag: st
     if (opaque === etag) return true;
   }
   return false;
+}
+
+/**
+ * RFC 9110 If-Match evaluation with strong comparison: weak (`W/`) validators
+ * never match, even against themselves. Only `*` or an exact strong ETag match
+ * satisfies the precondition.
+ */
+export function ifMatchSatisfies(header: string | null | undefined, etag: string): boolean {
+  if (header === null || header === undefined || header.length === 0 || etag.length === 0) {
+    return false;
+  }
+  if (etag.startsWith('W/')) return false;
+  for (const token of splitEtagListTokens(header)) {
+    const candidate = token.trim();
+    if (candidate.length === 0) continue;
+    if (candidate === '*') return true;
+    if (!candidate.startsWith('W/') && candidate === etag) return true;
+  }
+  return false;
+}
+
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MEDIA_TYPE_TOKEN_RE = /^[a-z0-9!#$%&'*+.^_`|~-]+\/[a-z0-9!#$%&'*+.^_`|~-]+$/;
+const Q_VALUE_RE = /^(?:0(?:\.\d{1,3})?|1(?:\.0{1,3})?)$/;
+
+export type AcceptEvaluation = 'ok' | 'malformed' | 'not-acceptable';
+
+/**
+ * Validate an HTTP `Accept` header and check whether it permits `offeredMediaType`.
+ * Absent `Accept` is equivalent to wildcard-all per RFC 9110.
+ */
+export function evaluateAcceptHeader(
+  header: string | null | undefined,
+  offeredMediaType: string,
+): AcceptEvaluation {
+  if (header === null || header === undefined) return 'ok';
+  if (CONTROL_CHAR_RE.test(header) || header.trim().length === 0) return 'malformed';
+
+  const baseOffered = (offeredMediaType.split(';', 1)[0] ?? '').trim().toLowerCase();
+  const slashIdx = baseOffered.indexOf('/');
+  const offeredType = slashIdx > 0 ? baseOffered.slice(0, slashIdx) : '';
+
+  let anyPositiveMatch = false;
+  for (const rawItem of header.split(',')) {
+    const item = rawItem.trim();
+    if (item.length === 0) return 'malformed';
+    const parts = item.split(';');
+    const mediaRange = (parts[0] ?? '').trim().toLowerCase();
+    if (!MEDIA_TYPE_TOKEN_RE.test(mediaRange)) return 'malformed';
+
+    let q = 1;
+    for (let i = 1; i < parts.length; i += 1) {
+      const param = (parts[i] ?? '').trim();
+      if (param.length === 0) return 'malformed';
+      const eqIdx = param.indexOf('=');
+      if (eqIdx <= 0) return 'malformed';
+      const key = param.slice(0, eqIdx).trim().toLowerCase();
+      const val = param.slice(eqIdx + 1).trim();
+      if (key === 'q') {
+        if (!Q_VALUE_RE.test(val)) return 'malformed';
+        q = Number(val);
+      }
+    }
+
+    if (q > 0 && offeredType.length > 0) {
+      if (
+        mediaRange === '*/*' ||
+        mediaRange === `${offeredType}/*` ||
+        mediaRange === baseOffered
+      ) {
+        anyPositiveMatch = true;
+      }
+    }
+  }
+  return anyPositiveMatch ? 'ok' : 'not-acceptable';
+}
+
+export type ByteRangeParseResult =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'range'; readonly start: number; readonly end: number }
+  | { readonly kind: 'unsatisfiable' };
+
+/**
+ * Parse a single `bytes=` Range header against `totalLength`.
+ * Non-`bytes=` units and multi-range lists return `none` (serve full 200 per RFC 9110);
+ * malformed `bytes=` syntax or out-of-bounds ranges return `unsatisfiable` (416).
+ */
+export function parseByteRange(
+  header: string | null | undefined,
+  totalLength: number,
+): ByteRangeParseResult {
+  if (header === null || header === undefined) return { kind: 'none' };
+  const trimmed = header.trim();
+  if (!/^bytes=/i.test(trimmed)) return { kind: 'none' };
+  const spec = trimmed.slice('bytes='.length).trim();
+  if (spec.length === 0) return { kind: 'unsatisfiable' };
+  if (spec.includes(',')) return { kind: 'none' };
+
+  const match = /^(\d*)-(\d*)$/.exec(spec);
+  if (match === null) return { kind: 'unsatisfiable' };
+  const rawStart = match[1] ?? '';
+  const rawEnd = match[2] ?? '';
+  if (rawStart.length === 0 && rawEnd.length === 0) return { kind: 'unsatisfiable' };
+
+  if (rawStart.length === 0) {
+    const suffix = Number(rawEnd);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0 || totalLength === 0) {
+      return { kind: 'unsatisfiable' };
+    }
+    return {
+      kind: 'range',
+      start: Math.max(0, totalLength - suffix),
+      end: totalLength - 1,
+    };
+  }
+
+  const start = Number(rawStart);
+  if (!Number.isSafeInteger(start) || start >= totalLength) {
+    return { kind: 'unsatisfiable' };
+  }
+  if (rawEnd.length === 0) {
+    return { kind: 'range', start, end: totalLength - 1 };
+  }
+  const parsedEnd = Number(rawEnd);
+  if (!Number.isSafeInteger(parsedEnd) || parsedEnd < start) {
+    return { kind: 'unsatisfiable' };
+  }
+  return {
+    kind: 'range',
+    start,
+    end: Math.min(parsedEnd, totalLength - 1),
+  };
 }
 
 /** Send an empty response with `content-length: 0` (identical for GET and HEAD). */
@@ -181,6 +313,8 @@ export function sendPublicBytes(
   extra?: Record<string, string>,
   headOnly = false,
   ifNoneMatch?: string | null,
+  ifMatch?: string | null,
+  rangeHeader?: string | null,
 ): void {
   const etag = publicEtag(releaseId, body);
   const isHtml = contentType.startsWith('text/html');
@@ -191,35 +325,64 @@ export function sendPublicBytes(
     isHtml &&
     !hasExtraCsp &&
     res.getHeader('content-security-policy') === undefined;
-  if (code === 200 && ifNoneMatchSatisfies(ifNoneMatch, etag)) {
-    res.statusCode = 304;
+
+  const applyCommon = (includeExtra: boolean): void => {
     res.setHeader('etag', etag);
     res.setHeader('content-type', contentType);
     res.setHeader('x-aiapp-release', releaseId);
-    if (extra !== undefined) {
+    if (includeExtra && extra !== undefined) {
       for (const [name, value] of Object.entries(extra)) res.setHeader(name, value);
     }
     if (needsCspFallback) {
       res.setHeader('content-security-policy', FALLBACK_HTML_CONTENT_SECURITY_POLICY);
     }
+  };
+
+  if (code === 200 && ifMatch !== null && ifMatch !== undefined && !ifMatchSatisfies(ifMatch, etag)) {
+    res.statusCode = 412;
+    res.setHeader('etag', etag);
+    res.setHeader('x-aiapp-release', releaseId);
+    res.setHeader('cache-control', 'no-store');
+    res.setHeader('content-length', '0');
     res.end();
     return;
   }
-  res.statusCode = code;
-  res.setHeader('etag', etag);
-  res.setHeader('content-type', contentType);
-  res.setHeader('content-length', String(body.byteLength));
-  res.setHeader('x-aiapp-release', releaseId);
-  if (extra !== undefined) {
-    for (const [name, value] of Object.entries(extra)) res.setHeader(name, value);
+
+  if (code === 200 && ifNoneMatchSatisfies(ifNoneMatch, etag)) {
+    res.statusCode = 304;
+    applyCommon(true);
+    res.end();
+    return;
   }
-  if (needsCspFallback) {
-    res.setHeader('content-security-policy', FALLBACK_HTML_CONTENT_SECURITY_POLICY);
+
+  let payload = body;
+  let statusCode = code;
+  if (code === 200) {
+    res.setHeader('accept-ranges', 'bytes');
+    const rangeResult = parseByteRange(rangeHeader, body.byteLength);
+    if (rangeResult.kind === 'unsatisfiable') {
+      res.statusCode = 416;
+      res.setHeader('content-range', `bytes */${body.byteLength}`);
+      res.setHeader('x-aiapp-release', releaseId);
+      res.setHeader('cache-control', 'no-store');
+      res.setHeader('content-length', '0');
+      res.end();
+      return;
+    }
+    if (rangeResult.kind === 'range') {
+      statusCode = 206;
+      payload = body.subarray(rangeResult.start, rangeResult.end + 1);
+      res.setHeader('content-range', `bytes ${rangeResult.start}-${rangeResult.end}/${body.byteLength}`);
+    }
   }
+
+  res.statusCode = statusCode;
+  res.setHeader('content-length', String(payload.byteLength));
+  applyCommon(true);
   if (headOnly) {
     res.end();
   } else {
-    res.end(body);
+    res.end(payload);
   }
 }
 
