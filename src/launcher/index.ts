@@ -193,6 +193,9 @@ export function portOfOrigin(origin: string): number | null {
  * cannot proceed without an authoritative view of the catalog).
  */
 export function listEntries(dbPath: string): CatalogView {
+  if (typeof dbPath !== 'string' || dbPath.trim().length === 0) {
+    throw new LaunchError('aiapp-core launcher: dbPath must be a non-empty string.');
+  }
   let db: DatabaseSync;
   try {
     db = openRuntimeReadOnly(dbPath);
@@ -450,6 +453,12 @@ async function closeAll(entries: LaunchedEntry[]): Promise<void> {
  * before the error is thrown.
  */
 export async function launchDev(opts: LaunchOptions): Promise<LaunchResult> {
+  if (typeof opts.dbPath !== 'string' || opts.dbPath.trim().length === 0) {
+    throw new LaunchError('aiapp-core launcher: dbPath must be a non-empty string.');
+  }
+  if (typeof opts.workDir !== 'string' || opts.workDir.trim().length === 0) {
+    throw new LaunchError('aiapp-core launcher: workDir must be a non-empty string.');
+  }
   const dbPath = path.resolve(opts.dbPath);
   const workDir = path.resolve(opts.workDir);
 

@@ -239,8 +239,11 @@ export function resolveSharedExternals(
     }
 
     const owningPackage = packageNameOfSpecifier(entry.specifier);
-    const providedVersion =
-      args.hostProvidedExternals[entry.specifier] ?? args.hostProvidedExternals[owningPackage];
+    const providedVersion = Object.hasOwn(args.hostProvidedExternals, entry.specifier)
+      ? args.hostProvidedExternals[entry.specifier]
+      : Object.hasOwn(args.hostProvidedExternals, owningPackage)
+        ? args.hostProvidedExternals[owningPackage]
+        : undefined;
     if (providedVersion === undefined) {
       throw new ContractError(
         `${args.where}: host does not provide required shared external "${entry.specifier}" (owning package "${owningPackage}")`,
