@@ -20,7 +20,12 @@ import { CatalogUnavailableError, resolveActiveEntry } from '../src/runtime/cata
 import { mintSyntheticSessionToken, verifySyntheticSessionToken } from '../src/runtime/identity.js';
 import { createLoaderGateway } from '../src/runtime/loader/index.js';
 import { materializeWorkerdModuleGraph } from '../src/runtime/loader/module-graph.js';
-import { sendPublicBytes } from '../src/runtime/public-response.js';
+import {
+  applyBaselineSecurityHeaders,
+  sendEmpty,
+  sendPublicBytes,
+  sendText,
+} from '../src/runtime/public-response.js';
 
 const ACTIVE_RELEASE_ID = `sha256:${'a'.repeat(64)}`;
 
@@ -361,4 +366,19 @@ test('resolveActiveEntry and createLoaderGateway fail closed on corrupt lock_jso
       }),
     ContractError,
   );
+});
+
+test('sendEmpty and sendText set cache-control no-store on >=400 error responses alongside nosniff', () => {
+  const res404 = new ServerResponse(new IncomingMessage(new Socket()));
+  applyBaselineSecurityHeaders(res404);
+  sendEmpty(res404, 404);
+  assert.equal(res404.getHeader('x-content-type-options'), 'nosniff');
+  assert.equal(res404.getHeader('cache-control'), 'no-store');
+
+  const res503 = new ServerResponse(new IncomingMessage(new Socket()));
+  applyBaselineSecurityHeaders(res503);
+  sendText(res503, 503, 'unavailable\n', { 'retry-after': '1' });
+  assert.equal(res503.getHeader('x-content-type-options'), 'nosniff');
+  assert.equal(res503.getHeader('cache-control'), 'no-store');
+  assert.equal(res503.getHeader('retry-after'), '1');
 });

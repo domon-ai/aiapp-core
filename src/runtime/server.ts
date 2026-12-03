@@ -1128,20 +1128,9 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         return;
       }
 
-      let input: unknown;
-      try {
-        const raw = await readBody(req, state.maxHostBodyBytes);
-        input = raw.length === 0 ? null : (JSON.parse(raw.toString('utf8')) as unknown);
-      } catch (err) {
-        if (err instanceof RequestBodyTooLargeError) {
-          sendJson(res, 413, { error: 'payload_too_large', message: err.message }, undefined, {
-            connection: 'close',
-          });
-        } else {
-          sendJsonError(res, 400, `invalid JSON body: ${describeError(err)}`);
-        }
-        return;
-      }
+      const bodyResult = await readJsonRequestBody(req, res, state.maxHostBodyBytes);
+      if (!bodyResult.ok) return;
+      const input = bodyResult.value;
 
       const dshKernelErr = validateLockDshKernel(lock);
       if (dshKernelErr !== null) {
@@ -1653,14 +1642,9 @@ async function handleServiceDispatch(
     return;
   }
 
-  let input: unknown;
-  try {
-    const raw = await readBody(req);
-    input = raw.length === 0 ? null : (JSON.parse(raw.toString('utf8')) as unknown);
-  } catch (err) {
-    sendJsonError(res, 400, `invalid JSON body: ${describeError(err)}`);
-    return;
-  }
+  const bodyResult = await readJsonRequestBody(req, res, state.maxHostBodyBytes);
+  if (!bodyResult.ok) return;
+  const input = bodyResult.value;
 
   const dshKernelErr = validateLockDshKernel(managed.lock);
   if (dshKernelErr !== null) {
@@ -1834,6 +1818,27 @@ function parseJsonSafe(text: string, fallback: unknown): unknown {
 // JSON response helpers (internal GET /_aiapp/stats and POST routes)
 // ---------------------------------------------------------------------------
 
+async function readJsonRequestBody(
+  req: IncomingMessage,
+  res: ServerResponse,
+  maxBytes: number,
+): Promise<{ ok: true; value: unknown } | { ok: false }> {
+  try {
+    const raw = await readBody(req, maxBytes);
+    const value: unknown = raw.length === 0 ? null : JSON.parse(raw.toString('utf8'));
+    return { ok: true, value };
+  } catch (err) {
+    if (err instanceof RequestBodyTooLargeError) {
+      sendJson(res, 413, { error: 'payload_too_large', message: err.message }, undefined, {
+        connection: 'close',
+      });
+    } else {
+      sendJsonError(res, 400, `invalid JSON body: ${describeError(err)}`);
+    }
+    return { ok: false };
+  }
+}
+
 function sendJson(
   res: ServerResponse,
   code: number,
@@ -1845,6 +1850,9 @@ function sendJson(
   res.statusCode = code;
   res.setHeader('content-type', 'application/json; charset=utf-8');
   res.setHeader('content-length', String(Buffer.byteLength(body)));
+  if (code >= 400 && res.getHeader('cache-control') === undefined) {
+    res.setHeader('cache-control', 'no-store');
+  }
   if (releaseId !== undefined) res.setHeader('x-aiapp-release', releaseId);
   if (extra !== undefined) {
     for (const [name, headerVal] of Object.entries(extra)) res.setHeader(name, headerVal);
