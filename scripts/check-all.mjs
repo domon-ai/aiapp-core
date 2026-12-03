@@ -573,6 +573,42 @@ async function checkSharedExternalsDeduplication() {
   return `shared externals deduplication, precedence, and conflict fail-closed verified (${String(auditedExternals)} example export rules audited)`;
 }
 
+async function checkStagingTopologyAndContract() {
+  const stagingMod = await import(
+    pathToFileURL(path.join(DIST_DIR, 'control', 'staging-config.js')).href
+  );
+
+  const builtArtifact = stagingMod.buildStagingTopologyArtifact();
+  const parsedBuilt = stagingMod.parseStagingTopology(builtArtifact, 'builtStagingTopology');
+  const computedDigest = stagingMod.computeStagingTopologyDigest(parsedBuilt);
+  assert.equal(
+    builtArtifact.topologyDigest,
+    computedDigest,
+    'built staging topology digest must match computeStagingTopologyDigest',
+  );
+
+  const syncPath = path.join(tmpdir(), 'aiapp-6repo-sync', 'staging-topology.json');
+  let syncDetail = 'sync artifact absent (CI/isolated mode)';
+  if (existsSync(syncPath)) {
+    const syncRaw = JSON.parse(readFileSync(syncPath, 'utf8'));
+    const parsedSync = stagingMod.parseStagingTopology(syncRaw, syncPath);
+    const syncComputedDigest = stagingMod.computeStagingTopologyDigest(parsedSync);
+    assert.equal(
+      syncRaw.topologyDigest,
+      syncComputedDigest,
+      `${syncPath} topologyDigest must match its parsed contract`,
+    );
+    assert.equal(
+      syncComputedDigest,
+      computedDigest,
+      `${syncPath} digest (${syncComputedDigest}) drifted from buildStagingTopologyArtifact() (${computedDigest})`,
+    );
+    syncDetail = `sync artifact digest matched (${computedDigest.slice(0, 19)}...)`;
+  }
+
+  return `${String(Object.keys(parsedBuilt.repos).length)} repos verified, ${syncDetail}`;
+}
+
 function checkCoreAndRegressionSuites() {
   const stdout = runSubprocess(
     PLAYWRIGHT_BIN,
@@ -596,6 +632,7 @@ async function main() {
     { id: 'workers-dry-run', run: () => checkWorkersDryRun() },
     { id: 'scoped-id-policy', run: () => checkScopedIdPolicy() },
     { id: 'shared-externals-dedup', run: () => checkSharedExternalsDeduplication() },
+    { id: 'staging-topology-contract', run: () => checkStagingTopologyAndContract() },
     { id: 'core-regression-suites', run: () => checkCoreAndRegressionSuites() },
   ];
 
