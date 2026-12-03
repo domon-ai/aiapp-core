@@ -33,7 +33,11 @@
 // 404 (no host route provisioned — the pre-existing behavior).
 //
 // The runtime never writes the database, never migrates, never creates files,
-// exposes no write route, and never links src/control/**. Every response
+// exposes no write route, and never links src/control/**. Advisory verdicts
+// reach it only through a trusted observer function (see
+// advisory-observability.ts) and surface solely as observability — the
+// `x-aiapp-advisory` header and the `/_aiapp/health` readiness payload —
+// never as enforcement. Every response
 // starts from the baseline security headers (see public-response.ts); HTML
 // responses add the fallback CSP unless one is already set; `/host/*`
 // responses are never cached and cap request bodies at `maxHostBodyBytes`
@@ -62,6 +66,15 @@ import {
   verifyPageRelease,
 } from './catalog.js';
 import type { EntryResolution, ManagedServiceResolution } from './catalog.js';
+import {
+  advisoryHeaderValues,
+  referencedExportsOf,
+} from './advisory-observability.js';
+import type {
+  AdvisoryObservation,
+  AdvisoryObserver,
+  AdvisorySubjectRef,
+} from './advisory-observability.js';
 import {
   checkSessionReleaseBinding,
   computeExecutorHostKey,
@@ -392,6 +405,8 @@ export interface RuntimeState {
   readonly onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
   /** Optional entry resolver override for isolated unit/fixture tests; production always uses `resolveActiveEntry`. */
   readonly resolveEntry?: typeof resolveActiveEntry;
+  /** Optional trusted advisory observer (W15); observability only, never enforcement. */
+  readonly findAdvisories?: AdvisoryObserver;
 }
 
 export function createRuntimeState(init: {
@@ -407,6 +422,7 @@ export function createRuntimeState(init: {
   isLoopback?: boolean;
   onBeforeHostDispatch?: DevServerOptions['onBeforeHostDispatch'];
   resolveEntry?: typeof resolveActiveEntry;
+  findAdvisories?: AdvisoryObserver;
   frameEmbeddingPolicy?: FrameEmbeddingPolicy;
 }): RuntimeState {
   return {
@@ -430,6 +446,7 @@ export function createRuntimeState(init: {
     frameEmbeddingPolicy: init.frameEmbeddingPolicy ?? FRAME_EMBEDDING_DENY_POLICY,
     onBeforeHostDispatch: init.onBeforeHostDispatch,
     resolveEntry: init.resolveEntry,
+    findAdvisories: init.findAdvisories,
   };
 }
 
@@ -509,6 +526,20 @@ export type StartDevServerOptions = DevServerOptions & {
    * the `/host` namespace — aborts startup.
    */
   frameEmbeddingPolicy?: FrameEmbeddingPolicy;
+  /**
+   * Optional advisory observer (W15 observability seam). Called at most once
+   * per request with the resolved entry as the advisory subject (appId,
+   * environment, serving releaseId, the `x-aiapp-page-release` binding when
+   * the request carries it, and the lock's export dependencies). Its verdicts
+   * surface ONLY as the `x-aiapp-advisory` response header and the
+   * `GET /_aiapp/health` payload — they never change a status code, so the
+   * 401 session verdict, the 409 reload_required verdict and revocation-based
+   * 410s keep their exact semantics. Supplied by the control plane (e.g.
+   * `advisoryObserverFromStore` over the release-advisory model); the runtime
+   * never links src/control. A throwing observer is logged and read as "no
+   * advisories" — observability must never break serving.
+   */
+  findAdvisories?: AdvisoryObserver;
 };
 
 export async function startDevServer(opts: StartDevServerOptions): Promise<DevServer> {
@@ -599,6 +630,7 @@ export async function startDevServer(opts: StartDevServerOptions): Promise<DevSe
     demoSessionUser: opts.demoSessionUser,
     verifySession: opts.verifySession,
     onBeforeHostDispatch: opts.onBeforeHostDispatch,
+    findAdvisories: opts.findAdvisories,
     frameEmbeddingPolicy,
   });
   const server = http.createServer((req, res) => {
@@ -737,6 +769,14 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
 
   const { releaseId, lock } = resolution;
 
+  // Advisory observability: the header is attached before every gate so
+  // 401/409/410 responses carry it too; the verdict never changes a status.
+  const advisoryMatches = observeAdvisories(state, resolution, req, lock);
+  if (advisoryMatches.length > 0) {
+    const headerValues = advisoryHeaderValues(advisoryMatches);
+    if (headerValues.length > 0) res.setHeader('x-aiapp-advisory', headerValues);
+  }
+
   let pathname: string;
   try {
     pathname = new URL(req.url ?? '/', 'http://aiapp-core.invalid').pathname;
@@ -842,6 +882,20 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           releaseId,
           headOnly,
         );
+        return;
+      }
+
+      // GET /_aiapp/health -> readiness probe: the serving tuple plus the
+      // advisory observations for THIS release (empty when no observer is
+      // configured or nothing is active; strictly GET-only, never HEAD, and
+      // never cacheable — the verdict is per-request state).
+      if (pathname === '/_aiapp/health') {
+        if (method === 'GET') {
+          res.setHeader('cache-control', 'no-store');
+          sendJson(res, 200, healthPayload(resolution, advisoryMatches), releaseId);
+        } else {
+          sendEmpty(res, 404);
+        }
         return;
       }
 
@@ -1105,6 +1159,53 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       }
     }
   }
+}
+
+/**
+ * Judge the request's advisory subject through the trusted observer. No
+ * observer configured, or an observer that throws: an empty list — the log
+ * keeps the failure, serving never breaks, and no header is attached.
+ */
+function observeAdvisories(
+  state: RuntimeState,
+  resolution: Extract<EntryResolution, { status: 'ok' }>,
+  req: IncomingMessage,
+  lock: CompositionLock,
+): AdvisoryObservation[] {
+  const observer = state.findAdvisories;
+  if (observer === undefined) return [];
+  const subject: AdvisorySubjectRef = {
+    appId: resolution.appId,
+    environment: resolution.environment,
+    releaseId: resolution.releaseId,
+    pageReleaseId: headerValue(req, PAGE_RELEASE_HEADER),
+    referencedExports: referencedExportsOf(lock),
+  };
+  try {
+    return [...observer(subject)];
+  } catch (err) {
+    process.stderr.write(`aiapp-core: advisory observer failed: ${describeError(err)}\n`);
+    return [];
+  }
+}
+
+/** The readiness-probe payload: the serving tuple plus its advisory observations. */
+function healthPayload(
+  resolution: Extract<EntryResolution, { status: 'ok' }>,
+  advisories: readonly AdvisoryObservation[],
+): Record<string, unknown> {
+  return {
+    status: 'ok',
+    appId: resolution.appId,
+    environment: resolution.environment,
+    releaseId: resolution.releaseId,
+    advisories: advisories.map((match) => ({
+      advisoryId: match.advisoryId,
+      kind: match.kind,
+      impact: match.impact,
+      action: match.action,
+    })),
+  };
 }
 
 /** First header value of `name`, or null when absent/empty. */

@@ -418,6 +418,116 @@ export function listActiveReleases(dbPath: string): Array<{ appId: string; envir
   }
 }
 
+/** The (appId, environment) tuple a public-detail discovery is scoped to. */
+export interface PublicDetailQuery {
+  appId: string;
+  environment: string;
+}
+
+/**
+ * Discovery of the immutable summary another app has published for its
+ * `public-detail` artifact (W15): the ACTIVE release of exactly
+ * (appId, environment), its content-derived releaseId, and the locked sha256
+ * digest + byte size of the release's `public-detail` artifact.
+ *
+ * Fail-closed semantics:
+ * - Unknown tuple, empty pointer, revoked release, a release whose
+ *   static-scope export dependency is revoked in `published_exports` (the
+ *   serving runtime answers revoked for that content), or a release without a
+ *   `public-detail` artifact: `{ status: 'not-found' }` — never a guess.
+ * - A dangling active-release pointer or an unparsable stored lock is a
+ *   catalog inconsistency and throws CatalogUnavailableError (the 503-able
+ *   signal).
+ * - Strictly scoped to the queried tuple: no other app, environment, or
+ *   release can ever be returned.
+ *
+ * The query is content-level truth about the release itself; entry
+ * (origin-routing) revocation is orthogonal and deliberately not consulted.
+ * Purely read-only: opens and closes its own read-only connection.
+ */
+export type PublicDetailResolution =
+  | {
+      status: 'ok';
+      appId: string;
+      environment: string;
+      releaseId: Digest;
+      digest: Digest;
+      byteSize: number;
+    }
+  | { status: 'not-found' };
+
+export function resolvePublicDetailDigest(dbPath: string, query: PublicDetailQuery): PublicDetailResolution {
+  const db = openRuntimeReadOnly(dbPath);
+  try {
+    const appEnv = db
+      .prepare(
+        'SELECT active_release_id AS activeReleaseId FROM app_environments WHERE app_id = ? AND environment = ?',
+      )
+      .get(query.appId, query.environment);
+    if (appEnv === undefined) return { status: 'not-found' };
+    const releaseId = readStringOrNull(appEnv, 'activeReleaseId');
+    if (releaseId === null || releaseId === '') return { status: 'not-found' };
+
+    const hasRevokedCol = hasReleaseRevokedColumn(db);
+    const release = db
+      .prepare(
+        hasRevokedCol
+          ? 'SELECT lock_json AS lockJson, revoked AS revoked FROM releases WHERE id = ?'
+          : 'SELECT lock_json AS lockJson FROM releases WHERE id = ?',
+      )
+      .get(releaseId);
+    if (release === undefined) {
+      throw new CatalogUnavailableError(
+        `catalog inconsistent: app ${query.appId}/${query.environment} points to missing release ${releaseId}`,
+      );
+    }
+    if (hasRevokedCol && Number(release['revoked']) !== 0) {
+      return { status: 'not-found' };
+    }
+
+    if (hasTable(db, 'release_export_deps') && hasTable(db, 'published_exports')) {
+      const revokedStaticDep = db
+        .prepare(
+          `SELECT 1
+           FROM release_export_deps red
+           JOIN published_exports pe
+             ON pe.source_kind = red.source_kind
+            AND pe.package_id = red.package_id
+            AND pe.package_version = red.package_version
+            AND pe.export_name = red.export_name
+           WHERE red.release_id = ?
+             AND red.scope = 'static'
+             AND pe.revoked != 0
+           LIMIT 1`,
+        )
+        .get(releaseId);
+      if (revokedStaticDep !== undefined) {
+        return { status: 'not-found' };
+      }
+    }
+
+    const lock = parseLockJson(readString(release, 'lockJson'), releaseId);
+    const detail = lock.artifacts.find((artifact) => artifact.role === 'public-detail');
+    if (detail === undefined) return { status: 'not-found' };
+    return {
+      status: 'ok',
+      appId: query.appId,
+      environment: query.environment,
+      releaseId,
+      digest: detail.digest,
+      byteSize: detail.byteSize,
+    };
+  } catch (err) {
+    if (err instanceof CatalogUnavailableError) throw err;
+    throw new CatalogUnavailableError(
+      `catalog unavailable: failed to resolve public-detail for ${query.appId}/${query.environment}`,
+      { cause: err },
+    );
+  } finally {
+    closeQuietly(db);
+  }
+}
+
 /**
  * Check whether an app-level host service has been explicitly revoked in
  * `revoked_app_services`. Compatible with pre-0004 databases (returns false).
