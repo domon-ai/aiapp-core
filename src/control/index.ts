@@ -9,10 +9,11 @@
 //   keep their flag bits untouched.
 // - adminReadState: management-side snapshot for acceptance comparisons.
 // - release-admin (prepareActivation/activateRelease/getReleaseStatus,
-//   re-exported below): candidate precheck and guarded CAS switching of the
-//   app release pointer (activation and rollback alike); on a generation
-//   mismatch it reports ReleaseGenerationConflict and keeps the current
-//   state — never an automatic retry against a new generation.
+//   listReleases/rollbackRelease, re-exported below): candidate precheck and
+//   guarded CAS switching of the app release pointer (activation and rollback
+//   alike); on a generation mismatch it reports ReleaseGenerationConflict and
+//   keeps the current state — never an automatic retry against a new
+//   generation.
 // - entry-admin (bindEntry/revokeEntry/listEntries, re-exported below):
 //   formal entry management — revocation flips only the entries row
 //   (revoked=1, binding_generation+1); releases and the app release
@@ -430,16 +431,21 @@ export type {
 export {
   activateRelease,
   getReleaseStatus,
+  listReleases,
   prepareActivation,
   ReleaseGenerationConflict,
   ReleaseLockTimeoutError,
   revokeRelease,
+  rollbackRelease,
 } from './release-admin.js';
 export type {
   ActivateResult,
+  ListedRelease,
   PrepareResult,
   RegisteredRelease,
+  ReleaseList,
   ReleaseStatus,
+  RollbackResult,
 } from './release-admin.js';
 
 // Published export & service revocation administration, implemented in
