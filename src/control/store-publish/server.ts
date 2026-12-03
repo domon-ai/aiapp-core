@@ -636,6 +636,7 @@ function sendJson(
   statusCode: number,
   body: Record<string, unknown>,
   extraHeaders?: Record<string, string>,
+  headOnly = false,
 ): void {
   if (res.writableEnded) return;
   const payload = JSON.stringify(body);
@@ -646,7 +647,31 @@ function sendJson(
     ...STORE_PUBLISH_SECURITY_HEADERS,
   };
   res.writeHead(statusCode, headers);
+  if (headOnly) {
+    res.end();
+    return;
+  }
   res.end(payload);
+}
+
+const MAX_HEADER_COUNT = 100;
+const MAX_SINGLE_HEADER_BYTES = 8192;
+const MAX_TOTAL_HEADER_BYTES = 16384;
+
+function headersExceedLimit(rawHeaders: readonly string[]): boolean {
+  const pairCount = Math.floor(rawHeaders.length / 2);
+  if (pairCount > MAX_HEADER_COUNT) return true;
+  let totalBytes = 0;
+  for (let i = 0; i < rawHeaders.length; i += 2) {
+    const nameBytes = Buffer.byteLength(rawHeaders[i] ?? '', 'utf8');
+    const valueBytes = Buffer.byteLength(rawHeaders[i + 1] ?? '', 'utf8');
+    if (nameBytes > MAX_SINGLE_HEADER_BYTES || valueBytes > MAX_SINGLE_HEADER_BYTES) {
+      return true;
+    }
+    totalBytes += nameBytes + valueBytes;
+    if (totalBytes > MAX_TOTAL_HEADER_BYTES) return true;
+  }
+  return false;
 }
 
 /** Deterministic weak ETag over the exact serialized response payload. */
@@ -1207,11 +1232,25 @@ export async function startStorePublishServer(
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const method = (req.method ?? 'GET').toUpperCase();
+    const headOnly = method === 'HEAD';
+    if (headersExceedLimit(req.rawHeaders)) {
+      sendJson(
+        res,
+        431,
+        {
+          error: 'request-header-fields-too-large',
+          message: 'request headers exceed maximum allowed size',
+        },
+        { connection: 'close' },
+        headOnly,
+      );
+      return;
+    }
     let url: URL;
     try {
       url = new URL(req.url ?? '/', `http://${STORE_PUBLISH_LOOPBACK_HOST}`);
     } catch {
-      sendJson(res, 400, { error: 'invalid-request', message: 'malformed request URL' });
+      sendJson(res, 400, { error: 'invalid-request', message: 'malformed request URL' }, undefined, headOnly);
       return;
     }
 
@@ -1223,20 +1262,20 @@ export async function startStorePublishServer(
     const rollbackMatch = ROLLBACK_ROUTE_RE.exec(pathname);
 
     if (!isPublishRoute && !isStatusRoute && !opMatch && releasesMatch === null && rollbackMatch === null) {
-      sendJson(res, 404, { error: 'not-found', message: 'route not found' });
+      sendJson(res, 404, { error: 'not-found', message: 'route not found' }, undefined, headOnly);
       return;
     }
 
     if (isPublishRoute && method !== 'POST') {
-      sendJson(res, 405, { error: 'method-not-allowed', message: 'POST required' }, { allow: 'POST' });
+      sendJson(res, 405, { error: 'method-not-allowed', message: 'POST required' }, { allow: 'POST' }, headOnly);
       return;
     }
     if (rollbackMatch !== null && method !== 'POST') {
-      sendJson(res, 405, { error: 'method-not-allowed', message: 'POST required' }, { allow: 'POST' });
+      sendJson(res, 405, { error: 'method-not-allowed', message: 'POST required' }, { allow: 'POST' }, headOnly);
       return;
     }
     if ((isStatusRoute || opMatch !== null || releasesMatch !== null) && method !== 'GET') {
-      sendJson(res, 405, { error: 'method-not-allowed', message: 'GET required' }, { allow: 'GET' });
+      sendJson(res, 405, { error: 'method-not-allowed', message: 'GET required' }, { allow: 'GET' }, headOnly);
       return;
     }
 
