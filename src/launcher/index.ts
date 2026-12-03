@@ -249,14 +249,24 @@ export function listEntries(dbPath: string): CatalogView {
       if (typeof appId !== 'string' || typeof environment !== 'string') {
         throw new LaunchError(`aiapp-core launcher: catalog entries.app_id/environment is not a string`);
       }
-      const isCanonical = hasCanonicalColumn
-        ? Number(row['isCanonical']) !== 0
-        : declaredPrimaryByTuple?.get(tupleKey(appId, environment)) === origin;
+      if (typeof revoked !== 'number' || !Number.isSafeInteger(revoked)) {
+        throw new LaunchError(`aiapp-core launcher: catalog entries.revoked is not a safe integer`);
+      }
+      let isCanonical: boolean;
+      if (hasCanonicalColumn) {
+        const rawCanonical = row['isCanonical'];
+        if (typeof rawCanonical !== 'number' || !Number.isSafeInteger(rawCanonical)) {
+          throw new LaunchError(`aiapp-core launcher: catalog entries.is_canonical is not a safe integer`);
+        }
+        isCanonical = rawCanonical !== 0;
+      } else {
+        isCanonical = declaredPrimaryByTuple?.get(tupleKey(appId, environment)) === origin;
+      }
       return {
         origin,
         appId,
         environment,
-        revoked: Number(revoked) !== 0,
+        revoked: revoked !== 0,
         isCanonical,
       };
     });

@@ -11,16 +11,24 @@ import { publishExport, readPublishedExport } from '../src/control/exports-admin
 import { prepareDshKernel, readDshKernelBase, SUPPORTED_DSH_KERNELS } from '../src/control/kernel-admin.js';
 import { formatLaunchSummary, launchDev } from '../src/launcher/index.js';
 
+function parsePortValue(raw: string, flagName: string): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`${flagName} expects an integer in 1..65535`);
+  }
+  const port = Number(raw);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`${flagName} expects an integer in 1..65535`);
+  }
+  return port;
+}
+
 function parsePorts(raw: string | undefined): number[] | undefined {
   if (raw === undefined) return undefined;
-  const parts = raw
-    .split(',')
-    .map((p) => p.trim())
-    .filter(Boolean);
-  if (parts.length === 0 || parts.some((p) => !/^\d+$/.test(p))) {
-    throw new Error('--ports expects comma-separated port numbers');
+  const parts = raw.split(',').map((p) => p.trim());
+  if (parts.length === 0 || parts.some((p) => p.length === 0)) {
+    throw new Error('--ports expects comma-separated port numbers in 1..65535');
   }
-  return parts.map(Number);
+  return parts.map((p) => parsePortValue(p, '--ports'));
 }
 
 function parseArgs(argv: string[]): {
@@ -37,10 +45,10 @@ function parseArgs(argv: string[]): {
     const arg = argv[i]!;
     if (arg === '--port') {
       const value = argv[++i];
-      if (value === undefined || !/^\d+$/.test(value)) {
-        throw new Error('--port expects a number');
+      if (value === undefined) {
+        throw new Error('--port expects an integer in 1..65535');
       }
-      ports = [Number(value)];
+      ports = [parsePortValue(value.trim(), '--port')];
     } else if (arg === '--ports') {
       ports = parsePorts(argv[++i]);
     } else if (arg === '--user') {
