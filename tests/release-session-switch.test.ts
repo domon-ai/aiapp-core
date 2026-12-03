@@ -15,14 +15,16 @@
  *      normally on /host/*; unbound sessions are unaffected.
  *   2. After `activateRelease` switches to R2, the same R1-bound token is
  *      refused 401 BEFORE any dispatch; a freshly minted (R2, generation 1)
- *      session passes; unbound sessions are unaffected. `revokeRelease` of R1
- *      keeps the R1 binding refused.
+ *      session passes; unbound sessions are unaffected.
  *   3. After `rollbackRelease` back to R1 the generation has advanced, so a
  *      session bound to the old (R1, generation 0) stays refused even though
  *      the releaseId matches again; a session matching the new active
  *      (releaseId, generation) passes; unbound sessions keep full backward
  *      compatibility.
- *   4. Token parsing treats binding fields strictly: malformed payloads
+ *   4. After switching back to R2 and `revokeRelease` of R1, any R1-bound
+ *      session is refused 401 even at the current generation; R2-bound
+ *      sessions are unaffected.
+ *   5. Token parsing treats binding fields strictly: malformed payloads
  *      (non-string releaseId, non-integer/negative generation) verify as null.
  */
 import { expect, test } from '@playwright/test';
@@ -336,29 +338,7 @@ test.describe('release session switch gate', () => {
     expect(plain.status).toBe(200);
   });
 
-  test('3. revokeRelease of R1: the R1-bound session stays refused; R2-bound sessions unaffected', async () => {
-    const f = fixture();
-    const revoked = revokeRelease({ dbPath: f.dbPath, appId: APP_ID, environment: ENVIRONMENT, releaseId: f.releaseR1 });
-    expect(revoked).toEqual({ releaseId: f.releaseR1, revoked: true });
-
-    const refused = await postHost(f.server.origin, mint({
-      id: 'r1-bound-user',
-      scopes: ['greet'],
-      releaseId: f.releaseR1,
-      generation: 0,
-    }));
-    expect(refused.status).toBe(401);
-
-    const fresh = await postHost(f.server.origin, mint({
-      id: 'r2-bound-user',
-      scopes: ['greet'],
-      releaseId: f.releaseR2,
-      generation: 1,
-    }));
-    expect(fresh.status).toBe(200);
-  });
-
-  test('4. rollbackRelease to R1 advances the generation: stale bindings stay refused; current binding passes', async () => {
+  test('3. rollbackRelease to R1 advances the generation: stale bindings stay refused; current binding passes', async () => {
     const f = fixture();
     const staleGenerationToken = mint({
       id: 'r1-oldgen-user',
@@ -399,6 +379,54 @@ test.describe('release session switch gate', () => {
     const plain = await postHost(f.server.origin, mint({ id: 'plain-user', scopes: ['greet'] }));
     expect(plain.status).toBe(200);
     expect(JSON.parse(plain.body)).toMatchObject({ userId: 'plain-user' });
+  });
+
+  test('4. revokeRelease of R1 while R2 is active: every R1-bound session is refused 401; R2 sessions pass', async () => {
+    const f = fixture();
+    const prep = prepareActivation({
+      dbPath: f.dbPath,
+      workDir: f.workDir,
+      appId: APP_ID,
+      environment: ENVIRONMENT,
+      targetReleaseId: f.releaseR2,
+    });
+    expect(prep.expectedReleaseGeneration).toBe(2);
+    activateRelease({
+      dbPath: f.dbPath,
+      workDir: f.workDir,
+      appId: APP_ID,
+      environment: ENVIRONMENT,
+      targetReleaseId: prep.targetReleaseId,
+      expectedReleaseGeneration: prep.expectedReleaseGeneration,
+    });
+
+    const revoked = revokeRelease({ dbPath: f.dbPath, appId: APP_ID, environment: ENVIRONMENT, releaseId: f.releaseR1 });
+    expect(revoked).toEqual({ releaseId: f.releaseR1, revoked: true });
+
+    const staleGeneration = await postHost(f.server.origin, mint({
+      id: 'r1-oldgen-user',
+      scopes: ['greet'],
+      releaseId: f.releaseR1,
+      generation: 2,
+    }));
+    expect(staleGeneration.status).toBe(401);
+
+    const currentGeneration = await postHost(f.server.origin, mint({
+      id: 'r1-revokedgen-user',
+      scopes: ['greet'],
+      releaseId: f.releaseR1,
+      generation: 3,
+    }));
+    expect(currentGeneration.status).toBe(401);
+
+    const fresh = await postHost(f.server.origin, mint({
+      id: 'r2-bound-user',
+      scopes: ['greet'],
+      releaseId: f.releaseR2,
+      generation: 3,
+    }));
+    expect(fresh.status).toBe(200);
+    expect(JSON.parse(fresh.body)).toEqual({ ok: true, service: 'greet', userId: 'r2-bound-user' });
   });
 
   test('5. token parsing validates binding fields strictly and round-trips well-formed ones', () => {
