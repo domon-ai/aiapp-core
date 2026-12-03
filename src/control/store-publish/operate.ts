@@ -46,13 +46,21 @@ import {
 import type { CompositionLock, Digest } from '../../contracts/index.js';
 import { runMigrations, verifyLockArtifacts, verifyWorkDirArtifacts } from '../index.js';
 import { requireVerifiedDshKernelBaseForLock } from '../kernel-admin.js';
-import { ReleaseGenerationConflict, ReleaseLockTimeoutError } from '../release-admin.js';
+import {
+  listReleases,
+  ReleaseGenerationConflict,
+  ReleaseLockTimeoutError,
+  rollbackRelease,
+} from '../release-admin.js';
 import {
   CandidateNotFound,
   CandidateRevoked,
   CandidateValidationError,
   InvalidPublishInput,
   OperationConflict,
+  RollbackTargetNotFound,
+  RollbackTargetRevoked,
+  RollbackTargetUnavailable,
   ScopeViolation,
   StorePublishError,
 } from './types.js';
@@ -61,14 +69,19 @@ import type {
   GetOperationResult,
   OperationLedgerSummary,
   StorePublishOperationInput,
+  StorePublishReleaseList,
   StorePublishResult,
   StorePublishScope,
   StorePublishStatus,
+  StoreRollbackOperationInput,
+  StoreRollbackResult,
   UnknownOperationResult,
 } from './types.js';
 
 const DEFAULT_BUSY_TIMEOUT_MS = 2000;
 const OPERATION_NAME = 'storePublishOperation';
+const ROLLBACK_OPERATION_NAME = 'rollbackStoreRelease';
+const MAX_RELEASE_LIST_LIMIT = 100;
 
 type Row = Record<string, unknown>;
 
@@ -439,6 +452,154 @@ export function getStorePublishStatus(opts: {
       // Preserve read-only snapshot result.
     }
   }
+}
+
+/**
+ * Strictly read-only newest-first release list for one `(appId, environment)`
+ * tuple (bounded `limit`, default 20, max 100). Bridges the Wave 11
+ * `listReleases` snapshot into the store-publish surface. Like
+ * `getStorePublishStatus`, a missing catalog database reads as an empty
+ * snapshot; the connection never runs migrations or writes.
+ */
+export function listStoreReleases(input: {
+  dbPath: string;
+  appId: string;
+  environment: string;
+  limit?: number;
+}): StorePublishReleaseList {
+  const { dbPath, appId, environment } = input;
+  if (typeof dbPath !== 'string' || dbPath.trim() === '') {
+    throw new InvalidPublishInput('dbPath', 'listStoreReleases: dbPath must be a non-empty string');
+  }
+  if (typeof appId !== 'string' || appId.trim() === '') {
+    throw new InvalidPublishInput('appId', 'listStoreReleases: appId must be a non-empty string');
+  }
+  if (typeof environment !== 'string' || environment.trim() === '') {
+    throw new InvalidPublishInput('environment', 'listStoreReleases: environment must be a non-empty string');
+  }
+  if (
+    input.limit !== undefined &&
+    (typeof input.limit !== 'number' ||
+      !Number.isSafeInteger(input.limit) ||
+      input.limit < 1 ||
+      input.limit > MAX_RELEASE_LIST_LIMIT)
+  ) {
+    throw new InvalidPublishInput(
+      'limit',
+      `listStoreReleases: limit must be a safe integer between 1 and ${MAX_RELEASE_LIST_LIMIT}, got ${String(input.limit)}`,
+    );
+  }
+
+  if (!existsSync(dbPath)) {
+    return { appId, environment, activeReleaseId: null, releaseGeneration: 0, releases: [] };
+  }
+
+  return listReleases({ dbPath, appId, environment, limit: input.limit });
+}
+
+/**
+ * Roll the `(appId, environment)` release pointer back to an explicit
+ * `targetReleaseId` or to the newest unrevoked release that is not currently
+ * active. Bridges the Wave 11 `rollbackRelease` guarded CAS: generation drift
+ * surfaces as `ReleaseGenerationConflict` (HTTP 409), while revoked, unknown,
+ * or unavailable targets surface as the typed store-publish errors mapped to
+ * HTTP 400/404. Never touches entries or the publish idempotency ledger.
+ */
+export function rollbackStoreRelease(input: StoreRollbackOperationInput): StoreRollbackResult {
+  if (typeof input.dbPath !== 'string' || input.dbPath.trim() === '') {
+    throw new InvalidPublishInput('dbPath', `${ROLLBACK_OPERATION_NAME}: dbPath must be a non-empty string`);
+  }
+  if (typeof input.appId !== 'string' || input.appId.trim() === '') {
+    throw new InvalidPublishInput('appId', `${ROLLBACK_OPERATION_NAME}: appId must be a non-empty string`);
+  }
+  if (typeof input.environment !== 'string' || input.environment.trim() === '') {
+    throw new InvalidPublishInput(
+      'environment',
+      `${ROLLBACK_OPERATION_NAME}: environment must be a non-empty string`,
+    );
+  }
+  if (
+    typeof input.expectedGeneration !== 'number' ||
+    !Number.isSafeInteger(input.expectedGeneration) ||
+    input.expectedGeneration < 0
+  ) {
+    throw new InvalidPublishInput(
+      'expectedGeneration',
+      `${ROLLBACK_OPERATION_NAME}: expectedGeneration must be a non-negative safe integer, got ${String(input.expectedGeneration)}`,
+    );
+  }
+  if (
+    input.targetReleaseId !== undefined &&
+    (typeof input.targetReleaseId !== 'string' || input.targetReleaseId.trim() === '')
+  ) {
+    throw new InvalidPublishInput(
+      'targetReleaseId',
+      `${ROLLBACK_OPERATION_NAME}: targetReleaseId must be a non-empty string when provided`,
+    );
+  }
+  const busyTimeoutMs = validateBusyTimeoutMs(input.busyTimeoutMs, ROLLBACK_OPERATION_NAME);
+
+  try {
+    return rollbackRelease({
+      dbPath: input.dbPath,
+      appId: input.appId,
+      environment: input.environment,
+      expectedGeneration: input.expectedGeneration,
+      targetReleaseId: input.targetReleaseId,
+      busyTimeoutMs,
+    });
+  } catch (err) {
+    if (err instanceof ReleaseGenerationConflict || err instanceof ReleaseLockTimeoutError) throw err;
+    if (err instanceof ContractError) {
+      const mapped = mapRollbackContractError(input, err);
+      if (mapped !== null) throw mapped;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Map the fail-closed `rollbackRelease` catalog gates onto the typed
+ * store-publish errors. Returns null for unrecognized catalog faults so the
+ * caller rethrows the original error (surfacing as HTTP 500).
+ */
+function mapRollbackContractError(
+  input: StoreRollbackOperationInput,
+  err: ContractError,
+): StorePublishError | null {
+  const message = err.message;
+  const target = input.targetReleaseId;
+  if (message.includes('has no other unrevoked release to roll back to')) {
+    return new RollbackTargetUnavailable(
+      input.appId,
+      input.environment,
+      `${ROLLBACK_OPERATION_NAME}: no other unrevoked release is available to roll back to for (${input.appId}, ${input.environment})`,
+    );
+  }
+  if (target === undefined) return null;
+  if (message.includes('is revoked and cannot be activated')) {
+    return new RollbackTargetRevoked(
+      target,
+      `${ROLLBACK_OPERATION_NAME}: target release ${target} is revoked and cannot be rolled back to`,
+    );
+  }
+  if (
+    message.includes('is not registered in the catalog') ||
+    message.includes('belongs to app')
+  ) {
+    return new RollbackTargetNotFound(
+      target,
+      `${ROLLBACK_OPERATION_NAME}: target release ${target} is not registered for (${input.appId}, ${input.environment})`,
+    );
+  }
+  if (message.includes('has no live entry')) {
+    return new CandidateValidationError(
+      ['no-live-entry'],
+      `${ROLLBACK_OPERATION_NAME}: (${input.appId}, ${input.environment}) has no live entry`,
+      { cause: err },
+    );
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1263,6 +1424,9 @@ export {
   OperationConflict,
   ReleaseGenerationConflict,
   ReleaseLockTimeoutError,
+  RollbackTargetNotFound,
+  RollbackTargetRevoked,
+  RollbackTargetUnavailable,
   ScopeViolation,
   StorePublishError,
 };
@@ -1273,9 +1437,13 @@ export type {
   OperationLedgerSummary,
   ScopeViolationField,
   StorePublishErrorCode,
+  StorePublishListedRelease,
   StorePublishOperationInput,
+  StorePublishReleaseList,
   StorePublishResult,
   StorePublishScope,
   StorePublishStatus,
+  StoreRollbackOperationInput,
+  StoreRollbackResult,
   UnknownOperationResult,
 } from './types.js';
