@@ -1409,23 +1409,31 @@ function headerValue(req: IncomingMessage, name: string): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
-/** Extract a named cookie value from a Cookie header, or null if absent. */
-function parseCookieValue(cookieHeader: string | null, name: string): string | null {
-  if (cookieHeader === null || cookieHeader.length === 0) return null;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+/** Extract a named cookie value from a Cookie header, or null if absent, duplicated, or malformed. */
+export function parseCookieValue(cookieHeader: string | null, name: string): string | null {
+  if (cookieHeader === null || cookieHeader.length === 0 || name.length === 0) return null;
+  if (CONTROL_CHAR_RE.test(cookieHeader)) return null;
+  let found: string | null = null;
   for (const part of cookieHeader.split(';')) {
     const eqIdx = part.indexOf('=');
     if (eqIdx <= 0) continue;
     const key = part.slice(0, eqIdx).trim();
     if (key !== name) continue;
+    if (found !== null) return null;
     const rawVal = part.slice(eqIdx + 1).trim();
     if (rawVal.length === 0) return null;
+    let decoded: string;
     try {
-      return decodeURIComponent(rawVal);
+      decoded = decodeURIComponent(rawVal);
     } catch {
       return null;
     }
+    if (CONTROL_CHAR_RE.test(decoded)) return null;
+    found = decoded;
   }
-  return null;
+  return found;
 }
 
 /**

@@ -86,6 +86,24 @@ export function publicEtag(releaseId: string, body: Buffer): string {
   return `"${createHash('sha256').update(releaseId, 'utf8').update(body).digest('hex')}"`;
 }
 
+function splitIfNoneMatchTokens(header: string): string[] {
+  const tokens: string[] = [];
+  let start = 0;
+  let inQuotes = false;
+  for (let i = 0; i < header.length; i += 1) {
+    const ch = header[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (ch === ',' && !inQuotes) {
+      tokens.push(header.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (inQuotes) return [];
+  tokens.push(header.slice(start));
+  return tokens;
+}
+
 /**
  * RFC 9110 If-None-Match evaluation with weak comparison: the header may be a
  * comma-separated validator list, carry a `W/` prefix, or be `*`. Empty and
@@ -95,7 +113,7 @@ export function ifNoneMatchSatisfies(header: string | null | undefined, etag: st
   if (header === null || header === undefined || header.length === 0 || etag.length === 0) {
     return false;
   }
-  for (const token of header.split(',')) {
+  for (const token of splitIfNoneMatchTokens(header)) {
     const candidate = token.trim();
     if (candidate.length === 0) continue;
     if (candidate === '*') return true;
