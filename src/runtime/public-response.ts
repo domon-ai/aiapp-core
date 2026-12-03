@@ -105,6 +105,9 @@ export function ifNoneMatchSatisfies(header: string | null | undefined, etag: st
 /** Send an empty response with `content-length: 0` (identical for GET and HEAD). */
 export function sendEmpty(res: ServerResponse, code: number): void {
   res.statusCode = code;
+  if (code >= 400 && res.getHeader('cache-control') === undefined) {
+    res.setHeader('cache-control', 'no-store');
+  }
   res.setHeader('content-length', '0');
   res.end();
 }
@@ -123,6 +126,9 @@ export function sendText(
   res.statusCode = code;
   res.setHeader('content-type', 'text/plain; charset=utf-8');
   res.setHeader('content-length', String(Buffer.byteLength(body)));
+  if (code >= 400 && res.getHeader('cache-control') === undefined) {
+    res.setHeader('cache-control', 'no-store');
+  }
   if (extra !== undefined) {
     for (const [name, value] of Object.entries(extra)) res.setHeader(name, value);
   }
