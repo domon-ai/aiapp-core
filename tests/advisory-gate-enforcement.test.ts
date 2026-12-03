@@ -833,6 +833,14 @@ test.describe('advisory phased enforcement gate', () => {
       });
       expect(badPageRelease.status).toBe(409);
       expect(parseJsonObject(badPageRelease.body)).toEqual({ error: 'reload_required' });
+
+      const emptyPageRelease = await probe(server.origin, '/host/greet', {
+        method: 'POST',
+        pageRelease: '',
+        hostInterface: '1',
+      });
+      expect(emptyPageRelease.status).toBe(409);
+      expect(parseJsonObject(emptyPageRelease.body)).toEqual({ error: 'reload_required' });
       expect(dispatchCalls).toHaveLength(0);
     } finally {
       if (server !== undefined) await server.close().catch(() => {});
