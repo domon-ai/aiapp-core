@@ -14,6 +14,7 @@ import {
   resolveRunnerLoopbackEndpoint,
 } from '../examples/official-web-profile/reference/runner.js';
 import { startOfficialWebProfileAdapterServer } from '../examples/official-web-profile/adapter/dev.js';
+import { stableJsonStringify } from '../src/build/repro-json.js';
 
 test('parseConfiguredPortBand parses AIAPP_TEST_PORT_BAND and MIN/MAX, and rejects invalid bands', () => {
   assert.equal(parseConfiguredPortBand({}), null);
@@ -108,5 +109,39 @@ test('startOfficialWebProfileAdapterServer respects AIAPP_TEST_PORT_BAND when po
       () => startOfficialWebProfileAdapterServer({ port: badPort }),
       RangeError,
     );
+  }
+});
+
+test('concurrent allocateLoopbackPort, pickPort, and stableJsonStringify stay deterministic and avoid 1975x', async () => {
+  const prevBand = process.env.AIAPP_TEST_PORT_BAND;
+  try {
+    process.env.AIAPP_TEST_PORT_BAND = '19700-19709';
+    const ports = await Promise.all([
+      allocateLoopbackPort(),
+      allocateLoopbackPort(),
+      pickPort(),
+      pickPort(),
+    ]);
+    for (const port of ports) {
+      assert.ok(port >= 19700 && port <= 19709, `expected port in 19700..19709, got ${port}`);
+      assert.equal(isReserved1975xPort(port), false);
+    }
+
+    const expected = stableJsonStringify({ a: 1, b: { c: 2, d: 3 } });
+    const results = await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        Promise.resolve(
+          idx % 2 === 0
+            ? stableJsonStringify({ b: { d: 3, c: 2 }, a: 1 })
+            : stableJsonStringify({ a: 1, b: { c: 2, d: 3 } }),
+        ),
+      ),
+    );
+    for (const out of results) {
+      assert.equal(out, expected);
+    }
+  } finally {
+    if (prevBand === undefined) delete process.env.AIAPP_TEST_PORT_BAND;
+    else process.env.AIAPP_TEST_PORT_BAND = prevBand;
   }
 });
