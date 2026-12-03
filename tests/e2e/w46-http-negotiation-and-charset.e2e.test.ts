@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -58,6 +59,32 @@ function parseJsonRecord(raw: string, label: string): Record<string, unknown> {
 function rewriteAppConfig(srcPath: string, dstPath: string, overrides: Record<string, unknown>): void {
   const base = parseJsonRecord(readFileSync(srcPath, 'utf8'), srcPath);
   writeFileSync(dstPath, `${JSON.stringify({ ...base, ...overrides }, null, 2)}\n`, 'utf8');
+}
+
+function rawSocketRequest(
+  port: number,
+  rawRequest: string,
+): Promise<{ statusLine: string; headers: string; body: string }> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port }, () => {
+      socket.write(rawRequest);
+    });
+    const chunks: Buffer[] = [];
+    socket.on('data', (chunk: string | Buffer) => {
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    });
+    socket.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8');
+      const sepIdx = text.indexOf('\r\n\r\n');
+      const head = sepIdx === -1 ? text : text.slice(0, sepIdx);
+      const body = sepIdx === -1 ? '' : text.slice(sepIdx + 4);
+      const firstCrLf = head.indexOf('\r\n');
+      const statusLine = firstCrLf === -1 ? head : head.slice(0, firstCrLf);
+      const headers = firstCrLf === -1 ? '' : head.slice(firstCrLf + 2).toLowerCase();
+      resolve({ statusLine, headers, body });
+    });
+    socket.on('error', reject);
+  });
 }
 
 test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and precondition E2E on real workerd', () => {
@@ -201,6 +228,44 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
       });
       expect(svcProto400.status).toBe(400);
       expect(svcProto400.headers.get('cache-control')).toBe('no-store');
+
+      // 2b. 431 oversized headers (>16KiB), duplicate X-Forwarded-* (400), OPTIONS 405 Allow, and 403 zero-CORS
+      const over16k = await rawSocketRequest(
+        PORT_PEER,
+        `GET / HTTP/1.1\r\nHost: 127.0.0.1:${PORT_PEER}\r\nX-Pad: ${'a'.repeat(17_000)}\r\nConnection: close\r\n\r\n`,
+      );
+      expect(over16k.statusLine).toContain(' 431 ');
+      expect(over16k.headers).toContain('cache-control: no-store');
+      expect(over16k.headers).toContain('x-content-type-options: nosniff');
+
+      const dupForwarded = await rawSocketRequest(
+        PORT_PEER,
+        `POST /service/greet HTTP/1.1\r\nHost: 127.0.0.1:${PORT_PEER}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Proto: http\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`,
+      );
+      expect(dupForwarded.statusLine).toContain(' 400 ');
+      expect(dupForwarded.headers).toContain('cache-control: no-store');
+      expect(dupForwarded.headers).toContain('x-content-type-options: nosniff');
+
+      const optHealth = await fetch(`${peerOrigin}/_aiapp/health`, { method: 'OPTIONS' });
+      expect(optHealth.status).toBe(405);
+      expect(optHealth.headers.get('allow')).toBe('GET');
+      expect(optHealth.headers.get('cache-control')).toBe('no-store');
+      expect(optHealth.headers.get('x-content-type-options')).toBe('nosniff');
+
+      const svc403 = await fetch(`${peerOrigin}/service/greet`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://cross-origin.example',
+          'x-aiapp-user': 'impersonated-user',
+          cookie: `aiapp_session=${encodeURIComponent(token)}`,
+        },
+        body: JSON.stringify({ name: 'w46' }),
+      });
+      expect(svc403.status).toBe(403);
+      expect(svc403.headers.get('cache-control')).toBe('no-store');
+      expect(svc403.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(svc403.headers.get('access-control-allow-origin')).toBeNull();
 
       const statsMid = parseJsonRecord(await (await fetch(`${peerOrigin}/_aiapp/stats`)).text(), 'stats mid');
       expect(statsMid['serviceDispatches']).toBe(dispatchesBefore);
