@@ -1403,6 +1403,11 @@ async function resolvePlugins(
             `(plugin.json entry: "${decl.entry}", resolved: ${entryAbs})`,
         );
       }
+      await verifyEntryInsidePluginDir(
+        pluginDir,
+        entryAbs,
+        `plugin "${ref.id}" (version ${ref.version}): export "${name}"`,
+      );
       exports.push({
         ref,
         name,
