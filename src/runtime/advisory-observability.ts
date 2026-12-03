@@ -257,14 +257,16 @@ function parseBlockingSummaryItem(input: unknown): AdvisoryDrainSummaryItem {
   return { advisoryId, kind, action, canaryPercent };
 }
 
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function parseReleaseCountMap(value: unknown, field: string): Record<string, number> {
   if (!isRecord(value)) {
     throw new ContractError(`advisoryDrainTelemetry.${field} must be an object`);
   }
   const result: Record<string, number> = {};
   for (const [key, count] of Object.entries(value)) {
-    if (key.trim().length === 0) {
-      throw new ContractError(`advisoryDrainTelemetry.${field} keys must be non-empty strings`);
+    if (key.trim().length === 0 || FORBIDDEN_RECORD_KEYS.has(key)) {
+      throw new ContractError(`advisoryDrainTelemetry.${field} contains forbidden or empty key: ${JSON.stringify(key)}`);
     }
     result[key] = parseNonNegativeInt(count, `${field}.${key}`);
   }
