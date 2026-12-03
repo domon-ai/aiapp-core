@@ -322,4 +322,19 @@ Approved example dirs: `examples/react-first-screen`, `examples/dsh-boot-handoff
 `examples/dsh-official-composer`. Each has its own README with per-example build/dev
 commands (`tsx examples/<name>/scripts/build.ts`, `.../scripts/dev.ts`).
 
+## Staging topology and check-all gate
+
+The 6-repo staging topology contract lives in `src/control/staging-config.ts` (exported as `aiapp-core/control/staging-config`) and is documented in `docs/STAGING_TOPOLOGY.md`. It defines staging domains, OAuth2 issuer and client registrations, CORS allowlists, D1/R2/KV/Durable Object bindings, and required secret keys for `aiapp-core`, `aiapp-store`, `aiapp-dsh`, `aiapp-domon`, `aiapp-gitcell`, and `aiapp-comfyui`.
+
+Run the unified verification gate after building `dist/` and preparing first-screen examples:
+
+```bash
+pnpm run build
+node scripts/prepare-first-screen-examples.mjs --offline
+node scripts/check-all.mjs
+```
+
+`scripts/check-all.mjs` runs `tsc --noEmit`, hardcoded `/home/` path scanning, `dist/` and `package.json` `exports` parity (15 subpath exports), offline Workers dry-run bundling (`scripts/verify-workers-dry-run.mjs`), scoped package ID policy, shared externals deduplication, staging topology contract and `/tmp/aiapp-6repo-sync/staging-topology.json` digest verification, and the 8 core Playwright suites.
+
+
 
