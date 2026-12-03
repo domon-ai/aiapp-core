@@ -19,7 +19,7 @@
 // runtime observer (conservative), while release-id and export-name selectors
 // match like anywhere else. Full subjects (with interface versions) remain
 // the control plane's business.
-import type { CompositionLock } from '../contracts/index.js';
+import { ContractError, type CompositionLock } from '../contracts/index.js';
 
 export type AdvisoryObservationKind =
   | 'routine-fix'
@@ -63,6 +63,127 @@ export function referencedExportsOf(lock: CompositionLock): AdvisoryReferencedEx
     version: dep.version,
     interfaceVersion: null,
   }));
+}
+
+export type AdvisoryBlockingAction = 'stop-new-references' | 'stop-running' | 'block';
+
+export type AdvisoryGateVerdict =
+  | { readonly gate: 'allow' }
+  | {
+      readonly gate: 'block';
+      readonly status: 410;
+      readonly advisoryId: string;
+      readonly kind: AdvisoryObservationKind;
+      readonly action: AdvisoryBlockingAction;
+      readonly reason: string;
+    }
+  | {
+      readonly gate: 'block';
+      readonly status: 503;
+      readonly reason: string;
+    };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseObservationKind(value: unknown): AdvisoryObservationKind {
+  if (
+    value === 'routine-fix' ||
+    value === 'security-fix' ||
+    value === 'deprecation-retirement' ||
+    value === 'forced-exit'
+  ) {
+    return value;
+  }
+  throw new ContractError(`advisory observation kind is invalid: ${String(value)}`);
+}
+
+function parseObservationImpact(value: unknown): AdvisoryObservationImpact {
+  if (value === 'low' || value === 'medium' || value === 'high') return value;
+  throw new ContractError(`advisory observation impact is invalid: ${String(value)}`);
+}
+
+function parseObservationAction(value: unknown): AdvisoryObservationAction {
+  if (
+    value === 'notify' ||
+    value === 'stop-new-references' ||
+    value === 'stop-running' ||
+    value === 'block'
+  ) {
+    return value;
+  }
+  throw new ContractError(`advisory observation action is invalid: ${String(value)}`);
+}
+
+/**
+ * Parse an unknown advisory observer payload once at the runtime boundary.
+ * Rejects any non-array or malformed entry so the gate fails closed.
+ */
+export function parseAdvisoryObservations(input: unknown): AdvisoryObservation[] {
+  if (!Array.isArray(input)) {
+    throw new ContractError('advisory observations must be an array');
+  }
+  const items: unknown[] = input;
+  const parsed: AdvisoryObservation[] = [];
+  for (const item of items) {
+    if (!isRecord(item)) {
+      throw new ContractError('advisory observation entry must be an object');
+    }
+    const advisoryId = item['advisoryId'];
+    if (typeof advisoryId !== 'string' || advisoryId.trim().length === 0) {
+      throw new ContractError('advisory observation advisoryId must be a non-empty string');
+    }
+    parsed.push({
+      advisoryId,
+      kind: parseObservationKind(item['kind']),
+      impact: parseObservationImpact(item['impact']),
+      action: parseObservationAction(item['action']),
+    });
+  }
+  return parsed;
+}
+
+const ACTION_PRIORITY: Record<AdvisoryBlockingAction, number> = {
+  block: 3,
+  'stop-running': 2,
+  'stop-new-references': 1,
+};
+
+/**
+ * Evaluate phased advisory enforcement from unknown observer output.
+ * Malformed payloads fail closed (503); `block`, `stop-running`, and
+ * `stop-new-references` deterministically block (410).
+ */
+export function evaluateAdvisoryGate(input: unknown): AdvisoryGateVerdict {
+  let observations: AdvisoryObservation[];
+  try {
+    observations = parseAdvisoryObservations(input);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return { gate: 'block', status: 503, reason };
+  }
+
+  let selected: { match: AdvisoryObservation; action: AdvisoryBlockingAction; priority: number } | null = null;
+  for (const match of observations) {
+    if (match.action === 'notify') continue;
+    const action: AdvisoryBlockingAction = match.action;
+    const priority = ACTION_PRIORITY[action];
+    if (selected === null || priority > selected.priority) {
+      selected = { match, action, priority };
+    }
+  }
+
+  if (selected === null) return { gate: 'allow' };
+  const { match, action } = selected;
+  return {
+    gate: 'block',
+    status: 410,
+    advisoryId: match.advisoryId,
+    kind: match.kind,
+    action,
+    reason: `advisory blocked (${match.advisoryId}): ${match.kind} action ${action}`,
+  };
 }
 
 /**
