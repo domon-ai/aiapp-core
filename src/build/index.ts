@@ -1487,9 +1487,17 @@ function resolveAssembledExports(
     seenRoleKeys.add(roleKey);
     const pub = publishedMap.get(key);
     if (pub === undefined) {
+      const availableVersions = [...publishedMap.values()]
+        .filter((item) => item.packageId === ref.packageId && item.exportName === ref.exportName)
+        .map((item) => item.version)
+        .sort();
+      const versionHint =
+        availableVersions.length > 0
+          ? `; available published versions for ${ref.packageId}#${ref.exportName}: ${availableVersions.join(', ')}`
+          : '';
       throw new ContractError(
         `app "${app.id}": assembledExport "${key}" not found in publishedExports ` +
-          `(assembledExports must resolve from published immutable artifacts, never source directories)`,
+          `(assembledExports must resolve from published immutable artifacts, never source directories${versionHint})`,
       );
     }
     verifyPublishedExport(pub);

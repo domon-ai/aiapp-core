@@ -1,6 +1,6 @@
 import { Miniflare } from 'miniflare';
 
-import { canonicalJson, sha256Hex } from '../../contracts/index.js';
+import { canonicalJson, ContractError, sha256Hex } from '../../contracts/index.js';
 import type { Digest, DshKernelPin } from '../../contracts/index.js';
 import type { SyntheticUser } from '../identity.js';
 import {
@@ -798,8 +798,19 @@ export async function createLoaderGateway(
 
   if (hasTestBindings) {
     testBindings.forEach((binding, idx) => {
+      if (binding.appId.trim().length === 0 || binding.environment.trim().length === 0) {
+        throw new ContractError(
+          `createLoaderGateway: testAppStorageBindings[${idx}] appId and environment must be non-empty`,
+        );
+      }
+      const scopeKey = scopeBindingKey(binding.appId, binding.environment);
+      if (scopeBindingMap.has(scopeKey)) {
+        throw new ContractError(
+          `createLoaderGateway: duplicate APP_STORAGE binding for (${binding.appId}, ${binding.environment})`,
+        );
+      }
       const bindingName = `__AIAPP_TEST_STORAGE_${idx}`;
-      scopeBindingMap.set(scopeBindingKey(binding.appId, binding.environment), bindingName);
+      scopeBindingMap.set(scopeKey, bindingName);
       serviceBindings[bindingName] = (async (mfReq: unknown) =>
         binding.handler(mfReq as Request)) as MiniflareServiceBindings[string];
     });

@@ -1,0 +1,132 @@
+import { expect, test } from '@playwright/test';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { buildApp } from '../src/build/index.js';
+import { ContractError, type Digest } from '../src/contracts/index.js';
+import { createLoaderGateway } from '../src/runtime/loader/index.js';
+
+function sha256(content: string): { digest: Digest; bytes: Buffer } {
+  const bytes = Buffer.from(content, 'utf8');
+  const digest: Digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  return { digest, bytes };
+}
+
+test.describe('A10 multi-version diagnostics and APP_STORAGE scoped boundaries', () => {
+  test('createLoaderGateway rejects empty scope fields and duplicate (appId, environment) APP_STORAGE bindings', async () => {
+    const dummyHandler = async () => new Response('ok');
+
+    await expect(
+      createLoaderGateway({
+        testAppStorageBindings: [{ appId: '', environment: 'local', handler: dummyHandler }],
+      }),
+    ).rejects.toThrow(/must be non-empty/);
+
+    await expect(
+      createLoaderGateway({
+        testAppStorageBindings: [{ appId: 'app-a', environment: '  ', handler: dummyHandler }],
+      }),
+    ).rejects.toThrow(/must be non-empty/);
+
+    await expect(
+      createLoaderGateway({
+        testAppStorageBindings: [
+          { appId: 'app-a', environment: 'local', handler: dummyHandler },
+          { appId: 'app-a', environment: 'local', handler: dummyHandler },
+        ],
+      }),
+    ).rejects.toThrow(/duplicate APP_STORAGE binding/);
+  });
+
+  test('buildApp reports available published versions when A10 assembledExport version is missing', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'aiapp-ep2-w9-a10-diag-'));
+    try {
+      const appDir = join(root, 'app');
+      const pluginDir = join(root, 'plugin');
+      const workDir = join(root, 'out');
+      mkdirSync(appDir, { recursive: true });
+      mkdirSync(pluginDir, { recursive: true });
+
+      writeFileSync(join(pluginDir, 'index.html'), '<!doctype html><html><body>shell</body></html>\n', 'utf8');
+      writeFileSync(
+        join(pluginDir, 'plugin.json'),
+        JSON.stringify({
+          schemaVersion: 1,
+          id: 'w9-shell-plugin',
+          version: '1.0.0',
+          exports: {
+            shell: { kind: 'shell', entry: './index.html' },
+          },
+        }),
+        'utf8',
+      );
+
+      const appJsonPath = join(appDir, 'app.json');
+      writeFileSync(
+        appJsonPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          id: 'w9-a10-app',
+          name: 'w9-a10-app',
+          environment: 'local',
+          domains: ['http://127.0.0.1:19708'],
+          plugins: [{ id: 'w9-shell-plugin', version: '1.0.0', exports: ['shell'] }],
+          assembledExports: [
+            {
+              sourceKind: 'local',
+              packageId: '@acme/guide',
+              version: '3.0.0',
+              exportName: 'guide',
+              asRole: 'public-page',
+            },
+          ],
+          publicPages: [{ path: '/guide', exportName: 'guide' }],
+        }),
+        'utf8',
+      );
+
+      const v1 = sha256('<!doctype html><html><body>v1</body></html>\n');
+      const v2 = sha256('<!doctype html><html><body>v2</body></html>\n');
+
+      await expect(
+        buildApp({
+          appJsonPath,
+          workDir,
+          pluginDirs: { 'w9-shell-plugin': pluginDir },
+          publishedExports: [
+            {
+              sourceKind: 'local',
+              packageId: '@acme/guide',
+              version: '1.0.0',
+              exportName: 'guide',
+              exportKind: 'public-detail',
+              interfaceVersion: null,
+              artifactDigest: v1.digest,
+              mediaType: 'text/html',
+              byteSize: v1.bytes.byteLength,
+              dependencies: [],
+              bytes: v1.bytes,
+            },
+            {
+              sourceKind: 'local',
+              packageId: '@acme/guide',
+              version: '2.0.0',
+              exportName: 'guide',
+              exportKind: 'public-detail',
+              interfaceVersion: null,
+              artifactDigest: v2.digest,
+              mediaType: 'text/html',
+              byteSize: v2.bytes.byteLength,
+              dependencies: [],
+              bytes: v2.bytes,
+            },
+          ],
+        }),
+      ).rejects.toThrow(/available published versions for @acme\/guide#guide: 1\.0\.0, 2\.0\.0/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
