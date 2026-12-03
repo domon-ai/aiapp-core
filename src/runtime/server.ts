@@ -1083,6 +1083,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         if (rejectUnacceptable(res, acceptHeader, 'application/json', headOnly)) return;
         const bodyResult = await readJsonRequestBody(req, res, state.maxHostBodyBytes);
         if (!bodyResult.ok) return;
+        res.setHeader('cache-control', 'no-store');
         const token = mintSyntheticSessionToken(state.demoSessionUser, state.syntheticAuthSecret);
         sendJson(
           res,
@@ -2154,6 +2155,25 @@ function controlPlaneJsonContentType(req: IncomingMessage): { ok: true } | { ok:
   return { ok: false, reason: `unsupported Content-Type "${declared}"; control-plane requests accept application/json` };
 }
 
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function findForbiddenPrototypeKey(value: unknown, depth = 0): string | null {
+  if (depth > 64 || value === null || typeof value !== 'object') return null;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = findForbiddenPrototypeKey(item, depth + 1);
+      if (hit !== null) return hit;
+    }
+    return null;
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_PROTO_KEYS.has(key)) return key;
+    const hit = findForbiddenPrototypeKey(Reflect.get(value, key), depth + 1);
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+
 async function readJsonRequestBody(
   req: IncomingMessage,
   res: ServerResponse,
@@ -2166,6 +2186,11 @@ async function readJsonRequestBody(
   try {
     const raw = await readBody(req, maxBytes);
     const value: unknown = raw.length === 0 ? null : JSON.parse(raw.toString('utf8'));
+    const forbiddenKey = findForbiddenPrototypeKey(value);
+    if (forbiddenKey !== null) {
+      sendJsonError(res, 400, `invalid JSON body: forbidden key "${forbiddenKey}"`);
+      return { ok: false };
+    }
     return { ok: true, value };
   } catch (err) {
     if (err instanceof RequestBodyTooLargeError) {
