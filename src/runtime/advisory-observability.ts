@@ -219,6 +219,8 @@ export interface AdvisoryDrainTelemetry {
   readonly blockedRequests: AdvisoryDrainBlockedCounts;
   readonly activeEnforcement: readonly AdvisoryDrainSummaryItem[];
   readonly canaryAveragePercent: number;
+  readonly blockedByReleaseId?: Readonly<Record<string, number>>;
+  readonly activeSessionsByReleaseId?: Readonly<Record<string, number>>;
 }
 
 function parseNonNegativeInt(value: unknown, field: string): number {
@@ -255,6 +257,20 @@ function parseBlockingSummaryItem(input: unknown): AdvisoryDrainSummaryItem {
   return { advisoryId, kind, action, canaryPercent };
 }
 
+function parseReleaseCountMap(value: unknown, field: string): Record<string, number> {
+  if (!isRecord(value)) {
+    throw new ContractError(`advisoryDrainTelemetry.${field} must be an object`);
+  }
+  const result: Record<string, number> = {};
+  for (const [key, count] of Object.entries(value)) {
+    if (key.trim().length === 0) {
+      throw new ContractError(`advisoryDrainTelemetry.${field} keys must be non-empty strings`);
+    }
+    result[key] = parseNonNegativeInt(count, `${field}.${key}`);
+  }
+  return result;
+}
+
 /** Parse and validate `advisoryDrainTelemetry` from an unknown payload. */
 export function parseAdvisoryDrainTelemetry(input: unknown): AdvisoryDrainTelemetry {
   if (!isRecord(input)) {
@@ -269,6 +285,8 @@ export function parseAdvisoryDrainTelemetry(input: unknown): AdvisoryDrainTeleme
     throw new ContractError('advisoryDrainTelemetry.activeEnforcement must be an array');
   }
   const enforcementItems: unknown[] = enforcementRaw;
+  const blockedByReleaseIdRaw = input['blockedByReleaseId'];
+  const activeSessionsByReleaseIdRaw = input['activeSessionsByReleaseId'];
   return {
     activeSessions: parseNonNegativeInt(input['activeSessions'], 'activeSessions'),
     blockedRequests: {
@@ -280,6 +298,12 @@ export function parseAdvisoryDrainTelemetry(input: unknown): AdvisoryDrainTeleme
     },
     activeEnforcement: enforcementItems.map(parseBlockingSummaryItem),
     canaryAveragePercent: parsePercentValue(input['canaryAveragePercent'], 'canaryAveragePercent'),
+    ...(blockedByReleaseIdRaw === undefined
+      ? {}
+      : { blockedByReleaseId: parseReleaseCountMap(blockedByReleaseIdRaw, 'blockedByReleaseId') }),
+    ...(activeSessionsByReleaseIdRaw === undefined
+      ? {}
+      : { activeSessionsByReleaseId: parseReleaseCountMap(activeSessionsByReleaseIdRaw, 'activeSessionsByReleaseId') }),
   };
 }
 
@@ -288,6 +312,8 @@ export function buildAdvisoryDrainTelemetry(opts: {
   readonly activeSessions: unknown;
   readonly blockedRequests: unknown;
   readonly observations: unknown;
+  readonly blockedByReleaseId?: unknown;
+  readonly activeSessionsByReleaseId?: unknown;
 }): AdvisoryDrainTelemetry {
   const activeSessions = parseNonNegativeInt(opts.activeSessions, 'activeSessions');
   if (!isRecord(opts.blockedRequests)) {
@@ -303,6 +329,12 @@ export function buildAdvisoryDrainTelemetry(opts: {
     stopRunning: parseNonNegativeInt(opts.blockedRequests['stopRunning'], 'blockedRequests.stopRunning'),
     invalidPayload: parseNonNegativeInt(opts.blockedRequests['invalidPayload'], 'blockedRequests.invalidPayload'),
   };
+  const blockedByReleaseId =
+    opts.blockedByReleaseId === undefined ? {} : parseReleaseCountMap(opts.blockedByReleaseId, 'blockedByReleaseId');
+  const activeSessionsByReleaseId =
+    opts.activeSessionsByReleaseId === undefined
+      ? {}
+      : parseReleaseCountMap(opts.activeSessionsByReleaseId, 'activeSessionsByReleaseId');
   const observations = parseAdvisoryObservations(opts.observations);
   const activeEnforcement: AdvisoryDrainSummaryItem[] = [];
   let canarySum = 0;
@@ -325,6 +357,8 @@ export function buildAdvisoryDrainTelemetry(opts: {
     blockedRequests,
     activeEnforcement,
     canaryAveragePercent,
+    blockedByReleaseId,
+    activeSessionsByReleaseId,
   };
 }
 
