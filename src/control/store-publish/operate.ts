@@ -45,7 +45,7 @@ import {
 } from '../../contracts/index.js';
 import type { CompositionLock, Digest } from '../../contracts/index.js';
 import { runMigrations, verifyLockArtifacts, verifyWorkDirArtifacts } from '../index.js';
-import { requireVerifiedDshKernelBaseForLock } from '../kernel-admin.js';
+import { isSqliteBusyError, requireVerifiedDshKernelBaseForLock } from '../kernel-admin.js';
 import {
   listReleases,
   ReleaseGenerationConflict,
@@ -1339,25 +1339,6 @@ function validateBusyTimeoutMs(busyTimeoutMs: number | undefined, operation: str
     );
   }
   return busyTimeoutMs;
-}
-
-function isSqliteBusyError(err: unknown): boolean {
-  if (err === null || typeof err !== 'object') return false;
-  const record = err as Record<string, unknown>;
-  const errcode = record['errcode'];
-  if (typeof errcode === 'number' && (errcode === 5 || (errcode & 0xff) === 5)) {
-    return true;
-  }
-  if (record['code'] === 'SQLITE_BUSY') return true;
-  const errstr = record['errstr'];
-  if (typeof errstr === 'string' && /database is locked/i.test(errstr)) {
-    return true;
-  }
-  const message = err instanceof Error ? err.message : record['message'];
-  if (typeof message === 'string' && (/database is locked/i.test(message) || /SQLITE_BUSY/i.test(message))) {
-    return true;
-  }
-  return false;
 }
 
 /** Replicated verbatim from src/control/release-admin.ts:122-146 (module-private there). */

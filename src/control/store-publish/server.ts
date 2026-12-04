@@ -460,7 +460,7 @@ export function loadServerConfig(configPath: string): ResolvedServerConfig {
   try {
     text = readFileSync(absPath, 'utf8');
   } catch (err) {
-    const code = err instanceof Error && 'code' in err ? String((err as NodeJS.ErrnoException).code) : 'IO_ERROR';
+    const code = err instanceof Error && 'code' in err ? String(err.code) : 'IO_ERROR';
     throw new Error(`failed to read server-config (${code}): ${absPath}`);
   }
   let parsed: unknown;
@@ -783,7 +783,7 @@ interface MappedHttpError {
 
 function readErrorField(err: unknown, key: string): unknown {
   if (err === null || typeof err !== 'object') return undefined;
-  return (err as Record<string, unknown>)[key];
+  return Reflect.get(err, key);
 }
 
 function mapOperateError(
@@ -1674,7 +1674,7 @@ async function readJsonRequestBody(
     await new Promise<void>((r) => server.close(() => r()));
     throw new Error('failed to obtain bound loopback port');
   }
-  const actualPort = (address as AddressInfo).port;
+  const actualPort = address.port;
   if (listenPort !== 0 && actualPort !== listenPort) {
     await new Promise<void>((r) => server.close(() => r()));
     throw new Error(`port mismatch: requested ${listenPort}, bound ${actualPort}`);

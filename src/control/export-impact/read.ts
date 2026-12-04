@@ -139,8 +139,8 @@ function errText(err: unknown): string {
 }
 
 function sqlitePrimaryErrCode(err: unknown): number | null {
-  if (err === null || typeof err !== 'object') return null;
-  const errcode = (err as Record<string, unknown>)['errcode'];
+  if (err === null || typeof err !== 'object' || !('errcode' in err)) return null;
+  const errcode = err.errcode;
   if (typeof errcode === 'number' && Number.isFinite(errcode)) {
     return errcode & 0xff;
   }
@@ -592,7 +592,7 @@ function parseReleaseLockJson(
 
 function inspectTableColumns(db: DatabaseSync, tableName: string): Set<string> {
   // Table names come strictly from the static REQUIRED_TABLES allowlist.
-  const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as SqlRow[];
+  const rows = db.prepare(`PRAGMA table_info(${tableName})`).all();
   const columns = new Set<string>();
   for (const row of rows) {
     const name = row['name'];
@@ -649,7 +649,9 @@ export function readExportImpact(input: ExportImpactReadInput): ExportImpactRead
 
     // 1. Validate required tables (migrations 0001, 0003, 0004).
     const existingTables = new Set(
-      (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as SqlRow[])
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .all()
         .map((row) => row['name'])
         .filter((name): name is string => typeof name === 'string'),
     );
@@ -699,7 +701,7 @@ export function readExportImpact(input: ExportImpactReadInput): ExportImpactRead
            AND export_name = ?
          ORDER BY CASE WHEN source_kind = 'local' THEN 0 ELSE 1 END, source_kind ASC`,
       )
-      .all(packageId, packageVersion, exportName) as SqlRow[];
+      .all(packageId, packageVersion, exportName);
 
     let registration: PublishedExportFact | null = null;
     if (exactRegRows.length > 0) {
@@ -736,7 +738,7 @@ export function readExportImpact(input: ExportImpactReadInput): ExportImpactRead
            AND package_version != ?
          ORDER BY package_version ASC, source_kind ASC`,
       )
-      .all(packageId, exportName, packageVersion) as SqlRow[];
+      .all(packageId, exportName, packageVersion);
 
     const otherRegisteredVersions = otherVersionRows.map((row) => mapPublishedExportRow(row, unprovable));
 
@@ -758,7 +760,7 @@ export function readExportImpact(input: ExportImpactReadInput): ExportImpactRead
            AND export_name = ?
          ORDER BY release_id ASC, scope ASC, source_kind ASC`,
       )
-      .all(packageId, packageVersion, exportName) as SqlRow[];
+      .all(packageId, packageVersion, exportName);
 
     const depRows = rawDepRows.map((row) => mapReleaseExportDepRow(row, unprovable, true));
     const depReleaseIds = new Set(depRows.map((dep) => dep.releaseId));
@@ -780,7 +782,7 @@ export function readExportImpact(input: ExportImpactReadInput): ExportImpactRead
            AND NOT (package_version = ? AND export_name = ?)
          ORDER BY release_id ASC, package_version ASC, export_name ASC, scope ASC, source_kind ASC`,
       )
-      .all(packageId, packageVersion, exportName) as SqlRow[];
+      .all(packageId, packageVersion, exportName);
 
     const otherSamePackageDepRows = rawOtherSamePackageDepRows.map((row) =>
       mapReleaseExportDepRow(row, unprovable, false),
@@ -800,7 +802,7 @@ export function readExportImpact(input: ExportImpactReadInput): ExportImpactRead
          FROM releases
          ORDER BY created_at ASC, rowid ASC`,
       )
-      .all() as SqlRow[];
+      .all();
 
     const releasesById: Record<string, ReleaseFact> = {};
     for (const row of rawReleaseRows) {
@@ -839,7 +841,7 @@ export function readExportImpact(input: ExportImpactReadInput): ExportImpactRead
          FROM apps
          ORDER BY id ASC`,
       )
-      .all() as SqlRow[];
+      .all();
 
     const appsById: Record<string, AppFact> = {};
     for (const row of rawAppRows) {
@@ -856,7 +858,7 @@ export function readExportImpact(input: ExportImpactReadInput): ExportImpactRead
          FROM app_environments
          ORDER BY app_id ASC, environment ASC`,
       )
-      .all() as SqlRow[];
+      .all();
 
     const appEnvironments: AppEnvironmentFact[] = rawAppEnvRows.map((row) => ({
       appId: readRequiredString(row, 'app_id', 'app_environments'),
@@ -885,7 +887,7 @@ export function readExportImpact(input: ExportImpactReadInput): ExportImpactRead
          FROM entries
          ORDER BY app_id ASC, environment ASC, rowid ASC`,
       )
-      .all() as SqlRow[];
+      .all();
 
     const entries: EntryFact[] = rawEntryRows.map((row) => ({
       origin: readRequiredString(row, 'origin', 'entries'),
