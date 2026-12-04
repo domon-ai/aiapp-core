@@ -19,13 +19,12 @@ import {
   parseByteRange,
 } from '../src/runtime/public-response.js';
 import { parseContentLengthHeader, parseCookieValue, startDevServer } from '../src/runtime/server.js';
-import { expectPortBindable } from './helpers/pickPort.js';
+import { expectPortBindable, pickPort } from './helpers/pickPort.js';
 
 const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const HELLO_APP_JSON = join(REPO_ROOT, 'examples', 'hello', 'app.json');
 const HELLO_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'hello', 'plugin');
 
-const PORT_HTTP_BOUNDARY = 19715;
 const scratchDirs: string[] = [];
 
 function createScratchDir(prefix: string): string {
@@ -129,10 +128,11 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
   });
 
   test('real workerd: OPTIONS 405 Allow, If-Match 412, Range 206/416, Accept 400/406, and X-Forwarded-* validation', async () => {
+    const portHttpBoundary = await pickPort();
     const scratch = createScratchDir('ep4-http-boundary-');
     const workDir = join(scratch, 'work');
     const dbPath = join(scratch, 'catalog.sqlite');
-    const origin = `http://127.0.0.1:${PORT_HTTP_BOUNDARY}`;
+    const origin = `http://127.0.0.1:${portHttpBoundary}`;
 
     const appJson = join(scratch, 'hello.app.json');
     const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
@@ -152,7 +152,7 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       server = await startDevServer({
         dbPath,
         workDir,
-        port: PORT_HTTP_BOUNDARY,
+        port: portHttpBoundary,
         demoSessionUser: { id: 'demo-user', scopes: ['greet'] },
       });
 
@@ -273,8 +273,8 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       expect(validForwarded.status).toBe(200);
 
       const headDupForwarded = await rawSocketRequest(
-        PORT_HTTP_BOUNDARY,
-        `HEAD / HTTP/1.1\r\nHost: 127.0.0.1:${PORT_HTTP_BOUNDARY}\r\nX-Forwarded-For: 203.0.113.7\r\nX-Forwarded-For: 198.51.100.9\r\nConnection: close\r\n\r\n`,
+        portHttpBoundary,
+        `HEAD / HTTP/1.1\r\nHost: 127.0.0.1:${portHttpBoundary}\r\nX-Forwarded-For: 203.0.113.7\r\nX-Forwarded-For: 198.51.100.9\r\nConnection: close\r\n\r\n`,
       );
       expect(headDupForwarded.statusLine).toContain(' 400 ');
       expect(headDupForwarded.headers).toContain('cache-control: no-store');
@@ -287,18 +287,18 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       expect(JSON.parse(statsRes.rawBody.toString('utf8'))).toMatchObject({ hostDispatches: 0 });
     } finally {
       if (server) await server.close();
-      await expectPortBindable(PORT_HTTP_BOUNDARY);
+      await expectPortBindable(portHttpBoundary);
     }
   });
 
   test('Wave 2: demo-session Content-Length/413 bounds, parseCookieValue, zero-fallback x-aiapp-session, and malformed/duplicate Authorization', async () => {
     expect(parseCookieValue('aiapp_session; aiapp_session=valid', 'aiapp_session')).toBeNull();
 
-    const PORT_AUTH_BOUNDS = 19716;
+    const portAuthBounds = await pickPort();
     const scratch = createScratchDir('ep4-auth-bounds-');
     const workDir = join(scratch, 'work');
     const dbPath = join(scratch, 'catalog.sqlite');
-    const origin = `http://127.0.0.1:${PORT_AUTH_BOUNDS}`;
+    const origin = `http://127.0.0.1:${portAuthBounds}`;
 
     const appJson = join(scratch, 'hello.app.json');
     const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
@@ -324,15 +324,15 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       server = await startDevServer({
         dbPath,
         workDir,
-        port: PORT_AUTH_BOUNDS,
+        port: portAuthBounds,
         maxHostBodyBytes: 64,
         demoSessionUser: { id: 'demo-user', scopes: ['greet'] },
       });
 
       // 1. demo-session rejects malformed Content-Length (400), malformed JSON (400), and oversized body (413)
       const badLength = await rawSocketRequest(
-        PORT_AUTH_BOUNDS,
-        `POST /_aiapp/demo-session HTTP/1.1\r\nHost: 127.0.0.1:${PORT_AUTH_BOUNDS}\r\nContent-Type: application/json\r\nContent-Length: abc\r\nConnection: close\r\n\r\n`,
+        portAuthBounds,
+        `POST /_aiapp/demo-session HTTP/1.1\r\nHost: 127.0.0.1:${portAuthBounds}\r\nContent-Type: application/json\r\nContent-Length: abc\r\nConnection: close\r\n\r\n`,
       );
       expect(badLength.statusLine === '' || badLength.statusLine.includes(' 400 ')).toBe(true);
       expect(badLength.headers).not.toContain('set-cookie:');
@@ -378,11 +378,11 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
 
       // 3. Duplicate or malformed Authorization fails closed BEFORE verifySession is ever invoked
       await server.close();
-      await expectPortBindable(PORT_AUTH_BOUNDS);
+      await expectPortBindable(portAuthBounds);
       server = await startDevServer({
         dbPath,
         workDir,
-        port: PORT_AUTH_BOUNDS,
+        port: portAuthBounds,
         verifySession: async (req) => {
           verifyCalls += 1;
           const auth = req.headers['authorization'];
@@ -391,8 +391,8 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       });
 
       const dupAuth = await rawSocketRequest(
-        PORT_AUTH_BOUNDS,
-        `POST /host/greet HTTP/1.1\r\nHost: 127.0.0.1:${PORT_AUTH_BOUNDS}\r\nContent-Type: application/json\r\nAuthorization: Bearer good\r\nAuthorization: Bearer evil\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{"name":"alice"}`,
+        portAuthBounds,
+        `POST /host/greet HTTP/1.1\r\nHost: 127.0.0.1:${portAuthBounds}\r\nContent-Type: application/json\r\nAuthorization: Bearer good\r\nAuthorization: Bearer evil\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{"name":"alice"}`,
       );
       expect(dupAuth.statusLine).toContain(' 200 ');
       expect(verifyCalls).toBe(0);
@@ -414,16 +414,16 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       expect(verifyCalls).toBe(1);
     } finally {
       if (server) await server.close();
-      await expectPortBindable(PORT_AUTH_BOUNDS);
+      await expectPortBindable(portAuthBounds);
     }
   });
 
   test('Wave 3: demo-session 200 no-store, zero-CORS on errors, and prototype-pollution JSON rejection', async () => {
-    const PORT_WAVE3 = 19717;
+    const portWave3 = await pickPort();
     const scratch = createScratchDir('ep4-wave3-');
     const workDir = join(scratch, 'work');
     const dbPath = join(scratch, 'catalog.sqlite');
-    const origin = `http://127.0.0.1:${PORT_WAVE3}`;
+    const origin = `http://127.0.0.1:${portWave3}`;
 
     const appJson = join(scratch, 'hello.app.json');
     const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
@@ -443,7 +443,7 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       server = await startDevServer({
         dbPath,
         workDir,
-        port: PORT_WAVE3,
+        port: portWave3,
         demoSessionUser: { id: 'demo-user', scopes: ['greet'] },
       });
 
@@ -489,7 +489,7 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       expect(JSON.parse(statsRes.rawBody.toString('utf8'))).toMatchObject({ hostDispatches: 0 });
     } finally {
       if (server) await server.close();
-      await expectPortBindable(PORT_WAVE3);
+      await expectPortBindable(portWave3);
     }
   });
 
@@ -498,11 +498,11 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
     expect(ifMatchSatisfies('*, "other"', '"abc"')).toBe(false);
     expect(evaluateAcceptHeader('text/html;q=0, */*;q=0.8', 'text/html')).toBe('not-acceptable');
 
-    const PORT_WAVE4 = 19718;
+    const portWave4 = await pickPort();
     const scratch = createScratchDir('ep4-wave4-');
     const workDir = join(scratch, 'work');
     const dbPath = join(scratch, 'catalog.sqlite');
-    const origin = `http://127.0.0.1:${PORT_WAVE4}`;
+    const origin = `http://127.0.0.1:${portWave4}`;
 
     const appJson = join(scratch, 'hello.app.json');
     const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
@@ -519,7 +519,7 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
 
     let server: DevServer | undefined;
     try {
-      server = await startDevServer({ dbPath, workDir, port: PORT_WAVE4 });
+      server = await startDevServer({ dbPath, workDir, port: portWave4 });
 
       const home = await httpProbe(origin, '/');
       expect(home.status).toBe(200);
@@ -552,16 +552,16 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       expect(JSON.parse(dupQuery.rawBody.toString('utf8'))).toMatchObject({ error: 'duplicate-query-param' });
     } finally {
       if (server) await server.close();
-      await expectPortBindable(PORT_WAVE4);
+      await expectPortBindable(portWave4);
     }
   });
 
   test('Wave 5: non-UTF-8 Content-Type charset (415) on /_aiapp/demo-session and /host/*', async () => {
-    const PORT_WAVE5 = 19719;
+    const portWave5 = await pickPort();
     const scratch = createScratchDir('ep4-wave5-');
     const workDir = join(scratch, 'work');
     const dbPath = join(scratch, 'catalog.sqlite');
-    const origin = `http://127.0.0.1:${PORT_WAVE5}`;
+    const origin = `http://127.0.0.1:${portWave5}`;
 
     const appJson = join(scratch, 'hello.app.json');
     const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
@@ -581,7 +581,7 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       server = await startDevServer({
         dbPath,
         workDir,
-        port: PORT_WAVE5,
+        port: portWave5,
         demoSessionUser: { id: 'demo-user', scopes: ['greet'] },
       });
 
@@ -624,7 +624,7 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       expect(JSON.parse(statsRes.rawBody.toString('utf8'))).toMatchObject({ hostDispatches: 0 });
     } finally {
       if (server) await server.close();
-      await expectPortBindable(PORT_WAVE5);
+      await expectPortBindable(portWave5);
     }
   });
 
@@ -657,11 +657,11 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
     expect(parseByteRange('bytes=0-1, invalid', 100)).toEqual({ kind: 'unsatisfiable' });
     expect(parseByteRange('bytes=0-1, -', 100)).toEqual({ kind: 'unsatisfiable' });
 
-    const PORT_WAVE7 = 19714;
+    const portWave7 = await pickPort();
     const scratch = createScratchDir('ep4-wave7-');
     const workDir = join(scratch, 'work');
     const dbPath = join(scratch, 'catalog.sqlite');
-    const origin = `http://127.0.0.1:${PORT_WAVE7}`;
+    const origin = `http://127.0.0.1:${portWave7}`;
 
     const appJson = join(scratch, 'hello.app.json');
     const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
@@ -678,7 +678,7 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
 
     let server: DevServer | undefined;
     try {
-      server = await startDevServer({ dbPath, workDir, port: PORT_WAVE7 });
+      server = await startDevServer({ dbPath, workDir, port: portWave7 });
 
       const home = await httpProbe(origin, '/');
       expect(home.status).toBe(200);
@@ -707,7 +707,7 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       expect(validMulti.rawBody.byteLength).toBe(total);
     } finally {
       if (server) await server.close();
-      await expectPortBindable(PORT_WAVE7);
+      await expectPortBindable(portWave7);
     }
   });
 
@@ -737,11 +737,11 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
   });
 
   test('Wave 9: error matrix (400/403/404/405/406/412/413/415/416/431) pins no-store, nosniff, zero CORS, and stats snapshot isolation', async () => {
-    const PORT_WAVE9 = 19713;
+    const portWave9 = await pickPort();
     const scratch = createScratchDir('ep4-wave9-');
     const workDir = join(scratch, 'work');
     const dbPath = join(scratch, 'catalog.sqlite');
-    const origin = `http://127.0.0.1:${PORT_WAVE9}`;
+    const origin = `http://127.0.0.1:${portWave9}`;
 
     const appJson = join(scratch, 'hello.app.json');
     const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
@@ -761,7 +761,7 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       server = await startDevServer({
         dbPath,
         workDir,
-        port: PORT_WAVE9,
+        port: portWave9,
         maxHostBodyBytes: 64,
         demoSessionUser: { id: 'demo-user', scopes: ['greet'] },
       });
@@ -834,7 +834,63 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       expect(snap2.requests).toBe(originalRequests);
     } finally {
       if (server) await server.close();
-      await expectPortBindable(PORT_WAVE9);
+      await expectPortBindable(portWave9);
+    }
+  });
+
+  test('streaming chunked 413 early-cancel, If-Range weak-ETag/unsatisfiable fallback, and Accept type-wildcard q=0', async () => {
+    const portChunked = await pickPort();
+    const scratch = createScratchDir('ep6-chunked-413-');
+    const workDir = join(scratch, 'work');
+    const dbPath = join(scratch, 'catalog.sqlite');
+    const origin = `http://127.0.0.1:${portChunked}`;
+
+    const appJson = join(scratch, 'hello.app.json');
+    const baseApp = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8')) as Record<string, unknown>;
+    writeFileSync(appJson, `${JSON.stringify({ ...baseApp, domains: [origin] }, null, 2)}\n`, 'utf8');
+
+    await buildApp({
+      appJsonPath: appJson,
+      workDir,
+      pluginDirs: { 'hello-plugin': HELLO_PLUGIN_DIR },
+    });
+    runMigrations(dbPath);
+    prepareDshKernel({ dbPath, workDir, version: '0.2.2-rc.4' });
+    initHello({ dbPath, workDir, allowedOrigins: [origin] });
+
+    let server: DevServer | undefined;
+    try {
+      server = await startDevServer({ dbPath, workDir, port: portChunked, maxHostBodyBytes: 64 });
+
+      const home = await httpProbe(origin, '/');
+      expect(home.status).toBe(200);
+      const etag = String(home.headers['etag'] ?? '');
+
+      const weakIfRange = await httpProbe(origin, '/', {
+        headers: { range: 'bytes=999999-', 'if-range': `W/${etag}` },
+      });
+      expect(weakIfRange.status).toBe(200);
+      expect(weakIfRange.rawBody.byteLength).toBe(home.rawBody.byteLength);
+
+      const typeWildcardExcluded = await httpProbe(origin, '/', {
+        headers: { accept: 'text/*;q=0, */*;q=1' },
+      });
+      expect(typeWildcardExcluded.status).toBe(406);
+
+      const chunk1 = '{"pad":"' + 'a'.repeat(30);
+      const chunk2 = 'b'.repeat(40) + '"}';
+      const chunkedRes = await rawSocketRequest(
+        portChunked,
+        `POST /host/greet HTTP/1.1\r\nHost: 127.0.0.1:${portChunked}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n${chunk1.length.toString(16)}\r\n${chunk1}\r\n${chunk2.length.toString(16)}\r\n${chunk2}\r\n`,
+      );
+      expect(chunkedRes.statusLine).toContain(' 413 ');
+      expect(chunkedRes.headers).toContain('connection: close');
+      expect(chunkedRes.headers).toContain('cache-control: no-store');
+      expect(chunkedRes.headers).toContain('x-content-type-options: nosniff');
+      expect(JSON.parse(chunkedRes.body)).toMatchObject({ error: 'payload_too_large' });
+    } finally {
+      if (server) await server.close();
+      await expectPortBindable(portChunked);
     }
   });
 });
