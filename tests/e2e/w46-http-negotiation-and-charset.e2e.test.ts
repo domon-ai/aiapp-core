@@ -26,8 +26,8 @@ const PROVIDER_B1_PKG_DIR = join(REPO_ROOT, 'examples', 'cross-app', 'hello-prov
 const PEER_APP_JSON = join(REPO_ROOT, 'examples', 'cross-app', 'hello-peer', 'app.json');
 const PEER_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'cross-app', 'hello-peer', 'plugin');
 
-const PORT_PROVIDER = 19710;
-const PORT_PEER = 19711;
+const PORT_PROVIDER = 19610;
+const PORT_PEER = 19611;
 
 const tempDirs: string[] = [];
 
