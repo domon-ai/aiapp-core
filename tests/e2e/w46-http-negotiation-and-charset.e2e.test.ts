@@ -18,16 +18,13 @@ import {
   DEFAULT_LOCAL_SYNTHETIC_SECRET,
   mintSyntheticSessionToken,
 } from '../../src/runtime/identity.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, pickPort } from '../helpers/pickPort.js';
 
 const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const PROVIDER_B1_APP_JSON = join(REPO_ROOT, 'examples', 'cross-app', 'hello-provider', 'app-b1.json');
 const PROVIDER_B1_PKG_DIR = join(REPO_ROOT, 'examples', 'cross-app', 'hello-provider', 'pkg-b1');
 const PEER_APP_JSON = join(REPO_ROOT, 'examples', 'cross-app', 'hello-peer', 'app.json');
 const PEER_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'cross-app', 'hello-peer', 'plugin');
-
-const PORT_PROVIDER = 19610;
-const PORT_PEER = 19611;
 
 const tempDirs: string[] = [];
 
@@ -91,11 +88,13 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
   test('real workerd + Chromium: If-Match 412, Range 206/416, If-Range fallback, Accept 406, and charset 415 across / and /service/greet', async ({
     browser,
   }) => {
+    const portProvider = await pickPort();
+    const portPeer = await pickPort({ exclude: new Set([portProvider]) });
     const scratch = createScratchDir('ep4-w46-');
     const workDir = join(scratch, 'work');
     const dbPath = join(scratch, 'catalog.sqlite');
-    const providerOrigin = `http://127.0.0.1:${PORT_PROVIDER}`;
-    const peerOrigin = `http://127.0.0.1:${PORT_PEER}`;
+    const providerOrigin = `http://127.0.0.1:${portProvider}`;
+    const peerOrigin = `http://127.0.0.1:${portPeer}`;
 
     const providerAppJson = join(scratch, 'provider.app.json');
     const peerAppJson = join(scratch, 'peer.app.json');
@@ -145,7 +144,7 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
     const devHandle = await launchDev({
       dbPath,
       workDir,
-      ports: [PORT_PROVIDER, PORT_PEER],
+      ports: [portProvider, portPeer],
       demoSessionUser: { id: 'w46-demo', scopes: ['greet'] },
     });
     const context = await browser.newContext();
@@ -232,16 +231,16 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
 
       // 2b. 431 oversized headers (>16KiB), duplicate X-Forwarded-* (400), OPTIONS 405 Allow, and 403 zero-CORS
       const over16k = await rawSocketRequest(
-        PORT_PEER,
-        `GET / HTTP/1.1\r\nHost: 127.0.0.1:${PORT_PEER}\r\nX-Pad: ${'a'.repeat(17_000)}\r\nConnection: close\r\n\r\n`,
+        portPeer,
+        `GET / HTTP/1.1\r\nHost: 127.0.0.1:${portPeer}\r\nX-Pad: ${'a'.repeat(17_000)}\r\nConnection: close\r\n\r\n`,
       );
       expect(over16k.statusLine).toContain(' 431 ');
       expect(over16k.headers).toContain('cache-control: no-store');
       expect(over16k.headers).toContain('x-content-type-options: nosniff');
 
       const dupForwarded = await rawSocketRequest(
-        PORT_PEER,
-        `POST /service/greet HTTP/1.1\r\nHost: 127.0.0.1:${PORT_PEER}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Proto: http\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`,
+        portPeer,
+        `POST /service/greet HTTP/1.1\r\nHost: 127.0.0.1:${portPeer}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Proto: http\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}`,
       );
       expect(dupForwarded.statusLine).toContain(' 400 ');
       expect(dupForwarded.headers).toContain('cache-control: no-store');
@@ -576,8 +575,8 @@ test.describe('Epoch 4 Wave 10 (w46): HTTP negotiation, charset, and preconditio
     } finally {
       await context.close();
       await devHandle.close();
-      await expectPortBindable(PORT_PROVIDER);
-      await expectPortBindable(PORT_PEER);
+      await expectPortBindable(portProvider);
+      await expectPortBindable(portPeer);
     }
   });
 });
