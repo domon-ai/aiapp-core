@@ -1,39 +1,5 @@
-// Store-publish control-plane library operation (store-publish/1).
-//
-// Owns atomic first-publish, compare-and-swap (CAS) release updates, and
-// idempotency ledger recording (`store_publish_operations`, migration 0007).
-// Deliberately exposes no HTTP transport (server belongs to server.ts).
-//
-// Existing control-plane provenance (reused directly or replicated verbatim
-// inside this module's single BEGIN IMMEDIATE transaction because existing
-// helpers wrap their own transactions or are module-private):
-// - Directly imported & invoked:
-//   * `runMigrations`, `verifyWorkDirArtifacts`, `verifyLockArtifacts`
-//     (src/control/index.ts:40, 299, 337)
-//   * `requireVerifiedDshKernelBaseForLock` (src/control/kernel-admin.ts:1952)
-//   * `ReleaseGenerationConflict`, `ReleaseLockTimeoutError`
-//     (src/control/release-admin.ts:57, 75)
-//   * `ContractError`, `canonicalJson`, `digestOfJson`, `parseCompositionLock`
-//     (src/contracts/index.ts)
-// - Replicated verbatim inside our single write transaction (no edits to
-//   existing control modules):
-//   * `openWritableControlDb`, `validateBusyTimeoutMs`, `isSqliteBusyError`,
-//     `rollbackQuietly` -> src/control/release-admin.ts:91-154
-//   * Release registration (`apps`, `releases`, `release_artifacts`,
-//     `release_export_deps`, content-addressed lock immutability check, and
-//     `lock.exportDeps` revocation check) -> src/control/index.ts:157-242
-//   * Entry binding on first-publish (idempotent insert, `is_canonical`
-//     flag-presence rule, never resurrect revoked entries) ->
-//     src/control/index.ts:262-277 & src/control/entry-admin.ts:148-195
-//   * Effect-time activation gates & guarded single-row CAS UPDATE ->
-//     src/control/release-admin.ts:323-347 & 406-530
-//
-// First-publish vs initHello note:
-//   `initHello` (src/control/index.ts:248) initializes `release_generation = 0`
-//   on first insert. Per Z-PUBLISH-CONTRACT-v1, `storePublishOperation`
-//   first-publish requires `expectedGeneration === 0` on an empty environment
-//   (`active_release_id IS NULL` or row absent) and advances generation 0 -> 1
-//   atomically together with the `store_publish_operations` ledger row.
+// Store-publish control-plane operations (store-publish/1): atomic first-publish,
+// compare-and-swap (CAS) release updates, and idempotency ledger recording.
 import { existsSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -85,6 +51,31 @@ const MAX_RELEASE_LIST_LIMIT = 100;
 
 type Row = Record<string, unknown>;
 
+function expectOptionalRow(raw: unknown, label: string): Row | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new ContractError(`${label} row must be an object`);
+  }
+  const out: Row = {};
+  for (const [key, value] of Object.entries(raw)) {
+    out[key] = value;
+  }
+  return out;
+}
+
+function expectRowArray(raw: unknown, label: string): Row[] {
+  if (!Array.isArray(raw)) {
+    throw new ContractError(`${label} rows must be an array`);
+  }
+  return raw.map((item, idx) => {
+    const row = expectOptionalRow(item, `${label}[${idx}]`);
+    if (row === undefined) {
+      throw new ContractError(`${label}[${idx}] row must be an object`);
+    }
+    return row;
+  });
+}
+
 interface LedgerRow {
   publisher: string;
   operationId: string;
@@ -117,23 +108,6 @@ export function computeStorePublishRequestHash(input: {
 
 /**
  * Execute an idempotent, scope-checked, generation-guarded store publish operation.
- *
- * Execution order:
- * 1. Validate request inputs and compute canonical `requestHash`.
- * 2. Read-only fast-path check against `store_publish_operations`:
- *    - Same `(publisher, operationId)` + matching `request_hash` + `status='published'`
- *      -> return recorded response with `duplicate: true` (zero writes, no generation increment).
- *    - Same `(publisher, operationId)` + different `request_hash` -> throw `OperationConflict`.
- * 3. Scope check (before any DB write or candidate file read):
- *    `appId`, `environment`, `scope.allowedOrigins`, `candidateReleaseId`.
- * 4. Resolve candidate workDir via `candidateWorkDirResolver` and verify containment
- *    inside `scope.workRoot` (lexical + realpath symlink guard).
- * 5. Phase 1 read-only verification of candidate `lock.json` and artifacts.
- * 6. Open writable control DB (running pending migrations including `0007`) and run
- *    one `BEGIN IMMEDIATE` transaction that re-checks ledger, checks release & export-dep
- *    revocation, verifies DSH kernel base, executes first-publish (0 -> 1) or guarded
- *    CAS update (`expectedGeneration -> expectedGeneration + 1`), and writes the ledger row.
- *    Any failure rolls back the entire transaction.
  */
 export function storePublishOperation(input: StorePublishOperationInput): StorePublishResult {
   validateInput(input);
@@ -156,23 +130,18 @@ export function storePublishOperation(input: StorePublishOperationInput): StoreP
     expectedGeneration,
   });
 
-  // Step 1: Fast-path read-only idempotency lookup (zero writes, no migrations, no lock).
   const fastPath = readLedgerFastPath(dbPath, publisher, operationId);
   if (fastPath !== null) {
     return resolveExistingLedgerRow(fastPath, requestHash);
   }
 
-  // Step 2: Scope validation before any DB write or filesystem access.
   validateScope(scope, appId, environment, candidateReleaseId);
 
-  // Step 3: Resolve candidate workDir and enforce scope.workRoot anti-escape boundary.
   const workDir = resolveAndContainWorkDir(scope.workRoot, candidateReleaseId, candidateWorkDirResolver);
 
-  // Step 4: Phase 1 read-only verification of lock.json + artifacts + domain admission.
   const lock = verifyCandidatePhase1(workDir, appId, environment, candidateReleaseId, scope.allowedOrigins);
   const canonicalLockJson = canonicalJson(lock);
 
-  // Step 5: Open writable DB (applies migrations incl. 0007) and execute atomic write tx.
   const db = openWritableControlDb(dbPath, busyTimeoutMs, OPERATION_NAME);
   try {
     try {
@@ -185,34 +154,34 @@ export function storePublishOperation(input: StorePublishOperationInput): StoreP
         return resolveExistingLedgerRow(existingLedger, requestHash);
       }
 
-      // Check existing release row (ownership, revocation, content immutability).
-      const existingRelease = db
-        .prepare(
-          'SELECT app_id AS appId, environment AS environment, lock_digest AS lockDigest, lock_json AS lockJson, revoked AS revoked FROM releases WHERE id = ?',
-        )
-        .get(candidateReleaseId) as Row | undefined;
+      const existingRelease = expectOptionalRow(
+        db
+          .prepare(
+            'SELECT app_id AS appId, environment AS environment, lock_digest AS lockDigest, lock_json AS lockJson, revoked AS revoked FROM releases WHERE id = ?',
+          )
+          .get(candidateReleaseId),
+        'existingRelease',
+      );
 
       if (existingRelease !== undefined) {
         assertOwnedAndUnrevokedReleaseRow(existingRelease, candidateReleaseId, appId, environment, canonicalLockJson);
       }
 
-      // Check export-dependency revocation against both incoming lock.exportDeps
-      // (src/control/index.ts:158-172) and registered release_export_deps
-      // (src/control/release-admin.ts:476-497).
       assertNoRevokedLockExportDeps(db, candidateReleaseId, lock);
       if (existingRelease !== undefined) {
         assertNoRevokedRegisteredExportDeps(db, candidateReleaseId);
       }
 
-      // Verify DSH kernel base gate (src/control/kernel-admin.ts:1952).
       assertVerifiedKernelBase(db, lock, workDir);
 
-      // Inspect current (app_id, environment) pointer & generation.
-      const envRow = db
-        .prepare(
-          'SELECT active_release_id AS activeReleaseId, release_generation AS releaseGeneration FROM app_environments WHERE app_id = ? AND environment = ?',
-        )
-        .get(appId, environment) as Row | undefined;
+      const envRow = expectOptionalRow(
+        db
+          .prepare(
+            'SELECT active_release_id AS activeReleaseId, release_generation AS releaseGeneration FROM app_environments WHERE app_id = ? AND environment = ?',
+          )
+          .get(appId, environment),
+        'envRow',
+      );
 
       const currentActiveReleaseId = readNullableString(envRow, 'activeReleaseId');
       const isFirstPublish = envRow === undefined || currentActiveReleaseId === null;
@@ -388,11 +357,14 @@ export function getStorePublishStatus(opts: {
     let releaseGeneration = 0;
 
     if (hasTable(db, 'app_environments')) {
-      const envRow = db
-        .prepare(
-          'SELECT active_release_id AS activeReleaseId, release_generation AS releaseGeneration FROM app_environments WHERE app_id = ? AND environment = ?',
-        )
-        .get(appId, environment) as Row | undefined;
+      const envRow = expectOptionalRow(
+        db
+          .prepare(
+            'SELECT active_release_id AS activeReleaseId, release_generation AS releaseGeneration FROM app_environments WHERE app_id = ? AND environment = ?',
+          )
+          .get(appId, environment),
+        'envRow',
+      );
       if (envRow !== undefined) {
         activeReleaseId = readNullableString(envRow, 'activeReleaseId');
         releaseGeneration = readInt(envRow, 'releaseGeneration');
@@ -408,7 +380,7 @@ export function getStorePublishStatus(opts: {
       const sql = hasRevoked
         ? 'SELECT id AS releaseId, revoked AS revoked FROM releases WHERE app_id = ? AND environment = ? ORDER BY created_at ASC, rowid ASC'
         : 'SELECT id AS releaseId FROM releases WHERE app_id = ? AND environment = ? ORDER BY created_at ASC, rowid ASC';
-      for (const row of db.prepare(sql).all(appId, environment) as Row[]) {
+      for (const row of expectRowArray(db.prepare(sql).all(appId, environment), 'releases')) {
         const releaseId = row['releaseId'];
         if (typeof releaseId !== 'string') {
           throw new ContractError('getStorePublishStatus: releases.id is not a string (corrupt catalog row)');
@@ -422,9 +394,12 @@ export function getStorePublishStatus(opts: {
 
     const entries: Array<{ origin: string; revoked: boolean }> = [];
     if (hasTable(db, 'entries')) {
-      const rows = db
-        .prepare('SELECT origin, revoked FROM entries WHERE app_id = ? AND environment = ? ORDER BY rowid ASC')
-        .all(appId, environment) as Row[];
+      const rows = expectRowArray(
+        db
+          .prepare('SELECT origin, revoked FROM entries WHERE app_id = ? AND environment = ? ORDER BY rowid ASC')
+          .all(appId, environment),
+        'entries',
+      );
       for (const row of rows) {
         const origin = row['origin'];
         if (typeof origin !== 'string') {
@@ -807,21 +782,24 @@ function readLedgerFastPath(dbPath: string, publisher: string, operationId: stri
 }
 
 function readLedgerRowInDb(db: DatabaseSync, publisher: string, operationId: string): LedgerRow | null {
-  const row = db
-    .prepare(
-      `SELECT publisher,
-              operation_id AS operationId,
-              request_hash AS requestHash,
-              status,
-              release_id AS releaseId,
-              generation,
-              response_json AS responseJson,
-              created_at AS createdAt,
-              updated_at AS updatedAt
-       FROM store_publish_operations
-       WHERE publisher = ? AND operation_id = ?`,
-    )
-    .get(publisher, operationId) as Row | undefined;
+  const row = expectOptionalRow(
+    db
+      .prepare(
+        `SELECT publisher,
+                operation_id AS operationId,
+                request_hash AS requestHash,
+                status,
+                release_id AS releaseId,
+                generation,
+                response_json AS responseJson,
+                created_at AS createdAt,
+                updated_at AS updatedAt
+         FROM store_publish_operations
+         WHERE publisher = ? AND operation_id = ?`,
+      )
+      .get(publisher, operationId),
+    'ledgerRow',
+  );
 
   if (row === undefined) return null;
 
@@ -993,16 +971,18 @@ function assertOwnedAndUnrevokedReleaseRow(
   }
 }
 
-/** Replicates src/control/index.ts:158-172 against incoming lock.exportDeps. */
 function assertNoRevokedLockExportDeps(db: DatabaseSync, candidateReleaseId: string, lock: CompositionLock): void {
   const exportDeps = lock.exportDeps ?? [];
   for (const dep of exportDeps) {
-    const pubRow = db
-      .prepare(
-        `SELECT revoked FROM published_exports
-         WHERE source_kind = ? AND package_id = ? AND package_version = ? AND export_name = ?`,
-      )
-      .get(dep.sourceKind, dep.packageId, dep.version, dep.exportName) as Row | undefined;
+    const pubRow = expectOptionalRow(
+      db
+        .prepare(
+          `SELECT revoked FROM published_exports
+           WHERE source_kind = ? AND package_id = ? AND package_version = ? AND export_name = ?`,
+        )
+        .get(dep.sourceKind, dep.packageId, dep.version, dep.exportName),
+      'publishedExport',
+    );
     if (pubRow !== undefined && readInt(pubRow, 'revoked') !== 0) {
       throw new CandidateRevoked(
         candidateReleaseId,
@@ -1020,25 +1000,27 @@ function assertNoRevokedLockExportDeps(db: DatabaseSync, candidateReleaseId: str
   }
 }
 
-/** Replicates src/control/release-admin.ts:476-497 against release_export_deps JOIN published_exports. */
 function assertNoRevokedRegisteredExportDeps(db: DatabaseSync, candidateReleaseId: string): void {
-  const revokedDep = db
-    .prepare(
-      `SELECT d.source_kind AS sourceKind,
-              d.package_id AS packageId,
-              d.package_version AS packageVersion,
-              d.export_name AS exportName,
-              d.scope AS scope
-       FROM release_export_deps d
-       INNER JOIN published_exports p
-         ON p.source_kind = d.source_kind
-        AND p.package_id = d.package_id
-        AND p.package_version = d.package_version
-        AND p.export_name = d.export_name
-       WHERE d.release_id = ? AND p.revoked != 0
-       LIMIT 1`,
-    )
-    .get(candidateReleaseId) as Row | undefined;
+  const revokedDep = expectOptionalRow(
+    db
+      .prepare(
+        `SELECT d.source_kind AS sourceKind,
+                d.package_id AS packageId,
+                d.package_version AS packageVersion,
+                d.export_name AS exportName,
+                d.scope AS scope
+         FROM release_export_deps d
+         INNER JOIN published_exports p
+           ON p.source_kind = d.source_kind
+          AND p.package_id = d.package_id
+          AND p.package_version = d.package_version
+          AND p.export_name = d.export_name
+         WHERE d.release_id = ? AND p.revoked != 0
+         LIMIT 1`,
+      )
+      .get(candidateReleaseId),
+    'revokedExportDep',
+  );
   if (revokedDep !== undefined) {
     const packageId = String(revokedDep['packageId']);
     const packageVersion = String(revokedDep['packageVersion']);
@@ -1084,9 +1066,10 @@ function ensureReleaseRegisteredInTx(
     db.prepare('INSERT INTO apps(id, name, created_at) VALUES (?, ?, ?)').run(lock.app.id, lock.app.id, now);
   }
 
-  const releaseRow = db
-    .prepare('SELECT lock_digest, lock_json FROM releases WHERE id = ?')
-    .get(releaseId) as Row | undefined;
+  const releaseRow = expectOptionalRow(
+    db.prepare('SELECT lock_digest, lock_json FROM releases WHERE id = ?').get(releaseId),
+    'releaseRow',
+  );
   if (releaseRow === undefined) {
     db.prepare(
       'INSERT INTO releases(id, app_id, environment, kernel_version, lock_digest, lock_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -1158,9 +1141,10 @@ function bindScopeEntriesOnFirstPublishInTx(
       .get(appId, environment) !== undefined;
 
   for (const origin of allowedOrigins) {
-    const existing = db
-      .prepare('SELECT app_id AS appId, environment AS environment FROM entries WHERE origin = ?')
-      .get(origin) as Row | undefined;
+    const existing = expectOptionalRow(
+      db.prepare('SELECT app_id AS appId, environment AS environment FROM entries WHERE origin = ?').get(origin),
+      'existingEntry',
+    );
     if (existing !== undefined) {
       if (existing['appId'] !== appId || existing['environment'] !== environment) {
         throw new ScopeViolation(
@@ -1179,18 +1163,20 @@ function bindScopeEntriesOnFirstPublishInTx(
   }
 }
 
-/** Replicates src/control/release-admin.ts:432-448 with CandidateRevoked distinction. */
 function requireEligibleRegisteredReleaseInTx(
   db: DatabaseSync,
   releaseId: string,
   appId: string,
   environment: string,
 ): string {
-  const row = db
-    .prepare(
-      'SELECT app_id AS appId, environment AS environment, lock_json AS lockJson, revoked AS revoked FROM releases WHERE id = ?',
-    )
-    .get(releaseId) as Row | undefined;
+  const row = expectOptionalRow(
+    db
+      .prepare(
+        'SELECT app_id AS appId, environment AS environment, lock_json AS lockJson, revoked AS revoked FROM releases WHERE id = ?',
+      )
+      .get(releaseId),
+    'registeredRelease',
+  );
   if (row === undefined) {
     throw new CandidateValidationError(
       ['release-not-registered'],
@@ -1283,11 +1269,14 @@ function readCurrentAppEnvironment(
   appId: string,
   environment: string,
 ): { generation: number; activeReleaseId: string | null } {
-  const current = db
-    .prepare(
-      'SELECT active_release_id AS activeReleaseId, release_generation AS releaseGeneration FROM app_environments WHERE app_id = ? AND environment = ?',
-    )
-    .get(appId, environment) as Row | undefined;
+  const current = expectOptionalRow(
+    db
+      .prepare(
+        'SELECT active_release_id AS activeReleaseId, release_generation AS releaseGeneration FROM app_environments WHERE app_id = ? AND environment = ?',
+      )
+      .get(appId, environment),
+    'currentAppEnvironment',
+  );
   if (current === undefined) {
     return { generation: 0, activeReleaseId: null };
   }
@@ -1303,14 +1292,17 @@ function resolveBoundOriginInTx(
   environment: string,
   allowedOrigins: readonly string[],
 ): string {
-  const rows = db
-    .prepare(
-      `SELECT origin
-       FROM entries
-       WHERE app_id = ? AND environment = ? AND revoked = 0
-       ORDER BY is_canonical DESC, rowid ASC`,
-    )
-    .all(appId, environment) as Row[];
+  const rows = expectRowArray(
+    db
+      .prepare(
+        `SELECT origin
+         FROM entries
+         WHERE app_id = ? AND environment = ? AND revoked = 0
+         ORDER BY is_canonical DESC, rowid ASC`,
+      )
+      .all(appId, environment),
+    'boundOrigins',
+  );
 
   const liveOrigins = rows
     .map((r) => r['origin'])
