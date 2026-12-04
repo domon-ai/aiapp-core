@@ -495,12 +495,6 @@ export async function loadOperateBackend(operateModulePath?: string): Promise<St
   const root: Record<string, unknown> =
     isPlainObject(loaded['default']) ? loaded['default'] : loaded;
 
-  // Integrator bridge (S193 canonical exports → StorePublishBackend):
-  // storePublishOperation nests the flat publish fields into `scope` and
-  // takes a candidateWorkDirResolver; getOperation is positional and reports
-  // unknown operations as a typed result instead of null; getStorePublishStatus
-  // already matches StoreStatusResult. listStoreReleases/rollbackStoreRelease
-  // bridge the Wave 11 list/rollback operations when the module exports them.
   const canonicalPublish = root['storePublishOperation'];
   const canonicalGetOperation = root['getOperation'];
   const canonicalStatus = root['getStorePublishStatus'];
