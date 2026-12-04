@@ -400,11 +400,9 @@ function toMap<T>(
     }
     return result;
   }
-  const record = source as Readonly<Record<string, T>>;
-  for (const key of Object.keys(record).sort(compareStrings)) {
-    const val = record[key];
-    if (val !== undefined) {
-      result.set(key, val);
+  for (const [key, value] of Object.entries(source).sort(([left], [right]) => compareStrings(left, right))) {
+    if (value !== undefined) {
+      result.set(key, value);
     }
   }
   return result;
