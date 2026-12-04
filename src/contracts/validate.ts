@@ -1,9 +1,13 @@
 /**
- * Internal validation helpers shared by the parse* functions.
+ * Validation helpers shared by the contract parsers (`parse.ts`, `kernel.ts`,
+ * `plugin-manifest.ts`, `plugin-layers.ts`).
  *
- * Not part of the public contract surface: nothing here is re-exported from
- * `index.ts`. Every helper throws a ContractError with a concrete field path
- * and the offending value; no data is ever silently repaired.
+ * Public surface: `MAX_PUBLIC_PAGES`, `PUBLIC_PAGE_ROLE_PREFIX`,
+ * `PUBLIC_PAGE_RESERVED_PATHS`, `PUBLIC_PAGE_RESERVED_PREFIXES`, and
+ * `isValidPublicPagePath` enter `index.ts` through the `parse.ts` re-export;
+ * every other helper here stays internal. Each helper throws a ContractError
+ * with a concrete field path and the offending value; no data is ever
+ * silently repaired.
  */
 import { posix } from 'node:path';
 
