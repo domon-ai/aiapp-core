@@ -363,19 +363,19 @@ function validateBusyTimeoutMs(busyTimeoutMs: number | undefined, operation: str
   return busyTimeoutMs;
 }
 
-function isSqliteBusyError(err: unknown): boolean {
+export function isSqliteBusyError(err: unknown): boolean {
   if (err === null || typeof err !== 'object') return false;
-  const record = err as Record<string, unknown>;
-  const errcode = record['errcode'];
+  const errcode = 'errcode' in err ? err.errcode : undefined;
   if (typeof errcode === 'number' && (errcode === 5 || (errcode & 0xff) === 5)) {
     return true;
   }
-  if (record['code'] === 'SQLITE_BUSY') return true;
-  const errstr = record['errstr'];
+  const code = 'code' in err ? err.code : undefined;
+  if (code === 'SQLITE_BUSY') return true;
+  const errstr = 'errstr' in err ? err.errstr : undefined;
   if (typeof errstr === 'string' && /database is locked/i.test(errstr)) {
     return true;
   }
-  const message = err instanceof Error ? err.message : record['message'];
+  const message = err instanceof Error ? err.message : 'message' in err ? err.message : undefined;
   if (typeof message === 'string' && (/database is locked/i.test(message) || /SQLITE_BUSY/i.test(message))) {
     return true;
   }
