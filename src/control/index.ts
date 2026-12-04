@@ -186,7 +186,7 @@ export function initHello(opts: InitHelloOptions): InitHelloResult {
       let releaseCreated = false;
       const releaseRow = db
         .prepare('SELECT lock_digest, lock_json FROM releases WHERE id = ?')
-        .get(releaseId) as { lock_digest: unknown; lock_json: unknown } | undefined;
+        .get(releaseId);
       if (releaseRow === undefined) {
         // lock_json is stored in canonical form so byte comparisons stay stable.
         db.prepare(

@@ -26,6 +26,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { ContractError, canonicalJson, digestOf, digestOfJson } from '../contracts/index.js';
 import type { CompositionLock, Digest, DshKernelPin } from '../contracts/index.js';
+import { expectDigest, expectNonEmptyString, expectNonNegativeInt } from '../contracts/validate.js';
 import { runMigrations } from './index.js';
 import { ReleaseGenerationConflict, ReleaseLockTimeoutError } from './release-admin.js';
 
@@ -1310,16 +1311,32 @@ export function registerExecutionTarget(opts: RegisterExecutionTargetOptions): R
   }
 }
 
+interface VerifiedTargetRow {
+  id: Digest;
+  kernelVersion: string;
+  upstreamTag: string;
+  commitSha: string;
+  pluginInterfaceVersion: number;
+  baseArtifactSha256: Digest;
+  sdkSha256: Digest;
+  targetHost: string;
+  transformId: string;
+  moduleGraphDigest: Digest;
+  executionSha256: Digest;
+  totalByteSize: number;
+  manifestSha256: Digest;
+}
+
 function verifyTargetRowWithDb(
   db: DatabaseSync,
   targetId: string,
   operation: string,
 ): {
-  row: Record<string, unknown>;
+  row: VerifiedTargetRow;
   params: Record<string, unknown>;
   modules: Array<ExecutionModuleRecord & { content: Buffer }>;
 } {
-  const row = db
+  const rawRow = db
     .prepare(
       `SELECT id,
               kernel_version AS kernelVersion,
@@ -1341,22 +1358,27 @@ function verifyTargetRowWithDb(
     )
     .get(targetId);
 
-  if (row === undefined) {
+  if (rawRow === undefined) {
     throw new ContractError(`${operation}: execution target "${targetId}" is not registered`);
   }
 
-  const kernelVersion = String(row['kernelVersion']);
-  const upstreamTag = String(row['upstreamTag']);
-  const commit = String(row['commitSha']);
-  const pluginInterfaceVersion = Number(row['pluginInterfaceVersion']);
-  const baseArtifactSha256 = String(row['baseArtifactSha256']) as Digest;
-  const sdkSha256 = String(row['sdkSha256']) as Digest;
-  const targetHost = String(row['targetHost']);
-  const transformId = String(row['transformId']);
-  const paramsJson = String(row['paramsJson']);
-  const expectedGraphDigest = String(row['moduleGraphDigest']) as Digest;
-  const executionSha256 = String(row['executionSha256']) as Digest;
-  const expectedTotalByteSize = Number(row['totalByteSize']);
+  const verifiedTargetId = expectDigest(rawRow['id'], `${operation}:id`);
+  const kernelVersion = expectNonEmptyString(rawRow['kernelVersion'], `${operation}:kernelVersion`);
+  const upstreamTag = expectNonEmptyString(rawRow['upstreamTag'], `${operation}:upstreamTag`);
+  const commit = expectNonEmptyString(rawRow['commitSha'], `${operation}:commitSha`);
+  const pluginInterfaceVersion = expectNonNegativeInt(
+    rawRow['pluginInterfaceVersion'],
+    `${operation}:pluginInterfaceVersion`,
+  );
+  const baseArtifactSha256 = expectDigest(rawRow['baseArtifactSha256'], `${operation}:baseArtifactSha256`);
+  const sdkSha256 = expectDigest(rawRow['sdkSha256'], `${operation}:sdkSha256`);
+  const targetHost = expectNonEmptyString(rawRow['targetHost'], `${operation}:targetHost`);
+  const transformId = expectNonEmptyString(rawRow['transformId'], `${operation}:transformId`);
+  const paramsJson = expectNonEmptyString(rawRow['paramsJson'], `${operation}:paramsJson`);
+  const expectedGraphDigest = expectDigest(rawRow['moduleGraphDigest'], `${operation}:moduleGraphDigest`);
+  const executionSha256 = expectDigest(rawRow['executionSha256'], `${operation}:executionSha256`);
+  const expectedTotalByteSize = expectNonNegativeInt(rawRow['totalByteSize'], `${operation}:totalByteSize`);
+  const manifestSha256 = expectDigest(rawRow['manifestSha256'], `${operation}:manifestSha256`);
 
   assertNotSdkDigest(baseArtifactSha256, sdkSha256, `${operation}:baseArtifactSha256`);
   assertNotSdkDigest(executionSha256, sdkSha256, `${operation}:executionSha256`);
@@ -1392,9 +1414,9 @@ function verifyTargetRowWithDb(
     );
   }
   readAndVerifyKernelFile(
-    String(baseRow['artifactPath']),
+    expectNonEmptyString(baseRow['artifactPath'], `${operation}:base.artifactPath`),
     baseArtifactSha256,
-    Number(baseRow['byteSize']),
+    expectNonNegativeInt(baseRow['byteSize'], `${operation}:base.byteSize`),
     sdkSha256,
     `${operation}:base`,
   );
@@ -1419,11 +1441,14 @@ function verifyTargetRowWithDb(
   let actualTotalBytes = 0;
   const modules: Array<ExecutionModuleRecord & { content: Buffer }> = [];
   for (const modRow of modRows) {
-    const moduleName = String(modRow['moduleName']);
-    const role = String(modRow['role']);
-    const sha256 = String(modRow['sha256']) as Digest;
-    const byteSize = Number(modRow['byteSize']);
-    const artifactPath = String(modRow['artifactPath']);
+    const moduleName = expectNonEmptyString(modRow['moduleName'], `${operation}:module.moduleName`);
+    const role = expectNonEmptyString(modRow['role'], `${operation}:module(${moduleName}).role`);
+    const sha256 = expectDigest(modRow['sha256'], `${operation}:module(${moduleName}).sha256`);
+    const byteSize = expectNonNegativeInt(modRow['byteSize'], `${operation}:module(${moduleName}).byteSize`);
+    const artifactPath = expectNonEmptyString(
+      modRow['artifactPath'],
+      `${operation}:module(${moduleName}).artifactPath`,
+    );
 
     const content = readAndVerifyKernelFile(
       artifactPath,
@@ -1458,6 +1483,22 @@ function verifyTargetRowWithDb(
       `${operation}: moduleGraphDigest mismatch for target "${targetId}": expected ${expectedGraphDigest}, recomputed ${recomputedGraphDigest}`,
     );
   }
+
+  const row: VerifiedTargetRow = {
+    id: verifiedTargetId,
+    kernelVersion,
+    upstreamTag,
+    commitSha: commit,
+    pluginInterfaceVersion,
+    baseArtifactSha256,
+    sdkSha256,
+    targetHost,
+    transformId,
+    moduleGraphDigest: expectedGraphDigest,
+    executionSha256,
+    totalByteSize: expectedTotalByteSize,
+    manifestSha256,
+  };
 
   return { row, params, modules };
 }
@@ -1596,8 +1637,8 @@ export function verifyExecutionTarget(opts: VerifyExecutionTargetOptions): Verif
         )
         .get(version, targetHost);
       if (ptr !== undefined) {
-        activeTargetId = String(ptr['activeTargetId']) as Digest;
-        generation = Number(ptr['generation']);
+        activeTargetId = expectDigest(ptr['activeTargetId'], 'verifyExecutionTarget:activeTargetId');
+        generation = expectNonNegativeInt(ptr['generation'], 'verifyExecutionTarget:generation');
         if (targetId === undefined) {
           targetId = activeTargetId;
         }
@@ -1614,18 +1655,18 @@ export function verifyExecutionTarget(opts: VerifyExecutionTargetOptions): Verif
     return {
       ok: true,
       mode: 'catalog',
-      kernelVersion: String(verified.row['kernelVersion']),
-      upstreamTag: String(verified.row['upstreamTag']),
-      commit: String(verified.row['commitSha']),
-      targetHost: String(verified.row['targetHost']),
-      targetId: String(verified.row['id']) as Digest,
+      kernelVersion: verified.row.kernelVersion,
+      upstreamTag: verified.row.upstreamTag,
+      commit: verified.row.commitSha,
+      targetHost: verified.row.targetHost,
+      targetId: verified.row.id,
       activeTargetId,
       generation,
-      baseArtifactSha256: String(verified.row['baseArtifactSha256']) as Digest,
-      sdkSha256: String(verified.row['sdkSha256']) as Digest,
-      executionSha256: String(verified.row['executionSha256']) as Digest,
-      moduleGraphDigest: String(verified.row['moduleGraphDigest']) as Digest,
-      manifestSha256: String(verified.row['manifestSha256']) as Digest,
+      baseArtifactSha256: verified.row.baseArtifactSha256,
+      sdkSha256: verified.row.sdkSha256,
+      executionSha256: verified.row.executionSha256,
+      moduleGraphDigest: verified.row.moduleGraphDigest,
+      manifestSha256: verified.row.manifestSha256,
       modulesVerified: verified.modules.map(({ content: _c, ...rest }) => rest),
     };
   } finally {
@@ -1665,24 +1706,24 @@ export function readActiveExecutionTarget(opts: {
         `readActiveExecutionTarget: no active execution target for ${version} (${targetHost})`,
       );
     }
-    const activeTargetId = String(ptr['activeTargetId']) as Digest;
-    const generation = Number(ptr['generation']);
+    const activeTargetId = expectDigest(ptr['activeTargetId'], 'readActiveExecutionTarget:activeTargetId');
+    const generation = expectNonNegativeInt(ptr['generation'], 'readActiveExecutionTarget:generation');
     const verified = verifyTargetRowWithDb(db, activeTargetId, 'readActiveExecutionTarget');
     return {
       targetId: activeTargetId,
-      kernelVersion: String(verified.row['kernelVersion']),
-      upstreamTag: String(verified.row['upstreamTag']),
-      commit: String(verified.row['commitSha']),
-      pluginInterfaceVersion: Number(verified.row['pluginInterfaceVersion']),
-      baseArtifactSha256: String(verified.row['baseArtifactSha256']) as Digest,
-      sdkSha256: String(verified.row['sdkSha256']) as Digest,
-      targetHost: String(verified.row['targetHost']),
-      transformId: String(verified.row['transformId']),
+      kernelVersion: verified.row.kernelVersion,
+      upstreamTag: verified.row.upstreamTag,
+      commit: verified.row.commitSha,
+      pluginInterfaceVersion: verified.row.pluginInterfaceVersion,
+      baseArtifactSha256: verified.row.baseArtifactSha256,
+      sdkSha256: verified.row.sdkSha256,
+      targetHost: verified.row.targetHost,
+      transformId: verified.row.transformId,
       params: verified.params,
-      moduleGraphDigest: String(verified.row['moduleGraphDigest']) as Digest,
-      executionSha256: String(verified.row['executionSha256']) as Digest,
-      totalByteSize: Number(verified.row['totalByteSize']),
-      manifestSha256: String(verified.row['manifestSha256']) as Digest,
+      moduleGraphDigest: verified.row.moduleGraphDigest,
+      executionSha256: verified.row.executionSha256,
+      totalByteSize: verified.row.totalByteSize,
+      manifestSha256: verified.row.manifestSha256,
       generation,
       modules: verified.modules,
     };
@@ -1724,8 +1765,11 @@ export function getKernelStatus(opts: {
             upstreamTag: String(row['upstreamTag']),
             commit: String(row['commitSha']),
             pluginInterfaceVersion: Number(row['pluginInterfaceVersion']),
-            runtimeArtifactSha256: String(row['runtimeArtifactSha256']) as Digest,
-            sdkSha256: String(row['sdkSha256']) as Digest,
+            runtimeArtifactSha256: expectDigest(
+              row['runtimeArtifactSha256'],
+              'getKernelStatus:dsh_kernel_bases.runtimeArtifactSha256',
+            ),
+            sdkSha256: expectDigest(row['sdkSha256'], 'getKernelStatus:dsh_kernel_bases.sdkSha256'),
             byteSize: Number(row['byteSize']),
             artifactPath: String(row['artifactPath']),
             createdAt: String(row['createdAt']),
@@ -1748,7 +1792,10 @@ export function getKernelStatus(opts: {
           .map((row) => ({
             kernelVersion: String(row['kernelVersion']),
             targetHost: String(row['targetHost']),
-            activeTargetId: String(row['activeTargetId']) as Digest,
+            activeTargetId: expectDigest(
+              row['activeTargetId'],
+              'getKernelStatus:kernel_target_pointers.activeTargetId',
+            ),
             generation: Number(row['generation']),
             updatedAt: String(row['updatedAt']),
           }))
@@ -1791,7 +1838,7 @@ export function getKernelStatus(opts: {
                 (targetHost === undefined || String(row['targetHost']) === targetHost),
             )
             .map((row) => {
-              const id = String(row['id']) as Digest;
+              const id = expectDigest(row['id'], 'getKernelStatus:kernel_execution_targets.id');
               const kv = String(row['kernelVersion']);
               const th = String(row['targetHost']);
               const modules = db
@@ -1809,7 +1856,7 @@ export function getKernelStatus(opts: {
                 .map((m) => ({
                   moduleName: String(m['moduleName']),
                   role: String(m['role']),
-                  sha256: String(m['sha256']) as Digest,
+                  sha256: expectDigest(m['sha256'], 'getKernelStatus:kernel_execution_modules.sha256'),
                   byteSize: Number(m['byteSize']),
                   artifactPath: String(m['artifactPath']),
                 }));
@@ -1835,15 +1882,30 @@ export function getKernelStatus(opts: {
                 upstreamTag: String(row['upstreamTag']),
                 commit: String(row['commitSha']),
                 pluginInterfaceVersion: Number(row['pluginInterfaceVersion']),
-                baseArtifactSha256: String(row['baseArtifactSha256']) as Digest,
-                sdkSha256: String(row['sdkSha256']) as Digest,
+                baseArtifactSha256: expectDigest(
+                  row['baseArtifactSha256'],
+                  'getKernelStatus:kernel_execution_targets.baseArtifactSha256',
+                ),
+                sdkSha256: expectDigest(
+                  row['sdkSha256'],
+                  'getKernelStatus:kernel_execution_targets.sdkSha256',
+                ),
                 targetHost: th,
                 transformId: String(row['transformId']),
                 params: parsedParams,
-                moduleGraphDigest: String(row['moduleGraphDigest']) as Digest,
-                executionSha256: String(row['executionSha256']) as Digest,
+                moduleGraphDigest: expectDigest(
+                  row['moduleGraphDigest'],
+                  'getKernelStatus:kernel_execution_targets.moduleGraphDigest',
+                ),
+                executionSha256: expectDigest(
+                  row['executionSha256'],
+                  'getKernelStatus:kernel_execution_targets.executionSha256',
+                ),
                 totalByteSize: Number(row['totalByteSize']),
-                manifestSha256: String(row['manifestSha256']) as Digest,
+                manifestSha256: expectDigest(
+                  row['manifestSha256'],
+                  'getKernelStatus:kernel_execution_targets.manifestSha256',
+                ),
                 status: String(row['status']),
                 active: activeIds.has(`${kv}:${th}:${id}`),
                 createdAt: String(row['createdAt']),
@@ -1902,15 +1964,13 @@ export function readDshKernelBase(opts: ReadDshKernelBaseOptions): DshKernelBase
 
     const upstreamTag = row['upstreamTag'];
     const iface = Number(row['pluginInterfaceVersion']);
-    const sdkSha256 = row['sdkSha256'];
+    const sdkSha256 = expectDigest(row['sdkSha256'], 'readDshKernelBase:sdkSha256');
     const byteSize = Number(row['byteSize']);
     const artifactPath = row['artifactPath'];
 
     if (
       typeof upstreamTag !== 'string' ||
       !Number.isSafeInteger(iface) ||
-      typeof sdkSha256 !== 'string' ||
-      !DIGEST_RE.test(sdkSha256) ||
       !Number.isSafeInteger(byteSize) ||
       byteSize < 0 ||
       typeof artifactPath !== 'string'
@@ -1938,7 +1998,7 @@ export function readDshKernelBase(opts: ReadDshKernelBaseOptions): DshKernelBase
       artifactPath,
       pin.runtimeArtifactSha256,
       byteSize,
-      sdkSha256 as Digest,
+      sdkSha256,
       'readDshKernelBase',
     );
     return { pin, content, artifactPath };
@@ -1974,8 +2034,11 @@ export function listDshKernelBases(dbPath: string): ListedDshKernelBase[] {
         upstreamTag: String(row['upstreamTag']),
         commit: String(row['commitSha']),
         pluginInterfaceVersion: Number(row['pluginInterfaceVersion']),
-        runtimeArtifactSha256: String(row['runtimeArtifactSha256']) as Digest,
-        sdkSha256: String(row['sdkSha256']) as Digest,
+        runtimeArtifactSha256: expectDigest(
+          row['runtimeArtifactSha256'],
+          'listDshKernelBases:runtimeArtifactSha256',
+        ),
+        sdkSha256: expectDigest(row['sdkSha256'], 'listDshKernelBases:sdkSha256'),
         byteSize: Number(row['byteSize']),
         artifactPath: String(row['artifactPath']),
         createdAt: String(row['createdAt']),
@@ -2042,14 +2105,13 @@ export function requireVerifiedDshKernelBaseForLock(
 
   const upstreamTag = row['upstreamTag'];
   const iface = Number(row['pluginInterfaceVersion']);
-  const sdkSha256 = row['sdkSha256'];
+  const sdkSha256 = expectDigest(row['sdkSha256'], `${operation}:dsh_kernel_bases.sdkSha256`);
   const byteSize = Number(row['byteSize']);
   const dbArtifactPath = row['artifactPath'];
 
   if (
     upstreamTag !== pin.upstreamTag ||
     iface !== pin.pluginInterfaceVersion ||
-    typeof sdkSha256 !== 'string' ||
     sdkSha256 === pin.runtimeArtifactSha256 ||
     (pin.sdkSha256 !== undefined && sdkSha256 !== pin.sdkSha256) ||
     typeof dbArtifactPath !== 'string'
@@ -2063,7 +2125,7 @@ export function requireVerifiedDshKernelBaseForLock(
     dbArtifactPath,
     pin.runtimeArtifactSha256,
     byteSize,
-    sdkSha256 as Digest,
+    sdkSha256,
     operation,
   );
 
@@ -2094,10 +2156,10 @@ export function requireVerifiedDshKernelBaseForLock(
         : undefined;
 
     if (requestedExecSha !== undefined) {
-      assertNotSdkDigest(requestedExecSha, sdkSha256 as Digest, `${operation}:lock.executionSha256`);
+      assertNotSdkDigest(requestedExecSha, sdkSha256, `${operation}:lock.executionSha256`);
     }
     if (requestedGraphDigest !== undefined) {
-      assertNotSdkDigest(requestedGraphDigest, sdkSha256 as Digest, `${operation}:lock.moduleGraphDigest`);
+      assertNotSdkDigest(requestedGraphDigest, sdkSha256, `${operation}:lock.moduleGraphDigest`);
     }
 
     const ptr = db
@@ -2109,22 +2171,22 @@ export function requireVerifiedDshKernelBaseForLock(
       .get(pin.version, requestedTargetHost);
 
     if (ptr !== undefined) {
-      const activeTargetId = String(ptr['activeTargetId']);
+      const activeTargetId = expectDigest(ptr['activeTargetId'], `${operation}:activeTargetId`);
       const verified = verifyTargetRowWithDb(db, activeTargetId, `${operation}:executionTarget`);
       if (
         requestedExecSha !== undefined &&
-        String(verified.row['executionSha256']) !== requestedExecSha
+        verified.row.executionSha256 !== requestedExecSha
       ) {
         throw new ContractError(
-          `${operation}: executionSha256 mismatch for ${pin.version} (${requestedTargetHost}): lock requires ${requestedExecSha}, active target has ${String(verified.row['executionSha256'])}`,
+          `${operation}: executionSha256 mismatch for ${pin.version} (${requestedTargetHost}): lock requires ${requestedExecSha}, active target has ${verified.row.executionSha256}`,
         );
       }
       if (
         requestedGraphDigest !== undefined &&
-        String(verified.row['moduleGraphDigest']) !== requestedGraphDigest
+        verified.row.moduleGraphDigest !== requestedGraphDigest
       ) {
         throw new ContractError(
-          `${operation}: moduleGraphDigest mismatch for ${pin.version} (${requestedTargetHost}): lock requires ${requestedGraphDigest}, active target has ${String(verified.row['moduleGraphDigest'])}`,
+          `${operation}: moduleGraphDigest mismatch for ${pin.version} (${requestedTargetHost}): lock requires ${requestedGraphDigest}, active target has ${verified.row.moduleGraphDigest}`,
         );
       }
     } else if (requestedExecSha !== undefined || requestedGraphDigest !== undefined) {
