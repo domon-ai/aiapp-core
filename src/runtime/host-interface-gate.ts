@@ -16,6 +16,7 @@
 // request without the markers skips the gate entirely: header-less callers
 // keep the plain pre-marker behavior.
 import type { CompositionLock } from '../contracts/index.js';
+import { negotiateLockHostInterfaceVersion } from '../contracts/compat.js';
 
 export const PAGE_RELEASE_HEADER = 'x-aiapp-page-release';
 export const HOST_INTERFACE_HEADER = 'x-aiapp-host-interface';
@@ -48,16 +49,16 @@ export interface HostInterfaceGateInput {
 }
 
 /**
- * The lock's host interface version, read tolerantly: C-track locks carry
+ * The lock's host interface version, negotiated through the explicit
+ * compatibility-surface tolerance: C-track locks carry
  * `hostInterfaceVersion: number | null`; an OLDER lock without the field
- * counts as 1 when it has a host export and null when it does not. A present
- * but non-numeric field falls back to the same rule (never throws).
+ * negotiates as 1 when it has a host export and null when it does not. A
+ * present but non-numeric field falls back to the same rule (never throws).
  */
 export function lockHostInterfaceVersion(lock: CompositionLock): number | null {
   const raw: unknown = lock.hostInterfaceVersion;
-  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1) return raw;
   const hasHostExport = lock.artifacts.some((artifact) => artifact.role === 'host-module');
-  return hasHostExport ? 1 : null;
+  return negotiateLockHostInterfaceVersion(raw, hasHostExport);
 }
 
 /** Parse the `x-aiapp-host-interface` header value onto a claim. */

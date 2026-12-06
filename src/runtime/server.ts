@@ -109,6 +109,7 @@ import {
 } from './identity.js';
 import type { SyntheticUser } from './identity.js';
 import { resolvePublicPage, validateLockPublicPages } from './public-pages.js';
+import { assertHtmlWithinCspSurface, isServedHtmlArtifactRole } from '../build/html-integrity.js';
 import {
   applyBaselineSecurityHeaders,
   applyFrameEmbeddingHeaders,
@@ -246,9 +247,11 @@ function readKernelId(): string {
   try {
     parsed = JSON.parse(readFileSync(packageJsonPath, 'utf8'));
   } catch (err) {
+    const code = err instanceof Error && typeof (err as NodeJS.ErrnoException).code === 'string'
+      ? (err as NodeJS.ErrnoException).code
+      : 'unreadable';
     throw new Error(
-      `aiapp-core: cannot read the kernel version from ${packageJsonPath}: ` +
-        `${err instanceof Error ? err.message : String(err)}`,
+      `aiapp-core: cannot read the kernel version from this package's package.json (fs error ${code})`,
     );
   }
   if (
@@ -258,7 +261,7 @@ function readKernelId(): string {
     parsed['version'].length === 0
   ) {
     throw new Error(
-      `aiapp-core: ${packageJsonPath} does not declare an aiapp-core kernel version; refusing to derive host keys.`,
+      `aiapp-core: this package's package.json does not declare an aiapp-core kernel version; refusing to derive host keys.`,
     );
   }
   return `aiapp-core@${parsed['version']}`;
@@ -601,7 +604,7 @@ export async function startDevServer(opts: StartDevServerOptions): Promise<DevSe
   if (dbStat === undefined || !dbStat.isFile()) {
     if (ownsGateway) await disposeGatewayQuietly(gateway);
     throw new Error(
-      `aiapp-core: catalog database not found at ${dbPath}; nothing to serve. ` +
+      `aiapp-core: catalog database not found (dbPath file name: ${JSON.stringify(path.basename(dbPath))}); nothing to serve. ` +
         `Initialize it first with \`pnpm db:init:hello\` (the runtime never creates or migrates databases).`,
     );
   }
@@ -633,7 +636,7 @@ export async function startDevServer(opts: StartDevServerOptions): Promise<DevSe
       if (bytes === undefined) {
         if (ownsGateway) await disposeGatewayQuietly(gateway);
         throw new Error(
-          `aiapp-core: artifact missing for release ${release.releaseId} (role ${artifact.role}): ${artifactPath}. ` +
+          `aiapp-core: artifact missing for release ${release.releaseId} (role ${artifact.role}, expected ${artifact.digest}). ` +
             `Refusing to start; run the build pipeline, the runtime never rebuilds artifacts.`,
         );
       }
@@ -642,15 +645,26 @@ export async function startDevServer(opts: StartDevServerOptions): Promise<DevSe
         if (ownsGateway) await disposeGatewayQuietly(gateway);
         throw new Error(
           `aiapp-core: artifact digest mismatch for release ${release.releaseId} (role ${artifact.role}): ` +
-            `lock expects ${artifact.digest} but ${artifactPath} hashes to ${computed}. Refusing to start.`,
+            `lock expects ${artifact.digest} but the artifact file hashes to ${computed}. Refusing to start.`,
         );
       }
       if (bytes.byteLength !== artifact.byteSize) {
         if (ownsGateway) await disposeGatewayQuietly(gateway);
         throw new Error(
           `aiapp-core: artifact byteSize mismatch for release ${release.releaseId} (role ${artifact.role}): ` +
-            `lock expects ${artifact.byteSize} bytes but ${artifactPath} has ${bytes.byteLength}. Refusing to start.`,
+            `lock expects ${artifact.byteSize} bytes but the artifact file has ${bytes.byteLength}. Refusing to start.`,
         );
+      }
+      if (artifact.mediaType === 'text/html' && isServedHtmlArtifactRole(String(artifact.role))) {
+        try {
+          assertHtmlWithinCspSurface({
+            html: bytes.toString('utf8'),
+            where: `release ${release.releaseId} artifact role ${artifact.role}`,
+          });
+        } catch (err) {
+          if (ownsGateway) await disposeGatewayQuietly(gateway);
+          throw err;
+        }
       }
     }
   }
@@ -1961,7 +1975,15 @@ async function loadVerifiedArtifact(state: RuntimeState, digest: Digest): Promis
   const cached = state.artifactCache.get(digest);
   if (cached !== undefined) return cached;
   const artifactPath = path.join(state.workDir, 'artifacts', stripDigestPrefix(digest));
-  const bytes = await readFile(artifactPath);
+  let bytes: Buffer;
+  try {
+    bytes = await readFile(artifactPath);
+  } catch (err) {
+    const code = err instanceof Error && typeof (err as NodeJS.ErrnoException).code === 'string'
+      ? (err as NodeJS.ErrnoException).code
+      : 'unreadable';
+    throw new Error(`aiapp-core: artifact ${digest} unreadable from the artifact store (fs error ${code})`);
+  }
   const actualDigest = digestOf(bytes);
   if (actualDigest !== digest) {
     throw new Error(`aiapp-core: artifact digest mismatch for ${digest} (got ${actualDigest})`);

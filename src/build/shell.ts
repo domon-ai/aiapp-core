@@ -32,6 +32,7 @@
 //   `validateAssembledShellHtml` verifies every static HTML rule, requires the
 //   marker for any embedded `data:image/png;base64,...`, re-validates every
 //   decoded PNG against the same limits, and checks exact count + digest match.
+import { Buffer } from 'node:buffer';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { inflateSync } from 'node:zlib';
@@ -2416,8 +2417,11 @@ function injectJsonManifestScript(
 
 /**
  * Assemble the index.html artifact: the shell HTML with exactly one
- * `<script type="module" src="/assets/<clientHex>.js"></script>` injected
- * before the last `</body>` (case-insensitive, whitespace tolerated).
+ * `<script type="module" src="/assets/<clientHex>.js" integrity="sha256-<b64>"></script>`
+ * injected before the last `</body>` (case-insensitive, whitespace tolerated).
+ * The integrity attribute binds the reference to the exact client artifact
+ * bytes (the sha256 digest hex named by the URL), so any byte divergence is
+ * refused by the browser instead of executed.
  */
 export function injectClientScript(html: string, clientHex: string, ctx: ShellSourceContext): string {
   if (!CLIENT_HEX_RE.test(clientHex)) {
@@ -2433,7 +2437,8 @@ export function injectClientScript(html: string, clientHex: string, ctx: ShellSo
         `export "${ctx.exportName}" (${ctx.sourcePath}): the shell has no </body> tag to inject the client module script before`,
     );
   }
-  const tag = `<script type="module" src="/assets/${clientHex}.js"></script>`;
+  const integrity = `sha256-${Buffer.from(clientHex, 'hex').toString('base64')}`;
+  const tag = `<script type="module" src="/assets/${clientHex}.js" integrity="${integrity}"></script>`;
   return `${html.slice(0, last.index)}${tag}${html.slice(last.index)}`;
 }
 

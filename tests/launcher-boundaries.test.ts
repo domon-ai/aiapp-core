@@ -275,7 +275,7 @@ test('sendPublicBytes recognizes mixed-case Content-Security-Policy in extra hea
   );
   assert.equal(
     withoutCsp.getHeader('content-security-policy'),
-    "frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+    "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; script-src 'self'",
   );
 });
 

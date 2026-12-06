@@ -57,10 +57,10 @@ const INVALID_POLICY_PORT = 19602;
 const APP_ID = 'w12-frame-policy';
 const ENVIRONMENT = 'local';
 const GUIDE_PATH = '/guide/start';
-const FALLBACK_CSP = "frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+const FALLBACK_CSP = "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; script-src 'self'";
 const EMBED_ORIGINS = ['https://embed.example.com', 'https://partner.example.net'] as const;
 const RELAXED_CSP =
-  `frame-ancestors ${EMBED_ORIGINS.join(' ')}; base-uri 'self'; object-src 'none'`;
+  `frame-ancestors ${EMBED_ORIGINS.join(' ')}; base-uri 'self'; object-src 'none'; script-src 'self'`;
 const ALLOWED_PATHS = ['/', GUIDE_PATH, '/sitemap.xml'] as const;
 const ETAG_RE = /^"[0-9a-f]{64}"$/;
 
@@ -230,7 +230,7 @@ test.describe('W12 frame policy unit', () => {
     });
     expect(parsed.kind).toBe('allowlist');
     expect(frameAncestorsCsp(parsed, '/')).toBe(
-      "frame-ancestors http://127.0.0.1:19600 http://[::1]:19601; base-uri 'self'; object-src 'none'",
+      "frame-ancestors http://127.0.0.1:19600 http://[::1]:19601; base-uri 'self'; object-src 'none'; script-src 'self'",
     );
   });
 });
@@ -276,7 +276,9 @@ function probe(
         path: reqPath,
         headers: {
           host: hostHeader,
-          ...(body !== undefined ? { 'content-length': String(Buffer.byteLength(body)) } : {}),
+          ...(body !== undefined
+            ? { 'content-length': String(Buffer.byteLength(body)), 'content-type': 'application/json' }
+            : {}),
           ...(extraHeaders ?? {}),
         },
       },

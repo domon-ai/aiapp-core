@@ -263,7 +263,40 @@ async function runBundle(
         `export "${ctx.exportName}" entry ${ctx.entryAbs}`,
     );
   }
-  return output.contents;
+  return sanitizeBundleBytes(output.contents);
+}
+
+const HOST_ABS_PATH_PREFIXES: readonly [string, string, string] = ['/home/', '/Users/', '/tmp/'];
+const HOST_USER_SEGMENT_RE = /\/(?:home|Users|tmp)\/[^/"'\s`),;:]*\//g;
+
+function lineLeaksHostPath(line: string): boolean {
+  const trimmed = line.trimStart();
+  if (!trimmed.startsWith('//')) return false;
+  return HOST_ABS_PATH_PREFIXES.some((prefix) => trimmed.includes(prefix));
+}
+
+/**
+ * Bundled JS must never carry host filesystem paths: esbuild quotes each
+ * module's path both in separator comments and inside wrapper module keys
+ * (`__commonJS({ "<path>" ... })`), and when dependency directories are
+ * reached through symlinks those paths resolve outside the build root
+ * (e.g. `/home/<user>/...`). Strip host-path comment lines and rewrite the
+ * host-identifying segment of remaining occurrences (wrapper module keys
+ * keep their full tail, so every module key stays unique and the rewrite is
+ * behavior-neutral); repo-relative module comments and ordinary code are
+ * untouched.
+ */
+export function sanitizeBundleBytes(contents: Uint8Array): Uint8Array {
+  const text = Buffer.from(contents).toString('utf8');
+  if (!HOST_ABS_PATH_PREFIXES.some((prefix) => text.includes(prefix))) {
+    return contents;
+  }
+  const noCommentLeaks = text
+    .split('\n')
+    .filter((line) => !lineLeaksHostPath(line))
+    .join('\n');
+  const sanitized = noCommentLeaks.replace(HOST_USER_SEGMENT_RE, '/[host]/');
+  return Buffer.from(sanitized, 'utf8');
 }
 
 function createPublishedDepsPlugin(

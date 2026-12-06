@@ -7,6 +7,7 @@
  * message names the field path and the offending value.
  */
 import { ContractError } from './errors.js';
+import { negotiateManifestSchemaVersion } from './compat.js';
 import {
   classifyCompositionLock,
   parseAppKernelTargetDecl,
@@ -171,10 +172,11 @@ function isArtifactRole(value: unknown): value is ArtifactRecord['role'] {
   return false;
 }
 
-function expectSchemaVersion(value: unknown, where: string): void {
-  if (value !== 1) {
-    throw new ContractError(`${where}.schemaVersion: expected exactly 1, got ${fmt(value)}`);
-  }
+function expectSchemaVersion(
+  value: unknown,
+  where: 'plugin.json' | 'app.json' | 'composition-lock' | 'build-info',
+): void {
+  negotiateManifestSchemaVersion(where, value, where);
 }
 
 function parseManifestSharedExternals(input: unknown, where: string): string[] {

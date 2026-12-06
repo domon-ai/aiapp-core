@@ -196,7 +196,7 @@ function parseAssembledHtmlAssets(html: string): {
   defaultViewAssetPath: string;
   inventoryViewAssetPath: string | null;
 } {
-  const clientMatch = /<script\s+type="module"\s+src="(\/assets\/[0-9a-f]{64}\.js)"\s*><\/script>/i.exec(
+  const clientMatch = /<script\s+type="module"\s+src="(\/assets\/[0-9a-f]{64}\.js)"(?:\s+integrity="sha256-[A-Za-z0-9+/=]+")?\s*><\/script>/i.exec(
     html,
   );
   if (!clientMatch?.[1]) {

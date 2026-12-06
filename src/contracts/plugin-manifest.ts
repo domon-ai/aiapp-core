@@ -1,4 +1,5 @@
 import { ContractError } from './errors.js';
+import { negotiateManifestSchemaVersion } from './compat.js';
 import { digestOf, digestOfJson } from './hash.js';
 import type { Digest, ExportKind, PublishedExportInput } from './types.js';
 import {
@@ -504,11 +505,7 @@ function parseLockBodyFields(
   },
   where: string,
 ): PackageDependencyLockBody {
-  if (raw.schemaVersion !== 1) {
-    throw new ContractError(
-      `${where}.schemaVersion: expected exactly 1, got ${fmt(raw.schemaVersion)}`,
-    );
-  }
+  negotiateManifestSchemaVersion('package-dependency-lock', raw.schemaVersion, where);
   const packageId = parseManifestPackageId(raw.packageId, `${where}.packageId`);
   const version = expectPattern(raw.version, `${where}.version`, VERSION_PATTERN, VERSION_DESCRIPTION);
   const exportName = expectNonEmptyString(raw.exportName, `${where}.exportName`);

@@ -201,13 +201,15 @@ export function parseFrameEmbeddingPolicy(input: unknown): FrameEmbeddingPolicy 
 
 /**
  * The `content-security-policy` value for a public HTML route under `policy`:
- * `frame-ancestors <origins>; base-uri 'self'; object-src 'none'` when the
- * policy is an allowlist and `pathname` is listed, otherwise null (the
+ * `frame-ancestors <origins>; base-uri 'self'; object-src 'none'; script-src 'self'`
+ * when the policy is an allowlist and `pathname` is listed, otherwise null (the
  * response keeps the deny posture). Origins are validated canonical bare
- * origins, so the joined value is header-safe.
+ * origins, so the joined value is header-safe. `script-src 'self'` matches the
+ * assembled artifact surface (root-relative self-hosted assets only) and never
+ * widens it.
  */
 export function frameAncestorsCsp(policy: FrameEmbeddingPolicy, pathname: string): string | null {
   if (policy.kind !== 'allowlist') return null;
   if (!policy.allowedPaths.includes(pathname)) return null;
-  return `frame-ancestors ${policy.allowedOrigins.join(' ')}; base-uri 'self'; object-src 'none'`;
+  return `frame-ancestors ${policy.allowedOrigins.join(' ')}; base-uri 'self'; object-src 'none'; script-src 'self'`;
 }

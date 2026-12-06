@@ -304,7 +304,8 @@ export class HostModuleInvalid extends Error {
  * the locked digest. The executor refuses to hand tampered bytes to the loader
  * (500-class): the bytes are never dispatched. Not cached — the next dispatch
  * re-reads and re-verifies, so a repaired file can be served without a new
- * executor.
+ * executor. The message identifies the artifact by digest only — never by
+ * filesystem path (zero path leakage on the log face).
  */
 export class HostArtifactDigestMismatch extends Error {
   readonly artifactPath: string;
@@ -314,7 +315,7 @@ export class HostArtifactDigestMismatch extends Error {
   constructor(artifactPath: string, expectedDigest: Digest, computedDigest: Digest) {
     super(
       `aiapp-core: host artifact digest mismatch: lock expects ${expectedDigest} ` +
-        `but ${artifactPath} hashes to ${computedDigest}`,
+        `but the artifact file hashes to ${computedDigest}`,
     );
     this.name = 'HostArtifactDigestMismatch';
     this.artifactPath = artifactPath;
@@ -371,6 +372,16 @@ function digestHex(digest: Digest): string {
     );
   }
   return hex;
+}
+
+/**
+ * The errno code of a filesystem failure, for error text that must stay
+ * path-free (node error messages embed absolute paths; codes do not).
+ */
+function fsErrCode(err: unknown): string {
+  return err instanceof Error && typeof (err as NodeJS.ErrnoException).code === 'string'
+    ? ((err as NodeJS.ErrnoException).code as string)
+    : 'unreadable';
 }
 
 /** Normalize any 2xx status onto 200 (a success is a success). */
@@ -574,7 +585,7 @@ export class HostExecutor {
     if (status === 500 && text.startsWith(CONTRACT_VIOLATION_BODY_PREFIX)) {
       // Binding failure: no counter increments and lastDispatch is untouched.
       throw new HostModuleInvalid(
-        `aiapp-core: host bundle at ${this.#artifactPath} violates the HostModule contract: ` +
+        `aiapp-core: the host bundle artifact (${this.#digest}) violates the HostModule contract: ` +
           `default export must expose a "services" record (loader answered: ${text})`,
       );
     }
@@ -685,8 +696,8 @@ export class HostExecutor {
       bytes = await readFile(this.#artifactPath);
     } catch (err) {
       throw new Error(
-        `aiapp-core: host artifact not readable at ${this.#artifactPath}: ` +
-          `${err instanceof Error ? err.message : String(err)}`,
+        `aiapp-core: host artifact ${this.#digest} unreadable from the artifact store ` +
+          `(fs error ${fsErrCode(err)})`,
       );
     }
     const computed = `sha256:${sha256Hex(bytes)}`;
@@ -714,8 +725,8 @@ export class HostExecutor {
       bytes = await readFile(kernelPath);
     } catch (err) {
       throw new Error(
-        `aiapp-core: dsh-kernel-base artifact missing or unreadable at ${kernelPath}: ` +
-          `${err instanceof Error ? err.message : String(err)}`,
+        `aiapp-core: dsh-kernel-base artifact ${pin.runtimeArtifactSha256} missing or ` +
+          `unreadable from the artifact store (fs error ${fsErrCode(err)})`,
       );
     }
     const computed = `sha256:${sha256Hex(bytes)}`;

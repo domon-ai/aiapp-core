@@ -1,4 +1,5 @@
 import { ContractError } from './errors.js';
+import { negotiateManifestSchemaVersion } from './compat.js';
 import { canonicalJson, digestOfJson } from './hash.js';
 import type { ExportKind, KernelExecutionPlatform } from './types.js';
 import {
@@ -356,12 +357,7 @@ function isKernelPlatform(value: unknown): value is KernelExecutionPlatform {
 }
 
 function expectSchemaVersion1(value: unknown, where: string): typeof PLUGIN_LAYER_CONTRACT_SCHEMA_VERSION {
-  if (value !== PLUGIN_LAYER_CONTRACT_SCHEMA_VERSION) {
-    throw new ContractError(
-      `${where}.schemaVersion: expected ${PLUGIN_LAYER_CONTRACT_SCHEMA_VERSION}, got ${fmt(value)}`,
-    );
-  }
-  return PLUGIN_LAYER_CONTRACT_SCHEMA_VERSION;
+  return negotiateManifestSchemaVersion('plugin-layer-contract', value, where);
 }
 
 function parseStaticRouteBinding(raw: unknown, where: string): StaticPublicRouteBinding {

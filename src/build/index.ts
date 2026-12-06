@@ -109,6 +109,11 @@ import {
   validateShellHtml,
 } from './shell.js';
 import type { PublicViewManifest, ShellSourceContext } from './shell.js';
+import {
+  assertHtmlWithinCspSurface,
+  isServedHtmlArtifactRole,
+  verifyAssembledHtmlIntegrity,
+} from './html-integrity.js';
 
 /** Version of the esbuild bundler that buildApp records in build-info.json traces. */
 export {
@@ -1101,6 +1106,31 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
       mediaType: 'text/javascript; charset=utf-8',
     });
   }
+  // 5b. Artifact-bound integrity gates: every assembled HTML artifact must
+  //     stay within the served CSP surface and bind each external script
+  //     reference to the exact referenced artifact bytes via SRI integrity.
+  const jsBytesByHex = new Map<string, Uint8Array>();
+  for (const p of produced) {
+    if (p.mediaType !== 'text/javascript') continue;
+    jsBytesByHex.set(hexOf(digestOf(p.bytes)), p.bytes);
+  }
+  for (const p of produced) {
+    if (p.mediaType !== 'text/html') continue;
+    if (!isServedHtmlArtifactRole(String(p.role))) continue;
+    const htmlText = p.bytes.toString('utf8');
+    const where = `artifacts[${String(p.role)}]`;
+    assertHtmlWithinCspSurface({ html: htmlText, where });
+    verifyAssembledHtmlIntegrity({
+      html: htmlText,
+      resolveRef: (url) => {
+        const match = /^\/assets\/([0-9a-f]{64})\.js$/.exec(url);
+        const bytes = match === null ? undefined : jsBytesByHex.get(match[1] ?? '');
+        return bytes === undefined ? undefined : { bytes };
+      },
+      where,
+    });
+  }
+
   const withDigest = produced.map((p) => {
     const digest = digestOf(p.bytes);
     const record: ArtifactRecord = {

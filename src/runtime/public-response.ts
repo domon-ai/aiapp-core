@@ -52,7 +52,7 @@ export function applyFrameEmbeddingHeaders(res: ServerResponse, frameCsp: string
 }
 
 const FALLBACK_HTML_CONTENT_SECURITY_POLICY =
-  "frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+  "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; script-src 'self'";
 
 /** True strictly for HTTP `HEAD`. */
 export function isHeadMethod(method: string): boolean {

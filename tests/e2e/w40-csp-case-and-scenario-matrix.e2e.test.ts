@@ -220,7 +220,7 @@ test.describe('Epoch 2 Wave 26: mixed-case Content-Security-Policy and mixed-cas
       });
       expect(detailResp.status).toBe(200);
       expect(detailResp.csp).toContain('frame-ancestors');
-      expect(detailResp.csp).not.toBe("frame-ancestors 'none'; base-uri 'self'; object-src 'none'");
+      expect(detailResp.csp).not.toBe("frame-ancestors 'none'; base-uri 'self'; object-src 'none'; script-src 'self'");
 
       const detail304 = await sendMixedCaseHttpRequest({
         port: PORT_PD,
@@ -237,7 +237,7 @@ test.describe('Epoch 2 Wave 26: mixed-case Content-Security-Policy and mixed-cas
         headers: {},
       });
       expect(rootResp.status).toBe(200);
-      expect(rootResp.csp).toBe("frame-ancestors 'none'; base-uri 'self'; object-src 'none'");
+      expect(rootResp.csp).toBe("frame-ancestors 'none'; base-uri 'self'; object-src 'none'; script-src 'self'");
 
       const guideStartResp = await sendMixedCaseHttpRequest({
         port: PORT_GUIDE,
@@ -247,7 +247,7 @@ test.describe('Epoch 2 Wave 26: mixed-case Content-Security-Policy and mixed-cas
       });
       expect(guideStartResp.status).toBe(200);
       expect(guideStartResp.csp).toBe(
-        `frame-ancestors ${pdOrigin}; base-uri 'self'; object-src 'none'`,
+        `frame-ancestors ${pdOrigin}; base-uri 'self'; object-src 'none'; script-src 'self'`,
       );
 
       const guideFaqResp = await sendMixedCaseHttpRequest({
@@ -257,7 +257,7 @@ test.describe('Epoch 2 Wave 26: mixed-case Content-Security-Policy and mixed-cas
         headers: {},
       });
       expect(guideFaqResp.status).toBe(200);
-      expect(guideFaqResp.csp).toBe("frame-ancestors 'none'; base-uri 'self'; object-src 'none'");
+      expect(guideFaqResp.csp).toBe("frame-ancestors 'none'; base-uri 'self'; object-src 'none'; script-src 'self'");
 
       // 3. Mixed-case request headers in real workerd server.
       const mixedHostOk = await sendMixedCaseHttpRequest({

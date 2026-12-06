@@ -1110,13 +1110,13 @@ test.describe('Z23 shell-png-build-r8: small local PNG brand icons in static she
       });
 
       expect(full.releaseId).toBe(
-        'sha256:4dbaead883259af153e4d801b489ff7e74f3a54ee1b471d2642d490f6fe5e76e',
+        'sha256:4f37163155a7dbbba5d2904a9d88fee030cfa6f189c675b7ca5ec8811b5f682e',
       );
       expect(shellOnly.releaseId).toBe(
         'sha256:932db133f3dd0103097bc585dcbe4880b7827f3153ec8e452471e84320cac14a',
       );
       expect(views.releaseId).toBe(
-        'sha256:a1a3adb9a0a1790cf31eee7fe46d3e52b0aa1c528256e8161cbe2c460d65543d',
+        'sha256:c59c346668387633810c1a218f464cabbfe2eaf99963dd1900c09eda66054f99',
       );
 
       // Zero drift on examples/public-detail: shell-source, index-html, and public-detail

@@ -696,7 +696,7 @@ test.describe('Z18 static-style-build-r8: shell-only local static CSS', () => {
       });
 
       expect(full.releaseId).toBe(
-        'sha256:4dbaead883259af153e4d801b489ff7e74f3a54ee1b471d2642d490f6fe5e76e',
+        'sha256:4f37163155a7dbbba5d2904a9d88fee030cfa6f189c675b7ca5ec8811b5f682e',
       );
       expect(shellOnly.releaseId).toBe(
         'sha256:932db133f3dd0103097bc585dcbe4880b7827f3153ec8e452471e84320cac14a',
@@ -704,7 +704,7 @@ test.describe('Z18 static-style-build-r8: shell-only local static CSS', () => {
       // Stable since 8faac4e (Z23 lock assembly) and cross-pinned by
       // guide-build-r9 test 5 against the clean 915ba04 baseline.
       expect(pubDetail.releaseId).toBe(
-        'sha256:90f6c574bbf00693b64054083e02490167b66d6454822deff1ba5c57ecf2a46e',
+        'sha256:f413f53d8ac473fed320a192d6ce24749070eeb8532ef489495b5d8198df431f',
       );
     } finally {
       rmSync(scratch, { recursive: true, force: true });

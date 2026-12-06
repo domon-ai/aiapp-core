@@ -50,7 +50,7 @@ import type { LoaderDispatchRequest, LoaderGateway } from '../../src/runtime/loa
 const APP_ID = 'w10-conditional';
 const ENVIRONMENT = 'local';
 const GUIDE_PATH = '/guide/start';
-const FALLBACK_CSP = "frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+const FALLBACK_CSP = "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; script-src 'self'";
 const SMALL_MAX_HOST_BODY_BYTES = 1024;
 const ETAG_RE = /^"[0-9a-f]{64}"$/;
 

@@ -759,7 +759,7 @@ test.describe('jsx-build-r8: portable JSX assembly', () => {
         pluginDirs: { 'hello-plugin': path.join(REPO_ROOT, 'examples', 'hello', 'plugin') },
       });
       expect(hello.releaseId).toBe(
-        'sha256:4dbaead883259af153e4d801b489ff7e74f3a54ee1b471d2642d490f6fe5e76e',
+        'sha256:4f37163155a7dbbba5d2904a9d88fee030cfa6f189c675b7ca5ec8811b5f682e',
       );
 
       const helloViews = await buildApp({
@@ -774,7 +774,7 @@ test.describe('jsx-build-r8: portable JSX assembly', () => {
         },
       });
       expect(helloViews.releaseId).toBe(
-        'sha256:a1a3adb9a0a1790cf31eee7fe46d3e52b0aa1c528256e8161cbe2c460d65543d',
+        'sha256:c59c346668387633810c1a218f464cabbfe2eaf99963dd1900c09eda66054f99',
       );
 
       if (existsSync(path.join(RFS_NODE_MODULES, 'react'))) {

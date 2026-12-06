@@ -913,18 +913,20 @@ test.describe('Z28 guide-build-r9: F11 publicPages static assembly', () => {
         pluginDirs: { 'pd-plugin': join(REPO_ROOT, 'examples', 'public-detail', 'plugin') },
       });
 
-      // Exact baselines measured on clean HEAD 915ba04
+      // Exact baselines; the hello-full value moves when the assembled
+      // index.html byte format changes (P20: client script SRI integrity
+      // attribute), the client-less builds pin their own bytes.
       expect(full.releaseId).toBe(
-        'sha256:4dbaead883259af153e4d801b489ff7e74f3a54ee1b471d2642d490f6fe5e76e',
+        'sha256:4f37163155a7dbbba5d2904a9d88fee030cfa6f189c675b7ca5ec8811b5f682e',
       );
       expect(shellOnly.releaseId).toBe(
         'sha256:932db133f3dd0103097bc585dcbe4880b7827f3153ec8e452471e84320cac14a',
       );
       expect(views.releaseId).toBe(
-        'sha256:a1a3adb9a0a1790cf31eee7fe46d3e52b0aa1c528256e8161cbe2c460d65543d',
+        'sha256:c59c346668387633810c1a218f464cabbfe2eaf99963dd1900c09eda66054f99',
       );
       expect(pubDetail.releaseId).toBe(
-        'sha256:90f6c574bbf00693b64054083e02490167b66d6454822deff1ba5c57ecf2a46e',
+        'sha256:f413f53d8ac473fed320a192d6ce24749070eeb8532ef489495b5d8198df431f',
       );
 
       for (const res of [full, shellOnly, views, pubDetail]) {

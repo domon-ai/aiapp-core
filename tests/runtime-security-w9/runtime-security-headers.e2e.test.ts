@@ -51,7 +51,7 @@ import type { LoaderDispatchRequest, LoaderGateway } from '../../src/runtime/loa
 const NOSNIFF = 'nosniff';
 const FRAME_DENY = 'DENY';
 const NO_REFERRER = 'no-referrer';
-const FALLBACK_CSP = "frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
+const FALLBACK_CSP = "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; script-src 'self'";
 const DEFAULT_MAX_HOST_BODY_BYTES = 1024 * 1024;
 const SMALL_MAX_HOST_BODY_BYTES = 1024;
 
