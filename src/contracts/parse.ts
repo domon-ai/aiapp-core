@@ -31,6 +31,7 @@ import {
   VIEW_ID_PATTERN,
   expectArray,
   expectBoolean,
+  expectKnownFields,
   expectLocalOriginList,
   expectNonEmptyString,
   expectNonNegativeInt,
@@ -85,6 +86,35 @@ const VIEW_ID_DESCRIPTION =
 const VERSION_DESCRIPTION = 'a semver version like "1.2.3" with optional "-prerelease"';
 const VIEW_ROLE_PREFIX = 'view-module:';
 const KERNEL_MODULE_ROLE_PREFIX = 'kernel-module:';
+
+const PLUGIN_MANIFEST_ROOT_FIELDS: readonly string[] = [
+  'schemaVersion',
+  'id',
+  'version',
+  'exports',
+  'sharedExternals',
+];
+const PLUGIN_EXPORT_DECL_FIELDS: readonly string[] = [
+  'kind',
+  'entry',
+  'interfaceVersion',
+  'dependencies',
+  'sharedExternals',
+];
+const APP_DECLARATION_ROOT_FIELDS: readonly string[] = [
+  'schemaVersion',
+  'id',
+  'name',
+  'environment',
+  'domains',
+  'plugins',
+  'views',
+  'publicPages',
+  'assembledExports',
+  'serviceRefs',
+  'dshKernel',
+  'kernelTarget',
+];
 
 /**
  * Parse and validate a canonical author-chosen public page path (e.g.
@@ -167,6 +197,7 @@ function parseManifestSharedExternals(input: unknown, where: string): string[] {
 /** Parse and validate a `plugin.json` document. */
 export function parsePluginManifest(input: unknown): PluginManifest {
   const root = expectObject(input, 'plugin.json');
+  expectKnownFields(root, 'plugin.json', PLUGIN_MANIFEST_ROOT_FIELDS);
   expectSchemaVersion(root.schemaVersion, 'plugin.json');
   const id = parseManifestPackageId(root.id, 'plugin.json.id');
   const version = expectPattern(root.version, 'plugin.json.version', VERSION_PATTERN, VERSION_DESCRIPTION);
@@ -190,6 +221,7 @@ export function parsePluginManifest(input: unknown): PluginManifest {
     }
     const where = `plugin.json.exports["${name}"]`;
     const declRaw = expectObject(exportsRaw[name], where);
+    expectKnownFields(declRaw, where, PLUGIN_EXPORT_DECL_FIELDS);
     if (!isExportKind(declRaw.kind)) {
       throw new ContractError(
         `${where}.kind: expected one of "shell" | "public-detail" | "client" | "host" | "view" | "library", got ${fmt(declRaw.kind)}`,
@@ -244,6 +276,7 @@ export function parseAppDeclaration(
   options?: KernelIdentityValidationOptions,
 ): AppDeclaration {
   const root = expectObject(input, 'app.json');
+  expectKnownFields(root, 'app.json', APP_DECLARATION_ROOT_FIELDS);
   expectSchemaVersion(root.schemaVersion, 'app.json');
   const id = expectPattern(root.id, 'app.json.id', ID_PATTERN, ID_DESCRIPTION);
   const name = expectNonEmptyString(root.name, 'app.json.name');

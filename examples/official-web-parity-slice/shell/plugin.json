@@ -2,7 +2,6 @@
   "schemaVersion": 1,
   "id": "parity-slice-shell",
   "version": "1.0.0",
-  "profile": "web",
   "exports": {
     "shell": { "kind": "shell", "entry": "./shell.html" },
     "client": { "kind": "client", "entry": "./boot.ts" }

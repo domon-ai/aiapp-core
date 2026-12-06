@@ -182,7 +182,10 @@ export function resolvePluginExportDependencies(
 /**
  * Merge and deduplicate manifest, export, and build-option shared externals,
  * and fail closed against `hostProvidedExternals` if any required shared
- * dependency is absent or version-mismatched.
+ * dependency is absent or version-mismatched. A version-pinned entry declares
+ * "the host provides this exact version of this module", so assembling one
+ * without the host capability declaration (`hostProvidedExternals`) is a
+ * defective assembly and is refused with the specifier and version named.
  */
 export function resolveSharedExternals(
   args: ResolveSharedExternalsArgs,
@@ -195,6 +198,17 @@ export function resolveSharedExternals(
   const deduped = dedupeSharedExternalEntries(combined, `${args.where}.sharedExternals`);
 
   if (args.hostProvidedExternals === undefined) {
+    const pinned = deduped.filter((entry) => entry.version !== undefined);
+    if (pinned.length > 0) {
+      const described = pinned
+        .map((entry) => `"${entry.specifier}" (version ${entry.version})`)
+        .join(', ');
+      throw new ContractError(
+        `${args.where}: version-pinned shared external(s) ${described} declare host-provided modules ` +
+          `but no host capability declaration was provided ` +
+          `(pass options.hostProvidedExternals so the pinned versions can be verified exactly)`,
+      );
+    }
     return deduped;
   }
 

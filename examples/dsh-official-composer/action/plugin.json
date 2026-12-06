@@ -6,8 +6,7 @@
     "host": {
       "kind": "host",
       "entry": "./host.ts",
-      "interfaceVersion": 1,
-      "services": ["analyzeComposerDraft"]
+      "interfaceVersion": 1
     }
   }
 }

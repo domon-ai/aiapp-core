@@ -92,6 +92,27 @@ export function expectArray(value: unknown, where: string): unknown[] {
   return value;
 }
 
+/**
+ * Reject any field outside `allowed` with a ContractError naming the document
+ * (`where`), each rejected field, and the allowed set. Assembly-input contract
+ * documents are fail-closed: a typo'd or foreign field must never be silently
+ * dropped, because the dropped declaration would assemble defectively.
+ */
+export function expectKnownFields(
+  value: Record<string, unknown>,
+  where: string,
+  allowed: readonly string[],
+): void {
+  const allowedSet = new Set(allowed);
+  const unknown = Object.getOwnPropertyNames(value).filter((key) => !allowedSet.has(key));
+  if (unknown.length > 0) {
+    throw new ContractError(
+      `${where}: unknown field ${unknown.map((key) => JSON.stringify(key)).join(', ')} ` +
+        `(allowed fields: ${allowed.join(', ')})`,
+    );
+  }
+}
+
 export function expectString(value: unknown, where: string): string {
   if (typeof value !== 'string') {
     throw new ContractError(`${where}: expected a string, got ${fmt(value)}`);

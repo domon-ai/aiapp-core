@@ -1518,9 +1518,36 @@ function resolveAssembledExports(
         `app "${app.id}": assembledExport "${key}" has exportKind "${pub.exportKind}" but asRole is "${ref.asRole}" (expected ${expected})`,
       );
     }
+    if (ref.asRole === 'host') {
+      requireMaterializedHostInterfaceVersion(app.id, key, pub.interfaceVersion);
+    }
     result.push({ ref, pub });
   }
   return result;
+}
+
+/**
+ * A published host export must carry its materialized interface version (the
+ * build layer records the manifest's `interfaceVersion`, defaulting to 1, at
+ * publish time). Assembling from a published artifact whose interface version
+ * is missing or malformed must fail closed instead of silently recording 1.
+ */
+function requireMaterializedHostInterfaceVersion(
+  appId: string,
+  exportKey: string,
+  interfaceVersion: unknown,
+): number {
+  if (
+    typeof interfaceVersion !== 'number' ||
+    !Number.isSafeInteger(interfaceVersion) ||
+    interfaceVersion < 1
+  ) {
+    throw new ContractError(
+      `app "${appId}": assembledExport "${exportKey}" with asRole "host" must carry a positive safe integer ` +
+        `interfaceVersion, got ${JSON.stringify(interfaceVersion)} (a published host export never silently defaults to 1)`,
+    );
+  }
+  return interfaceVersion;
 }
 
 async function verifyEntryInsidePluginDir(
@@ -1982,6 +2009,47 @@ function enforceSlotConstraints(
       `host slot conflict in app "${app.id}": ${totalHosts} exports have kind "host" ` +
         `but each slot takes at most one — make an explicit choice in app.json. Selected: ${desc}`,
     );
+  }
+
+  const declaredHostInterfaceVersion = app.kernelTarget?.abi.hostInterfaceVersion;
+  if (declaredHostInterfaceVersion !== undefined) {
+    const selectedHosts = [
+      ...selection.hosts.map((h) => ({
+        origin: `plugin "${h.ref.id}" (version ${h.ref.version}) export "${h.name}"`,
+        interfaceVersion: h.interfaceVersion ?? 1,
+      })),
+      ...assembledHosts.map((a) => ({
+        origin: `assembled export "${publishedExportKey(a.pub.packageId, a.pub.version, a.pub.exportName)}"`,
+        interfaceVersion: requireMaterializedHostInterfaceVersion(
+          app.id,
+          publishedExportKey(a.pub.packageId, a.pub.version, a.pub.exportName),
+          a.pub.interfaceVersion,
+        ),
+      })),
+    ];
+    if (declaredHostInterfaceVersion === null && selectedHosts.length > 0) {
+      throw new ContractError(
+        `app "${app.id}": kernelTarget.abi.hostInterfaceVersion declares null (no host export) ` +
+          `but the app selects a host export: ${selectedHosts.map((h) => h.origin).join('; ')}`,
+      );
+    }
+    if (typeof declaredHostInterfaceVersion === 'number') {
+      if (selectedHosts.length === 0) {
+        throw new ContractError(
+          `app "${app.id}": kernelTarget.abi.hostInterfaceVersion declares ${declaredHostInterfaceVersion} ` +
+            `but no host export is selected (the lock would record hostInterfaceVersion null)`,
+        );
+      }
+      for (const host of selectedHosts) {
+        if (host.interfaceVersion !== declaredHostInterfaceVersion) {
+          throw new ContractError(
+            `app "${app.id}": export interface version drift: ${host.origin} resolves to interfaceVersion ` +
+              `${host.interfaceVersion} but app.json kernelTarget.abi.hostInterfaceVersion is ` +
+              `${declaredHostInterfaceVersion} (exact match required, never assemble with drift)`,
+          );
+        }
+      }
+    }
   }
 
   const totalViews = selection.views.length + assembledViews.length;

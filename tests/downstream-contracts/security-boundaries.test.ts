@@ -156,7 +156,8 @@ test.describe('build path traversal, symlink escape, and downstream contract bou
       ).toThrow(ContractError);
     }
 
-    // Prototype-pollution wrapper around valid lock does not pollute Object.prototype
+    // Prototype-pollution wrapper around a valid lock is refused fail-closed
+    // (expectObject rejects the __proto__ own key) and never pollutes Object.prototype
     const lockWithProto: unknown = JSON.parse(
       JSON.stringify({
         schemaVersion: 1,
@@ -167,8 +168,7 @@ test.describe('build path traversal, symlink escape, and downstream contract bou
         artifacts: [{ role: 'index-html', digest: VALID_DIGEST, mediaType: 'text/html', byteSize: 10 }],
       }).replace('{', '{"__proto__":{"pollutedLock":true},'),
     );
-    const parsedLock = parseCompositionLock(lockWithProto);
-    expect(parsedLock.app.id).toBe('w8-app');
+    expect(() => parseCompositionLock(lockWithProto)).toThrow(ContractError);
     expect(Object.prototype).not.toHaveProperty('pollutedLock');
   });
 
