@@ -33,6 +33,8 @@ import path from 'node:path';
 
 import { sha256Hex } from '../contracts/index.js';
 import type { Digest, DshKernelPin } from '../contracts/index.js';
+import { HostQuotaExceeded } from './quota.js';
+import type { PluginResourceQuota, QuotaLedger } from './quota.js';
 import type { SyntheticUser } from './identity.js';
 import {
   computeHostKey,
@@ -273,6 +275,14 @@ export interface HostExecutorInit {
    * Runtime policy only — never part of the host key.
    */
   dispatchTimeoutMs?: number;
+  /**
+   * Optional per-plugin sandbox resource quota (parsed declaration + shared
+   * ledger). When declared, dispatches over the input-bytes or
+   * concurrent-dispatches dimension are named rejections
+   * (`HostQuotaExceeded`, zero business execution) and the wall-clock
+   * deadline is the minimum of this deadline and `maxDispatchWallMs`.
+   */
+  quota?: { declaration: PluginResourceQuota; ledger: QuotaLedger };
 }
 
 /** Default wall-clock deadline for one host dispatch. Exceeds `cpuMs` (5000) so CPU-bound work is bounded by workerd, async hangs by this deadline. */
@@ -471,6 +481,7 @@ export class HostExecutor {
   readonly #moduleRoles: Record<string, WorkerModuleRole> | undefined;
   readonly #allowKernelWorkerdCompat: boolean | undefined;
   readonly #dispatchTimeoutMs: number;
+  readonly #quota: { declaration: PluginResourceQuota; ledger: QuotaLedger } | undefined;
   readonly #hostKey: string;
 
   /** Effective host key incorporating the actual materialized module-graph digest. */
@@ -506,6 +517,7 @@ export class HostExecutor {
       );
     }
     this.#dispatchTimeoutMs = init.dispatchTimeoutMs ?? DEFAULT_HOST_DISPATCH_TIMEOUT_MS;
+    this.#quota = init.quota;
     if (init.dshKernelPin !== undefined) {
       if (
         init.dshKernelPin.sdkSha256 !== undefined &&
@@ -579,6 +591,46 @@ export class HostExecutor {
     }
     const serialized = JSON.stringify(input ?? null) ?? 'null';
     const jsonInput: unknown = JSON.parse(serialized);
+    // Per-plugin quota gate (declared dimensions only; undeclared plugins keep
+    // the exact baseline behavior). The input-bytes check runs before any
+    // artifact read; the concurrency slot is acquired before the gateway call
+    // and released exactly once in the finally below — covering success,
+    // handler throws, and timeouts alike (a timeout frees its slot but is a
+    // 504, never a quota violation).
+    const quota = this.#quota;
+    let admitted = false;
+    if (quota !== undefined) {
+      const maxInputBytes = quota.declaration.maxInputBytes;
+      if (maxInputBytes !== null && Buffer.byteLength(serialized) > maxInputBytes) {
+        quota.ledger.recordViolation();
+        throw new HostQuotaExceeded('input-bytes', maxInputBytes);
+      }
+      admitted = quota.ledger.tryAcquire();
+      if (!admitted) {
+        quota.ledger.recordViolation();
+        throw new HostQuotaExceeded('concurrent-dispatches', quota.declaration.maxConcurrentDispatches);
+      }
+    }
+    try {
+      return await this.#executeDispatch(service, jsonInput, releaseId, context, dshKernelPin, quota);
+    } finally {
+      if (admitted) quota?.ledger.release();
+    }
+  }
+
+  /**
+   * The admitted dispatch execution: artifact verification, module-graph
+   * materialization, and the gateway race against the quota-tightened
+   * wall-clock deadline. Slot accounting lives entirely in `dispatch`.
+   */
+  async #executeDispatch(
+    service: string,
+    jsonInput: unknown,
+    releaseId: string | undefined,
+    context: HostCallContext | undefined,
+    dshKernelPin: DshKernelPin | undefined,
+    quota: { declaration: PluginResourceQuota } | undefined,
+  ): Promise<unknown> {
     const hostSource = await this.#readVerifiedSource();
     const dshKernelSource =
       this.#dshKernelPin !== undefined ? await this.#readVerifiedDshKernel() : undefined;
@@ -633,16 +685,20 @@ export class HostExecutor {
     // late rejection can never surface as an unhandled rejection after the
     // timeout verdict has already been produced.
     gatewayAnswer.catch(() => {});
+    const wallDeadlineMs = Math.min(
+      this.#dispatchTimeoutMs,
+      quota?.declaration.maxDispatchWallMs ?? this.#dispatchTimeoutMs,
+    );
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
       deadlineTimer = setTimeout(() => {
         reject(
           new HostDispatchTimeout(service, {
             kind: 'wall-clock-deadline',
-            timeoutMs: this.#dispatchTimeoutMs,
+            timeoutMs: wallDeadlineMs,
           }),
         );
-      }, this.#dispatchTimeoutMs);
+      }, wallDeadlineMs);
       deadlineTimer.unref?.();
     });
     let result;

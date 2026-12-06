@@ -367,6 +367,102 @@ export function revokeEntry(opts: RevokeEntryOptions): RevokeEntryResult {
   }
 }
 
+/** One committed per-entry outcome of a `revokeEntries` batch. */
+export interface RevokeEntryOutcome {
+  origin: string;
+  status: 'revoked' | 'already-revoked';
+  bindingGeneration: number;
+}
+
+export interface RevokeEntriesResult {
+  /** One outcome per processed entry, in call order. */
+  outcomes: RevokeEntryOutcome[];
+}
+
+/**
+ * A mid-batch failure surfaced AFTER some entries already committed. The
+ * committed prefix travels in `outcomes` so a caller can converge by reentry:
+ * replaying the batch answers `already-revoked` for the committed entries
+ * without charging their binding generation again.
+ */
+export class RevokeEntriesPartialError extends Error {
+  readonly outcomes: RevokeEntryOutcome[];
+  readonly failedIndex: number;
+  readonly failedOrigin: string;
+
+  constructor(outcomes: RevokeEntryOutcome[], failedIndex: number, failedOrigin: string, cause: unknown) {
+    super(
+      `revokeEntries: batch failed at index ${String(failedIndex)} (${failedOrigin}): ` +
+        `${errText(cause)}`,
+    );
+    this.name = 'RevokeEntriesPartialError';
+    this.outcomes = outcomes;
+    this.failedIndex = failedIndex;
+    this.failedOrigin = failedOrigin;
+  }
+}
+
+/**
+ * Revoke a batch of entries, each in its own transaction with exactly the
+ * `revokeEntry` semantics: the first flip advances binding_generation by one,
+ * an already-revoked entry answers `already-revoked` and is never charged
+ * again. Every origin is validated fail-closed BEFORE the database is opened
+ * (an empty batch or a malformed origin refuses with zero side effects,
+ * naming the offending index).
+ *
+ * Failure model: entries commit one transaction at a time; the first failing
+ * entry fails the batch fast with `RevokeEntriesPartialError` carrying the
+ * committed prefix. Reentry with the same batch converges — committed
+ * entries are skipped idempotently and the remaining ones complete. A replay
+ * of the converged batch is deterministic: outcomes depend only on catalog
+ * state, so identical replays return identical responses.
+ */
+export function revokeEntries(opts: { dbPath: string; origins: string[] }): RevokeEntriesResult {
+  const { dbPath } = opts;
+  const rawOrigins = opts.origins;
+  if (!Array.isArray(rawOrigins) || rawOrigins.length === 0) {
+    throw new ContractError('revokeEntries: origins must be a non-empty array of http(s) origins');
+  }
+  const origins = rawOrigins.map((raw, index) => validateOrigin(raw, `revokeEntries.origins[${String(index)}]`));
+  const db = openAdminDb(dbPath, 'revokeEntries');
+  const outcomes: RevokeEntryOutcome[] = [];
+  try {
+    for (const [index, origin] of origins.entries()) {
+      try {
+        begin(db);
+        try {
+          const row = parseOptionalRow(
+            db.prepare('SELECT revoked, binding_generation FROM entries WHERE origin = ?').get(origin),
+          );
+          if (row === undefined) {
+            throw new ContractError(`revokeEntries: no catalog entry for origin ${origin}`);
+          }
+          const bindingGeneration = readInt(row, 'binding_generation');
+          if (readFlag(row, 'revoked') !== 0) {
+            commitQuietly(db);
+            outcomes.push({ origin, status: 'already-revoked', bindingGeneration });
+            continue;
+          }
+          db.prepare('UPDATE entries SET revoked = 1, binding_generation = binding_generation + 1 WHERE origin = ?').run(origin);
+          commitQuietly(db);
+          outcomes.push({ origin, status: 'revoked', bindingGeneration: bindingGeneration + 1 });
+        } catch (err) {
+          rollbackQuietly(db);
+          throw err;
+        }
+      } catch (err) {
+        if (err instanceof ContractError) {
+          throw new RevokeEntriesPartialError(outcomes, index, origin, err);
+        }
+        throw err;
+      }
+    }
+    return { outcomes };
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * List every catalog entry (including revoked rows) in insertion order.
  * Opens the database read-only; a missing database file is a ContractError,

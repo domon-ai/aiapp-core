@@ -55,7 +55,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
-import { digestOf, type CompositionLock, type Digest } from '../contracts/index.js';
+import { digestOf, ContractError, type CompositionLock, type Digest } from '../contracts/index.js';
 import {
   CatalogUnavailableError,
   isAppServiceRevoked,
@@ -110,6 +110,8 @@ import {
   verifySyntheticSessionToken,
 } from './identity.js';
 import type { SyntheticUser } from './identity.js';
+import { HostQuotaExceeded, QuotaLedger, parsePluginResourceQuota } from './quota.js';
+import type { PluginResourceQuota } from './quota.js';
 import { resolvePublicPage, validateLockPublicPages } from './public-pages.js';
 import { assertHtmlWithinCspSurface, isServedHtmlArtifactRole } from '../build/html-integrity.js';
 import {
@@ -397,6 +399,10 @@ export interface RuntimeState {
   lastServiceDispatch: ServiceLastDispatch | null;
   /** Secret used to verify synthetic session tokens. */
   readonly syntheticAuthSecret: string;
+  /** Trusted per-plugin quota declaration provider (parsed once per plugin). */
+  readonly resourceQuotas?: (provider: { appId: string; environment: string }) => unknown;
+  /** Per-plugin resolved quota declarations + shared in-flight ledgers. */
+  readonly quotaLedgers: Map<string, { declaration: PluginResourceQuota; ledger: QuotaLedger }>;
   /** Optional demo user for loopback-only `POST /_aiapp/demo-session`. */
   readonly demoSessionUser?: SyntheticUser;
   /**
@@ -453,6 +459,7 @@ export function createRuntimeState(init: {
   resolveEntry?: typeof resolveActiveEntry;
   findAdvisories?: AdvisoryObserver;
   frameEmbeddingPolicy?: FrameEmbeddingPolicy;
+  resourceQuotas?: (provider: { appId: string; environment: string }) => unknown;
 }): RuntimeState {
   return {
     dbPath: init.dbPath,
@@ -469,6 +476,8 @@ export function createRuntimeState(init: {
     lastServiceDispatch: null,
     syntheticAuthSecret: init.syntheticAuthSecret ?? DEFAULT_LOCAL_SYNTHETIC_SECRET,
     demoSessionUser: init.demoSessionUser,
+    resourceQuotas: init.resourceQuotas,
+    quotaLedgers: new Map(),
     verifySession: init.verifySession,
     isLoopback: init.isLoopback ?? false,
     maxHostBodyBytes: init.maxHostBodyBytes ?? DEFAULT_MAX_HOST_BODY_BYTES,
@@ -583,7 +592,69 @@ export type StartDevServerOptions = DevServerOptions & {
    * advisories" — observability must never break serving.
    */
   findAdvisories?: AdvisoryObserver;
+  /**
+   * Optional trusted per-plugin sandbox resource quota provider (same trust
+   * tier as `findAdvisories`). Called at most once per (appId, environment)
+   * at the plugin's first executor construction; the returned raw declaration
+   * is parsed fail-closed by `parsePluginResourceQuota` — a malformed
+   * declaration refuses the dispatch (500 `internal_error`) instead of ever
+   * dispatching under an unknown limit. Plugins without a declaration keep
+   * the exact baseline behavior (no quota enforcement, server-default
+   * deadline). Dimensions: `maxDispatchWallMs` (tightens the P22 deadline),
+   * `maxConcurrentDispatches` (in-flight slots), `maxInputBytes` (serialized
+   * dispatch input budget); over-quota dispatches answer the deterministic
+   * `429 {"error":"quota_exceeded"}` envelope.
+   */
+  resourceQuotas?: (provider: { appId: string; environment: string }) => unknown;
 };
+
+/**
+ * Resolve (and cache) the parsed quota + shared ledger for one plugin
+ * identity. Throws ContractError when the provider hands out a malformed
+ * declaration — the dispatch sites map that to the fail-closed 500 envelope.
+ */
+function pluginQuotaFor(
+  state: RuntimeState,
+  appId: string,
+  environment: string,
+): { declaration: PluginResourceQuota; ledger: QuotaLedger } | undefined {
+  const provide = state.resourceQuotas;
+  if (provide === undefined) return undefined;
+  const key = `${appId}\u0000${environment}`;
+  const cached = state.quotaLedgers.get(key);
+  if (cached !== undefined) return cached;
+  const declaration = parsePluginResourceQuota(
+    provide({ appId, environment }),
+    `resourceQuotas[${JSON.stringify(appId)}/${JSON.stringify(environment)}]`,
+  );
+  const resolved = { declaration, ledger: new QuotaLedger(declaration) };
+  state.quotaLedgers.set(key, resolved);
+  return resolved;
+}
+
+/**
+ * The per-plugin quota observability snapshot (programmatic control-plane
+ * surface; never part of `RuntimeStats` and never the executor's frozen
+ * `info()` keys).
+ */
+export function quotaObservabilityOf(state: RuntimeState): Array<{
+  appId: string;
+  environment: string;
+  declaration: PluginResourceQuota;
+  inFlight: number;
+  violations: number;
+}> {
+  return [...state.quotaLedgers.entries()].map(([key, resolved]) => {
+    const separator = key.indexOf('\u0000');
+    return {
+      appId: key.slice(0, separator),
+      environment: key.slice(separator + 1),
+      declaration: resolved.declaration,
+      inFlight: resolved.ledger.inFlight,
+      violations: resolved.ledger.violations,
+    };
+  });
+}
 
 export async function startDevServer(opts: StartDevServerOptions): Promise<DevServer> {
   if (opts.port !== undefined && (!Number.isSafeInteger(opts.port) || opts.port < 0 || opts.port > 65535)) {
@@ -696,6 +767,7 @@ export async function startDevServer(opts: StartDevServerOptions): Promise<DevSe
     onBeforeHostDispatch: opts.onBeforeHostDispatch,
     findAdvisories: opts.findAdvisories,
     frameEmbeddingPolicy,
+    resourceQuotas: opts.resourceQuotas,
   });
   const server = http.createServer((req, res) => {
     void handleRequest(state, req, res).catch((err: unknown) => {
@@ -954,6 +1026,11 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         }
         if (rejectUnacceptable(res, acceptHeader, 'text/html', headOnly)) return;
         const body = await loadVerifiedArtifact(state, artifact.digest);
+        const rootRefusal = staticFaceRevocationRefusal(state, origin, resolution);
+        if (rootRefusal !== null) {
+          answerStaticRevocationRefusal(res, rootRefusal, headOnly);
+          return;
+        }
         const extra = buildPublicHtmlHeaders(
           canonicalLinkHeader(originsOf(resolution), '/'),
           serverTimingHeader(releaseId, hostInterfaceVersion),
@@ -974,6 +1051,11 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         }
         if (rejectUnacceptable(res, acceptHeader, 'text/html', headOnly)) return;
         const body = await loadVerifiedArtifact(state, artifact.digest);
+        const detailRefusal = staticFaceRevocationRefusal(state, origin, resolution);
+        if (detailRefusal !== null) {
+          answerStaticRevocationRefusal(res, detailRefusal, headOnly);
+          return;
+        }
         const extra = buildPublicHtmlHeaders(
           canonicalLinkHeader(originsOf(resolution), '/detail'),
           serverTimingHeader(releaseId, hostInterfaceVersion),
@@ -1000,6 +1082,11 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         if (artifact !== undefined) {
           if (rejectUnacceptable(res, acceptHeader, 'text/javascript', headOnly)) return;
           const body = await loadVerifiedArtifact(state, artifact.digest);
+          const assetRefusal = staticFaceRevocationRefusal(state, origin, resolution);
+          if (assetRefusal !== null) {
+            answerStaticRevocationRefusal(res, assetRefusal, headOnly);
+            return;
+          }
           const timing = serverTimingHeader(releaseId, hostInterfaceVersion);
           sendPublicBytes(
             res,
@@ -1089,6 +1176,11 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       if (publicPage.status === 'matched') {
         if (rejectUnacceptable(res, acceptHeader, 'text/html', headOnly)) return;
         const body = await loadVerifiedArtifact(state, publicPage.artifactDigest);
+        const pageRefusal = staticFaceRevocationRefusal(state, origin, resolution);
+        if (pageRefusal !== null) {
+          answerStaticRevocationRefusal(res, pageRefusal, headOnly);
+          return;
+        }
         const extra = buildPublicHtmlHeaders(
           canonicalLinkHeader(originsOf(resolution), publicPage.path),
           serverTimingHeader(releaseId, hostInterfaceVersion),
@@ -1305,6 +1397,17 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       });
       let executor = state.executors.get(hostKey);
       if (executor === undefined) {
+        let quota: { declaration: PluginResourceQuota; ledger: QuotaLedger } | undefined;
+        try {
+          quota = pluginQuotaFor(state, resolution.appId, resolution.environment);
+        } catch (err) {
+          if (err instanceof ContractError) {
+            process.stderr.write(`aiapp-core: resource quota declaration refused: ${describeError(err)}\n`);
+            sendDispatchErrorEnvelope(res, 500, 'internal_error');
+            return;
+          }
+          throw err;
+        }
         executor = new HostExecutor({
           gateway: state.gateway,
           appId: resolution.appId,
@@ -1314,6 +1417,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           hostDigest: hostArtifact.digest,
           hostInterfaceVersion: hostInterfaceVersion ?? 1,
           dispatchTimeoutMs: state.hostDispatchTimeoutMs,
+          ...(quota !== undefined ? { quota } : {}),
           ...(lock.dshKernel !== undefined ? { dshKernelPin: lock.dshKernel } : {}),
         });
         state.executors.set(hostKey, executor);
@@ -1891,6 +1995,17 @@ async function handleServiceDispatch(
   });
   let executor = state.executors.get(providerHostKey);
   if (executor === undefined) {
+    let quota: { declaration: PluginResourceQuota; ledger: QuotaLedger } | undefined;
+    try {
+      quota = pluginQuotaFor(state, managed.providerAppId, managed.environment);
+    } catch (err) {
+      if (err instanceof ContractError) {
+        process.stderr.write(`aiapp-core: resource quota declaration refused: ${describeError(err)}\n`);
+        sendDispatchErrorEnvelope(res, 500, 'internal_error');
+        return;
+      }
+      throw err;
+    }
     executor = new HostExecutor({
       gateway: state.gateway,
       appId: managed.providerAppId,
@@ -1899,6 +2014,7 @@ async function handleServiceDispatch(
       workDir: state.workDir,
       hostDigest: managed.hostDigest,
       hostInterfaceVersion: managed.hostInterfaceVersion,
+      ...(quota !== undefined ? { quota } : {}),
       ...(managed.lock.dshKernel !== undefined ? { dshKernelPin: managed.lock.dshKernel } : {}),
     });
     state.executors.set(providerHostKey, executor);
@@ -2085,6 +2201,7 @@ type DispatchErrorCode =
   | 'host_service_revoked'
   | 'host_service_not_found'
   | 'host_dispatch_timeout'
+  | 'quota_exceeded'
   | 'upstream_dispatch_error'
   | 'managed_service_revoked'
   | 'service_ref_not_found'
@@ -2104,6 +2221,7 @@ type DispatchErrorCode =
  */
 export type DispatchFailureEnvelope =
   | { readonly status: 404; readonly errorCode: 'host_service_not_found' }
+  | { readonly status: 429; readonly errorCode: 'quota_exceeded' }
   | { readonly status: 504; readonly errorCode: 'host_dispatch_timeout' }
   | { readonly status: 501; readonly errorCode: null; readonly passthroughBodyText: string }
   | { readonly status: 502; readonly errorCode: 'upstream_dispatch_error' }
@@ -2113,6 +2231,9 @@ export type DispatchFailureEnvelope =
 export function mapDispatchFailureToEnvelope(err: unknown): DispatchFailureEnvelope {
   if (err instanceof HostServiceNotFound) {
     return { status: 404, errorCode: 'host_service_not_found' };
+  }
+  if (err instanceof HostQuotaExceeded) {
+    return { status: 429, errorCode: 'quota_exceeded' };
   }
   if (err instanceof HostDispatchTimeout) {
     return { status: 504, errorCode: 'host_dispatch_timeout' };
@@ -2258,6 +2379,45 @@ function hostDispatchRevocationRefusal(
     return { status: 500 };
   }
   return null;
+}
+
+/**
+ * The static GET faces' mid-window re-verification. Every artifact-backed GET
+ * answer waits on `loadVerifiedArtifact` (an async fs read) AFTER the entry
+ * resolution at step 1 — the same window the POST faces close with
+ * `hostDispatchRevocationRefusal`. A revocation committed inside that window
+ * must refuse the answer (410) instead of serving past the commit: revocation
+ * reaches every read face at the same moment, with no inter-face grace
+ * difference. The refusal shapes mirror the step-1 entry answers byte for byte
+ * so a mid-window refusal is indistinguishable from a pre-window one.
+ */
+function staticFaceRevocationRefusal(
+  state: RuntimeState,
+  origin: string,
+  resolution: Extract<EntryResolution, { status: 'ok' }>,
+): DispatchRevocationRefusal | null {
+  return entryReleaseRevocationRefusal(state, origin, resolution.appId, resolution.environment, resolution.releaseId);
+}
+
+/** Answer a GET-face re-verification refusal exactly like the step-1 face would. */
+function answerStaticRevocationRefusal(
+  res: ServerResponse,
+  refusal: DispatchRevocationRefusal,
+  headOnly: boolean,
+): void {
+  if (refusal.status === 503) {
+    sendText(res, 503, CATALOG_UNAVAILABLE_BODY, { 'retry-after': '1' }, headOnly);
+    return;
+  }
+  if (refusal.status === 404) {
+    sendEmpty(res, 404);
+    return;
+  }
+  if (refusal.status === 500) {
+    sendText(res, 500, 'aiapp-core: internal error\n', undefined, headOnly);
+    return;
+  }
+  sendText(res, 410, 'aiapp-core: release revoked\n', undefined, headOnly);
 }
 
 function parseJsonSafe(text: string, fallback: unknown): unknown {

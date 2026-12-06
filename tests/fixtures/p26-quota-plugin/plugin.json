@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "hello-plugin",
+  "version": "1.0.0",
+  "exports": {
+    "shell":       { "kind": "shell",  "entry": "./shell.html" },
+    "client":      { "kind": "client", "entry": "./client.ts" },
+    "host":        { "kind": "host",   "entry": "./host-quota.ts" }
+  }
+}
