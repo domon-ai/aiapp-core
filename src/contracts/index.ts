@@ -36,4 +36,5 @@ export * from './on-disk.js';
 export * from './parse.js';
 export * from './plugin-manifest.js';
 export * from './types.js';
+export * from './version-range.js';
 export * from './versioning.js';

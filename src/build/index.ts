@@ -114,6 +114,21 @@ import {
   isServedHtmlArtifactRole,
   verifyAssembledHtmlIntegrity,
 } from './html-integrity.js';
+import {
+  assertAssembledReleaseAudit,
+  auditAssembledRelease,
+  formatAssembledReleaseAuditViolation,
+} from './release-audit.js';
+export {
+  assertAssembledReleaseAudit,
+  auditAssembledRelease,
+  formatAssembledReleaseAuditViolation,
+};
+export type {
+  AssembledReleaseAuditReport,
+  AssembledReleaseAuditViolation,
+  AuditAssembledReleaseArgs,
+} from './release-audit.js';
 
 /** Version of the esbuild bundler that buildApp records in build-info.json traces. */
 export {

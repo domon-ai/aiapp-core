@@ -4,6 +4,7 @@ import {
   dedupeSharedExternalEntries,
   formatCatalogExportKey,
   packageNameOfSpecifier,
+  parseExactSemverVersion,
   parseManifestPackageId,
 } from '../contracts/index.js';
 import type {
@@ -47,8 +48,6 @@ export interface ResolveSharedExternalsArgs {
   readonly where: string;
 }
 
-const SEMVER_RE = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
-
 function compareLockedDependencies(
   a: LockedPackageDependency,
   b: LockedPackageDependency,
@@ -60,9 +59,26 @@ function compareLockedDependencies(
 }
 
 /**
+ * Maximum assembly-time export-dependency chain depth (path node count
+ * including the root export). Chains deeper than this are a defective
+ * assembly and are refused with a deterministic error instead of being
+ * walked (or overflowing the call stack).
+ */
+export const MAX_EXPORT_DEPENDENCY_DEPTH = 64;
+
+interface DependencyFrame {
+  readonly key: string;
+  readonly deps: readonly ExportDependencyDecl[];
+  index: number;
+  readonly isDirect: boolean;
+}
+
+/**
  * Resolve direct and transitive cross-package export dependencies fail-closed.
  * Verifies presence, SHA-256/byteSize integrity, optional digest pins, module
- * export kind compatibility, acyclic graph structure, and single-version coherence.
+ * export kind compatibility, acyclic graph structure (iterative DFS: self,
+ * mutual, and long cycles are refused with the deterministic cycle path), a
+ * hard chain-depth limit, and single-version coherence.
  */
 export function resolvePluginExportDependencies(
   args: ResolvePluginExportDepsArgs,
@@ -82,98 +98,124 @@ export function resolvePluginExportDependencies(
   const resolvedMap = new Map<string, PublishedExportInput>();
   const resolvedByExport = new Map<string, PublishedExportInput>();
   const lockedByKey = new Map<string, LockedPackageDependency>();
+  const path: string[] = [rootKey];
 
-  const walk = (
+  const processDependency = (
     parentKey: string,
-    deps: readonly ExportDependencyDecl[],
+    dep: ExportDependencyDecl,
     isDirect: boolean,
-  ): void => {
-    for (const dep of deps) {
-      const depPackageId = parseManifestPackageId(
-        dep.packageId,
-        `${parentKey} dependency packageId`,
+  ): string => {
+    const depPackageId = parseManifestPackageId(
+      dep.packageId,
+      `${parentKey} dependency packageId`,
+    );
+    const depKey = formatCatalogExportKey({
+      packageId: depPackageId,
+      version: dep.version,
+      exportName: dep.exportName,
+    });
+
+    if (visiting.has(depKey)) {
+      const cycle = [...path, depKey].join(' -> ');
+      throw new ContractError(
+        `plugin "${rootPackageId}" (version ${args.rootVersion}) export "${args.rootExportName}": ` +
+          `circular dependency detected (${cycle})`,
       );
-      const depKey = formatCatalogExportKey({
-        packageId: depPackageId,
-        version: dep.version,
-        exportName: dep.exportName,
-      });
-
-      if (visiting.has(depKey)) {
-        const cycle = [...visiting, depKey].join(' -> ');
-        throw new ContractError(
-          `plugin "${rootPackageId}" (version ${args.rootVersion}) export "${args.rootExportName}": ` +
-            `circular dependency detected (${cycle})`,
-        );
-      }
-
-      const pub = args.publishedMap.get(depKey);
-      if (pub === undefined) {
-        const relation = isDirect ? 'direct' : `transitive (required by "${parentKey}")`;
-        throw new ContractError(
-          `plugin "${rootPackageId}" (version ${args.rootVersion}) export "${args.rootExportName}": ` +
-            `missing ${relation} published dependency "${depKey}"`,
-        );
-      }
-
-      verifyPublishedExport(pub);
-
-      if (dep.artifactDigest !== undefined && pub.artifactDigest !== dep.artifactDigest) {
-        throw new ContractError(
-          `plugin "${rootPackageId}" (version ${args.rootVersion}) export "${args.rootExportName}": ` +
-            `dependency "${depKey}" artifactDigest mismatch ` +
-            `(declared ${dep.artifactDigest}, actual ${pub.artifactDigest})`,
-        );
-      }
-
-      if (pub.exportKind === 'shell' || pub.exportKind === 'public-detail') {
-        throw new ContractError(
-          `plugin "${rootPackageId}" (version ${args.rootVersion}) export "${args.rootExportName}": ` +
-            `cannot import ${pub.exportKind} export "${depKey}" as a module dependency`,
-        );
-      }
-
-      const exportIdentity = `${depPackageId}\0${dep.exportName}`;
-      const priorForExport = resolvedByExport.get(exportIdentity);
-      if (
-        priorForExport !== undefined &&
-        (priorForExport.version !== pub.version ||
-          priorForExport.artifactDigest !== pub.artifactDigest)
-      ) {
-        throw new ContractError(
-          `plugin "${rootPackageId}" (version ${args.rootVersion}) export "${args.rootExportName}": ` +
-            `version conflict for dependency "${depPackageId}#${dep.exportName}" ` +
-            `(${priorForExport.version} [${priorForExport.artifactDigest}] vs ${pub.version} [${pub.artifactDigest}])`,
-        );
-      }
-      resolvedByExport.set(exportIdentity, pub);
-      resolvedMap.set(depKey, pub);
-
-      const existingLocked = lockedByKey.get(depKey);
-      if (existingLocked === undefined) {
-        lockedByKey.set(depKey, {
-          packageId: depPackageId,
-          version: pub.version,
-          exportName: pub.exportName,
-          exportKind: pub.exportKind,
-          artifactDigest: pub.artifactDigest,
-          byteSize: pub.byteSize,
-          direct: isDirect,
-        });
-      } else if (isDirect && !existingLocked.direct) {
-        lockedByKey.set(depKey, { ...existingLocked, direct: true });
-      }
-
-      if (!visited.has(depKey)) {
-        visiting.add(depKey);
-        walk(depKey, pub.dependencies, false);
-        visiting.delete(depKey);
-        visited.add(depKey);
-      }
     }
+
+    const pub = args.publishedMap.get(depKey);
+    if (pub === undefined) {
+      const relation = isDirect ? 'direct' : `transitive (required by "${parentKey}")`;
+      throw new ContractError(
+        `plugin "${rootPackageId}" (version ${args.rootVersion}) export "${args.rootExportName}": ` +
+          `missing ${relation} published dependency "${depKey}"`,
+      );
+    }
+
+    verifyPublishedExport(pub);
+
+    if (dep.artifactDigest !== undefined && pub.artifactDigest !== dep.artifactDigest) {
+      throw new ContractError(
+        `plugin "${rootPackageId}" (version ${args.rootVersion}) export "${args.rootExportName}": ` +
+          `dependency "${depKey}" artifactDigest mismatch ` +
+          `(declared ${dep.artifactDigest}, actual ${pub.artifactDigest})`,
+      );
+    }
+
+    if (pub.exportKind === 'shell' || pub.exportKind === 'public-detail') {
+      throw new ContractError(
+        `plugin "${rootPackageId}" (version ${args.rootVersion}) export "${args.rootExportName}": ` +
+          `cannot import ${pub.exportKind} export "${depKey}" as a module dependency`,
+      );
+    }
+
+    const exportIdentity = `${depPackageId}\0${dep.exportName}`;
+    const priorForExport = resolvedByExport.get(exportIdentity);
+    if (
+      priorForExport !== undefined &&
+      (priorForExport.version !== pub.version ||
+        priorForExport.artifactDigest !== pub.artifactDigest)
+    ) {
+      throw new ContractError(
+        `plugin "${rootPackageId}" (version ${args.rootVersion}) export "${args.rootExportName}": ` +
+          `version conflict for dependency "${depPackageId}#${dep.exportName}" ` +
+          `(${priorForExport.version} [${priorForExport.artifactDigest}] vs ${pub.version} [${pub.artifactDigest}])`,
+      );
+    }
+    resolvedByExport.set(exportIdentity, pub);
+    resolvedMap.set(depKey, pub);
+
+    const existingLocked = lockedByKey.get(depKey);
+    if (existingLocked === undefined) {
+      lockedByKey.set(depKey, {
+        packageId: depPackageId,
+        version: pub.version,
+        exportName: pub.exportName,
+        exportKind: pub.exportKind,
+        artifactDigest: pub.artifactDigest,
+        byteSize: pub.byteSize,
+        direct: isDirect,
+      });
+    } else if (isDirect && !existingLocked.direct) {
+      lockedByKey.set(depKey, { ...existingLocked, direct: true });
+    }
+
+    return depKey;
   };
 
-  walk(rootKey, args.declaredDependencies, true);
+  const stack: DependencyFrame[] = [
+    { key: rootKey, deps: args.declaredDependencies, index: 0, isDirect: true },
+  ];
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+    if (frame.index >= frame.deps.length) {
+      stack.pop();
+      visiting.delete(frame.key);
+      path.pop();
+      if (frame.key !== rootKey) {
+        visited.add(frame.key);
+      }
+      continue;
+    }
+    const dep = frame.deps[frame.index]!;
+    frame.index += 1;
+    const depKey = processDependency(frame.key, dep, frame.isDirect);
+    if (visited.has(depKey)) {
+      continue;
+    }
+    if (path.length + 1 > MAX_EXPORT_DEPENDENCY_DEPTH) {
+      throw new ContractError(
+        `plugin "${rootPackageId}" (version ${args.rootVersion}) export "${args.rootExportName}": ` +
+          `export dependency graph depth ${String(path.length + 1)} exceeds the assembly depth limit ` +
+          `${String(MAX_EXPORT_DEPENDENCY_DEPTH)} (chain: ${[...path, depKey].join(' -> ')})`,
+      );
+    }
+    visiting.add(depKey);
+    path.push(depKey);
+    const pub = resolvedMap.get(depKey)!;
+    stack.push({ key: depKey, deps: pub.dependencies, index: 0, isDirect: false });
+  }
 
   const locked = [...lockedByKey.values()].sort(compareLockedDependencies);
   return { locked, resolvedMap };
@@ -221,11 +263,7 @@ export function resolveSharedExternals(
   }
 
   for (const [hostPkg, hostVersion] of Object.entries(args.hostProvidedExternals)) {
-    if (typeof hostVersion !== 'string' || !SEMVER_RE.test(hostVersion)) {
-      throw new ContractError(
-        `${args.where}: invalid hostProvidedExternals version for "${hostPkg}" (expected semver, got ${JSON.stringify(hostVersion)})`,
-      );
-    }
+    parseExactSemverVersion(hostVersion, `${args.where} hostProvidedExternals["${hostPkg}"]`);
   }
 
   for (const entry of deduped) {

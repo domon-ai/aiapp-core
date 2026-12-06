@@ -1,6 +1,11 @@
 import { ContractError } from './errors.js';
 import { negotiateManifestSchemaVersion } from './compat.js';
 import { canonicalJson, digestOfJson } from './hash.js';
+import {
+  intersectVersionRanges,
+  parseVersionRange,
+  versionRangesIntersect,
+} from './version-range.js';
 import type { ExportKind, KernelExecutionPlatform, PluginManifest } from './types.js';
 import {
   DIGEST_DESCRIPTION,
@@ -65,8 +70,6 @@ function parseHostCapabilityName(input: unknown, where: string): string {
 }
 const EXTERNAL_SPECIFIER_PATTERN =
   /^(?:@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*|[a-z0-9][a-z0-9._-]*)(?:\/[A-Za-z0-9._-]+)*$/;
-const SEMVER_RANGE_PATTERN =
-  /^(?:\^|~|>=|<=|>|<|=)?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
 export const KERNEL_PLATFORMS = [
   'workerd',
@@ -526,12 +529,7 @@ function parseLayer1Contract(
 function parseSharedExternalDep(raw: unknown, where: string): SharedExternalDep {
   const obj = expectObject(raw, where);
   const specifier = parseExternalModuleSpecifier(obj['specifier'], `${where}.specifier`);
-  const versionRange = expectNonEmptyString(obj['versionRange'], `${where}.versionRange`);
-  if (!SEMVER_RANGE_PATTERN.test(versionRange)) {
-    throw new ContractError(
-      `${where}.versionRange: expected a pinned semver or simple range (e.g. "19.0.0" or "^19.0.0"), got ${fmt(versionRange)}`,
-    );
-  }
+  const versionRange = parseVersionRange(obj['versionRange'], `${where}.versionRange`);
   const singleton = expectBoolean(obj['singleton'], `${where}.singleton`);
   const owner = obj['owner'];
   if (owner !== 'host-shell' && owner !== 'shared-chunk') {
@@ -1018,13 +1016,19 @@ export function deduplicateSharedExternals(
         continue;
       }
       if (existing.versionRange !== dep.versionRange) {
-        conflicts.push({
-          specifier: dep.specifier,
-          reason: 'version-range-mismatch',
-          existing: { packageId: existing.firstPackageId, value: existing.versionRange },
-          incoming: { packageId: plugin.packageId, value: dep.versionRange },
-        });
-        continue;
+        if (!versionRangesIntersect(existing.versionRange, dep.versionRange)) {
+          conflicts.push({
+            specifier: dep.specifier,
+            reason: 'version-range-mismatch',
+            existing: { packageId: existing.firstPackageId, value: existing.versionRange },
+            incoming: { packageId: plugin.packageId, value: dep.versionRange },
+          });
+          continue;
+        }
+        existing.versionRange = intersectVersionRanges(
+          [existing.versionRange, dep.versionRange],
+          `deduplicateSharedExternals[${JSON.stringify(dep.specifier)}].versionRange`,
+        );
       }
       if (existing.singleton !== dep.singleton || existing.owner !== dep.owner) {
         conflicts.push({

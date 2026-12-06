@@ -63,6 +63,7 @@ function isExemptDataUrl(url: string): boolean {
 export interface HtmlResourceRef {
   readonly tag: 'script' | 'link';
   readonly url: string;
+  /** The declared `integrity` attribute, or null when the reference carries none. */
   readonly integrity: string | null;
 }
 
@@ -84,6 +85,36 @@ export interface HtmlIntegrityReport {
 }
 
 /**
+ * Collect the integrity-relevant external resource references of an HTML
+ * document: `<script src>` (except inline `type="application/json"` data
+ * blocks and `data:` URLs) and `<link rel~="stylesheet" href>` (except
+ * `data:` URLs). Commented-out tags are inert and excluded.
+ */
+export function parseHtmlResourceRefs(html: string): readonly HtmlResourceRef[] {
+  const refs: HtmlResourceRef[] = [];
+  const stripped = stripHtmlComments(html);
+
+  for (const tag of parseTags(SCRIPT_TAG_RE, stripped)) {
+    const src = tag.attrs['src'];
+    if (src === undefined) continue;
+    if (tag.attrs['type'] === 'application/json') continue;
+    if (isExemptDataUrl(src)) continue;
+    refs.push({ tag: 'script', url: src, integrity: tag.attrs['integrity'] ?? null });
+  }
+
+  for (const tag of parseTags(LINK_TAG_RE, stripped)) {
+    const rel = (tag.attrs['rel'] ?? '').toLowerCase();
+    const href = tag.attrs['href'];
+    if (href === undefined) continue;
+    if (!rel.split(/\s+/).includes('stylesheet')) continue;
+    if (isExemptDataUrl(href)) continue;
+    refs.push({ tag: 'link', url: href, integrity: tag.attrs['integrity'] ?? null });
+  }
+
+  return refs;
+}
+
+/**
  * Fail-closed subresource-integrity verification of an assembled HTML artifact:
  * every external `<script src>` and `<link rel~="stylesheet" href>` reference
  * must declare `integrity="sha256-<b64>"` whose digest recomputes from the
@@ -94,64 +125,31 @@ export interface HtmlIntegrityReport {
  */
 export function verifyAssembledHtmlIntegrity(args: VerifyAssembledHtmlIntegrityArgs): HtmlIntegrityReport {
   const verifiedRefs: VerifiedHtmlResourceRef[] = [];
-  const html = stripHtmlComments(args.html);
 
-  for (const tag of parseTags(SCRIPT_TAG_RE, html)) {
-    const type = tag.attrs['type'];
-    const src = tag.attrs['src'];
-    if (src === undefined) continue;
-    if (type === 'application/json') continue;
-    if (isExemptDataUrl(src)) continue;
-    const declared = tag.attrs['integrity'];
-    if (declared === undefined || declared.length === 0) {
+  for (const ref of parseHtmlResourceRefs(args.html)) {
+    if (ref.integrity === null || ref.integrity.length === 0) {
+      const noun = ref.tag === 'script' ? 'external script reference' : 'external stylesheet reference';
       throw new ContractError(
-        `${args.where}: external script reference ${JSON.stringify(src)} is missing integrity ` +
-          `(assembled HTML must bind every external script to its exact bytes; exempt surfaces: ${SRI_EXEMPT_SURFACES.join('; ')})`,
+        `${args.where}: ${noun} ${JSON.stringify(ref.url)} is missing integrity ` +
+          `(assembled HTML must bind every external reference to its exact bytes; exempt surfaces: ${SRI_EXEMPT_SURFACES.join('; ')})`,
       );
     }
-    const resolved = args.resolveRef(src);
+    const resolved = args.resolveRef(ref.url);
     if (resolved === undefined) {
+      const noun = ref.tag === 'script' ? 'script reference' : 'stylesheet reference';
       throw new ContractError(
-        `${args.where}: script reference ${JSON.stringify(src)} is unresolvable against the assembled artifacts`,
+        `${args.where}: ${noun} ${JSON.stringify(ref.url)} is unresolvable against the assembled artifacts`,
       );
     }
     const actual = integrityForBytes(resolved.bytes);
-    if (actual !== declared) {
+    if (actual !== ref.integrity) {
+      const noun = ref.tag === 'script' ? 'script reference' : 'stylesheet reference';
       throw new ContractError(
-        `${args.where}: script reference ${JSON.stringify(src)} integrity mismatch ` +
-          `(declared ${declared}, actual ${actual}) — the referenced bytes diverge from the assembled artifact`,
+        `${args.where}: ${noun} ${JSON.stringify(ref.url)} integrity mismatch ` +
+          `(declared ${ref.integrity}, actual ${actual}) — the referenced bytes diverge from the assembled artifact`,
       );
     }
-    verifiedRefs.push({ tag: 'script', url: src, integrity: actual });
-  }
-
-  for (const tag of parseTags(LINK_TAG_RE, html)) {
-    const rel = (tag.attrs['rel'] ?? '').toLowerCase();
-    const href = tag.attrs['href'];
-    if (href === undefined) continue;
-    if (!rel.split(/\s+/).includes('stylesheet')) continue;
-    if (isExemptDataUrl(href)) continue;
-    const declared = tag.attrs['integrity'];
-    if (declared === undefined || declared.length === 0) {
-      throw new ContractError(
-        `${args.where}: external stylesheet reference ${JSON.stringify(href)} is missing integrity ` +
-          `(exempt surfaces: ${SRI_EXEMPT_SURFACES.join('; ')})`,
-      );
-    }
-    const resolved = args.resolveRef(href);
-    if (resolved === undefined) {
-      throw new ContractError(
-        `${args.where}: stylesheet reference ${JSON.stringify(href)} is unresolvable against the assembled artifacts`,
-      );
-    }
-    const actual = integrityForBytes(resolved.bytes);
-    if (actual !== declared) {
-      throw new ContractError(
-        `${args.where}: stylesheet reference ${JSON.stringify(href)} integrity mismatch ` +
-          `(declared ${declared}, actual ${actual})`,
-      );
-    }
-    verifiedRefs.push({ tag: 'link', url: href, integrity: actual });
+    verifiedRefs.push({ tag: ref.tag, url: ref.url, integrity: actual });
   }
 
   return { verifiedRefs };
