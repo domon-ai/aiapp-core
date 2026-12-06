@@ -267,7 +267,16 @@ export interface HostExecutorInit {
   moduleRoles?: Record<string, WorkerModuleRole>;
   /** Optional strict toggle: set false to reject unadapted legacy DSH kernel artifacts. */
   allowKernelWorkerdCompat?: boolean;
+  /**
+   * Wall-clock deadline for one gateway dispatch in milliseconds. Must be a
+   * positive safe integer; defaults to {@link DEFAULT_HOST_DISPATCH_TIMEOUT_MS}.
+   * Runtime policy only — never part of the host key.
+   */
+  dispatchTimeoutMs?: number;
 }
+
+/** Default wall-clock deadline for one host dispatch. Exceeds `cpuMs` (5000) so CPU-bound work is bounded by workerd, async hangs by this deadline. */
+export const DEFAULT_HOST_DISPATCH_TIMEOUT_MS = 10_000 as const;
 
 /**
  * Thrown by {@link HostExecutor.dispatch} when the host module does not expose
@@ -281,6 +290,37 @@ export class HostServiceNotFound extends Error {
     super(`aiapp-core: host service not found: ${service}`);
     this.name = 'HostServiceNotFound';
     this.service = service;
+  }
+}
+
+/**
+ * Thrown when a host dispatch cannot complete in bounded time. Two sources
+ * converge on the same deterministic error class:
+ * - `wall-clock-deadline`: the executor's own deadline fired before the loader
+ *   gateway answered (e.g. a stalled backend);
+ * - `backend-runtime-cancel`: the workerd runtime itself canceled the request
+ *   because the worker's code hung and would never generate a response.
+ * The dev server maps this error to HTTP 504 `host_dispatch_timeout` on both
+ * dispatch faces — never a bare 500 and never a hang. A timeout is a binding
+ * failure: no executor counter increments and `lastDispatch` is untouched.
+ */
+export type HostDispatchTimeoutSource =
+  | { readonly kind: 'wall-clock-deadline'; readonly timeoutMs: number }
+  | { readonly kind: 'backend-runtime-cancel' };
+
+export class HostDispatchTimeout extends Error {
+  readonly service: string;
+  readonly source: HostDispatchTimeoutSource;
+
+  constructor(service: string, source: HostDispatchTimeoutSource) {
+    const detail =
+      source.kind === 'wall-clock-deadline'
+        ? `did not answer within ${String(source.timeoutMs)}ms`
+        : 'was canceled by the runtime because the worker code hung';
+    super(`aiapp-core: host dispatch timeout: service ${service} ${detail}`);
+    this.name = 'HostDispatchTimeout';
+    this.service = service;
+    this.source = source;
   }
 }
 
@@ -362,6 +402,8 @@ export class HostDispatchFailed extends Error {
 const CONTRACT_VIOLATION_BODY_PREFIX = '{"error":"host bundle violates the HostModule contract:';
 const MODULE_DIGEST_FAILURE_PREFIX = '{"error":"module_digest_verification_failed:';
 const HOST_KEY_COLLISION_PREFIX = '{"error":"host_key_module_graph_collision:';
+/** The workerd runtime's stable sentence when it cancels a hung worker's request. */
+const BACKEND_HANG_CANCEL_MARKER = 'had hung and would never generate a response';
 
 /** Strip the `sha256:` prefix of a {@link Digest}, yielding the hex file name. */
 function digestHex(digest: Digest): string {
@@ -428,6 +470,7 @@ export class HostExecutor {
   readonly #extraModules: Record<string, string> | undefined;
   readonly #moduleRoles: Record<string, WorkerModuleRole> | undefined;
   readonly #allowKernelWorkerdCompat: boolean | undefined;
+  readonly #dispatchTimeoutMs: number;
   readonly #hostKey: string;
 
   /** Effective host key incorporating the actual materialized module-graph digest. */
@@ -456,6 +499,15 @@ export class HostExecutor {
     this.#extraModules = init.extraModules;
     this.#moduleRoles = init.moduleRoles;
     this.#allowKernelWorkerdCompat = init.allowKernelWorkerdCompat;
+    if (
+      init.dispatchTimeoutMs !== undefined &&
+      (!Number.isSafeInteger(init.dispatchTimeoutMs) || init.dispatchTimeoutMs <= 0)
+    ) {
+      throw new Error(
+        `aiapp-core: dispatchTimeoutMs must be a positive safe integer, got ${String(init.dispatchTimeoutMs)}`,
+      );
+    }
+    this.#dispatchTimeoutMs = init.dispatchTimeoutMs ?? DEFAULT_HOST_DISPATCH_TIMEOUT_MS;
     if (init.dshKernelPin !== undefined) {
       if (
         init.dshKernelPin.sdkSha256 !== undefined &&
@@ -566,7 +618,7 @@ export class HostExecutor {
     });
     this.#effectiveHostKey = effectiveHostKey;
 
-    const result = await this.#gateway.dispatch({
+    const gatewayAnswer = this.#gateway.dispatch({
       hostKey: effectiveHostKey,
       hostSource,
       service,
@@ -578,11 +630,40 @@ export class HostExecutor {
         ? { dshKernelSource, dshKernelPin }
         : {}),
     });
+    // The wall-clock deadline must fire even when the gateway never settles
+    // (stalled backend). The losing gateway promise gets a no-op handler so a
+    // late rejection can never surface as an unhandled rejection after the
+    // timeout verdict has already been produced.
+    gatewayAnswer.catch(() => {});
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      deadlineTimer = setTimeout(() => {
+        reject(
+          new HostDispatchTimeout(service, {
+            kind: 'wall-clock-deadline',
+            timeoutMs: this.#dispatchTimeoutMs,
+          }),
+        );
+      }, this.#dispatchTimeoutMs);
+      deadlineTimer.unref?.();
+    });
+    let result;
+    try {
+      result = await Promise.race([gatewayAnswer, deadline]);
+    } finally {
+      clearTimeout(deadlineTimer);
+    }
 
     const status = normalizeStatus(result.status);
     const text = bodyToText(result.body);
 
     if (status === 500 && text.startsWith(CONTRACT_VIOLATION_BODY_PREFIX)) {
+      // The loader wraps a runtime hang-cancel in the contract-violation
+      // sentence, but the semantically correct verdict for "the worker's code
+      // hung" is the deterministic timeout class, not a broken artifact.
+      if (text.includes(BACKEND_HANG_CANCEL_MARKER)) {
+        throw new HostDispatchTimeout(service, { kind: 'backend-runtime-cancel' });
+      }
       // Binding failure: no counter increments and lastDispatch is untouched.
       throw new HostModuleInvalid(
         `aiapp-core: the host bundle artifact (${this.#digest}) violates the HostModule contract: ` +

@@ -82,8 +82,10 @@ import type {
 import {
   checkSessionReleaseBinding,
   computeExecutorHostKey,
+  DEFAULT_HOST_DISPATCH_TIMEOUT_MS,
   hostLoader,
   HostDispatchFailed,
+  HostDispatchTimeout,
   HostExecutor,
   HostServiceNotFound,
 } from './execute.js';
@@ -407,6 +409,8 @@ export interface RuntimeState {
   isLoopback: boolean;
   /** Maximum accepted `POST /host/<service>` request body size in bytes. */
   readonly maxHostBodyBytes: number;
+  /** Wall-clock deadline for one host dispatch in milliseconds. */
+  readonly hostDispatchTimeoutMs: number;
   /** Validated frame-embedding policy; deny keeps the exact W9 posture. */
   readonly frameEmbeddingPolicy: FrameEmbeddingPolicy;
   /** Optional test hook invoked right before `executor.dispatch(...)`. */
@@ -440,6 +444,7 @@ export function createRuntimeState(init: {
   gateway: LoaderGateway;
   ownsGateway?: boolean;
   maxHostBodyBytes?: number;
+  hostDispatchTimeoutMs?: number;
   syntheticAuthSecret?: string;
   demoSessionUser?: SyntheticUser;
   verifySession?: DevServerOptions['verifySession'];
@@ -467,6 +472,7 @@ export function createRuntimeState(init: {
     verifySession: init.verifySession,
     isLoopback: init.isLoopback ?? false,
     maxHostBodyBytes: init.maxHostBodyBytes ?? DEFAULT_MAX_HOST_BODY_BYTES,
+    hostDispatchTimeoutMs: init.hostDispatchTimeoutMs ?? DEFAULT_HOST_DISPATCH_TIMEOUT_MS,
     frameEmbeddingPolicy: init.frameEmbeddingPolicy ?? FRAME_EMBEDDING_DENY_POLICY,
     onBeforeHostDispatch: init.onBeforeHostDispatch,
     resolveEntry: init.resolveEntry,
@@ -591,6 +597,12 @@ export async function startDevServer(opts: StartDevServerOptions): Promise<DevSe
       `aiapp-core: maxHostBodyBytes must be a positive integer, got ${String(opts.maxHostBodyBytes)}`,
     );
   }
+  const hostDispatchTimeoutMs = opts.hostDispatchTimeoutMs ?? DEFAULT_HOST_DISPATCH_TIMEOUT_MS;
+  if (!Number.isSafeInteger(hostDispatchTimeoutMs) || hostDispatchTimeoutMs <= 0) {
+    throw new Error(
+      `aiapp-core: hostDispatchTimeoutMs must be a positive safe integer, got ${String(opts.hostDispatchTimeoutMs)}`,
+    );
+  }
   const frameEmbeddingPolicy = parseFrameEmbeddingPolicy(opts.frameEmbeddingPolicy);
 
   // 0. Prime the native host loader and obtain the gateway (reuse an injected
@@ -677,6 +689,7 @@ export async function startDevServer(opts: StartDevServerOptions): Promise<DevSe
     gateway,
     ownsGateway,
     maxHostBodyBytes,
+    hostDispatchTimeoutMs,
     syntheticAuthSecret: opts.syntheticAuthSecret,
     demoSessionUser: opts.demoSessionUser,
     verifySession: opts.verifySession,
@@ -1300,6 +1313,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           workDir: state.workDir,
           hostDigest: hostArtifact.digest,
           hostInterfaceVersion: hostInterfaceVersion ?? 1,
+          dispatchTimeoutMs: state.hostDispatchTimeoutMs,
           ...(lock.dshKernel !== undefined ? { dshKernelPin: lock.dshKernel } : {}),
         });
         state.executors.set(hostKey, executor);
@@ -1335,14 +1349,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           executingAppId: resolution.appId,
           pageReleaseId: pageRelease,
         });
-        if (err instanceof HostServiceNotFound) {
-          sendDispatchErrorEnvelope(res, 404, 'host_service_not_found');
-        } else if (err instanceof HostDispatchFailed && err.status === 501 && err.bodyText !== undefined) {
-          sendJson(res, 501, parseJsonSafe(err.bodyText, { error: err.message }), releaseId);
-        } else {
-          process.stderr.write(`aiapp-core: host dispatch failed: ${describeError(err)}\n`);
-          sendDispatchErrorEnvelope(res, 500, 'internal_error');
-        }
+        answerDispatchFailureEnvelope(res, err, releaseId);
       }
       return;
     }
@@ -1942,7 +1949,8 @@ async function handleServiceDispatch(
       executingAppId: managed.providerAppId,
       pageReleaseId: pageRelease,
     });
-    if (err instanceof HostServiceNotFound) {
+    const envelope = mapDispatchFailureToEnvelope(err);
+    if (envelope.status === 404) {
       state.serviceDispatches += 1;
       state.lastServiceDispatch = {
         alias,
@@ -1954,13 +1962,8 @@ async function handleServiceDispatch(
         runtime: 'workerd',
         hostKey: providerHostKey,
       };
-      sendDispatchErrorEnvelope(res, 404, 'host_service_not_found');
-    } else if (err instanceof HostDispatchFailed && err.status === 501 && err.bodyText !== undefined) {
-      sendJson(res, 501, parseJsonSafe(err.bodyText, { error: err.message }), releaseId);
-    } else {
-      process.stderr.write(`aiapp-core: managed service dispatch failed: ${describeError(err)}\n`);
-      sendDispatchErrorEnvelope(res, 500, 'internal_error');
     }
+    answerDispatchFailureEnvelope(res, err, releaseId, 'managed service dispatch failed');
   }
 }
 
@@ -2081,12 +2084,47 @@ type DispatchErrorCode =
   | 'host_dependencies_revoked'
   | 'host_service_revoked'
   | 'host_service_not_found'
+  | 'host_dispatch_timeout'
+  | 'upstream_dispatch_error'
   | 'managed_service_revoked'
   | 'service_ref_not_found'
   | 'managed_service_not_found'
   | 'managed_service_interface_incompatible'
   | 'dsh_kernel_invalid'
   | 'internal_error';
+
+/**
+ * The explicit upstream error-code mapping for executor failures on the
+ * dispatch faces (`/host/*` and `/service/<alias>`). Every failure class has a
+ * deterministic (status, stable code) verdict; anything not named by the table
+ * lands in the fail-closed safe bucket (`502 upstream_dispatch_error`) with
+ * zero upstream body/message passthrough. The one passthrough exception is the
+ * pinned 501 face (the loader answered 501 with a body — e.g.
+ * `host_unsupported`), which forwards the loader's body verbatim.
+ */
+export type DispatchFailureEnvelope =
+  | { readonly status: 404; readonly errorCode: 'host_service_not_found' }
+  | { readonly status: 504; readonly errorCode: 'host_dispatch_timeout' }
+  | { readonly status: 501; readonly errorCode: null; readonly passthroughBodyText: string }
+  | { readonly status: 502; readonly errorCode: 'upstream_dispatch_error' }
+  | { readonly status: 500; readonly errorCode: 'internal_error' };
+
+/** Map an executor dispatch failure onto its deterministic dispatch-face envelope. */
+export function mapDispatchFailureToEnvelope(err: unknown): DispatchFailureEnvelope {
+  if (err instanceof HostServiceNotFound) {
+    return { status: 404, errorCode: 'host_service_not_found' };
+  }
+  if (err instanceof HostDispatchTimeout) {
+    return { status: 504, errorCode: 'host_dispatch_timeout' };
+  }
+  if (err instanceof HostDispatchFailed) {
+    if (err.status === 501 && err.bodyText !== undefined) {
+      return { status: 501, errorCode: null, passthroughBodyText: err.bodyText };
+    }
+    return { status: 502, errorCode: 'upstream_dispatch_error' };
+  }
+  return { status: 500, errorCode: 'internal_error' };
+}
 
 /** The verdict of the post-body dispatch re-verification. */
 type DispatchRevocationRefusal =
@@ -2098,6 +2136,34 @@ type DispatchRevocationRefusal =
 /** Deterministic dispatch-face error envelope: `{ error: <stable code> }`. */
 function sendDispatchErrorEnvelope(res: ServerResponse, code: number, errorCode: DispatchErrorCode): void {
   sendJson(res, code, { error: errorCode });
+}
+
+/**
+ * Answer one executor dispatch failure through the explicit mapping table:
+ * stable-code envelope for every mapped class, pinned 501 passthrough when the
+ * loader answered 501 with a body, stderr evidence (log face only, never the
+ * response body) for every non-404 verdict.
+ */
+function answerDispatchFailureEnvelope(
+  res: ServerResponse,
+  err: unknown,
+  releaseId: string,
+  logPrefix = 'host dispatch failed',
+): void {
+  const envelope = mapDispatchFailureToEnvelope(err);
+  if (envelope.status === 501) {
+    sendJson(
+      res,
+      501,
+      parseJsonSafe(envelope.passthroughBodyText, { error: err instanceof Error ? err.message : String(err) }),
+      releaseId,
+    );
+    return;
+  }
+  if (envelope.status !== 404) {
+    process.stderr.write(`aiapp-core: ${logPrefix}: ${describeError(err)}\n`);
+  }
+  sendDispatchErrorEnvelope(res, envelope.status, envelope.errorCode);
 }
 
 /**

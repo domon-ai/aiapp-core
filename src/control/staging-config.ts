@@ -2019,11 +2019,46 @@ export function computeStagingTopologyDigest(topology: StagingTopologyContract):
   });
 }
 
+const ALLOWED_TOPOLOGY_ROOT_KEYS: ReadonlySet<string> = new Set([
+  'schemaVersion',
+  'environment',
+  'baseDomain',
+  'ssoIssuerOrigin',
+  'ssoIssuerUrl',
+  'repos',
+  'topologyDigest',
+]);
+
+/**
+ * Verify a topology contract against a consumer-pinned digest. The digest chain
+ * proves internal consistency; the pin proves the artifact is THE topology the
+ * consumer was built against (drift = a different, self-consistent artifact).
+ */
+export function verifyStagingTopologyDigest(
+  topology: StagingTopologyContract,
+  expectedDigest: Digest,
+): Digest {
+  const computedDigest = computeStagingTopologyDigest(topology);
+  if (computedDigest !== expectedDigest) {
+    throw new ContractError(
+      `stagingTopology.topologyDigest: pinned digest mismatch (expected ${expectedDigest}, computed ${computedDigest})`,
+    );
+  }
+  return computedDigest;
+}
+
 export function parseStagingTopology(
   input: unknown,
   where = 'stagingTopology',
 ): StagingTopologyContract {
   const root = expectObject(input, where);
+  for (const key of Object.keys(root)) {
+    if (!ALLOWED_TOPOLOGY_ROOT_KEYS.has(key)) {
+      throw new ContractError(
+        `${where}.${key}: unknown topology key (allowed: schemaVersion, environment, baseDomain, ssoIssuerOrigin, ssoIssuerUrl, repos, topologyDigest)`,
+      );
+    }
+  }
   if (root['schemaVersion'] !== STAGING_TOPOLOGY_SCHEMA_VERSION) {
     throw new ContractError(
       `${where}.schemaVersion: expected ${String(STAGING_TOPOLOGY_SCHEMA_VERSION)}, got ${fmt(root['schemaVersion'])}`,
@@ -2262,7 +2297,10 @@ export function safeParseStagingTopologyArtifact(
   }
 }
 
-export function loadStagingTopologyArtifact(filePath: string): StagingTopologyArtifact {
+export function loadStagingTopologyArtifact(
+  filePath: string,
+  options?: { readonly expectedDigest?: Digest },
+): StagingTopologyArtifact {
   let rawText: string;
   try {
     rawText = readFileSync(filePath, 'utf8');
@@ -2278,14 +2316,19 @@ export function loadStagingTopologyArtifact(filePath: string): StagingTopologyAr
     throw new ContractError(`${filePath}: invalid JSON syntax: ${detail}`);
   }
   assertNoPollutionKeys(parsed, filePath);
-  return parseStagingTopologyArtifact(parsed, filePath);
+  const artifact = parseStagingTopologyArtifact(parsed, filePath);
+  if (options?.expectedDigest !== undefined) {
+    verifyStagingTopologyDigest(artifact, options.expectedDigest);
+  }
+  return artifact;
 }
 
 export function safeLoadStagingTopologyArtifact(
   filePath: string,
+  options?: { readonly expectedDigest?: Digest },
 ): StagingParseResult<StagingTopologyArtifact> {
   try {
-    return { ok: true, value: loadStagingTopologyArtifact(filePath) };
+    return { ok: true, value: loadStagingTopologyArtifact(filePath, options) };
   } catch (err) {
     return {
       ok: false,

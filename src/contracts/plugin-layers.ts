@@ -1,7 +1,7 @@
 import { ContractError } from './errors.js';
 import { negotiateManifestSchemaVersion } from './compat.js';
 import { canonicalJson, digestOfJson } from './hash.js';
-import type { ExportKind, KernelExecutionPlatform } from './types.js';
+import type { ExportKind, KernelExecutionPlatform, PluginManifest } from './types.js';
 import {
   DIGEST_DESCRIPTION,
   DIGEST_PATTERN,
@@ -35,6 +35,34 @@ export const STORE_PUBLISH_PROTOCOL = 'store-publish/1' as const;
 export const MAX_PACKAGE_ID_LENGTH = 214;
 
 export const SCOPED_PACKAGE_ID_PATTERN = /^@[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9._-]*$/;
+/**
+ * A declared dispatch capability name (a direct `/host/<service>` service or a
+ * managed `/service/<alias>` alias) must be a single, byte-exact URL path
+ * segment: the runtime routes match `^/host/([^/]+)$` and `^/service/([^/]+)$`,
+ * so any declared name outside this grammar is a declaration that can never be
+ * reached. Percent/signature characters are excluded so the declared byte
+ * sequence equals the dispatched segment without encoding ambiguity.
+ */
+export const HOST_CAPABILITY_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
+export const HOST_CAPABILITY_NAME_DESCRIPTION =
+  'a dispatch capability name matching /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/ without ".." (a single URL path segment)';
+
+export function isHostCapabilityName(input: unknown): input is string {
+  return (
+    typeof input === 'string' &&
+    HOST_CAPABILITY_NAME_PATTERN.test(input) &&
+    !input.includes('..')
+  );
+}
+
+function parseHostCapabilityName(input: unknown, where: string): string {
+  if (!isHostCapabilityName(input)) {
+    throw new ContractError(
+      `${where}: expected ${HOST_CAPABILITY_NAME_DESCRIPTION}, got ${fmt(input)}`,
+    );
+  }
+  return input;
+}
 const EXTERNAL_SPECIFIER_PATTERN =
   /^(?:@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*|[a-z0-9][a-z0-9._-]*)(?:\/[A-Za-z0-9._-]+)*$/;
 const SEMVER_RANGE_PATTERN =
@@ -662,6 +690,9 @@ function parseHostDispatchBinding(raw: unknown, where: string): HostDispatchBind
       throw new ContractError(`${where}.routePrefix: expected "/host", got ${fmt(obj['routePrefix'])}`);
     }
     const services = parseUniqueNonEmptyStrings(obj['services'], `${where}.services`);
+    for (const [index, service] of services.entries()) {
+      parseHostCapabilityName(service, `${where}.services[${index}]`);
+    }
     return { kind: 'direct-host', routePrefix: '/host', services };
   }
   if (kind === 'managed-service-alias') {
@@ -670,7 +701,7 @@ function parseHostDispatchBinding(raw: unknown, where: string): HostDispatchBind
         `${where}.routePrefix: expected "/service", got ${fmt(obj['routePrefix'])}`,
       );
     }
-    const alias = expectNonEmptyString(obj['alias'], `${where}.alias`);
+    const alias = parseHostCapabilityName(obj['alias'], `${where}.alias`);
     const providerAppId = expectNonEmptyString(obj['providerAppId'], `${where}.providerAppId`);
     if (!ID_PATTERN.test(providerAppId)) {
       throw new ContractError(
@@ -694,7 +725,10 @@ function parseHostDispatchBinding(raw: unknown, where: string): HostDispatchBind
       throw new ContractError(`${where}.routePrefix: expected "/host", got ${fmt(obj['routePrefix'])}`);
     }
     const services = parseUniqueNonEmptyStrings(obj['services'], `${where}.services`);
-    const alias = expectNonEmptyString(obj['alias'], `${where}.alias`);
+    for (const [index, service] of services.entries()) {
+      parseHostCapabilityName(service, `${where}.services[${index}]`);
+    }
+    const alias = parseHostCapabilityName(obj['alias'], `${where}.alias`);
     const providerAppId = expectNonEmptyString(obj['providerAppId'], `${where}.providerAppId`);
     if (!ID_PATTERN.test(providerAppId)) {
       throw new ContractError(
@@ -1142,6 +1176,55 @@ export function parsePluginLayerRegistry(
   }
 
   return contracts;
+}
+
+/**
+ * Cross-check a parsed layer contract against the plugin manifest that declares
+ * its implementation: the contract must name THIS manifest (packageId and
+ * version), reference an export the manifest actually declares, declare the
+ * SAME export kind, and — for a Layer 3 host capability — claim the same host
+ * interface version the manifest's host export declares. Any mismatch fails
+ * closed with a ContractError naming both sides; a contract that disagrees with
+ * its implementation declaration must never assemble or dispatch.
+ */
+export function assertLayerContractMatchesManifest(
+  contract: PluginLayerContract,
+  manifest: PluginManifest,
+): void {
+  const where = `layerContract[${contract.kind}]`;
+  if (manifest.id !== contract.packageId) {
+    throw new ContractError(
+      `${where}.packageId: contract names ${JSON.stringify(contract.packageId)} but the manifest declares ${JSON.stringify(manifest.id)}`,
+    );
+  }
+  if (manifest.version !== contract.version) {
+    throw new ContractError(
+      `${where}.version: contract declares ${JSON.stringify(contract.version)} but the manifest declares ${JSON.stringify(manifest.version)}`,
+    );
+  }
+  if (!Object.hasOwn(manifest.exports, contract.exportName)) {
+    throw new ContractError(
+      `${where}.exportName: the manifest does not declare export ${JSON.stringify(contract.exportName)} (declared: [${Object.keys(manifest.exports).map((name) => JSON.stringify(name)).join(', ')}])`,
+    );
+  }
+  const decl = manifest.exports[contract.exportName];
+  if (decl === undefined) {
+    throw new ContractError(
+      `${where}.exportName: the manifest does not declare export ${JSON.stringify(contract.exportName)}`,
+    );
+  }
+  if (decl.kind !== contract.exportKind) {
+    throw new ContractError(
+      `${where}.exportKind: contract declares ${JSON.stringify(contract.exportKind)} but the manifest implements ${JSON.stringify(decl.kind)} for export ${JSON.stringify(contract.exportName)}`,
+    );
+  }
+  if (contract.kind === 'layer3:host-capability' && decl.interfaceVersion !== undefined) {
+    if (decl.interfaceVersion !== contract.hostInterfaceVersion) {
+      throw new ContractError(
+        `${where}.hostInterfaceVersion: contract claims ${String(contract.hostInterfaceVersion)} but the manifest export declares interfaceVersion ${String(decl.interfaceVersion)}`,
+      );
+    }
+  }
 }
 
 export function describePluginLayer(contract: PluginLayerContract): PluginLayerSummary {

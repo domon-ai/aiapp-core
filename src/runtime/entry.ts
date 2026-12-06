@@ -145,6 +145,16 @@ export interface DevServerOptions {
    * snapshot capture, legacy-page 409 checks, and executor lookup.
    */
   onBeforeHostDispatch?: (ctx: { releaseId: string; hostKey: string; service: string }) => Promise<void> | void;
+  /**
+   * Wall-clock deadline in milliseconds for one host dispatch through the
+   * loader gateway. Must be a positive safe integer; defaults to 10_000
+   * (above the workerd `cpuMs` limit, so CPU-bound work is bounded by workerd
+   * and async hangs by this deadline). A dispatch that outlives the deadline —
+   * or whose worker the runtime cancels as hung — answers the deterministic
+   * `504 {"error":"host_dispatch_timeout"}` envelope on both dispatch faces;
+   * it never hangs and never surfaces a raw timeout error.
+   */
+  hostDispatchTimeoutMs?: number;
 }
 
 export { startDevServer } from './server.js';
