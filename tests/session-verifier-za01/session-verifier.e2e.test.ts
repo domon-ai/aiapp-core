@@ -208,6 +208,27 @@ async function createFixture(): Promise<Fixture> {
     serviceRefs: [{ alias: 'greet', providerAppId: 'hello', exportName: 'greet', interfaceVersion: 1 }],
   };
   const consumerReleaseId = digestOfJson(consumerLockRaw);
+  // The dispatch re-verification verifies the captured serving release against
+  // the catalog, so the release row the resolveEntry hook hands back must
+  // exist in the real database.
+  const registerConsumerRelease = new DatabaseSync(dbPath);
+  try {
+    registerConsumerRelease
+      .prepare(
+        'INSERT INTO releases(id, app_id, environment, kernel_version, lock_digest, lock_json, created_at, revoked) VALUES (?, ?, ?, ?, ?, ?, ?, 0)',
+      )
+      .run(
+        consumerReleaseId,
+        'peer',
+        'local',
+        '0.1.0',
+        digestOfJson(consumerLockRaw),
+        JSON.stringify(consumerLockRaw),
+        new Date().toISOString(),
+      );
+  } finally {
+    registerConsumerRelease.close();
+  }
   const consumerResolution: EntryResolution = {
     status: 'ok',
     appId: 'peer',

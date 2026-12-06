@@ -4,12 +4,14 @@
 // same real fixture shape the scenario9 acceptance suite drives.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { IncomingMessage } from 'node:http';
 
 import { buildApp, buildPackageExport } from '../../src/build/index.js';
 import { initHello, prepareDshKernel } from '../../src/control/index.js';
 import { publishExport, readPublishedExport } from '../../src/control/exports-admin.js';
 import { startDevServer } from '../../src/runtime/server.js';
 import type { DevServer } from '../../src/runtime/entry.js';
+import type { SyntheticUser } from '../../src/runtime/identity.js';
 import { crossAppDir } from './modules.js';
 import type { Scenario } from './makeScenario.js';
 
@@ -25,7 +27,10 @@ export interface ProviderPeerSetup {
   readonly peerServer: DevServer;
 }
 
-export async function startProviderPeerServer(scenario: Scenario): Promise<ProviderPeerSetup> {
+export async function startProviderPeerServer(
+  scenario: Scenario,
+  verifySession?: (req: IncomingMessage) => SyntheticUser | null | Promise<SyntheticUser | null>,
+): Promise<ProviderPeerSetup> {
   const providerOrigin = scenario.origins[0]!;
   const peerOrigin = scenario.origins[1]!;
 
@@ -62,6 +67,11 @@ export async function startProviderPeerServer(scenario: Scenario): Promise<Provi
   });
   initHello({ dbPath: scenario.dbPath, workDir: scenario.workDir, allowedOrigins: [peerOrigin] });
 
-  const peerServer = await startDevServer({ dbPath: scenario.dbPath, workDir: scenario.workDir, port: scenario.ports[1] });
+  const peerServer = await startDevServer({
+    dbPath: scenario.dbPath,
+    workDir: scenario.workDir,
+    port: scenario.ports[1]!,
+    ...(verifySession !== undefined ? { verifySession } : {}),
+  });
   return { providerReleaseId: b1.releaseId, peerReleaseId: peer.releaseId, peerServer };
 }
