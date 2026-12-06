@@ -1048,6 +1048,8 @@ export function parsePluginLayerRegistry(
   const seenPluginExports = new Set<string>();
   const seenLayer1Routes = new Set<string>();
   const seenViewIds = new Set<string>();
+  const seenHostServices = new Map<string, PluginPackageId>();
+  const seenManagedAliases = new Map<string, PluginPackageId>();
   let shellCount = 0;
   let customPublicPages = 0;
   const layer2Contracts: DynamicFeaturePluginContract[] = [];
@@ -1099,8 +1101,34 @@ export function parsePluginLayerRegistry(
         layer2Contracts.push(contract);
         break;
       }
-      case 'layer3:host-capability':
+      case 'layer3:host-capability': {
+        if (contract.dispatch.kind === 'direct-host' || contract.dispatch.kind === 'both') {
+          for (const service of contract.dispatch.services) {
+            const priorOwner = seenHostServices.get(service);
+            if (priorOwner !== undefined) {
+              throw new ContractError(
+                `${where}[${idx}]: duplicate Layer 3 host service ${JSON.stringify(service)} ` +
+                  `declared by ${JSON.stringify(priorOwner)} and ${JSON.stringify(contract.packageId)} ` +
+                  `(each /host/<service> capability must resolve to exactly one plugin)`,
+              );
+            }
+            seenHostServices.set(service, contract.packageId);
+          }
+        }
+        if (contract.dispatch.kind === 'managed-service-alias' || contract.dispatch.kind === 'both') {
+          const alias = contract.dispatch.alias;
+          const priorOwner = seenManagedAliases.get(alias);
+          if (priorOwner !== undefined) {
+            throw new ContractError(
+              `${where}[${idx}]: duplicate Layer 3 managed service alias ${JSON.stringify(alias)} ` +
+                `declared by ${JSON.stringify(priorOwner)} and ${JSON.stringify(contract.packageId)} ` +
+                `(each /service/<alias> route key must resolve to exactly one plugin)`,
+            );
+          }
+          seenManagedAliases.set(alias, contract.packageId);
+        }
         break;
+      }
       default: {
         const _exhaustive: never = contract;
         return _exhaustive;

@@ -53,6 +53,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildApp } from '../src/build/index.js';
+import { stableJsonStringify } from '../src/build/repro-json.js';
 import {
   digestOf,
   digestOfJson,
@@ -734,7 +735,7 @@ export async function packAppCandidate({
     } else {
       const stagedAppJsonPath = join(scratchRoot, 'app.json');
       const stagedBuildWorkDir = join(scratchRoot, 'build-work');
-      writeFileSync(stagedAppJsonPath, `${JSON.stringify(stagedAppDecl, null, 2)}\n`, 'utf8');
+      writeFileSync(stagedAppJsonPath, `${stableJsonStringify(stagedAppDecl)}\n`, 'utf8');
 
       built = await buildApp({
         appJsonPath: stagedAppJsonPath,
@@ -799,7 +800,7 @@ export async function packAppCandidate({
 
     writeFileSync(
       join(stagedCandidateDir, 'candidate.json'),
-      `${JSON.stringify(candidateManifest, null, 2)}\n`,
+      `${stableJsonStringify(candidateManifest)}\n`,
       'utf8',
     );
 
@@ -853,7 +854,7 @@ async function main() {
   });
 
   if (args.json) {
-    process.stdout.write(`${JSON.stringify(result.manifest, null, 2)}\n`);
+    process.stdout.write(`${stableJsonStringify(result.manifest)}\n`);
   } else {
     console.log(
       `[pack ok] appId=${result.manifest.appId} appVersion=${result.manifest.appVersion} releaseId=${result.manifest.releaseId} artifacts=${result.manifest.artifacts.length} origins=${result.manifest.allowedOrigins.join(',')} dir=${result.candidateDir}`,

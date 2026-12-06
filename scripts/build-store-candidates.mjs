@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildApp } from '../src/build/index.js';
+import { stableJsonStringify } from '../src/build/repro-json.js';
 import { digestOfJson } from '../src/contracts/index.js';
 import { verifyLockArtifacts, verifyWorkDirArtifacts } from '../src/control/index.js';
 
@@ -67,7 +68,7 @@ async function buildCandidate(versionLabel, targetWorkDir) {
     // Stage examples/hello/app.json with fixed loopback origins.
     const appDecl = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8'));
     appDecl.domains = [...ALLOWED_ORIGINS];
-    writeFileSync(stagedAppJsonPath, `${JSON.stringify(appDecl, null, 2)}\n`, 'utf8');
+    writeFileSync(stagedAppJsonPath, `${stableJsonStringify(appDecl)}\n`, 'utf8');
 
     // Stage examples/hello/plugin without touching repo source files.
     cpSync(HELLO_PLUGIN_DIR, stagedPluginDir, { recursive: true });
@@ -165,7 +166,7 @@ async function main() {
   };
 
   if (json) {
-    process.stdout.write(`${JSON.stringify(manifest, null, 2)}\n`);
+    process.stdout.write(`${stableJsonStringify(manifest)}\n`);
   } else {
     for (const c of candidates) {
       console.log(`[${c.versionLabel}] releaseId=${c.releaseId} kernel=${c.kernelVersion} verify=${c.verification.status} workDir=${c.workDir}`);
