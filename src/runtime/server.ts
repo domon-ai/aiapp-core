@@ -181,7 +181,7 @@ export function canonicalLinkHeader(
   origins: { canonicalOrigin: string | null },
   pathname = '/',
 ): string | null {
-  if (origins.canonicalOrigin === null) return null;
+  if (origins.canonicalOrigin === null || origins.canonicalOrigin.trim() === '') return null;
   if (!pathname.startsWith('/') || /[<> \t\r\n]/.test(pathname)) return null;
   const value = `<${origins.canonicalOrigin.replace(/\/+$/, '')}${pathname}>; rel="canonical"`;
   return /^[\x20-\x7E]+$/.test(value) ? value : null;
@@ -1098,11 +1098,6 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           sendJsonError(res, 400, describeError(err));
           return;
         }
-        const contentType = controlPlaneJsonContentType(req);
-        if (!contentType.ok) {
-          sendJson(res, 415, { error: 'unsupported-media-type', message: contentType.reason });
-          return;
-        }
         if (rejectUnacceptable(res, acceptHeader, 'application/json', headOnly)) return;
         const bodyResult = await readJsonRequestBody(req, res, state.maxHostBodyBytes);
         if (!bodyResult.ok) return;
@@ -1142,7 +1137,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           return;
         }
         if (rejectUnacceptable(res, acceptHeader, 'application/json', headOnly)) return;
-        await handleServiceDispatch(state, req, res, resolution, alias, advisoryResult);
+        await handleServiceDispatch(state, req, res, origin, resolution, alias, advisoryResult);
         return;
       }
 
@@ -1244,6 +1239,22 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       const bodyResult = await readJsonRequestBody(req, res, state.maxHostBodyBytes);
       if (!bodyResult.ok) return;
       const input = bodyResult.value;
+
+      // The pre-body revocation gates ran before the awaited body read; a
+      // revocation committed inside that window refuses here instead of
+      // dispatching (Face A: revocation takes effect within the same request
+      // window — no grace window opened by the body read).
+      const dispatchRefusal = hostDispatchRevocationRefusal(
+        state,
+        origin,
+        resolution,
+        service,
+        hostInterfaceVersion ?? 1,
+      );
+      if (dispatchRefusal !== null) {
+        sendDispatchRevocationRefusal(res, dispatchRefusal);
+        return;
+      }
 
       const dshKernelErr = validateLockDshKernel(lock);
       if (dshKernelErr !== null) {
@@ -1676,6 +1687,7 @@ async function handleServiceDispatch(
   state: RuntimeState,
   req: IncomingMessage,
   res: ServerResponse,
+  origin: string,
   resolution: Extract<EntryResolution, { status: 'ok' }>,
   alias: string,
   advisoryResult: AdvisoryObservationResult,
@@ -1796,6 +1808,49 @@ async function handleServiceDispatch(
   const bodyResult = await readJsonRequestBody(req, res, state.maxHostBodyBytes);
   if (!bodyResult.ok) return;
   const input = bodyResult.value;
+
+  // Same Face A closure as `/host/*`: the caller entry/release gates and the
+  // provider service resolution ran before the awaited body read, so a
+  // revocation committed inside the window refuses here instead of dispatching.
+  const callerRefusal = entryReleaseRevocationRefusal(state, origin, resolution.appId, resolution.environment, releaseId);
+  if (callerRefusal !== null) {
+    sendDispatchRevocationRefusal(res, callerRefusal);
+    return;
+  }
+  let managedFresh: ManagedServiceResolution;
+  try {
+    managedFresh = resolveManagedService(state.dbPath, {
+      providerAppId: serviceRef.providerAppId,
+      environment: resolution.environment,
+      exportName: serviceRef.exportName,
+      interfaceVersion: serviceRef.interfaceVersion,
+    });
+  } catch (err) {
+    if (err instanceof CatalogUnavailableError) {
+      state.counters.unavailable += 1;
+      sendText(res, 503, CATALOG_UNAVAILABLE_BODY, { 'retry-after': '1' });
+    } else {
+      process.stderr.write(`aiapp-core: managed service re-resolution failed: ${describeError(err)}\n`);
+      sendText(res, 500, 'aiapp-core: internal error\n');
+    }
+    return;
+  }
+  if (managedFresh.status === 'revoked') {
+    sendJsonError(res, 410, `managed service revoked: ${alias}`);
+    return;
+  }
+  if (managedFresh.status === 'not-found') {
+    sendJsonError(res, 404, `managed service not found: ${alias}`);
+    return;
+  }
+  if (managedFresh.status === 'incompatible') {
+    sendJsonError(res, 409, `managed service interface incompatible: ${alias}`);
+    return;
+  }
+  if (!verifyPageRelease(state.dbPath, managed.releaseId, managed.providerAppId, managed.environment)) {
+    sendJsonError(res, 410, `managed service revoked: ${alias}`);
+    return;
+  }
 
   const dshKernelErr = validateLockDshKernel(managed.lock);
   if (dshKernelErr !== null) {
@@ -1986,6 +2041,111 @@ export function readBody(req: IncomingMessage, maxBytes?: number): Promise<Buffe
 
 function describeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch-time revocation re-verification (Face A)
+// ---------------------------------------------------------------------------
+
+/** The verdict of the post-body dispatch re-verification. */
+type DispatchRevocationRefusal =
+  | { readonly status: 404; readonly reason: string }
+  | { readonly status: 410; readonly reason: string }
+  | { readonly status: 500; readonly reason: string }
+  | { readonly status: 503; readonly reason: string };
+
+/**
+ * Answer a dispatch refusal response for a re-verification verdict, mirroring
+ * the pre-gate answer shapes (503 catalog body with retry-after, real 404
+ * empty, 500 text, JSON error otherwise).
+ */
+function sendDispatchRevocationRefusal(res: ServerResponse, refusal: DispatchRevocationRefusal): void {
+  if (refusal.status === 503) {
+    sendText(res, 503, CATALOG_UNAVAILABLE_BODY, { 'retry-after': '1' });
+    return;
+  }
+  if (refusal.status === 404) {
+    sendEmpty(res, 404);
+    return;
+  }
+  if (refusal.status === 500) {
+    sendText(res, 500, 'aiapp-core: internal error\n');
+    return;
+  }
+  sendJsonError(res, refusal.status, refusal.reason);
+}
+
+/**
+ * Re-verify the entry and captured-release revocation facts immediately before
+ * `executor.dispatch`. The awaited body read opens a window after the pre-body
+ * gates: a control-plane revocation committed inside it must refuse the
+ * dispatch (410) instead of executing it — revocation takes effect within the
+ * same request window, with no cache grace. Read-only over fresh catalog
+ * connections; refusals never re-route: a concurrent activation whose
+ * captured release is still live keeps the one-request-one-release contract
+ * (only a revoked entry or a revoked/missing captured release refuses).
+ * Null when the dispatch may proceed.
+ */
+function entryReleaseRevocationRefusal(
+  state: RuntimeState,
+  origin: string,
+  appId: string,
+  environment: string,
+  capturedReleaseId: string,
+): DispatchRevocationRefusal | null {
+  let fresh: EntryResolution;
+  try {
+    const entryResolver = state.resolveEntry ?? resolveActiveEntry;
+    fresh = entryResolver(state.dbPath, origin);
+  } catch (err) {
+    if (err instanceof CatalogUnavailableError) {
+      state.counters.unavailable += 1;
+      return { status: 503, reason: 'catalog unavailable' };
+    }
+    process.stderr.write(`aiapp-core: dispatch re-verification failed: ${describeError(err)}\n`);
+    return { status: 500, reason: 'aiapp-core: internal error' };
+  }
+  if (fresh.status === 'not-found') {
+    return { status: 404, reason: 'dispatch entry not found' };
+  }
+  if (fresh.status === 'revoked') {
+    return { status: 410, reason: `dispatch entry revoked: ${origin}` };
+  }
+  if (!verifyPageRelease(state.dbPath, capturedReleaseId, appId, environment)) {
+    return { status: 410, reason: `serving release revoked: ${capturedReleaseId}` };
+  }
+  if (fresh.releaseId === capturedReleaseId && fresh.hostDepsRevoked) {
+    return { status: 410, reason: 'host dependencies revoked' };
+  }
+  return null;
+}
+
+/**
+ * The `/host/<service>` post-body re-verification: entry/release facts plus a
+ * fresh app-service revocation lookup (release-independent revocation table).
+ */
+function hostDispatchRevocationRefusal(
+  state: RuntimeState,
+  origin: string,
+  resolution: Extract<EntryResolution, { status: 'ok' }>,
+  service: string,
+  hostInterfaceVersion: number,
+): DispatchRevocationRefusal | null {
+  const base = entryReleaseRevocationRefusal(state, origin, resolution.appId, resolution.environment, resolution.releaseId);
+  if (base !== null) return base;
+  try {
+    if (isAppServiceRevoked(state.dbPath, resolution.appId, resolution.environment, service, hostInterfaceVersion)) {
+      return { status: 410, reason: `host service revoked: ${service}` };
+    }
+  } catch (err) {
+    if (err instanceof CatalogUnavailableError) {
+      state.counters.unavailable += 1;
+      return { status: 503, reason: 'catalog unavailable' };
+    }
+    process.stderr.write(`aiapp-core: app service revocation check failed: ${describeError(err)}\n`);
+    return { status: 500, reason: 'aiapp-core: internal error' };
+  }
+  return null;
 }
 
 function parseJsonSafe(text: string, fallback: unknown): unknown {
@@ -2230,6 +2390,16 @@ async function readJsonRequestBody(
 ): Promise<{ ok: true; value: unknown } | { ok: false }> {
   if (hasDuplicateContentType(req)) {
     sendDuplicateHeader(res, 'content-type');
+    return { ok: false };
+  }
+  // Fail closed on the media type itself: a declared type other than
+  // application/json, or a body riding without any declaration, is answered
+  // 415 before the body is parsed — the JSON body parser is never a
+  // default-allow fallback for an unknown Content-Type (Face B). The charset
+  // verdict below keeps its exact pre-existing 415 semantics.
+  const mediaTypeVerdict = controlPlaneJsonContentType(req);
+  if (!mediaTypeVerdict.ok) {
+    sendJson(res, 415, { error: 'unsupported-media-type', message: mediaTypeVerdict.reason });
     return { ok: false };
   }
   const declaredCt = rawHeaderValue(req, 'content-type');
