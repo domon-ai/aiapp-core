@@ -448,7 +448,7 @@ test.describe('plugin-layers: Layer 2 runtime dynamic feature contract, external
 
     const enableB = await executeIsolatedDynamicPluginLoad({
       hostState,
-      slots,
+      readCurrentSlots: () => slots,
       pluginKey: keyB,
       trigger: 'enable',
       loadModule: async () => DIGEST_VIEW_BETA,
@@ -460,7 +460,7 @@ test.describe('plugin-layers: Layer 2 runtime dynamic feature contract, external
 
     const failA = await executeIsolatedDynamicPluginLoad({
       hostState,
-      slots,
+      readCurrentSlots: () => slots,
       pluginKey: keyA,
       trigger: 'enable',
       loadModule: async () => {
@@ -480,7 +480,7 @@ test.describe('plugin-layers: Layer 2 runtime dynamic feature contract, external
 
     const retryA = await executeIsolatedDynamicPluginLoad({
       hostState,
-      slots,
+      readCurrentSlots: () => slots,
       pluginKey: keyA,
       trigger: 'retry',
       loadModule: async () => DIGEST_VIEW_ALPHA,

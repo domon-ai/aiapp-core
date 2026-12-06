@@ -1509,17 +1509,27 @@ export interface IsolatedDynamicExecutionResult<THostState> {
   readonly updatedSlot: DynamicPluginRuntimeSlot;
 }
 
-/** Execute one Layer 2 plugin load/retry inside an isolated fault boundary that preserves hostState and sibling slots. */
+/**
+ * Execute one Layer 2 plugin load/retry inside an isolated fault boundary that
+ * preserves hostState and sibling slots. The caller's live slot view is read
+ * twice — at entry (transition base) and after the awaited load (convergence
+ * referee). When the slot object for the key changed inside the load window (a
+ * lifecycle decision such as a disable committed mid-flight), that decision
+ * wins: the in-flight outcome is discarded and the current slot is returned
+ * untouched — hot-disable takes effect immediately, no cached-module grace and
+ * no half-mounted residue. An unchanged slot object commits the outcome.
+ */
 export async function executeIsolatedDynamicPluginLoad<THostState>(args: {
   readonly hostState: THostState;
-  readonly slots: ReadonlyMap<string, DynamicPluginRuntimeSlot>;
+  readonly readCurrentSlots: () => ReadonlyMap<string, DynamicPluginRuntimeSlot>;
   readonly pluginKey: string;
   readonly trigger: 'enable' | 'retry';
   readonly loadModule: (
     contract: DynamicFeaturePluginContract,
   ) => Promise<ContentDigest> | ContentDigest;
 }): Promise<IsolatedDynamicExecutionResult<THostState>> {
-  const existing = args.slots.get(args.pluginKey);
+  const currentSlots = args.readCurrentSlots();
+  const existing = currentSlots.get(args.pluginKey);
   if (existing === undefined) {
     throw new ContractError(`unknown Layer 2 dynamic plugin slot: ${JSON.stringify(args.pluginKey)}`);
   }
@@ -1529,7 +1539,7 @@ export async function executeIsolatedDynamicPluginLoad<THostState>(args: {
     event: { kind: args.trigger },
   });
   if (loadingSlot.state.kind !== 'loading') {
-    return { hostState: args.hostState, slots: args.slots, updatedSlot: loadingSlot };
+    return { hostState: args.hostState, slots: currentSlots, updatedSlot: existing };
   }
 
   const epoch = loadingSlot.state.epoch;
@@ -1554,7 +1564,13 @@ export async function executeIsolatedDynamicPluginLoad<THostState>(args: {
     });
   }
 
-  const nextSlots = new Map(args.slots);
+  const currentAtCommit = args.readCurrentSlots();
+  const commitBase = currentAtCommit.get(args.pluginKey);
+  if (commitBase !== existing) {
+    return { hostState: args.hostState, slots: currentAtCommit, updatedSlot: commitBase ?? existing };
+  }
+
+  const nextSlots = new Map(currentAtCommit);
   nextSlots.set(args.pluginKey, finalSlot);
   return {
     hostState: args.hostState,

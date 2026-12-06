@@ -1232,7 +1232,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         }
       }
       if (serviceRevoked) {
-        sendJsonError(res, 410, `host service revoked: ${service}`);
+        sendDispatchErrorEnvelope(res, 410, 'host_service_revoked');
         return;
       }
 
@@ -1258,7 +1258,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
 
       const dshKernelErr = validateLockDshKernel(lock);
       if (dshKernelErr !== null) {
-        sendJsonError(res, 500, dshKernelErr);
+        sendJson(res, 500, { error: 'dsh_kernel_invalid', message: dshKernelErr });
         return;
       }
 
@@ -1322,12 +1322,12 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           pageReleaseId: pageRelease,
         });
         if (err instanceof HostServiceNotFound) {
-          sendJsonError(res, 404, err.message);
+          sendDispatchErrorEnvelope(res, 404, 'host_service_not_found');
         } else if (err instanceof HostDispatchFailed && err.status === 501 && err.bodyText !== undefined) {
           sendJson(res, 501, parseJsonSafe(err.bodyText, { error: err.message }), releaseId);
         } else {
           process.stderr.write(`aiapp-core: host dispatch failed: ${describeError(err)}\n`);
-          sendJsonError(res, 500, describeError(err));
+          sendDispatchErrorEnvelope(res, 500, 'internal_error');
         }
       }
       return;
@@ -1747,7 +1747,7 @@ async function handleServiceDispatch(
   }
 
   if (serviceRef === undefined) {
-    sendJsonError(res, 404, `service ref not found: ${alias}`);
+    sendDispatchErrorEnvelope(res, 404, 'service_ref_not_found');
     return;
   }
 
@@ -1793,15 +1793,15 @@ async function handleServiceDispatch(
   }
 
   if (managed.status === 'revoked') {
-    sendJsonError(res, 410, `managed service revoked: ${alias}`);
+    sendDispatchErrorEnvelope(res, 410, 'managed_service_revoked');
     return;
   }
   if (managed.status === 'not-found') {
-    sendJsonError(res, 404, `managed service not found: ${alias}`);
+    sendDispatchErrorEnvelope(res, 404, 'managed_service_not_found');
     return;
   }
   if (managed.status === 'incompatible') {
-    sendJsonError(res, 409, `managed service interface incompatible: ${alias}`);
+    sendDispatchErrorEnvelope(res, 409, 'managed_service_interface_incompatible');
     return;
   }
 
@@ -1836,25 +1836,25 @@ async function handleServiceDispatch(
     return;
   }
   if (managedFresh.status === 'revoked') {
-    sendJsonError(res, 410, `managed service revoked: ${alias}`);
+    sendDispatchErrorEnvelope(res, 410, 'managed_service_revoked');
     return;
   }
   if (managedFresh.status === 'not-found') {
-    sendJsonError(res, 404, `managed service not found: ${alias}`);
+    sendDispatchErrorEnvelope(res, 404, 'managed_service_not_found');
     return;
   }
   if (managedFresh.status === 'incompatible') {
-    sendJsonError(res, 409, `managed service interface incompatible: ${alias}`);
+    sendDispatchErrorEnvelope(res, 409, 'managed_service_interface_incompatible');
     return;
   }
   if (!verifyPageRelease(state.dbPath, managed.releaseId, managed.providerAppId, managed.environment)) {
-    sendJsonError(res, 410, `managed service revoked: ${alias}`);
+    sendDispatchErrorEnvelope(res, 410, 'managed_service_revoked');
     return;
   }
 
   const dshKernelErr = validateLockDshKernel(managed.lock);
   if (dshKernelErr !== null) {
-    sendJsonError(res, 500, dshKernelErr);
+    sendJson(res, 500, { error: 'dsh_kernel_invalid', message: dshKernelErr });
     return;
   }
 
@@ -1940,12 +1940,12 @@ async function handleServiceDispatch(
         runtime: 'workerd',
         hostKey: providerHostKey,
       };
-      sendJsonError(res, 404, err.message);
+      sendDispatchErrorEnvelope(res, 404, 'host_service_not_found');
     } else if (err instanceof HostDispatchFailed && err.status === 501 && err.bodyText !== undefined) {
       sendJson(res, 501, parseJsonSafe(err.bodyText, { error: err.message }), releaseId);
     } else {
       process.stderr.write(`aiapp-core: managed service dispatch failed: ${describeError(err)}\n`);
-      sendJsonError(res, 500, describeError(err));
+      sendDispatchErrorEnvelope(res, 500, 'internal_error');
     }
   }
 }
@@ -2047,17 +2047,41 @@ function describeError(err: unknown): string {
 // Dispatch-time revocation re-verification (Face A)
 // ---------------------------------------------------------------------------
 
+/**
+ * Stable discriminable error codes for the dispatch refusal envelopes
+ * (`/host/*` and `/service/*`). The `error` field carries the code only —
+ * never prose, never caller input, never internal paths — so the same error
+ * class is byte-stable across instances; details go to stderr only.
+ */
+type DispatchErrorCode =
+  | 'dispatch_entry_revoked'
+  | 'serving_release_revoked'
+  | 'host_dependencies_revoked'
+  | 'host_service_revoked'
+  | 'host_service_not_found'
+  | 'managed_service_revoked'
+  | 'service_ref_not_found'
+  | 'managed_service_not_found'
+  | 'managed_service_interface_incompatible'
+  | 'dsh_kernel_invalid'
+  | 'internal_error';
+
 /** The verdict of the post-body dispatch re-verification. */
 type DispatchRevocationRefusal =
-  | { readonly status: 404; readonly reason: string }
-  | { readonly status: 410; readonly reason: string }
-  | { readonly status: 500; readonly reason: string }
-  | { readonly status: 503; readonly reason: string };
+  | { readonly status: 404 }
+  | { readonly status: 410; readonly errorCode: DispatchErrorCode }
+  | { readonly status: 500 }
+  | { readonly status: 503 };
+
+/** Deterministic dispatch-face error envelope: `{ error: <stable code> }`. */
+function sendDispatchErrorEnvelope(res: ServerResponse, code: number, errorCode: DispatchErrorCode): void {
+  sendJson(res, code, { error: errorCode });
+}
 
 /**
  * Answer a dispatch refusal response for a re-verification verdict, mirroring
  * the pre-gate answer shapes (503 catalog body with retry-after, real 404
- * empty, 500 text, JSON error otherwise).
+ * empty, 500 text, deterministic code envelope otherwise).
  */
 function sendDispatchRevocationRefusal(res: ServerResponse, refusal: DispatchRevocationRefusal): void {
   if (refusal.status === 503) {
@@ -2072,7 +2096,7 @@ function sendDispatchRevocationRefusal(res: ServerResponse, refusal: DispatchRev
     sendText(res, 500, 'aiapp-core: internal error\n');
     return;
   }
-  sendJsonError(res, refusal.status, refusal.reason);
+  sendDispatchErrorEnvelope(res, refusal.status, refusal.errorCode);
 }
 
 /**
@@ -2100,22 +2124,22 @@ function entryReleaseRevocationRefusal(
   } catch (err) {
     if (err instanceof CatalogUnavailableError) {
       state.counters.unavailable += 1;
-      return { status: 503, reason: 'catalog unavailable' };
+      return { status: 503 };
     }
     process.stderr.write(`aiapp-core: dispatch re-verification failed: ${describeError(err)}\n`);
-    return { status: 500, reason: 'aiapp-core: internal error' };
+    return { status: 500 };
   }
   if (fresh.status === 'not-found') {
-    return { status: 404, reason: 'dispatch entry not found' };
+    return { status: 404 };
   }
   if (fresh.status === 'revoked') {
-    return { status: 410, reason: `dispatch entry revoked: ${origin}` };
+    return { status: 410, errorCode: 'dispatch_entry_revoked' };
   }
   if (!verifyPageRelease(state.dbPath, capturedReleaseId, appId, environment)) {
-    return { status: 410, reason: `serving release revoked: ${capturedReleaseId}` };
+    return { status: 410, errorCode: 'serving_release_revoked' };
   }
   if (fresh.releaseId === capturedReleaseId && fresh.hostDepsRevoked) {
-    return { status: 410, reason: 'host dependencies revoked' };
+    return { status: 410, errorCode: 'host_dependencies_revoked' };
   }
   return null;
 }
@@ -2135,15 +2159,15 @@ function hostDispatchRevocationRefusal(
   if (base !== null) return base;
   try {
     if (isAppServiceRevoked(state.dbPath, resolution.appId, resolution.environment, service, hostInterfaceVersion)) {
-      return { status: 410, reason: `host service revoked: ${service}` };
+      return { status: 410, errorCode: 'host_service_revoked' };
     }
   } catch (err) {
     if (err instanceof CatalogUnavailableError) {
       state.counters.unavailable += 1;
-      return { status: 503, reason: 'catalog unavailable' };
+      return { status: 503 };
     }
     process.stderr.write(`aiapp-core: app service revocation check failed: ${describeError(err)}\n`);
-    return { status: 500, reason: 'aiapp-core: internal error' };
+    return { status: 500 };
   }
   return null;
 }
