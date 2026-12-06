@@ -130,6 +130,26 @@ export type {
   AssembledReleaseAuditViolation,
   AuditAssembledReleaseArgs,
 } from './release-audit.js';
+import {
+  SIGNED_MANIFEST_ENVELOPE_KIND,
+  createManifestSigningKeystore,
+  rotateManifestSigningKey,
+  signAssembledReleaseManifest,
+  verifyAssembledReleaseManifestSignature,
+} from './manifest-signing.js';
+export {
+  SIGNED_MANIFEST_ENVELOPE_KIND,
+  createManifestSigningKeystore,
+  rotateManifestSigningKey,
+  signAssembledReleaseManifest,
+  verifyAssembledReleaseManifestSignature,
+};
+export type {
+  ManifestSignature,
+  ManifestSignatureRefusalCode,
+  ManifestSigningKeystore,
+  SignedManifestEnvelope,
+} from './manifest-signing.js';
 
 /** Version of the esbuild bundler that buildApp records in build-info.json traces. */
 export {

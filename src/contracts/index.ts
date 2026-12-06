@@ -30,9 +30,13 @@
  * - Cross-plugin permissions: parseCrossPluginPermissions,
  *   evaluateCrossPluginPermissionMinimization (subset passes, superset
  *   rejected, undeclared calls fail closed, granularity classes distinct)
+ * - Cross-plugin permission policy sets: createPermissionPolicySet,
+ *   hotSwapPermissionPolicySet, reloadPermissionPolicySet (atomic hot-reload,
+ *   initiation-time evidence, reload-failure rollback, monotonic revisions)
  * - Build-time disk verification: verifyPluginManifestEntriesOnDisk
  */
 export * from './cross-plugin-permission.js';
+export * from './permission-policy.js';
 export * from './errors.js';
 export * from './hash.js';
 export * from './kernel.js';
