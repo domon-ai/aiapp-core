@@ -283,7 +283,36 @@ export interface HostExecutorInit {
    * deadline is the minimum of this deadline and `maxDispatchWallMs`.
    */
   quota?: { declaration: PluginResourceQuota; ledger: QuotaLedger };
+  /**
+   * Optional downstream circuit breaker (SPEC P28 Seat 1 Face C). When
+   * declared, `failureThreshold` consecutive downstream 5xx/timeout dispatch
+   * outcomes open the breaker for `cooldownMs`: the executor then refuses
+   * service with the named `HostCircuitOpen` error (zero gateway work) until
+   * the cooldown elapses, after which exactly one half-open probe is admitted.
+   * Runtime policy only — never part of the host key.
+   */
+  breaker?: HostCircuitBreakerConfig;
 }
+
+/** Circuit breaker policy for one {@link HostExecutor} bulkhead. */
+export interface HostCircuitBreakerConfig {
+  /** Consecutive downstream 5xx/timeout outcomes that open the breaker (>= 1). */
+  readonly failureThreshold: number;
+  /** Open-circuit duration in milliseconds before the single half-open probe (>= 1). */
+  readonly cooldownMs: number;
+}
+
+/** Observation snapshot of one executor's breaker (dedicated surface; `info()` stays frozen). */
+export type HostCircuitState =
+  | { readonly state: 'disabled' }
+  | { readonly state: 'closed'; readonly consecutiveFailures: number; readonly failureThreshold: number }
+  | {
+      readonly state: 'open';
+      readonly consecutiveFailures: number;
+      readonly failureThreshold: number;
+      readonly msUntilProbe: number;
+    }
+  | { readonly state: 'half-open'; readonly failureThreshold: number };
 
 /** Default wall-clock deadline for one host dispatch. Exceeds `cpuMs` (5000) so CPU-bound work is bounded by workerd, async hangs by this deadline. */
 export const DEFAULT_HOST_DISPATCH_TIMEOUT_MS = 10_000 as const;
@@ -405,6 +434,31 @@ export class HostDispatchFailed extends Error {
   }
 }
 
+/**
+ * Thrown by {@link HostExecutor.dispatch} while this executor's downstream
+ * circuit breaker is open (or while a half-open probe is already in flight):
+ * the plugin's downstream 5xx/timeout failures crossed the configured
+ * threshold, so service is refused fast with this named error — zero artifact
+ * reads, zero gateway work, zero counter movement, `lastDispatch` untouched.
+ * `retryAfterMs` is the remaining open-circuit window (0 while a recovery
+ * probe is in flight).
+ */
+export class HostCircuitOpen extends Error {
+  readonly service: string;
+  readonly retryAfterMs: number;
+
+  constructor(service: string, retryAfterMs: number) {
+    const detail =
+      retryAfterMs > 0
+        ? `failing fast for ${String(retryAfterMs)}ms more until the recovery probe`
+        : 'a recovery probe is already in flight';
+    super(`aiapp-core: host circuit open for service ${service}: ${detail}`);
+    this.name = 'HostCircuitOpen';
+    this.service = service;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // HostExecutor
 // ---------------------------------------------------------------------------
@@ -464,6 +518,19 @@ function bodyErrorMessage(text: string): string {
   return text.slice(0, 200);
 }
 
+/**
+ * Breaker verdict for a failed dispatch (P28 Face C): downstream 5xx
+ * (`HostDispatchFailed` with status >= 500) and wall-clock/runtime timeouts
+ * (`HostDispatchTimeout`) are failures; 404 unknown operations, binding
+ * failures (`HostModuleInvalid`, digest mismatches, unreadable artifacts),
+ * quota rejections, and anything else are neutral — zero breaker movement.
+ */
+function circuitVerdict(err: unknown): 'failure' | 'neutral' {
+  if (err instanceof HostDispatchTimeout) return 'failure';
+  if (err instanceof HostDispatchFailed && err.status >= 500) return 'failure';
+  return 'neutral';
+}
+
 export class HostExecutor {
   readonly #gateway: LoaderGateway;
   readonly #appId: string;
@@ -482,6 +549,7 @@ export class HostExecutor {
   readonly #allowKernelWorkerdCompat: boolean | undefined;
   readonly #dispatchTimeoutMs: number;
   readonly #quota: { declaration: PluginResourceQuota; ledger: QuotaLedger } | undefined;
+  readonly #breaker: HostCircuitBreakerConfig | undefined;
   readonly #hostKey: string;
 
   /** Effective host key incorporating the actual materialized module-graph digest. */
@@ -492,6 +560,12 @@ export class HostExecutor {
   #dispatches = 0;
   #unregisteredRejects = 0;
   #lastDispatch: HostDispatchInfo['lastDispatch'] = null;
+  /** Breaker ledger (P28 Face C): consecutive downstream 5xx/timeout outcomes. */
+  #circuitFailures = 0;
+  /** The clock moment the breaker most recently opened (or re-armed a probe). */
+  #circuitOpenedAtMs = 0;
+  /** True while the single half-open probe is admitted and in flight. */
+  #circuitProbeInFlight = false;
 
   constructor(init: HostExecutorInit) {
     this.#gateway = init.gateway;
@@ -518,6 +592,20 @@ export class HostExecutor {
     }
     this.#dispatchTimeoutMs = init.dispatchTimeoutMs ?? DEFAULT_HOST_DISPATCH_TIMEOUT_MS;
     this.#quota = init.quota;
+    if (init.breaker !== undefined) {
+      const { failureThreshold, cooldownMs } = init.breaker;
+      if (!Number.isSafeInteger(failureThreshold) || failureThreshold < 1) {
+        throw new Error(
+          `aiapp-core: breaker.failureThreshold must be a safe integer >= 1, got ${String(failureThreshold)}`,
+        );
+      }
+      if (!Number.isSafeInteger(cooldownMs) || cooldownMs < 1) {
+        throw new Error(
+          `aiapp-core: breaker.cooldownMs must be a safe integer >= 1, got ${String(cooldownMs)}`,
+        );
+      }
+      this.#breaker = { failureThreshold, cooldownMs };
+    }
     if (init.dshKernelPin !== undefined) {
       if (
         init.dshKernelPin.sdkSha256 !== undefined &&
@@ -589,6 +677,25 @@ export class HostExecutor {
       }
       dshKernelPin = perRequestDshKernelPin;
     }
+    // Downstream circuit-breaker gate (P28 Seat 1 Face C): runs before any
+    // artifact read, quota acquisition, or gateway work. While the breaker is
+    // open the dispatch refuses with the named `HostCircuitOpen` error; after
+    // the cooldown exactly ONE in-flight probe is admitted.
+    const breaker = this.#breaker;
+    let probeAdmitted = false;
+    if (breaker !== undefined) {
+      if (this.#circuitProbeInFlight) {
+        throw new HostCircuitOpen(service, 0);
+      }
+      if (this.#circuitFailures >= breaker.failureThreshold) {
+        const msUntilProbe = breaker.cooldownMs - (Date.now() - this.#circuitOpenedAtMs);
+        if (msUntilProbe > 0) {
+          throw new HostCircuitOpen(service, msUntilProbe);
+        }
+        this.#circuitProbeInFlight = true;
+        probeAdmitted = true;
+      }
+    }
     const serialized = JSON.stringify(input ?? null) ?? 'null';
     const jsonInput: unknown = JSON.parse(serialized);
     // Per-plugin quota gate (declared dimensions only; undeclared plugins keep
@@ -612,9 +719,51 @@ export class HostExecutor {
       }
     }
     try {
-      return await this.#executeDispatch(service, jsonInput, releaseId, context, dshKernelPin, quota);
+      const result = await this.#executeDispatch(service, jsonInput, releaseId, context, dshKernelPin, quota);
+      this.#settleCircuit(breaker, probeAdmitted, 'success');
+      return result;
+    } catch (err) {
+      this.#settleCircuit(breaker, probeAdmitted, circuitVerdict(err));
+      throw err;
     } finally {
       if (admitted) quota?.ledger.release();
+    }
+  }
+
+  /**
+   * Feed one settled dispatch outcome into the breaker ledger. A probe
+   * settlement always releases the half-open slot: success closes the circuit,
+   * a downstream failure re-opens with a fresh cooldown, and a neutral outcome
+   * re-arms the probe immediately (the circuit is never stuck half-open).
+   */
+  #settleCircuit(
+    breaker: HostCircuitBreakerConfig | undefined,
+    probeAdmitted: boolean,
+    verdict: 'success' | 'failure' | 'neutral',
+  ): void {
+    if (breaker === undefined) return;
+    if (probeAdmitted) {
+      this.#circuitProbeInFlight = false;
+      if (verdict === 'success') {
+        this.#circuitFailures = 0;
+        return;
+      }
+      if (verdict === 'failure') {
+        this.#circuitOpenedAtMs = Date.now();
+        return;
+      }
+      this.#circuitOpenedAtMs = Date.now() - breaker.cooldownMs;
+      return;
+    }
+    if (verdict === 'success') {
+      this.#circuitFailures = 0;
+      return;
+    }
+    if (verdict === 'failure') {
+      this.#circuitFailures += 1;
+      if (this.#circuitFailures >= breaker.failureThreshold) {
+        this.#circuitOpenedAtMs = Date.now();
+      }
     }
   }
 
@@ -807,6 +956,33 @@ export class HostExecutor {
             modules: this.#lastDispatch.modules.map((m) => ({ ...m })),
           }
         : null,
+    };
+  }
+
+  /**
+   * Snapshot of this executor's downstream circuit breaker (P28 Face C). A
+   * dedicated observation surface — the `info()` counter surface stays frozen.
+   */
+  breakerState(): HostCircuitState {
+    const breaker = this.#breaker;
+    if (breaker === undefined) {
+      return { state: 'disabled' };
+    }
+    if (this.#circuitProbeInFlight) {
+      return { state: 'half-open', failureThreshold: breaker.failureThreshold };
+    }
+    if (this.#circuitFailures >= breaker.failureThreshold) {
+      return {
+        state: 'open',
+        consecutiveFailures: this.#circuitFailures,
+        failureThreshold: breaker.failureThreshold,
+        msUntilProbe: Math.max(0, breaker.cooldownMs - (Date.now() - this.#circuitOpenedAtMs)),
+      };
+    }
+    return {
+      state: 'closed',
+      consecutiveFailures: this.#circuitFailures,
+      failureThreshold: breaker.failureThreshold,
     };
   }
 
