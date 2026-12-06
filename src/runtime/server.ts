@@ -1205,6 +1205,11 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           sendEmpty(res, 404);
           return;
         }
+        const demoCrossSite = crossSiteWriteRefusal(req, origin);
+        if (demoCrossSite !== null) {
+          sendJsonError(res, 403, demoCrossSite);
+          return;
+        }
         if (hasDuplicateContentType(req)) {
           sendDuplicateHeader(res, 'content-type');
           return;
@@ -1290,6 +1295,16 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           return;
         }
         recordActiveSession(state, verifiedUser.id, verifiedUser.releaseId ?? releaseId);
+      }
+      const claimedScopes = claimedScopesRefusal(verifiedUser, req);
+      if (claimedScopes !== null) {
+        sendJsonError(res, 403, claimedScopes);
+        return;
+      }
+      const hostCrossSite = crossSiteWriteRefusal(req, origin);
+      if (hostCrossSite !== null) {
+        sendJsonError(res, 403, hostCrossSite);
+        return;
       }
 
       // Legacy-page compatibility (fail closed, BEFORE any dispatch, never
@@ -1800,6 +1815,74 @@ async function extractVerifiedSessionUser(state: RuntimeState, req: IncomingMess
   return sessionToken === null ? null : verifySyntheticSessionToken(sessionToken, state.syntheticAuthSecret);
 }
 
+const CLAIMED_SCOPES_REFUSAL_INVALID = 'forbidden: x-aiapp-scopes is not a valid scopes claim';
+const CLAIMED_SCOPES_REFUSAL_UNSUBSTANTIATED =
+  'forbidden: x-aiapp-scopes cannot be substantiated without an authenticated session';
+const CLAIMED_SCOPES_REFUSAL_MISMATCH = 'forbidden: x-aiapp-scopes do not match authenticated session scopes';
+
+function scopeArraysEqualAsMultiset(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  const sortedLeft = [...left].sort();
+  const sortedRight = [...right].sort();
+  for (let index = 0; index < sortedLeft.length; index += 1) {
+    if (sortedLeft[index] !== sortedRight[index]) return false;
+  }
+  return true;
+}
+
+/**
+ * The named refusal for a request-carried `x-aiapp-scopes` self-report, or
+ * null when the request carries no such claim. The verified session's scopes
+ * come only from the token/verifier; a self-reported claim must match that
+ * verified truth exactly (as a multiset) or the write is refused before any
+ * dispatch. Malformed evidence and duplicate header lines fail closed; a claim
+ * without a verified session cannot be substantiated.
+ */
+function claimedScopesRefusal(user: SyntheticUser | null, req: IncomingMessage): string | null {
+  if (!Object.hasOwn(req.headers, 'x-aiapp-scopes')) return null;
+  if ((rawHeaderNameCounts(req).get('x-aiapp-scopes') ?? 0) > 1) return CLAIMED_SCOPES_REFUSAL_INVALID;
+  const raw = rawHeaderValue(req, 'x-aiapp-scopes');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw ?? '');
+  } catch {
+    return CLAIMED_SCOPES_REFUSAL_INVALID;
+  }
+  if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) {
+    return CLAIMED_SCOPES_REFUSAL_INVALID;
+  }
+  if (user === null) return CLAIMED_SCOPES_REFUSAL_UNSUBSTANTIATED;
+  if (!scopeArraysEqualAsMultiset(user.scopes, parsed)) return CLAIMED_SCOPES_REFUSAL_MISMATCH;
+  return null;
+}
+
+const CROSS_SITE_REFUSAL_MISMATCH = 'forbidden: cross-site write refused (origin mismatch)';
+const CROSS_SITE_REFUSAL_FETCH_SITE = 'forbidden: cross-site write refused (sec-fetch-site: cross-site)';
+const CROSS_SITE_REFUSAL_MISSING_ORIGIN = 'forbidden: cross-site write refused (missing origin)';
+
+/**
+ * The cross-site boundary of one write face: the request's own origin is the
+ * exact `http://<Host>` the entry was resolved under. A browser-marked write
+ * (`sec-fetch-site` present) without any `origin` header is inconsistent
+ * evidence (every browser write carries Origin) and fails closed;
+ * `sec-fetch-site: cross-site` is a browser forbidden header, so it outranks a
+ * forgeable same-origin `origin` value; a `origin` header that is not
+ * byte-identical to the request's own origin (including `null` and
+ * duplicate-joined values) is a mismatch. A header-less request is a
+ * non-browser client and stays admitted.
+ */
+function crossSiteWriteRefusal(req: IncomingMessage, ownOrigin: string): string | null {
+  const fetchSite = headerValue(req, 'sec-fetch-site');
+  if (fetchSite !== null && fetchSite.trim().toLowerCase() === 'cross-site') {
+    return CROSS_SITE_REFUSAL_FETCH_SITE;
+  }
+  const requestOrigin = Object.hasOwn(req.headers, 'origin') ? rawHeaderValue(req, 'origin') : null;
+  if (requestOrigin === null) {
+    return fetchSite !== null ? CROSS_SITE_REFUSAL_MISSING_ORIGIN : null;
+  }
+  return requestOrigin === ownOrigin ? null : CROSS_SITE_REFUSAL_MISMATCH;
+}
+
 /**
  * Handle `POST /service/<alias>`: controlled cross-app host dispatch.
  * Caller entry/release/static-deps have already been verified by `handleRequest`.
@@ -1889,6 +1972,16 @@ async function handleServiceDispatch(
   const claimedUserId = headerValue(req, 'x-aiapp-user-id');
   if (claimedUserId !== null && claimedUserId !== user.id) {
     sendJsonError(res, 403, 'forbidden: x-aiapp-user-id does not match authenticated session user');
+    return;
+  }
+  const claimedScopes = claimedScopesRefusal(user, req);
+  if (claimedScopes !== null) {
+    sendJsonError(res, 403, claimedScopes);
+    return;
+  }
+  const serviceCrossSite = crossSiteWriteRefusal(req, origin);
+  if (serviceCrossSite !== null) {
+    sendJsonError(res, 403, serviceCrossSite);
     return;
   }
 

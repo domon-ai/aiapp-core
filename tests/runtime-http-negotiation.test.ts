@@ -447,9 +447,25 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
         demoSessionUser: { id: 'demo-user', scopes: ['greet'] },
       });
 
-      const mintOk = await httpProbe(origin, '/_aiapp/demo-session', {
+      // P27 write-face cross-site boundary: a cross-site Origin is a named 403
+      // carrying the same no-store/nosniff posture and zero CORS headers; a
+      // same-origin mint keeps the 200.
+      const mintCrossSite = await httpProbe(origin, '/_aiapp/demo-session', {
         method: 'POST',
         headers: { 'content-type': 'application/json', origin: 'https://evil.example' },
+        body: '{}',
+      });
+      expect(mintCrossSite.status).toBe(403);
+      expect(JSON.parse(mintCrossSite.rawBody.toString('utf8'))).toEqual({
+        error: 'forbidden: cross-site write refused (origin mismatch)',
+      });
+      expect(mintCrossSite.headers['cache-control']).toBe('no-store');
+      expect(mintCrossSite.headers['x-content-type-options']).toBe('nosniff');
+      expect(mintCrossSite.headers['access-control-allow-origin']).toBeUndefined();
+
+      const mintOk = await httpProbe(origin, '/_aiapp/demo-session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin },
         body: '{}',
       });
       expect(mintOk.status).toBe(200);
@@ -464,7 +480,7 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       ]) {
         const hostRes = await httpProbe(origin, '/host/greet', {
           method: 'POST',
-          headers: { 'content-type': 'application/json', origin: 'https://evil.example' },
+          headers: { 'content-type': 'application/json', origin },
           body: payload,
         });
         expect(hostRes.status, payload).toBe(400);
@@ -788,10 +804,14 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
         405,
         '405 OPTIONS /_aiapp/health',
       );
+      // P27 write-face cross-site boundary: the write-face error probes use a
+      // same-origin Origin (a cross-site Origin now names its own 403 before
+      // these verdicts; read faces below keep the cross-origin probes).
+      const writeFaceOrigin = { origin };
       assertNoStoreNosniffNoCors(
         await httpProbe(origin, '/host/greet', {
           method: 'POST',
-          headers: { ...corsOrigin, 'content-type': 'application/json', accept: 'text/plain' },
+          headers: { ...writeFaceOrigin, 'content-type': 'application/json', accept: 'text/plain' },
           body: '{}',
         }),
         406,
@@ -805,7 +825,7 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       assertNoStoreNosniffNoCors(
         await httpProbe(origin, '/host/greet', {
           method: 'POST',
-          headers: { ...corsOrigin, 'content-type': 'application/json' },
+          headers: { ...writeFaceOrigin, 'content-type': 'application/json' },
           body: JSON.stringify({ pad: 'a'.repeat(128) }),
         }),
         413,
@@ -814,7 +834,7 @@ test.describe('HTTP boundary negotiation, preconditions, and forwarded validatio
       assertNoStoreNosniffNoCors(
         await httpProbe(origin, '/_aiapp/demo-session', {
           method: 'POST',
-          headers: { ...corsOrigin, 'content-type': 'text/plain' },
+          headers: { ...writeFaceOrigin, 'content-type': 'text/plain' },
           body: 'hello',
         }),
         415,
