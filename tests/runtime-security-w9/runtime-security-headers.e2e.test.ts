@@ -95,6 +95,11 @@ function probe(
         headers: {
           host: hostHeader,
           ...(body !== undefined ? { 'content-length': String(Buffer.byteLength(body)) } : {}),
+          // A body must declare its media type (P16 external-boundary
+          // contract): default to application/json so every body-carrying
+          // probe here drives the 200/400/409/413 faces instead of tripping
+          // the 415 refusal for an undeclared type.
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
           ...(extraHeaders ?? {}),
         },
       },

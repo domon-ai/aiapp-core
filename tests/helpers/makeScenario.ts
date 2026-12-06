@@ -2,6 +2,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { releasePorts } from './pickPort.js';
+
 export interface Scenario {
   /** Unique temp root under os.tmpdir(). */
   root: string;
@@ -66,6 +68,7 @@ export function makeScenario(source: ScenarioSource): Scenario {
 /** Remove the whole scenario root (servers must be closed first). */
 export function cleanupScenario(scenario: Scenario | undefined): void {
   if (scenario) {
+    releasePorts(scenario.ports);
     rmSync(scenario.root, { recursive: true, force: true });
   }
 }

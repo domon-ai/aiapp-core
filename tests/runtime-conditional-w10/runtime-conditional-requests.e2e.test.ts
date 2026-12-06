@@ -22,9 +22,12 @@
  *      the full 200. A stale etag from a superseded release never matches the
  *      new release.
  *   3. `/host/*` is never cacheable and never answers 304: every dispatch
- *      outcome (200/400/409/413) and the method-miss 404 carry
+ *      outcome (200/400/409/413/415) and the method-miss 404 carry
  *      `cache-control: no-store`, return the full body, and ignore
- *      `If-None-Match: *` entirely.
+ *      `If-None-Match: *` entirely. The 415 face (a request body without a
+ *      declared Content-Type) is the P16 external-boundary contract — this
+ *      suite's probes therefore declare `application/json` whenever a body
+ *      rides along, and pin that the 415 refusal keeps the no-store posture.
  */
 import { expect, test } from '@playwright/test';
 import { createHash } from 'node:crypto';
@@ -86,6 +89,7 @@ function probe(
   hostHeader: string,
   extraHeaders?: Record<string, string>,
   body?: string,
+  opts?: { readonly omitContentType?: boolean },
 ): Promise<ProbeResult> {
   return new Promise((resolve, reject) => {
     const req = http.request(
@@ -97,6 +101,12 @@ function probe(
         headers: {
           host: hostHeader,
           ...(body !== undefined ? { 'content-length': String(Buffer.byteLength(body)) } : {}),
+          // A body must declare its media type (P16 external-boundary
+          // contract): default to application/json unless the caller omitted
+          // the header deliberately (e.g. to probe the 415 refusal face).
+          ...(body !== undefined && opts?.omitContentType !== true
+            ? { 'content-type': 'application/json' }
+            : {}),
           ...(extraHeaders ?? {}),
         },
       },
@@ -578,6 +588,22 @@ test.describe('W10 conditional requests', () => {
     expect(ok.headers['cache-control']).toBe('no-store');
     expect(ok.headers['etag']).toBeUndefined();
     expect(JSON.parse(ok.rawBody.toString('utf8'))).toMatchObject({ ok: true, service: 'greet' });
+
+    // A body without a declared Content-Type is the P16 external-boundary
+    // 415 face, never a dispatch; the refusal keeps the /host/* no-store
+    // posture and carries no etag.
+    const noContentType = await probe(
+      f.serverA.port,
+      'POST',
+      '/host/greet',
+      hostA,
+      { 'if-none-match': '*' },
+      jsonBodyOfBytes(64),
+      { omitContentType: true },
+    );
+    expect(noContentType.statusCode).toBe(415);
+    expect(noContentType.headers['cache-control']).toBe('no-store');
+    expect(noContentType.headers['etag']).toBeUndefined();
 
     const badJson = await probe(f.serverA.port, 'POST', '/host/greet', hostA, { 'if-none-match': '*' }, 'not-json');
     expect(badJson.statusCode).toBe(400);

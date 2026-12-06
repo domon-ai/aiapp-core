@@ -99,9 +99,44 @@ async function tryBindPort(port: number, host: string): Promise<number | null> {
 }
 
 /**
+ * In-band unique allocation state (P19 Seat 1 root fix for the scenario9
+ * duplicate-port flake): the probe binds and closes before returning, so a
+ * second sequential call could re-draw the first call's just-released port.
+ * Every issued port is therefore remembered (with a monotonic issue seq) and
+ * skipped until recycled oldest-first; in-flight probes are marked
+ * synchronously before the first await so concurrent calls cannot double-draw
+ * the same candidate.
+ */
+const issuedPorts = new Map<number, number>();
+const inFlightPorts = new Set<number>();
+let issueSeq = 0;
+const bandCursorByBand = new Map<string, number>();
+
+function issuePort(port: number): void {
+  issueSeq += 1;
+  issuedPorts.set(port, issueSeq);
+}
+
+/**
+ * Return ports to the allocator so the next pickPort call may reuse them
+ * immediately (call once when the servers bound on those ports have closed).
+ */
+export function releasePorts(ports: number | readonly number[]): void {
+  const list = typeof ports === 'number' ? [ports] : ports;
+  for (const port of list) {
+    issuedPorts.delete(port);
+  }
+}
+
+/**
  * Ask the OS for a currently free TCP port on 127.0.0.1 (or configured host).
  * Respects `options.min`/`options.max` or `AIAPP_TEST_PORT_BAND` / `AIAPP_TEST_PORT_MIN`+`MAX`
  * when set, and avoids the reserved `19750..19759` (`1975x`) band unless explicitly requested.
+ *
+ * Uniqueness: any two live allocations in the same band are distinct, and any
+ * `span` consecutive allocations over a `span`-sized band are pairwise
+ * distinct while their owners stay closed; exhausted bands recycle the oldest
+ * issued port only after re-proving it is currently bindable.
  */
 export async function pickPort(options?: PickPortOptions): Promise<number> {
   const host = options?.host ?? '127.0.0.1';
@@ -123,13 +158,45 @@ export async function pickPort(options?: PickPortOptions): Promise<number> {
       throw new RangeError(`pickPort: invalid port band ${min}..${max}`);
     }
     const span = max - min + 1;
-    const startOffset = Math.floor(Math.random() * span);
+    const bandKey = `${String(min)}-${String(max)}`;
+    const cursor = bandCursorByBand.get(bandKey) ?? 0;
+    const candidateAllowed = (candidate: number): boolean =>
+      !(options?.exclude?.has(candidate) ?? false) &&
+      (explicit1975xRequested || !isReserved1975xPort(candidate));
+
     for (let i = 0; i < span; i += 1) {
-      const candidate = min + ((startOffset + i) % span);
-      if (options?.exclude?.has(candidate)) continue;
-      if (!explicit1975xRequested && isReserved1975xPort(candidate)) continue;
-      const bound = await tryBindPort(candidate, host);
-      if (bound !== null) return bound;
+      const offset = (cursor + i) % span;
+      const candidate = min + offset;
+      if (!candidateAllowed(candidate)) continue;
+      if (issuedPorts.has(candidate) || inFlightPorts.has(candidate)) continue;
+      inFlightPorts.add(candidate);
+      try {
+        const bound = await tryBindPort(candidate, host);
+        if (bound !== null) {
+          issuePort(candidate);
+          bandCursorByBand.set(bandKey, (offset + 1) % span);
+          return bound;
+        }
+      } finally {
+        inFlightPorts.delete(candidate);
+      }
+    }
+
+    const issuedByAge = [...issuedPorts.entries()].sort((a, b) => a[1] - b[1]);
+    for (const [candidate] of issuedByAge) {
+      if (candidate < min || candidate > max) continue;
+      if (!candidateAllowed(candidate)) continue;
+      if (inFlightPorts.has(candidate)) continue;
+      inFlightPorts.add(candidate);
+      try {
+        const bound = await tryBindPort(candidate, host);
+        if (bound !== null) {
+          issuePort(candidate);
+          return bound;
+        }
+      } finally {
+        inFlightPorts.delete(candidate);
+      }
     }
     throw new Error(`pickPort: no free port available in configured band ${min}..${max} on ${host}`);
   }
@@ -139,6 +206,8 @@ export async function pickPort(options?: PickPortOptions): Promise<number> {
     if (bound === null) continue;
     if (options?.exclude?.has(bound)) continue;
     if (!explicit1975xRequested && isReserved1975xPort(bound)) continue;
+    if (issuedPorts.has(bound) || inFlightPorts.has(bound)) continue;
+    issuePort(bound);
     return bound;
   }
 
