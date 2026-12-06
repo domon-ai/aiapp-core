@@ -22,7 +22,7 @@
 //   is not part of the lock and does not participate in any digest.
 // - Never touches any database and never reads or writes .sqlite files.
 import { readFileSync } from 'node:fs';
-import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -38,6 +38,7 @@ import {
   parseCompositionLock,
   parseManifestPackageId,
   parsePluginManifest,
+  sha256Hex,
   verifyPackageDependencyLockIntegrity,
 } from '../contracts/index.js';
 import { parseJsonText, stableJsonStringify } from './repro-json.js';
@@ -1271,6 +1272,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     'utf8',
   );
   await verifyWrittenArtifacts(artifactsDir, lock.artifacts);
+  await pruneUndeclaredArtifacts(artifactsDir, lock.artifacts);
   await writeFile(path.join(workDir, 'lock.json'), `${stableJsonStringify(lock)}\n`, 'utf8');
 
   const moduleMap =
@@ -1343,6 +1345,34 @@ async function verifyWrittenArtifacts(
           `but the lock records ${artifact.byteSize}`,
       );
     }
+  }
+}
+
+const HEX_FILE_NAME_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Converge the content-addressed artifact tree before the lock.json commit
+ * point. The store is shared across registered releases, so an undeclared
+ * hex-named file that self-hashes may belong to another live release and is
+ * KEPT. Everything that can never be a valid content-addressed artifact —
+ * stray non-hex names, non-regular entries, hex-named files whose bytes do
+ * not hash to their name — is removed, so re-entry converges with no
+ * duplicate artifacts and no non-hex residue while other releases stay
+ * servable.
+ */
+async function pruneUndeclaredArtifacts(
+  artifactsDir: string,
+  artifacts: ArtifactRecord[],
+): Promise<void> {
+  const declared = new Set(artifacts.map((artifact) => hexOf(artifact.digest)));
+  const entries = await readdir(artifactsDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (declared.has(entry.name)) continue;
+    if (entry.isFile() && HEX_FILE_NAME_RE.test(entry.name)) {
+      const bytes = await readFile(path.join(artifactsDir, entry.name)).catch(() => undefined);
+      if (bytes !== undefined && sha256Hex(bytes) === entry.name) continue;
+    }
+    await rm(path.join(artifactsDir, entry.name), { recursive: true, force: true });
   }
 }
 

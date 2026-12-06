@@ -2,8 +2,9 @@ import { readdirSync, readFileSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
 
 import { ContractError } from '../contracts/errors.js';
-import { digestOf, digestOfJson, parseCompositionLock } from '../contracts/index.js';
+import { canonicalJson, digestOf, digestOfJson, parseCompositionLock } from '../contracts/index.js';
 import type { CompositionLock, Digest } from '../contracts/types.js';
+import { fmt } from '../contracts/validate.js';
 import {
   integrityForBytes,
   isServedHtmlArtifactRole,
@@ -16,7 +17,10 @@ import {
  * content-addressed file, the artifact tree carries no undeclared or
  * unaddressable entries, and every resource reference of a served HTML
  * artifact resolves inside the tree with a matching SRI. The report carries no
- * machine-local paths and is byte-identical for identical input trees.
+ * machine-local paths and is byte-identical for identical input trees. The
+ * report digest binds the FULL audited artifact set (lock digest + every
+ * locked artifact digest) alongside the violations, so a report can never be
+ * spliced across different artifact sets.
  */
 export type AssembledReleaseAuditViolation =
   | { readonly kind: 'missing_artifact'; readonly role: string; readonly path: string }
@@ -57,9 +61,22 @@ export type AssembledReleaseAuditViolation =
       readonly actual: string;
     };
 
+/** The audited artifact set a report is bound to: the lock digest plus every locked artifact digest. */
+export interface AssembledReleaseAuditAudited {
+  /** Deterministic digest over the canonical JSON of the parsed composition lock. */
+  readonly lockDigest: Digest;
+  /** Every locked artifact, sorted by digest hex. */
+  readonly artifacts: readonly { readonly role: string; readonly digest: Digest }[];
+}
+
 export interface AssembledReleaseAuditReport {
+  /** The artifact set this report was computed over (hash-chain binding). */
+  readonly audited: AssembledReleaseAuditAudited;
   readonly violations: readonly AssembledReleaseAuditViolation[];
-  /** Deterministic digest over the canonical JSON of the sorted violations. */
+  /**
+   * Deterministic digest over the canonical JSON of `{audited, violations}`:
+   * tampering the report OR the audited tree changes the digest.
+   */
   readonly digest: Digest;
 }
 
@@ -121,6 +138,7 @@ export function auditAssembledRelease(args: AuditAssembledReleaseArgs): Assemble
 
   const violations: AssembledReleaseAuditViolation[] = [];
   const bytesByHex = new Map<string, Buffer>();
+  const reportedMissingHexes = new Set<string>();
 
   for (const entry of entries) {
     const relPath = `artifacts/${entry.name}`;
@@ -141,6 +159,7 @@ export function auditAssembledRelease(args: AuditAssembledReleaseArgs): Assemble
     try {
       bytes = readFileSync(join(artifactsDir, entry.name));
     } catch (err) {
+      reportedMissingHexes.add(entry.name);
       violations.push({ kind: 'missing_artifact', role: record.role, path: relPath });
       continue;
     }
@@ -169,7 +188,7 @@ export function auditAssembledRelease(args: AuditAssembledReleaseArgs): Assemble
 
   for (const record of lock.artifacts) {
     const hex = hexOf(record.digest);
-    if (!bytesByHex.has(hex)) {
+    if (!bytesByHex.has(hex) && !reportedMissingHexes.has(hex)) {
       violations.push({ kind: 'missing_artifact', role: record.role, path: `artifacts/${hex}` });
     }
   }
@@ -208,7 +227,13 @@ export function auditAssembledRelease(args: AuditAssembledReleaseArgs): Assemble
   }
 
   violations.sort(compareViolations);
-  return { violations, digest: digestOfJson(violations) };
+  const audited: AssembledReleaseAuditAudited = {
+    lockDigest: digestOfJson(lock),
+    artifacts: lock.artifacts
+      .map((record) => ({ role: record.role, digest: record.digest }))
+      .sort((a, b) => (a.digest < b.digest ? -1 : 1)),
+  };
+  return { audited, violations, digest: digestOfJson({ audited, violations }) };
 }
 
 export function formatAssembledReleaseAuditViolation(violation: AssembledReleaseAuditViolation): string {
@@ -251,4 +276,118 @@ export function assertAssembledReleaseAudit(args: AuditAssembledReleaseArgs): As
     );
   }
   return report;
+}
+
+const REPORT_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+
+function expectReportDigest(value: unknown, where: string): Digest {
+  if (typeof value !== 'string' || !REPORT_DIGEST_RE.test(value)) {
+    throw new ContractError(
+      `audit report verification: ${where} must be "sha256:" followed by 64 lowercase hex characters, got ${fmt(value)}`,
+    );
+  }
+  return value;
+}
+
+function expectReportRole(value: unknown, where: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new ContractError(`${where}: expected a non-empty role string, got ${fmt(value)}`);
+  }
+  return value;
+}
+
+/** Strict boundary parse of a serialized audit report (plain object or JSON text); any foreign shape is a ContractError, never a TypeError. */
+function parseAuditReport(raw: unknown): {
+  readonly audited: AssembledReleaseAuditAudited;
+  readonly violations: readonly unknown[];
+  readonly digest: Digest;
+} {
+  let candidate: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      candidate = JSON.parse(raw);
+    } catch (err) {
+      throw new ContractError(
+        `audit report verification: the serialized report is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  const parsed = expectRecord(candidate, 'audit report verification: the report');
+  const auditedRaw = expectRecord(parsed['audited'], 'audit report verification: the report.audited');
+  const lockDigest = expectReportDigest(auditedRaw['lockDigest'], 'the report.audited.lockDigest');
+  const artifactsRaw = auditedRaw['artifacts'];
+  if (!Array.isArray(artifactsRaw)) {
+    throw new ContractError(
+      `audit report verification: the report.audited.artifacts must be an array, got ${fmt(artifactsRaw)}`,
+    );
+  }
+  const artifacts = artifactsRaw.map((item: unknown, index: number) => {
+    const entry = expectRecord(item, `audit report verification: the report.audited.artifacts[${index}]`);
+    return {
+      role: expectReportRole(entry['role'], `audit report verification: the report.audited.artifacts[${index}].role`),
+      digest: expectReportDigest(
+        entry['digest'],
+        `audit report verification: the report.audited.artifacts[${index}].digest`,
+      ),
+    };
+  });
+  if (!Array.isArray(parsed['violations'])) {
+    throw new ContractError(
+      `audit report verification: the report.violations must be an array, got ${fmt(parsed['violations'])}`,
+    );
+  }
+  const digest = expectReportDigest(parsed['digest'], 'the report.digest');
+  return { audited: { lockDigest, artifacts }, violations: parsed['violations'], digest };
+}
+
+function expectRecord(value: unknown, description: string): Record<string, unknown> {
+  if (!isRecordValue(value)) {
+    throw new ContractError(`${description} must be a plain object, got ${fmt(value)}`);
+  }
+  return value;
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Service/load-period re-verification of a serialized audit report against the
+ * LIVE release tree. Four fail-closed checks, in order: the report parses
+ * strictly (object or JSON text, sha256 labels only); its audited block
+ * matches the current lock digest and artifact set exactly; its digest equals
+ * the digest recomputed over its own `{audited, violations}` (forged report
+ * content refuses); and its violations equal the freshly recomputed audit of
+ * the live tree (tampered bytes refuse). Returns the live report on success.
+ */
+export function verifyAssembledReleaseAuditReport(
+  report: unknown,
+  args: AuditAssembledReleaseArgs,
+): AssembledReleaseAuditReport {
+  const parsed = parseAuditReport(report);
+  const live = auditAssembledRelease(args);
+  if (
+    parsed.audited.lockDigest !== live.audited.lockDigest ||
+    canonicalJson(parsed.audited.artifacts) !== canonicalJson(live.audited.artifacts)
+  ) {
+    throw new ContractError(
+      `audit report verification: the report's audited artifact set (lock ${parsed.audited.lockDigest}, ` +
+        `${String(parsed.audited.artifacts.length)} artifact(s)) does not match the release tree ` +
+        `(lock ${live.audited.lockDigest}, ${String(live.audited.artifacts.length)} artifact(s))`,
+    );
+  }
+  const reportSelfDigest = digestOfJson({ audited: parsed.audited, violations: parsed.violations });
+  if (reportSelfDigest !== parsed.digest) {
+    throw new ContractError(
+      `audit report verification: the report digest (${parsed.digest}) does not bind the report content ` +
+        `(${reportSelfDigest}) — the report has been tampered with`,
+    );
+  }
+  if (canonicalJson(parsed.violations) !== canonicalJson(live.violations)) {
+    throw new ContractError(
+      `audit report verification: the report reflects ${String(parsed.violations.length)} violation(s) but the ` +
+        `live tree audits ${String(live.violations.length)} violation(s) — the audited bytes have changed since the report was produced`,
+    );
+  }
+  return live;
 }

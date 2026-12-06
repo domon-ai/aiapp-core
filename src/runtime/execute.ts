@@ -475,8 +475,6 @@ export class HostExecutor {
 
   /** Effective host key incorporating the actual materialized module-graph digest. */
   #effectiveHostKey: string | undefined;
-  /** Digest-verified artifact source; memoized after the first successful read. */
-  #sourcePromise: Promise<string> | undefined;
   #disposed = false;
   #loads = 0;
   #loaderCalls = 0;
@@ -581,7 +579,7 @@ export class HostExecutor {
     }
     const serialized = JSON.stringify(input ?? null) ?? 'null';
     const jsonInput: unknown = JSON.parse(serialized);
-    const hostSource = await this.#verifiedSource();
+    const hostSource = await this.#readVerifiedSource();
     const dshKernelSource =
       this.#dshKernelPin !== undefined ? await this.#readVerifiedDshKernel() : undefined;
     if (this.#disposed) throw new HostExecutorDisposed();
@@ -759,18 +757,14 @@ export class HostExecutor {
   /** Retire this executor. Idempotent. */
   async dispose(): Promise<void> {
     this.#disposed = true;
-    this.#sourcePromise = undefined;
   }
 
-  #verifiedSource(): Promise<string> {
-    this.#sourcePromise ??= this.#readVerifiedSource().catch((err: unknown) => {
-      if (this.#sourcePromise === memoized) this.#sourcePromise = undefined;
-      throw err;
-    });
-    const memoized = this.#sourcePromise;
-    return memoized;
-  }
-
+  /**
+   * Read and SHA-256 verify the host artifact from disk before EVERY dispatch
+   * (never memoized): tampering the bytes while the executor is in service
+   * rejects the next dispatch, and repairing them restores dispatch without a
+   * new executor.
+   */
   async #readVerifiedSource(): Promise<string> {
     let bytes: Buffer;
     try {

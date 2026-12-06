@@ -27,8 +27,12 @@
  *   deriveLegacyDshKernelPin
  * - Cross-document pinning: assertExactVersionMatch (exact version or refuse,
  *   no fallback)
+ * - Cross-plugin permissions: parseCrossPluginPermissions,
+ *   evaluateCrossPluginPermissionMinimization (subset passes, superset
+ *   rejected, undeclared calls fail closed, granularity classes distinct)
  * - Build-time disk verification: verifyPluginManifestEntriesOnDisk
  */
+export * from './cross-plugin-permission.js';
 export * from './errors.js';
 export * from './hash.js';
 export * from './kernel.js';

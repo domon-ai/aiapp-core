@@ -40,25 +40,25 @@ export const STORE_PUBLISH_PROTOCOL = 'store-publish/1' as const;
 export const MAX_PACKAGE_ID_LENGTH = 214;
 
 export const SCOPED_PACKAGE_ID_PATTERN = /^@[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9._-]*$/;
-/**
- * A declared dispatch capability name (a direct `/host/<service>` service or a
- * managed `/service/<alias>` alias) must be a single, byte-exact URL path
- * segment: the runtime routes match `^/host/([^/]+)$` and `^/service/([^/]+)$`,
- * so any declared name outside this grammar is a declaration that can never be
- * reached. Percent/signature characters are excluded so the declared byte
- * sequence equals the dispatched segment without encoding ambiguity.
- */
-export const HOST_CAPABILITY_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
-export const HOST_CAPABILITY_NAME_DESCRIPTION =
-  'a dispatch capability name matching /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/ without ".." (a single URL path segment)';
 
-export function isHostCapabilityName(input: unknown): input is string {
-  return (
-    typeof input === 'string' &&
-    HOST_CAPABILITY_NAME_PATTERN.test(input) &&
-    !input.includes('..')
-  );
-}
+export {
+  CROSS_PLUGIN_PERMISSION_LEVELS,
+  HOST_CAPABILITY_NAME_DESCRIPTION,
+  HOST_CAPABILITY_NAME_PATTERN,
+  evaluateCrossPluginPermissionMinimization,
+  formatCrossPluginPermissionRefusal,
+  isHostCapabilityName,
+  parseCrossPluginPermissions,
+} from './cross-plugin-permission.js';
+import {
+  HOST_CAPABILITY_NAME_DESCRIPTION,
+  evaluateCrossPluginPermissionMinimization,
+  isHostCapabilityName,
+} from './cross-plugin-permission.js';
+import type {
+  CrossPluginPermission,
+  CrossPluginPermissionVerdict,
+} from './cross-plugin-permission.js';
 
 function parseHostCapabilityName(input: unknown, where: string): string {
   if (!isHostCapabilityName(input)) {
@@ -1777,9 +1777,33 @@ export type Layer3DispatchDecision =
         | 'claimed-user-mismatch'
         | 'service-not-declared'
         | 'reload-required'
+        | 'permission-denied'
         | 'revoked';
       readonly publicMessage: string;
     };
+
+/**
+ * The cross-plugin permission gate on the dispatch face: runs only when the
+ * caller carries permission evidence (absent evidence keeps the exact legacy
+ * verdicts). Any minimization refusal answers 403 `permission-denied` with a
+ * path-free public sentence; the specific offending permission stays in the
+ * structured verdict, never in the public message.
+ */
+function evaluateDispatchPermissionGate(permission?: {
+  readonly declared: readonly CrossPluginPermission[];
+  readonly required: readonly CrossPluginPermission[];
+  readonly invocation: CrossPluginPermission;
+}): Extract<Layer3DispatchDecision, { kind: 'refuse' }> | null {
+  if (permission === undefined) return null;
+  const verdict: CrossPluginPermissionVerdict = evaluateCrossPluginPermissionMinimization(permission);
+  if (verdict.kind === 'allow') return null;
+  return {
+    kind: 'refuse',
+    httpStatus: 403,
+    errorCode: 'permission-denied',
+    publicMessage: 'forbidden: cross-plugin permission gate refused the dispatch',
+  };
+}
 
 function supportsDirectService(dispatch: HostDispatchBinding, service: string): boolean {
   switch (dispatch.kind) {
@@ -1809,7 +1833,7 @@ function supportsManagedAlias(dispatch: HostDispatchBinding, alias: string): boo
   }
 }
 
-/** Evaluate Layer 3 runtime host dispatch gates: revocation, legacy interface match, route binding, and ZA01 session rules. */
+/** Evaluate Layer 3 runtime host dispatch gates: revocation, legacy interface match, route binding, cross-plugin permission minimization, and ZA01 session rules. */
 export function evaluateLayer3Dispatch(args: {
   readonly contract: HostCapabilityPluginContract;
   readonly entryKind: 'direct-host' | 'managed-service-alias';
@@ -1818,6 +1842,12 @@ export function evaluateLayer3Dispatch(args: {
   readonly revocation: Layer3RevocationState;
   readonly pageHostInterfaceVersion?: number | null;
   readonly claimedUserId?: string | null;
+  /** Cross-plugin permission evidence; present on the permissioned call face only. */
+  readonly permission?: {
+    readonly declared: readonly CrossPluginPermission[];
+    readonly required: readonly CrossPluginPermission[];
+    readonly invocation: CrossPluginPermission;
+  };
 }): Layer3DispatchDecision {
   switch (args.revocation.kind) {
     case 'entry-revoked':
@@ -1859,6 +1889,8 @@ export function evaluateLayer3Dispatch(args: {
         publicMessage: `host service not declared: ${args.serviceOrAlias}`,
       };
     }
+    const directPermission = evaluateDispatchPermissionGate(args.permission);
+    if (directPermission !== null) return directPermission;
     return {
       kind: 'allow-dispatch',
       entryKind: 'direct-host',
@@ -1875,6 +1907,9 @@ export function evaluateLayer3Dispatch(args: {
       publicMessage: `managed service alias not declared: ${args.serviceOrAlias}`,
     };
   }
+
+  const aliasPermission = evaluateDispatchPermissionGate(args.permission);
+  if (aliasPermission !== null) return aliasPermission;
 
   if (args.session.kind === 'guest') {
     return {
