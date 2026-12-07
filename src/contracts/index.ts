@@ -48,9 +48,19 @@
  *   parseSecretsNamespace, parseSecretName (write-only metadata surface, no
  *   read-back API, deterministic domain-separated fingerprints, plaintext
  *   never echoed on any output or error path)
+ * - Custom-hostname capability contract: parseCustomHostname,
+ *   assertCustomHostnameAdmissible, transitionCustomHostnameStatus,
+ *   deriveHostnameOwnershipToken, ownershipTxtName, verifyDnsOwnership,
+ *   classifyResolvedAddress, assertPublicResolvedAddress,
+ *   ReservedHostnameError, IllegalHostnameTransitionError,
+ *   ForbiddenResolvedAddressError (RFC 1123 grammar with wildcard/punycode
+ *   pins, DNS TXT ownership tokens over an injected DnsTxtReader, explicit
+ *   pending_dns -> active -> revoked transition table, reserved-suffix
+ *   admission gate, resolved-address SSRF segment classification)
  */
 export * from './appdata.js';
 export * from './cross-plugin-permission.js';
+export * from './custom-hostnames.js';
 export * from './permission-policy.js';
 export * from './errors.js';
 export * from './hash.js';
