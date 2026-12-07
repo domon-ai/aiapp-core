@@ -1,6 +1,8 @@
 /**
  * Control-plane admission of a multi-source release manifest (SPEC: 多源
- * release manifest 来源签名/摘要一致性校验与冲突 fail-closed).
+ * release manifest 来源签名/摘要一致性校验与冲突 fail-closed) and the plugin
+ * permission allowlist face of release provenance (SPEC: 权限声明 vs allowlist,
+ * 对齐 P24 最小化纪律).
  *
  * Pure admission gate over the contracts layer
  * (`src/contracts/release-manifest-sources.ts`): the unknown boundary (raw
@@ -11,8 +13,20 @@
  * refusal codes are extracted from the contracts gate's named refusals so
  * control surfaces (CLI/HTTP) can classify outcomes without string-matching
  * at every call site.
+ *
+ * The permission allowlist face reuses the P24 cross-plugin permission
+ * grammar (service = strict capability name, level ∈ read|write|admin —
+ * distinct granularity classes, no level implies another). Allowlist and
+ * declaration documents parse fail-closed from unknown with exact key sets;
+ * the declaration-vs-allowlist gate refuses supersets and unknown permissions
+ * with named, deterministic refusals and never merges.
  */
 import { ContractError } from '../contracts/errors.js';
+import {
+  CROSS_PLUGIN_PERMISSION_LEVELS,
+  isHostCapabilityName,
+} from '../contracts/cross-plugin-permission.js';
+import type { CrossPluginPermissionLevel } from '../contracts/cross-plugin-permission.js';
 import {
   assembleMultiSourceReleaseManifest,
   createReleaseManifestKeystore,
@@ -22,6 +36,7 @@ import type {
   ReleaseGateRefusalCode,
   ReleaseManifestKeystore,
 } from '../contracts/release-manifest-sources.js';
+import { fmt, isRecord } from '../contracts/validate.js';
 
 export type ReleaseSourceRefusalCode = ReleaseGateRefusalCode;
 
@@ -108,4 +123,181 @@ export function tryAdmitMultiSourceReleaseManifest(args: AdmitMultiSourceRelease
     }
     throw err;
   }
+}
+
+export const RELEASE_PERMISSION_ALLOWLIST_KIND = 'aiapp-release-permission-allowlist/1';
+export const RELEASE_PERMISSIONS_KIND = 'aiapp-release-permissions/1';
+
+export type ReleasePermissionLevel = CrossPluginPermissionLevel;
+
+export interface ReleasePermission {
+  readonly service: string;
+  readonly level: ReleasePermissionLevel;
+}
+
+export type ReleasePermissionRefusalCode =
+  | 'malformed-allowlist'
+  | 'malformed-permissions'
+  | 'superset-declaration'
+  | 'unknown-permission';
+
+export interface ReleasePermissionRefusal {
+  readonly code: ReleasePermissionRefusalCode;
+  readonly message: string;
+}
+
+export interface ReleasePermissionList {
+  readonly permissions: readonly ReleasePermission[];
+}
+
+const PERMISSION_LEVELS: ReadonlySet<string> = new Set<string>(CROSS_PLUGIN_PERMISSION_LEVELS);
+const MAX_PERMISSION_ENTRIES = 128;
+const PROVENANCE_REFUSAL_PREFIX = 'release provenance refused';
+
+function permissionRefuse(code: 'malformed-allowlist' | 'malformed-permissions', message: string): never {
+  const what = code === 'malformed-allowlist' ? 'permission allowlist' : 'declared permissions';
+  throw new ContractError(`${what} (${code}): ${message}`);
+}
+
+function isPermissionLevel(value: unknown): value is ReleasePermissionLevel {
+  return typeof value === 'string' && PERMISSION_LEVELS.has(value);
+}
+
+function parsePermissionEntry(value: unknown, where: string, code: 'malformed-allowlist' | 'malformed-permissions'): ReleasePermission {
+  if (!isRecord(value)) {
+    permissionRefuse(code, `${where}: expected a permission object {service, level}, got ${fmt(value)}`);
+  }
+  const known = new Set<string>(['service', 'level']);
+  const unknownFields = Object.getOwnPropertyNames(value).filter((key) => !known.has(key));
+  if (unknownFields.length > 0) {
+    permissionRefuse(code, `${where}: unknown field ${unknownFields.map((key) => JSON.stringify(key)).join(', ')} (allowed fields: service, level)`);
+  }
+  const service = value['service'];
+  if (!isHostCapabilityName(service)) {
+    permissionRefuse(code, `${where}.service: expected a strict dispatch capability name, got ${fmt(service)}`);
+  }
+  const level = value['level'];
+  if (!isPermissionLevel(level)) {
+    permissionRefuse(code, `${where}.level: expected one of ${CROSS_PLUGIN_PERMISSION_LEVELS.map((entry) => JSON.stringify(entry)).join(' | ')}, got ${fmt(level)}`);
+  }
+  return { service, level };
+}
+
+function comparePermissions(a: ReleasePermission, b: ReleasePermission): number {
+  if (a.service !== b.service) return a.service < b.service ? -1 : 1;
+  if (a.level !== b.level) return a.level < b.level ? -1 : 1;
+  return 0;
+}
+
+function parsePermissionDocument(
+  raw: unknown,
+  kind: string,
+  listField: 'allowlist' | 'permissions',
+  what: string,
+  code: 'malformed-allowlist' | 'malformed-permissions',
+): readonly ReleasePermission[] {
+  if (!isRecord(raw)) {
+    permissionRefuse(code, `${what}: expected a document object, got ${fmt(raw)}`);
+  }
+  const allowed = new Set<string>(['kind', listField]);
+  const unknownFields = Object.getOwnPropertyNames(raw).filter((key) => !allowed.has(key));
+  if (unknownFields.length > 0) {
+    permissionRefuse(code, `${what}: unknown field ${unknownFields.map((key) => JSON.stringify(key)).join(', ')} (allowed fields: kind, ${listField})`);
+  }
+  if (raw['kind'] !== kind) {
+    permissionRefuse(code, `${what}.kind must be ${JSON.stringify(kind)}, got ${fmt(raw['kind'])}`);
+  }
+  const list = raw[listField];
+  if (!Array.isArray(list)) {
+    permissionRefuse(code, `${what}.${listField}: expected an array of permission entries, got ${fmt(list)}`);
+  }
+  if (list.length > MAX_PERMISSION_ENTRIES) {
+    permissionRefuse(code, `${what}.${listField}: more than ${String(MAX_PERMISSION_ENTRIES)} entries are outside the contract`);
+  }
+  const entries = list.map((item, index) => parsePermissionEntry(item, `${what}.${listField}[${String(index)}]`, code));
+  for (let index = 1; index < entries.length; index += 1) {
+    const previous = entries[index - 1]!;
+    const current = entries[index]!;
+    if (previous.service === current.service && previous.level === current.level) {
+      permissionRefuse(code, `${what}.${listField}[${String(index)}]: duplicate permission ${JSON.stringify(current.service)} at level ${JSON.stringify(current.level)}`);
+    }
+    if (previous.service === current.service) {
+      permissionRefuse(code, `${what}.${listField}[${String(index)}]: service ${JSON.stringify(current.service)} is declared at conflicting granularity levels ${JSON.stringify(previous.level)} and ${JSON.stringify(current.level)} — one service carries exactly one permission level`);
+    }
+  }
+  return Object.freeze(entries.sort(comparePermissions));
+}
+
+/**
+ * Parse the permission allowlist document fail-closed from unknown: exactly
+ * the `kind` + `allowlist` fields, every entry exactly {service, level} on the
+ * P24 grammar, no duplicate pairs and no service at two granularity levels.
+ * The returned list is frozen and sorted by (service, level).
+ */
+export function parseReleasePermissionAllowlist(raw: unknown): ReleasePermissionList {
+  return { permissions: parsePermissionDocument(raw, RELEASE_PERMISSION_ALLOWLIST_KIND, 'allowlist', 'permission allowlist', 'malformed-allowlist') };
+}
+
+/**
+ * Parse the declared-permissions document fail-closed from unknown: exactly
+ * the `kind` + `permissions` fields under the same entry grammar as the
+ * allowlist. The returned list is frozen and sorted by (service, level).
+ */
+export function parseDeclaredReleasePermissions(raw: unknown): ReleasePermissionList {
+  return { permissions: parsePermissionDocument(raw, RELEASE_PERMISSIONS_KIND, 'permissions', 'declared permissions', 'malformed-permissions') };
+}
+
+export type PermissionAllowlistVerdict =
+  | { readonly ok: true; readonly permissions: readonly ReleasePermission[] }
+  | { readonly ok: false; readonly refusal: ReleasePermissionRefusal };
+
+/**
+ * The P24-aligned minimization gate over the declared permissions: every
+ * declared (service, level) pair must be granted by the allowlist at exactly
+ * the same granularity level. Declarations are judged in sorted order, so the
+ * first refusal — and therefore the verdict — is deterministic under input
+ * reordering:
+ *
+ * 1. `superset-declaration` — the service IS allowlisted but at a different
+ *    level (declaring above/outside the granted granularity is privilege
+ *    hoarding; read/write/admin never imply each other);
+ * 2. `unknown-permission` — the service is not allowlisted at all.
+ *
+ * A declaration that is a subset of the allowlist passes and returns the
+ * sorted declared list. Nothing is merged and nothing is granted beyond the
+ * declaration itself.
+ */
+export function evaluatePermissionDeclarationVsAllowlist(args: {
+  readonly allowlist: readonly ReleasePermission[];
+  readonly declared: readonly ReleasePermission[];
+}): PermissionAllowlistVerdict {
+  const levelByService = new Map<string, ReleasePermissionLevel>(args.allowlist.map((permission) => [permission.service, permission.level]));
+  const sortedDeclared = [...args.declared].sort(comparePermissions);
+  for (const permission of sortedDeclared) {
+    const allowedLevel = levelByService.get(permission.service);
+    if (allowedLevel === undefined) {
+      return {
+        ok: false,
+        refusal: {
+          code: 'unknown-permission',
+          message:
+            `${PROVENANCE_REFUSAL_PREFIX} (unknown-permission): permission ${JSON.stringify(permission.service)} at level ` +
+            `${JSON.stringify(permission.level)} is not in the permission allowlist — unknown permissions fail closed`,
+        },
+      };
+    }
+    if (allowedLevel !== permission.level) {
+      return {
+        ok: false,
+        refusal: {
+          code: 'superset-declaration',
+          message:
+            `${PROVENANCE_REFUSAL_PREFIX} (superset-declaration): permission ${JSON.stringify(permission.service)} is declared at level ` +
+            `${JSON.stringify(permission.level)} but the allowlist only grants ${JSON.stringify(allowedLevel)} — ` +
+            'declarations beyond the granted granularity are a superset (read/write/admin never imply each other)',
+        },
+      };
+    }
+  }
+  return { ok: true, permissions: sortedDeclared };
 }

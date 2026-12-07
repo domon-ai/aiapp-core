@@ -6,6 +6,7 @@
 //
 // Usage:
 //   node --import tsx scripts/verify-release-sources.ts --keystore <path> <input>...
+//       [--allowlist <path> --permissions <path> --sbom <path> --pins <path>]
 //
 // Inputs:
 //   --keystore <path>  keystore JSON file: {"keys": {"<sourceId>": "<secret>"}}
@@ -13,11 +14,27 @@
 //                      document, a directory is scanned recursively for *.json
 //                      (children in sorted order, regular files only). A path
 //                      reachable twice (directly and via a directory) counts once.
+//   --allowlist <path>   P39 provenance face: permission allowlist JSON
+//                        ({kind: "aiapp-release-permission-allowlist/1", allowlist: [...]})
+//   --permissions <path> P39 provenance face: declared permissions JSON
+//                        ({kind: "aiapp-release-permissions/1", permissions: [...]})
+//   --sbom <path>        P39 provenance face: release SBOM JSON
+//                        ({kind: "aiapp-release-sbom/1", releaseId, components: [...]})
+//   --pins <path>        P39 provenance face: SHA-256 dependency pins JSON
+//                        ({kind: "aiapp-release-pins/1", releaseId, pins: [...]})
+//
+// The provenance face is atomic: giving any of the four flags requires all
+// four. When given, the admitted release additionally passes the P39 composite
+// gate `verifyReleaseProvenance` (permission allowlist, SBOM vs artifact
+// inventory, hash pins); an admitted release then carries the "provenance"
+// face (permissions, components with pin basis, sbomDigest) on stdout.
 //
 // Exit codes:
-//   0 = all sources admitted
-//   1 = admission refused — the named P31① refusal code is in the JSON "code"
-//   2 = invalid input (usage, missing/unreadable paths, non-JSON files, no inputs)
+//   0 = all sources admitted (and provenance verified, when requested)
+//   1 = admission refused — the named refusal code is in the JSON "code"
+//       (P31 manifest refusals and P39 provenance refusals alike)
+//   2 = invalid input (usage, missing/unreadable paths, non-JSON files, no
+//       inputs, partial provenance flag set)
 //
 // stdout is always exactly one canonical (recursively key-sorted) JSON line —
 // byte-for-byte identical for identical inputs. stderr carries a single human
@@ -31,6 +48,8 @@ import { fileURLToPath } from 'node:url';
 import { canonicalJson } from '../src/contracts/hash.js';
 import { tryAdmitMultiSourceReleaseManifest } from '../src/control/release-sources.js';
 import type { ReleaseSourceRefusalCode } from '../src/control/release-sources.js';
+import { verifyReleaseProvenance } from '../src/control/release-provenance.js';
+import type { ProvenanceRefusalCode, ProvenanceVerdict } from '../src/control/release-provenance.js';
 
 export const EXIT_CODES = { ok: 0, refused: 1, invalidInput: 2 } as const;
 
@@ -44,6 +63,11 @@ interface OkPayload {
   readonly manifest: unknown;
   readonly manifestDigest: string;
   readonly ok: true;
+  readonly provenance?: {
+    readonly components: ProvenanceVerdict['components'];
+    readonly permissions: ProvenanceVerdict['permissions'];
+    readonly sbomDigest: string;
+  };
   readonly releaseId: string;
   readonly sources: readonly {
     readonly keyId: string;
@@ -53,7 +77,7 @@ interface OkPayload {
 }
 
 interface FailurePayload {
-  readonly code: ReleaseSourceRefusalCode | 'invalid-input';
+  readonly code: ReleaseSourceRefusalCode | ProvenanceRefusalCode | 'invalid-input';
   readonly message: string;
   readonly ok: false;
 }
@@ -75,14 +99,25 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+interface ProvenancePaths {
+  readonly allowlist: string;
+  readonly permissions: string;
+  readonly pins: string;
+  readonly sbom: string;
+}
+
 interface ParsedInputs {
   readonly keystorePath: string;
   readonly inputPaths: readonly string[];
+  readonly provenance: ProvenancePaths | undefined;
 }
+
+const PROVENANCE_FLAGS = ['--allowlist', '--permissions', '--sbom', '--pins'] as const;
 
 function parseArgs(argv: readonly string[]): Step<ParsedInputs> {
   let keystorePath: string | undefined;
   const inputPaths: string[] = [];
+  const provenanceByFlag = new Map<(typeof PROVENANCE_FLAGS)[number], string>();
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]!;
     if (token === '--keystore') {
@@ -97,6 +132,19 @@ function parseArgs(argv: readonly string[]): Step<ParsedInputs> {
       index += 1;
       continue;
     }
+    const flag = PROVENANCE_FLAGS.find((candidate) => candidate === token);
+    if (flag !== undefined) {
+      const value = argv[index + 1];
+      if (value === undefined || value.startsWith('-')) {
+        return { ok: false, payload: invalidInput(`${flag} requires a path argument`) };
+      }
+      if (provenanceByFlag.has(flag)) {
+        return { ok: false, payload: invalidInput(`${flag} must be given exactly once`) };
+      }
+      provenanceByFlag.set(flag, value);
+      index += 1;
+      continue;
+    }
     if (token.startsWith('-') && token.length > 1) {
       return { ok: false, payload: invalidInput(`unknown option ${token}`) };
     }
@@ -108,7 +156,26 @@ function parseArgs(argv: readonly string[]): Step<ParsedInputs> {
   if (keystorePath === undefined) {
     return { ok: false, payload: invalidInput('--keystore is required (path to the signing keystore JSON)') };
   }
-  return { ok: true, value: { keystorePath, inputPaths } };
+  let provenance: ProvenancePaths | undefined;
+  const given = PROVENANCE_FLAGS.filter((flag) => provenanceByFlag.has(flag));
+  if (given.length > 0) {
+    const missing = PROVENANCE_FLAGS.filter((flag) => !provenanceByFlag.has(flag));
+    if (missing.length > 0) {
+      return {
+        ok: false,
+        payload: invalidInput(
+          `the provenance face is atomic: ${PROVENANCE_FLAGS.join(', ')} must all be given — missing ${missing.join(', ')}`,
+        ),
+      };
+    }
+    provenance = {
+      allowlist: provenanceByFlag.get('--allowlist')!,
+      permissions: provenanceByFlag.get('--permissions')!,
+      sbom: provenanceByFlag.get('--sbom')!,
+      pins: provenanceByFlag.get('--pins')!,
+    };
+  }
+  return { ok: true, value: { keystorePath, inputPaths, provenance } };
 }
 
 /**
@@ -195,8 +262,16 @@ function outcomeFor(argv: readonly string[]): Outcome {
   }
 
   const verdict = tryAdmitMultiSourceReleaseManifest({ envelopes, keystore: keystore.value });
-  if (verdict.ok) {
-    const release = verdict.release;
+  if (!verdict.ok) {
+    return {
+      exitCode: EXIT_CODES.refused,
+      payload: { code: verdict.refusal.code, message: verdict.refusal.message, ok: false },
+    };
+  }
+
+  const release = verdict.release;
+  const provenancePaths = args.value.provenance;
+  if (provenancePaths === undefined) {
     return {
       exitCode: EXIT_CODES.ok,
       payload: {
@@ -208,9 +283,43 @@ function outcomeFor(argv: readonly string[]): Outcome {
       },
     };
   }
+
+  const allowlist = readJsonFile(provenancePaths.allowlist, 'permission allowlist');
+  if (!allowlist.ok) return { exitCode: EXIT_CODES.invalidInput, payload: allowlist.payload };
+  const permissions = readJsonFile(provenancePaths.permissions, 'declared permissions');
+  if (!permissions.ok) return { exitCode: EXIT_CODES.invalidInput, payload: permissions.payload };
+  const sbom = readJsonFile(provenancePaths.sbom, 'release sbom');
+  if (!sbom.ok) return { exitCode: EXIT_CODES.invalidInput, payload: sbom.payload };
+  const pins = readJsonFile(provenancePaths.pins, 'release pins');
+  if (!pins.ok) return { exitCode: EXIT_CODES.invalidInput, payload: pins.payload };
+
+  const provenance = verifyReleaseProvenance({
+    release,
+    allowlist: allowlist.value,
+    permissions: permissions.value,
+    sbom: sbom.value,
+    pins: pins.value,
+  });
+  if (!provenance.ok) {
+    return {
+      exitCode: EXIT_CODES.refused,
+      payload: { code: provenance.refusal.code, message: provenance.refusal.message, ok: false },
+    };
+  }
   return {
-    exitCode: EXIT_CODES.refused,
-    payload: { code: verdict.refusal.code, message: verdict.refusal.message, ok: false },
+    exitCode: EXIT_CODES.ok,
+    payload: {
+      manifest: release.manifest,
+      manifestDigest: release.manifestDigest,
+      ok: true,
+      provenance: {
+        components: provenance.verdict.components,
+        permissions: provenance.verdict.permissions,
+        sbomDigest: provenance.verdict.sbomDigest,
+      },
+      releaseId: release.releaseId,
+      sources: release.sources,
+    },
   };
 }
 
