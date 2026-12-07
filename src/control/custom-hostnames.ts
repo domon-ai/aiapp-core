@@ -14,11 +14,25 @@
  * explicit transition table (terminal — refused). Revocation takes effect
  * immediately: `resolveActiveCustomHostname` stops resolving a revoked
  * hostname on the same call, with no grace window.
+ *
+ * `verifyCustomHostnameDispatch` is the deterministic custom-hostname ->
+ * dispatch-target verifier: given a hostname, an owning appId, a resolved
+ * target address literal and an injected DNS TXT reader it re-derives the
+ * whole verdict with no network I/O — admission (RFC 1123 grammar +
+ * reserved-suffix), identity parse and target-literal parse are structural
+ * faults that throw the existing typed errors; state and policy faults return
+ * a discriminated refusal verdict in the pinned judgment order not-found ->
+ * not-owned -> not-active -> ownership-unverified -> forbidden-target. TXT
+ * ownership is re-verified against the record's current-serial challenge on
+ * every call (reader failure is fail-closed) and the target address must
+ * classify `'public'`, so a pending_dns, revoked, ownership-rotated or
+ * non-public-target mapping can never dispatch.
  */
 import { ContractError } from '../contracts/errors.js';
 import { canonicalJson, sha256Hex } from '../contracts/hash.js';
 import {
   assertCustomHostnameAdmissible,
+  classifyResolvedAddress,
   deriveHostnameOwnershipToken,
   matchOwnershipChallenge,
   ownershipTxtName,
@@ -28,8 +42,9 @@ import {
   type DnsOwnershipReason,
   type DnsOwnershipResult,
   type DnsTxtReader,
+  type ResolvedAddressClass,
 } from '../contracts/custom-hostnames.js';
-import { ID_PATTERN, expectPattern, isRecord } from '../contracts/validate.js';
+import { ID_PATTERN, expectPattern, fmt, isRecord } from '../contracts/validate.js';
 
 const APP_ID_DESCRIPTION =
   'an app id matching /^[a-z][a-z0-9-]*$/ (lowercase ASCII letter first, then lowercase letters, digits or hyphens)';
@@ -262,4 +277,116 @@ export function resolveActiveCustomHostname(
 ): CustomHostnameRecord | undefined {
   const record = getCustomHostnameRecord(registry, hostname);
   return record?.status === 'active' ? record : undefined;
+}
+
+/**
+ * Refusal vocabulary of the dispatch verifier. `not-found` (no slot),
+ * `not-owned` (slot held by another appId), `not-active` (still `pending_dns`
+ * or already `revoked`), `ownership-unverified` (current-serial TXT challenge
+ * no longer matches over the injected reader, fail-closed on reader
+ * failure) and `forbidden-target` (resolved target address classifies into a
+ * non-public SSRF segment).
+ */
+export type CustomHostnameDispatchRefusal =
+  | { readonly reason: 'not-found' }
+  | { readonly reason: 'not-owned'; readonly ownedBy: string }
+  | { readonly reason: 'not-active'; readonly status: CustomHostnameStatus }
+  | { readonly reason: 'ownership-unverified'; readonly dns: DnsOwnershipResult }
+  | { readonly reason: 'forbidden-target'; readonly addressClass: ResolvedAddressClass };
+
+export type CustomHostnameDispatchVerdict =
+  | {
+      readonly dispatch: true;
+      readonly hostname: string;
+      readonly appId: string;
+      readonly record: CustomHostnameRecord;
+      readonly targetAddress: string;
+      readonly addressClass: 'public';
+    }
+  | {
+      readonly dispatch: false;
+      readonly hostname: string;
+      readonly appId: string;
+      readonly refusal: CustomHostnameDispatchRefusal;
+    };
+
+/**
+ * Deterministic dispatch verification of one custom-hostname -> dispatch-
+ * target mapping entry. No network I/O: the TXT challenge is read through the
+ * injected `DnsTxtReader` and the target address arrives as a resolved
+ * literal, so the verdict is a pure function of (registry slot state, TXT
+ * records, address, appId). Structural faults throw — hostname grammar or
+ * reserved suffix (`assertCustomHostnameAdmissible`), malformed appId and a
+ * non-string or malformed target address literal — while every state or
+ * policy fault is a refusal verdict in the pinned judgment order above.
+ */
+export async function verifyCustomHostnameDispatch(
+  registry: CustomHostnameRegistry,
+  input: {
+    readonly hostname: unknown;
+    readonly appId: unknown;
+    readonly targetAddress: unknown;
+    readonly reader: DnsTxtReader;
+  },
+): Promise<CustomHostnameDispatchVerdict> {
+  const hostname = assertCustomHostnameAdmissible(input.hostname, 'customHostname');
+  const appId = parseAppId(input.appId);
+  if (typeof input.targetAddress !== 'string') {
+    throw new ContractError(
+      `verifyCustomHostnameDispatch: targetAddress must be a resolved IP literal string, got ${fmt(input.targetAddress)}`,
+    );
+  }
+  const addressClass = classifyResolvedAddress(input.targetAddress, 'dispatch.targetAddress');
+  const slots = requireSlots(registry);
+  const refuse = (refusal: CustomHostnameDispatchRefusal): CustomHostnameDispatchVerdict => ({
+    dispatch: false,
+    hostname,
+    appId,
+    refusal,
+  });
+  const slot = slots.get(hostname);
+  if (!slot) return refuse({ reason: 'not-found' });
+  if (slot.record.appId !== appId) return refuse({ reason: 'not-owned', ownedBy: slot.record.appId });
+  if (slot.record.status !== 'active') return refuse({ reason: 'not-active', status: slot.record.status });
+
+  let records: readonly string[];
+  try {
+    records = await input.reader.readTxtRecords(slot.challenge.txtName);
+  } catch {
+    return refuse({
+      reason: 'ownership-unverified',
+      dns: {
+        verified: false,
+        reason: 'reader-unavailable',
+        expectedTxtName: slot.challenge.txtName,
+        expectedTxtValue: slot.challenge.txtValue,
+      },
+    });
+  }
+  const matched = matchOwnershipChallenge(slot.challenge.txtValue, records);
+  const dnsReason: DnsOwnershipReason = matched
+    ? 'match'
+    : records.length === 0
+      ? 'no-txt-records'
+      : 'token-not-found';
+  if (!matched) {
+    return refuse({
+      reason: 'ownership-unverified',
+      dns: {
+        verified: false,
+        reason: dnsReason,
+        expectedTxtName: slot.challenge.txtName,
+        expectedTxtValue: slot.challenge.txtValue,
+      },
+    });
+  }
+  if (addressClass !== 'public') return refuse({ reason: 'forbidden-target', addressClass });
+  return {
+    dispatch: true,
+    hostname,
+    appId,
+    record: slot.record,
+    targetAddress: input.targetAddress,
+    addressClass: 'public',
+  };
 }

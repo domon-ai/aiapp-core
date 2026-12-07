@@ -637,7 +637,7 @@ test.describe('P34 Facet E — 解析后 IP 复核（SSRF/环回阻断）', () =
       ['3fff:ffff::1', 'public'],
       ['4000::1', 'reserved'],
       ['5fff::1', 'reserved'],
-      ['100::1', 'reserved'],
+      ['100::1', 'discard'],
     ];
     for (const [ip, expected] of cases) {
       expect(classifyResolvedAddress(ip), ip).toBe(expected);

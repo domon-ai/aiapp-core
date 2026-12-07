@@ -33,7 +33,13 @@
  * 0.0.0.0/8, multicast, ULA, documentation 2001:db8::/32, and the deprecated
  * transition ranges 6to4 2002::/16 and Teredo 2001:0::/32 blocked wholesale.
  * 6to4/Teredo embedded-v4 unwrapping is deliberately not performed; the
- * whole range is refused (conservative, disclosed in SPEC).
+ * whole range is refused (conservative, disclosed in SPEC). The parity wave
+ * adds the named residual segments 198.18.0.0/15 (RFC 2544 benchmarking),
+ * 192.0.0.0/24 (IETF protocol assignments) and 100::/64 (RFC 6666
+ * discard-only) and pins multicast (v4 224.0.0.0/4, v6 ff00::/8) with
+ * identical policy semantics across families: mapped-v4 and NAT64 tails
+ * reclassify through the IPv4 table, so an embedded segment inherits exactly
+ * its native policy.
  */
 import { ContractError } from './errors.js';
 import { sha256Hex } from './hash.js';
@@ -82,6 +88,9 @@ export type ResolvedAddressClass =
   | 'link-local'
   | 'cgnat'
   | 'test-net'
+  | 'benchmarking'
+  | 'ietf-protocol'
+  | 'discard'
   | 'reserved'
   | 'broadcast'
   | 'multicast'
@@ -453,6 +462,8 @@ function classifyIPv4(octets: readonly number[]): ResolvedAddressClass {
   if ((a === 192 && b === 0 && c === 2) || (a === 198 && b === 51 && c === 100) || (a === 203 && b === 0 && c === 113)) {
     return 'test-net';
   }
+  if (a === 192 && b === 0 && c === 0) return 'ietf-protocol';
+  if (a === 198 && (b === 18 || b === 19)) return 'benchmarking';
   if (a === 255 && b === 255 && c === 255 && d === 255) return 'broadcast';
   if (a >= 240) return 'reserved';
   if (a >= 224) return 'multicast';
@@ -479,6 +490,7 @@ function classifyIPv6(groups: readonly number[]): ResolvedAddressClass {
   if (g0 === 0x2001 && g1 === 0x0000) return 'teredo';
   if (g0 === 0x2001 && g1 === 0x0db8) return 'documentation';
   if (g0 === 0x2002) return '6to4';
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return 'discard';
   if ((g0 & 0xfe00) === 0xfc00) return 'private';
   if ((g0 & 0xffc0) === 0xfe80) return 'link-local';
   if ((g0 & 0xff00) === 0xff00) return 'multicast';
@@ -492,7 +504,7 @@ function parseIPv6Groups(s: string): number[] | undefined {
   if (parts.length > 2) return undefined;
   const compressed = parts.length === 2;
   const head = parts[0]!;
-  const tail = parts[parts.length - 1]!;
+  const tail = compressed ? parts[1]! : '';
   const headGroups = head.length === 0 ? [] : head.split(':');
   const tailGroups = tail.length === 0 ? [] : tail.split(':');
   let dotted: string | undefined;
