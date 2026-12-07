@@ -32,7 +32,6 @@ import type {
   CompositionLock,
   CompositionLockClassification,
   Digest,
-  DshKernelPin,
   KernelAbiIdentity,
   KernelExecutionModule,
   KernelExecutionModuleInput,
@@ -977,33 +976,4 @@ export function requireKernelV1Lock(
     );
   }
   return { ...lock, kernelIdentity };
-}
-
-/** Type-assertion form of {@link requireKernelV1Lock}. */
-export function assertNotHistoricalLock(
-  lock: CompositionLock,
-  where = 'composition-lock',
-): asserts lock is KernelV1CompositionLock {
-  requireKernelV1Lock(lock, where);
-}
-
-/**
- * Project a validated `kernel-v1` {@link KernelIdentity} down to the legacy R6
- * {@link DshKernelPin} shape using `executionTarget.kernelArtifactSha256`
- * (the actual target-executed kernel digest, never raw upstream bytes if
- * transformed and never `sdk.digest`).
- */
-export function deriveLegacyDshKernelPin(
-  identity: KernelIdentity,
-  options?: KernelIdentityValidationOptions,
-): DshKernelPin {
-  const validated = parseKernelIdentity(identity, options, 'kernelIdentity');
-  return {
-    upstreamTag: validated.upstream.tag,
-    version: validated.upstream.version,
-    commit: validated.upstream.commit,
-    pluginInterfaceVersion: validated.abi.pluginInterfaceVersion,
-    runtimeArtifactSha256: validated.executionTarget.kernelArtifactSha256,
-    ...(validated.sdk !== undefined ? { sdkSha256: validated.sdk.digest } : {}),
-  };
 }

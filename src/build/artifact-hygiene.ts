@@ -10,6 +10,21 @@ const HOST_PATH_PREFIXES: readonly string[] = [
 ];
 const RAW_BUILD_REPORT_NAMES: ReadonlySet<string> = new Set(['frontend-build.json', 'build-manifest.json']);
 
+const HOST_PATH_LIKE_RE = new RegExp(
+  `(?:\\/(?:${HOST_PATH_PREFIXES.map((prefix) => prefix.slice(1, -1)).join('|')})\\/[^\\s"'\`),;:\\]]*)` +
+    `|[A-Za-z]:\\\\[^\\s"']+`,
+  'g',
+);
+
+/**
+ * The build error face follows the same host-path policy as the artifacts it
+ * produces: thrown diagnostics carry named codes and safe context (declared
+ * relative entries, plugin ids, digests) and never a host filesystem path.
+ */
+export function redactHostPaths(text: string): string {
+  return text.replace(HOST_PATH_LIKE_RE, '<host-path>');
+}
+
 export type ArtifactHygieneViolation =
   | { readonly kind: 'sourcemap'; readonly path: string }
   | { readonly kind: 'env_file'; readonly path: string }
@@ -83,7 +98,9 @@ export function auditArtifactTree(args: AuditArtifactTreeArgs): ArtifactHygieneR
       entries = readdirSync(dir, { withFileTypes: true });
     } catch (err) {
       throw new ContractError(
-        `auditArtifactTree: cannot read artifact tree directory ${relDir === '' ? rootDir : relDir}: ${errText(err)}`,
+        redactHostPaths(
+          `auditArtifactTree: cannot read artifact tree directory ${relDir === '' ? rootDir : relDir}: ${errText(err)}`,
+        ),
       );
     }
     for (const entry of entries) {
@@ -114,7 +131,7 @@ export function auditArtifactTree(args: AuditArtifactTreeArgs): ArtifactHygieneR
   try {
     statSync(rootDir);
   } catch (err) {
-    throw new ContractError(`auditArtifactTree: artifact tree root is missing or unreadable at ${rootDir}: ${errText(err)}`);
+    throw new ContractError(redactHostPaths(`auditArtifactTree: artifact tree root is missing or unreadable at ${rootDir}: ${errText(err)}`));
   }
   visit(rootDir, '');
   violations.sort(compareViolations);
@@ -150,9 +167,11 @@ export function assertArtifactTreeHygiene(args: AuditArtifactTreeArgs): Artifact
   if (report.violations.length > 0) {
     const lines = report.violations.map(formatArtifactHygieneViolation);
     throw new ContractError(
-      `artifact hygiene gate: ${String(report.violations.length)} violation(s) in artifact tree at ` +
-        `${report.rootDir}: unapproved or tainted artifact tree entries; packaging and verification are blocked:\n` +
-        `  - ${lines.join('\n  - ')}`,
+      redactHostPaths(
+        `artifact hygiene gate: ${String(report.violations.length)} violation(s) in artifact tree at ` +
+          `${report.rootDir}: unapproved or tainted artifact tree entries; packaging and verification are blocked:\n` +
+          `  - ${lines.join('\n  - ')}`,
+      ),
     );
   }
   return report;

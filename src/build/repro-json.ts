@@ -13,6 +13,7 @@
 //   serializes to identical bytes no matter how the caller's objects were
 //   assembled, which is what makes the committed lock reproducible.
 import { ContractError } from '../contracts/index.js';
+import { redactHostPaths } from './artifact-hygiene.js';
 
 const POLLUTION_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -32,7 +33,7 @@ function assertNoPollutionKeys(value: unknown, where: string, file: string, what
   for (const key of Object.getOwnPropertyNames(value)) {
     if (POLLUTION_KEYS.has(key)) {
       throw new ContractError(
-        `${what} (${file}) carries the prototype-pollution key "${key}" at ${where}; refusing to parse`,
+        `${what} (${redactHostPaths(file)}) carries the prototype-pollution key "${key}" at ${where}; refusing to parse`,
       );
     }
     if (Object.hasOwn(value, key) && Object.prototype.propertyIsEnumerable.call(value, key)) {
@@ -48,7 +49,7 @@ export function parseJsonText(text: string, file: string, what: string): unknown
     parsed = JSON.parse(text) as unknown;
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    throw new ContractError(`cannot parse ${what} (${file}) as JSON: ${reason}`);
+    throw new ContractError(`cannot parse ${what} (${redactHostPaths(file)}) as JSON: ${reason}`);
   }
   assertNoPollutionKeys(parsed, 'root', file, what);
   return parsed;

@@ -42,6 +42,7 @@ import {
   verifyPackageDependencyLockIntegrity,
 } from '../contracts/index.js';
 import { parseJsonText, stableJsonStringify } from './repro-json.js';
+import { redactHostPaths } from './artifact-hygiene.js';
 import type {
   AppAssembledExportRef,
   AppDeclaration,
@@ -541,7 +542,7 @@ export async function buildLockedPackageExport(
   if (st === undefined || !st.isFile()) {
     throw new ContractError(
       `plugin "${manifest.id}" (version ${manifest.version}): export "${opts.exportName}" entry does not exist ` +
-        `(plugin.json entry: "${decl.entry}", resolved: ${entryAbs})`,
+        `(plugin.json entry: "${decl.entry}", resolved: ${pluginRelativePath(pluginDir, entryAbs)})`,
     );
   }
 
@@ -1473,14 +1474,18 @@ async function resolvePlugins(
     );
     if (manifest.id !== ref.id) {
       throw new ContractError(
-        `plugin id mismatch: app.json selects "${ref.id}" (version ${ref.version}) ` +
-          `but ${manifestPath} declares id "${manifest.id}"`,
+        redactHostPaths(
+          `plugin id mismatch: app.json selects "${ref.id}" (version ${ref.version}) ` +
+            `but ${manifestPath} declares id "${manifest.id}"`,
+        ),
       );
     }
     if (manifest.version !== ref.version) {
       throw new ContractError(
-        `plugin version mismatch: app.json selects "${ref.id}" version ${ref.version} ` +
-          `but ${manifestPath} declares version "${manifest.version}"`,
+        redactHostPaths(
+          `plugin version mismatch: app.json selects "${ref.id}" version ${ref.version} ` +
+            `but ${manifestPath} declares version "${manifest.version}"`,
+        ),
       );
     }
 
@@ -1506,7 +1511,7 @@ async function resolvePlugins(
       if (st === undefined || !st.isFile()) {
         throw new ContractError(
           `plugin "${ref.id}" (version ${ref.version}): export "${name}" entry does not exist ` +
-            `(plugin.json entry: "${decl.entry}", resolved: ${entryAbs})`,
+            `(plugin.json entry: "${decl.entry}", resolved: ${pluginRelativePath(pluginDir, entryAbs)})`,
         );
       }
       await verifyEntryInsidePluginDir(
@@ -1651,6 +1656,10 @@ function requireMaterializedHostInterfaceVersion(
   return interfaceVersion;
 }
 
+function pluginRelativePath(pluginDir: string, absPath: string): string {
+  return path.relative(pluginDir, absPath).split(path.sep).join('/');
+}
+
 async function verifyEntryInsidePluginDir(
   pluginDir: string,
   entryAbs: string,
@@ -1659,12 +1668,12 @@ async function verifyEntryInsidePluginDir(
   const baseReal = await realpath(pluginDir).catch(() => pluginDir);
   const entryReal = await realpath(entryAbs).catch(() => undefined);
   if (entryReal === undefined) {
-    throw new ContractError(`${label}: entry cannot be resolved on disk (${entryAbs})`);
+    throw new ContractError(`${label}: entry cannot be resolved on disk (${pluginRelativePath(pluginDir, entryAbs)})`);
   }
   const rel = path.relative(baseReal, entryReal);
   if (rel.length === 0 || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
     throw new ContractError(
-      `${label}: entry resolves through a symlink outside the plugin directory (${entryReal})`,
+      `${label}: entry resolves through a symlink outside the plugin directory (${redactHostPaths(entryReal)})`,
     );
   }
 }
@@ -1764,7 +1773,7 @@ async function resolvePublicPageTargets(
       if (st === undefined || !st.isFile()) {
         throw new ContractError(
           `plugin "${plugin.ref.id}" (version ${plugin.ref.version}): publicPage "${decl.path}" export "${decl.exportName}" entry does not exist ` +
-            `(plugin.json entry: "${entry.entry}", resolved: ${entryAbs})`,
+            `(plugin.json entry: "${entry.entry}", resolved: ${pluginRelativePath(plugin.pluginDir, entryAbs)})`,
         );
       }
       await verifyEntryInsidePluginDir(
@@ -2052,7 +2061,7 @@ function enforceSlotConstraints(
   if (totalShells > 1) {
     const desc = [
       ...selection.shells.map(
-        (s) => `plugin "${s.ref.id}" (version ${s.ref.version}) export "${s.name}" -> ${s.entryAbs}`,
+        (s) => `plugin "${s.ref.id}" (version ${s.ref.version}) export "${s.name}" -> ${redactHostPaths(s.entryAbs)}`,
       ),
       ...assembledShells.map(
         (a) =>
@@ -2068,7 +2077,7 @@ function enforceSlotConstraints(
   if (totalPublicDetails > 1) {
     const desc = [
       ...selection.publicDetails.map(
-        (d) => `plugin "${d.ref.id}" (version ${d.ref.version}) export "${d.name}" -> ${d.entryAbs}`,
+        (d) => `plugin "${d.ref.id}" (version ${d.ref.version}) export "${d.name}" -> ${redactHostPaths(d.entryAbs)}`,
       ),
       ...assembledPublicDetails.map(
         (a) =>
@@ -2099,7 +2108,7 @@ function enforceSlotConstraints(
   if (totalHosts > 1) {
     const desc = [
       ...selection.hosts.map(
-        (h) => `plugin "${h.ref.id}" (version ${h.ref.version}) export "${h.name}" -> ${h.entryAbs}`,
+        (h) => `plugin "${h.ref.id}" (version ${h.ref.version}) export "${h.name}" -> ${redactHostPaths(h.entryAbs)}`,
       ),
       ...assembledHosts.map(
         (a) =>
@@ -2261,7 +2270,7 @@ function enforceSlotConstraints(
 
 function slotConflictMessage(appId: string, kind: ExportKind, selected: SelectedExport[]): string {
   const list = selected
-    .map((s) => `plugin "${s.ref.id}" (version ${s.ref.version}) export "${s.name}" -> ${s.entryAbs}`)
+    .map((s) => `plugin "${s.ref.id}" (version ${s.ref.version}) export "${s.name}" -> ${redactHostPaths(s.entryAbs)}`)
     .join('; ');
   return (
     `${kind} slot conflict in app "${appId}": ${selected.length} selected exports have kind "${kind}" ` +
@@ -2393,7 +2402,7 @@ async function readFileOrContractError(file: string, intro: string): Promise<str
     return await readFile(file, 'utf8');
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    throw new ContractError(`${intro} at ${file}: ${reason}`);
+    throw new ContractError(redactHostPaths(`${intro} at ${file}: ${reason}`));
   }
 }
 

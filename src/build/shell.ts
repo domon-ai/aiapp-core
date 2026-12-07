@@ -39,6 +39,7 @@ import { inflateSync } from 'node:zlib';
 
 import { canonicalJson, ContractError, digestOf } from '../contracts/index.js';
 import type { AppServiceRef, Digest } from '../contracts/index.js';
+import { redactHostPaths } from './artifact-hygiene.js';
 
 /** Conservative single-PNG raw byte limit (64 KiB). */
 export const SHELL_PNG_MAX_BYTES = 64 * 1024;
@@ -1024,13 +1025,15 @@ function checkUniversalTagAttrs(tag: TagInfo, violations: Violation[]): void {
 function throwIfViolations(html: string, ctx: ShellSourceContext, violations: Violation[]): void {
   const unique = dedupeOverlaps(violations);
   if (unique.length > 0) {
-    const where = `plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) export "${ctx.exportName}" (${ctx.sourcePath})`;
+    const where = `plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) export "${ctx.exportName}" (${redactHostPaths(ctx.sourcePath)})`;
     const details = unique.map((v, i) => {
       const { line, col } = lineColOf(html, v.index);
       return `  [${i + 1}] line ${line}, column ${col}: ${v.message} (text: ${JSON.stringify(snippetOf(html, v))})`;
     });
     throw new ContractError(
-      `shell static constraints violated for ${where}: ${unique.length} violation(s)\n${details.join('\n')}`,
+      redactHostPaths(
+        `shell static constraints violated for ${where}: ${unique.length} violation(s)\n${details.join('\n')}`,
+      ),
     );
   }
 }
@@ -2407,7 +2410,7 @@ function injectJsonManifestScript(
   if (last === undefined || last.index === undefined) {
     throw new ContractError(
       `cannot assemble index.html for plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) ` +
-        `export "${ctx.exportName}" (${ctx.sourcePath}): the shell has no </body> tag to inject the ${label} before`,
+        `export "${ctx.exportName}" (${redactHostPaths(ctx.sourcePath)}): the shell has no </body> tag to inject the ${label} before`,
     );
   }
   const json = canonicalJson(payload).replace(/</g, '\\u003c');
@@ -2434,7 +2437,7 @@ export function injectClientScript(html: string, clientHex: string, ctx: ShellSo
   if (last === undefined || last.index === undefined) {
     throw new ContractError(
       `cannot assemble index.html for plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) ` +
-        `export "${ctx.exportName}" (${ctx.sourcePath}): the shell has no </body> tag to inject the client module script before`,
+        `export "${ctx.exportName}" (${redactHostPaths(ctx.sourcePath)}): the shell has no </body> tag to inject the client module script before`,
     );
   }
   const integrity = `sha256-${Buffer.from(clientHex, 'hex').toString('base64')}`;

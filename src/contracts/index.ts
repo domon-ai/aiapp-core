@@ -23,8 +23,7 @@
  * - Kernel identity & module graph: normalizeKernelModuleName,
  *   buildKernelExecutionModules, computeModuleGraphDigest,
  *   verifyExecutionModulesAgainstIdentity, computeKernelHostCacheKey,
- *   classifyCompositionLock, requireKernelV1Lock, assertNotHistoricalLock,
- *   deriveLegacyDshKernelPin
+ *   classifyCompositionLock, requireKernelV1Lock
  * - Cross-document pinning: assertExactVersionMatch (exact version or refuse,
  *   no fallback)
  * - Multi-source release manifests: signReleaseSourceManifest /
@@ -59,7 +58,6 @@
  *   redirect_uri binding, mandatory state with identity echo, append-only
  *   consent judgment where a deny is never silently flipped into a grant;
  *   every semantic refusal is a named 400)
- * - Build-time disk verification: verifyPluginManifestEntriesOnDisk
  * - AppData capability contract: parseAppDataQuotaDecl, createAppDataStore,
  *   openAppDataScope, parseAppDataKey, validateAppDataValue, AppDataLimitError
  *   (per-(appId,userId) key-space isolation, declarative byte quotas, 413/429
@@ -90,7 +88,6 @@ export * from './permission-policy.js';
 export * from './errors.js';
 export * from './hash.js';
 export * from './kernel.js';
-export * from './on-disk.js';
 export * from './parse.js';
 export * from './plugin-manifest.js';
 export * from './release-manifest-sources.js';

@@ -24,6 +24,7 @@ import type {
   PublishedExportInput,
   SharedExternalEntry,
 } from '../contracts/index.js';
+import { redactHostPaths } from './artifact-hygiene.js';
 import type { BuildTarget } from './module-map.js';
 
 /** Identifies the export being bundled, for error messages. */
@@ -248,14 +249,14 @@ async function runBundle(
     }
     throw new ContractError(
       `bundling failed for plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) ` +
-        `export "${ctx.exportName}" entry ${ctx.entryAbs}: ${describeEsbuildError(error)}`,
+        `export "${ctx.exportName}" entry ${entryRel}: ${redactHostPaths(describeEsbuildError(error))}`,
     );
   }
   const output = result.outputFiles?.[0];
   if (output === undefined) {
     throw new ContractError(
       `bundling produced no output for plugin "${ctx.pluginId}" (version ${ctx.pluginVersion}) ` +
-        `export "${ctx.exportName}" entry ${ctx.entryAbs}`,
+        `export "${ctx.exportName}" entry ${entryRel}`,
     );
   }
   return sanitizeBundleBytes(output.contents);
