@@ -38,7 +38,18 @@
  *   hotSwapPermissionPolicySet, reloadPermissionPolicySet (atomic hot-reload,
  *   initiation-time evidence, reload-failure rollback, monotonic revisions)
  * - Build-time disk verification: verifyPluginManifestEntriesOnDisk
+ * - AppData capability contract: parseAppDataQuotaDecl, createAppDataStore,
+ *   openAppDataScope, parseAppDataKey, validateAppDataValue, AppDataLimitError
+ *   (per-(appId,userId) key-space isolation, declarative byte quotas, 413/429
+ *   joint error semantics with pinned judgment order, recursive
+ *   prototype-pollution refusals, fail-closed quota parsing)
+ * - Secrets capability contract: createSecretsVault, putSecret,
+ *   listSecretMeta, querySecretMeta, deleteSecret, formatSecretAuditLine,
+ *   parseSecretsNamespace, parseSecretName (write-only metadata surface, no
+ *   read-back API, deterministic domain-separated fingerprints, plaintext
+ *   never echoed on any output or error path)
  */
+export * from './appdata.js';
 export * from './cross-plugin-permission.js';
 export * from './permission-policy.js';
 export * from './errors.js';
@@ -48,6 +59,7 @@ export * from './on-disk.js';
 export * from './parse.js';
 export * from './plugin-manifest.js';
 export * from './release-manifest-sources.js';
+export * from './secrets.js';
 export * from './types.js';
 export * from './version-range.js';
 export * from './versioning.js';
