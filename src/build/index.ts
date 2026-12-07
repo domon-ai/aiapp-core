@@ -150,6 +150,12 @@ export type {
   ManifestSigningKeystore,
   SignedManifestEnvelope,
 } from './manifest-signing.js';
+import {
+  DevArtifactProductionLeakError,
+  gateProductionAssemblyArtifacts,
+} from './dev-profile-guard.js';
+export { DevArtifactProductionLeakError, gateProductionAssemblyArtifacts };
+export type { AssemblyArtifactPlan } from './dev-profile-guard.js';
 
 /** Version of the esbuild bundler that buildApp records in build-info.json traces. */
 export {

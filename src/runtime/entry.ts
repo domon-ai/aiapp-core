@@ -158,3 +158,5 @@ export interface DevServerOptions {
 }
 
 export { startDevServer } from './server.js';
+export { evaluateDevOnlyDispatchGate } from './dev-profile-gate.js';
+export type { DevOnlyDispatchGateVerdict } from './dev-profile-gate.js';

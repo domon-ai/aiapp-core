@@ -70,6 +70,19 @@ export type {
   ReleaseManifestConformanceInput,
 } from './host-conformance/release-manifest.js';
 
+export { DEV_PROD_DIAGNOSTIC_SEVERITIES, DEV_PROD_PROD_SEMANTICS, validateDevProdSchemaConsistency } from './host-conformance/dev-prod-schema.js';
+export type {
+  DevProdDiagnostic,
+  DevProdPolicyEntry,
+  DevProdProdSemantics,
+  DevProdSeverity,
+  DevSchemaDoc,
+  DevSchemaFieldDecl,
+  DevSchemaFieldPresence,
+  ProdSchemaDoc,
+  ProdSchemaFieldDecl,
+} from './host-conformance/dev-prod-schema.js';
+
 export interface HostConformanceInputs {
   readonly appdata?: AppDataConformanceInput;
   readonly secrets?: SecretsConformanceInput;

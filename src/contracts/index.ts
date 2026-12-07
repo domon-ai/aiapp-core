@@ -37,6 +37,11 @@
  * - Cross-plugin permission policy sets: createPermissionPolicySet,
  *   hotSwapPermissionPolicySet, reloadPermissionPolicySet (atomic hot-reload,
  *   initiation-time evidence, reload-failure rollback, monotonic revisions)
+ * - Plugin devProfile contract: parseDevProfile, parseRuntimeMode
+ *   (exact-key discriminated union admitting exactly `runtimeMode:
+ *   'dev-only'`), judgeDevOnlyAdmission (the single shared judgment behind
+ *   BOTH production zero-leak doors — build-time release assembly refusal and
+ *   runtime dispatch 403 — pinned code `dev-only-artifact-outside-dev`)
  * - Build-time disk verification: verifyPluginManifestEntriesOnDisk
  * - AppData capability contract: parseAppDataQuotaDecl, createAppDataStore,
  *   openAppDataScope, parseAppDataKey, validateAppDataValue, AppDataLimitError
@@ -60,6 +65,7 @@
  */
 export * from './appdata.js';
 export * from './cross-plugin-permission.js';
+export * from './dev-profile.js';
 export * from './custom-hostnames.js';
 export * from './permission-policy.js';
 export * from './errors.js';
