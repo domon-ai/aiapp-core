@@ -1157,9 +1157,7 @@ export function classifyExportImpact(
     }
   }
 
-  // -------------------------------------------------------------------------
   // Registration-missing short-circuit for impactedApps
-  // -------------------------------------------------------------------------
   const impactedApps: ImpactedApp[] = [];
   const impactedAppIdSet = new Set<string>();
   const orphanUnregisteredAppIds = new Set<string>();
@@ -1301,10 +1299,8 @@ export function classifyExportImpact(
     }
   }
 
-  // -------------------------------------------------------------------------
   // Classify notImpacted[] (apps with releases in the catalog that do not
   // depend on the target export). Managed service calls NEVER enter impactedApps.
-  // -------------------------------------------------------------------------
   const providerAppId = registration?.providerAppId ?? null;
   const revokedServices = input.revokedAppServices ?? [];
 
