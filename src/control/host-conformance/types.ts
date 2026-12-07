@@ -16,7 +16,12 @@
 import { ContractError } from '../../contracts/errors.js';
 import { canonicalJson } from '../../contracts/hash.js';
 
-export type HostCapability = 'appdata' | 'secrets' | 'custom-hostnames' | 'release-manifest';
+export type HostCapability =
+  | 'appdata'
+  | 'secrets'
+  | 'custom-hostnames'
+  | 'release-manifest'
+  | 'dev-profile-isolate';
 
 export interface ConformanceCheckPass {
   readonly outcome: 'pass';

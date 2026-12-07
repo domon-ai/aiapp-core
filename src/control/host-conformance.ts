@@ -1,7 +1,8 @@
 /**
  * Host Conformance Test Kit (barrel): deterministic, structured conformance
  * suites for host adapters of the four capabilities — AppData, Secrets,
- * CustomHostnames and ReleaseManifest.
+ * CustomHostnames and ReleaseManifest — plus the P42 devProfile /
+ * PluginIsolateDispatcher admission-consistency suite.
  *
  * Every suite takes the adapter under test via `ConformanceAdapterSource`
  * (a factory receiving the kit's deterministic clock, or a ready instance
@@ -17,6 +18,11 @@ import { runAppDataHostConformance, type AppDataConformanceInput } from './host-
 import { runSecretsConformance, type SecretsConformanceInput } from './host-conformance/secrets.js';
 import { runCustomHostnamesConformance, type CustomHostnamesConformanceInput } from './host-conformance/custom-hostnames.js';
 import { runReleaseManifestConformance, type ReleaseManifestConformanceInput } from './host-conformance/release-manifest.js';
+import {
+  runDevProfileIsolateConsistency,
+  type DevProfileIsolateConsistencyFaces,
+  type DevProfileIsolateConsistencyInput,
+} from './host-conformance/dev-profile-isolate.js';
 
 export {
   CONFORMANCE_CLOCK_EPOCH_SECONDS,
@@ -83,11 +89,18 @@ export type {
   ProdSchemaFieldDecl,
 } from './host-conformance/dev-prod-schema.js';
 
+export { runDevProfileIsolateConsistency, createDefaultDevProfileIsolateFaces } from './host-conformance/dev-profile-isolate.js';
+export type {
+  DevProfileIsolateConsistencyFaces,
+  DevProfileIsolateConsistencyInput,
+} from './host-conformance/dev-profile-isolate.js';
+
 export interface HostConformanceInputs {
   readonly appdata?: AppDataConformanceInput;
   readonly secrets?: SecretsConformanceInput;
   readonly customHostnames?: CustomHostnamesConformanceInput;
   readonly releaseManifest?: ReleaseManifestConformanceInput;
+  readonly devProfileIsolate?: DevProfileIsolateConsistencyInput;
 }
 
 /** Run any subset of the capability suites in fixed capability order. */
@@ -97,5 +110,8 @@ export async function runHostConformance(inputs: HostConformanceInputs): Promise
   if (inputs.secrets !== undefined) reports.push(await runSecretsConformance(inputs.secrets));
   if (inputs.customHostnames !== undefined) reports.push(await runCustomHostnamesConformance(inputs.customHostnames));
   if (inputs.releaseManifest !== undefined) reports.push(await runReleaseManifestConformance(inputs.releaseManifest));
+  if (inputs.devProfileIsolate !== undefined) {
+    reports.push(await runDevProfileIsolateConsistency(inputs.devProfileIsolate));
+  }
   return reports;
 }

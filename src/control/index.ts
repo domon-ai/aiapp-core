@@ -614,11 +614,13 @@ export {
   resolveConformanceAdapter,
   runConformanceChecks,
   runCustomHostnamesConformance,
+  runDevProfileIsolateConsistency,
   runHostConformance,
   runAppDataHostConformance,
   runReleaseManifestConformance,
   runSecretsConformance,
   toAdapterSource,
+  createDefaultDevProfileIsolateFaces,
 } from './host-conformance.js';
 export type {
   AppDataConformanceInput,
@@ -647,4 +649,25 @@ export type {
   HostConformanceInputs,
   ReleaseManifestConformanceInput,
   SecretsConformanceInput,
+  DevProfileIsolateConsistencyFaces,
+  DevProfileIsolateConsistencyInput,
 } from './host-conformance.js';
+
+// App OAuth provider control plane (P42): the stateful authorizer over the
+// pure app-oauth contract judgments — registered clients, the append-only
+// consent ledger, one-time authorization codes with replay revocation
+// linkage, and refresh/access token records stored as domain-separated
+// digests with immediate revocation (all time and entropy injected).
+export { createAppOAuthAuthorizer, createAppOAuthConsentLedger } from './app-oauth.js';
+export type {
+  AppOAuthAuthorizer,
+  AppOAuthAuthorizerDeps,
+  AppOAuthAuthorizeOutcome,
+  AppOAuthClock,
+  AppOAuthConsentLedger,
+  AppOAuthEntropySource,
+  AppOAuthRefreshOutcome,
+  AppOAuthRevocationOutcome,
+  AppOAuthTokenOutcome,
+  AppOAuthTokenVerification,
+} from './app-oauth.js';

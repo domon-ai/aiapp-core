@@ -49,6 +49,16 @@
  *   shape provably admits no source-like field — with domain-separated
  *   consent tokens, whitelisted capability minimization and SHA-256 digest
  *   pins; every refusal is a named 403)
+ * - App OAuth provider contract: parseAppOAuthClient,
+ *   parseAppOAuthAuthorizeRequest, parseAppOAuthScopeList,
+ *   parseAppOAuthRedirectUri, parseAppOAuthConsentRecord,
+ *   derivePkceCodeChallenge, judgeAuthorizePkce, judgePkceVerifier,
+ *   judgeScopeAdmission, judgeRedirectUriBinding, judgeConsentLedgerDecision
+ *   (PKCE S256 pinned with plain/unknown methods refused by name, registered
+ *   -scope subset discipline with sort normalization, byte-exact
+ *   redirect_uri binding, mandatory state with identity echo, append-only
+ *   consent judgment where a deny is never silently flipped into a grant;
+ *   every semantic refusal is a named 400)
  * - Build-time disk verification: verifyPluginManifestEntriesOnDisk
  * - AppData capability contract: parseAppDataQuotaDecl, createAppDataStore,
  *   openAppDataScope, parseAppDataKey, validateAppDataValue, AppDataLimitError
@@ -71,6 +81,7 @@
  *   admission gate, resolved-address SSRF segment classification)
  */
 export * from './appdata.js';
+export * from './app-oauth.js';
 export * from './cross-plugin-permission.js';
 export * from './dev-profile.js';
 export * from './custom-hostnames.js';
