@@ -837,7 +837,7 @@ async function disposeGatewayQuietly(gateway: LoaderGateway): Promise<void> {
  * the gateway) and then the gateway itself. Never throws: a dispose failure is
  * logged and the remaining resources are still disposed.
  */
-export async function disposeExecutors(state: RuntimeState): Promise<void> {
+async function disposeExecutors(state: RuntimeState): Promise<void> {
   for (const [hostKey, executor] of state.executors) {
     if (typeof executor.dispose !== 'function') continue;
     try {
@@ -1426,37 +1426,42 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         state.executors.set(hostKey, executor);
       }
 
-      await state.onBeforeHostDispatch?.({ releaseId, hostKey, service });
-
-      const callContext: HostCallContext = {
-        user: verifiedUser === null ? null : { ...verifiedUser, scopes: [...verifiedUser.scopes] },
-        caller: null,
-        provider: {
-          appId: resolution.appId,
-          environment: resolution.environment,
-          releaseId,
-        },
-      };
-
+      state.inFlightDispatches += 1;
       try {
-        const result = await executor.dispatch(
-          service,
-          input,
-          releaseId,
-          callContext,
-          lock.dshKernel,
-        );
-        noteLastDispatch(state, hostKey, executor, {
-          executingAppId: resolution.appId,
-          pageReleaseId: pageRelease,
-        });
-        sendJson(res, 200, result, releaseId, undefined, false, state.maxHostResponseBytes);
-      } catch (err) {
-        noteLastDispatch(state, hostKey, executor, {
-          executingAppId: resolution.appId,
-          pageReleaseId: pageRelease,
-        });
-        answerDispatchFailureEnvelope(res, err, releaseId);
+        await state.onBeforeHostDispatch?.({ releaseId, hostKey, service });
+
+        const callContext: HostCallContext = {
+          user: verifiedUser === null ? null : { ...verifiedUser, scopes: [...verifiedUser.scopes] },
+          caller: null,
+          provider: {
+            appId: resolution.appId,
+            environment: resolution.environment,
+            releaseId,
+          },
+        };
+
+        try {
+          const result = await executor.dispatch(
+            service,
+            input,
+            releaseId,
+            callContext,
+            lock.dshKernel,
+          );
+          noteLastDispatch(state, hostKey, executor, {
+            executingAppId: resolution.appId,
+            pageReleaseId: pageRelease,
+          });
+          sendJson(res, 200, result, releaseId, undefined, false, state.maxHostResponseBytes);
+        } catch (err) {
+          noteLastDispatch(state, hostKey, executor, {
+            executingAppId: resolution.appId,
+            pageReleaseId: pageRelease,
+          });
+          answerDispatchFailureEnvelope(res, err, releaseId);
+        }
+      } finally {
+        state.inFlightDispatches -= 1;
       }
       return;
     }
@@ -2115,39 +2120,20 @@ async function handleServiceDispatch(
     },
   };
 
+  state.inFlightDispatches += 1;
   try {
-    const result = await executor.dispatch(
-      serviceRef.exportName,
-      input,
-      managed.releaseId,
-      callContext,
-      managed.lock.dshKernel,
-    );
-    noteLastDispatch(state, providerHostKey, executor, {
-      executingAppId: managed.providerAppId,
-      pageReleaseId: pageRelease,
-    });
-    state.serviceDispatches += 1;
-    state.lastServiceDispatch = {
-      alias,
-      providerAppId: managed.providerAppId,
-      providerReleaseId: managed.releaseId,
-      callerReleaseId: releaseId,
-      pageReleaseId: pageRelease,
-      status: 200,
-      runtime: 'workerd',
-      hostKey: providerHostKey,
-    };
-    sendJson(res, 200, result, releaseId, {
-      'x-aiapp-provider-release': managed.releaseId,
-    }, false, state.maxHostResponseBytes);
-  } catch (err) {
-    noteLastDispatch(state, providerHostKey, executor, {
-      executingAppId: managed.providerAppId,
-      pageReleaseId: pageRelease,
-    });
-    const envelope = mapDispatchFailureToEnvelope(err);
-    if (envelope.status === 404) {
+    try {
+      const result = await executor.dispatch(
+        serviceRef.exportName,
+        input,
+        managed.releaseId,
+        callContext,
+        managed.lock.dshKernel,
+      );
+      noteLastDispatch(state, providerHostKey, executor, {
+        executingAppId: managed.providerAppId,
+        pageReleaseId: pageRelease,
+      });
       state.serviceDispatches += 1;
       state.lastServiceDispatch = {
         alias,
@@ -2155,12 +2141,36 @@ async function handleServiceDispatch(
         providerReleaseId: managed.releaseId,
         callerReleaseId: releaseId,
         pageReleaseId: pageRelease,
-        status: 404,
+        status: 200,
         runtime: 'workerd',
         hostKey: providerHostKey,
       };
+      sendJson(res, 200, result, releaseId, {
+        'x-aiapp-provider-release': managed.releaseId,
+      }, false, state.maxHostResponseBytes);
+    } catch (err) {
+      noteLastDispatch(state, providerHostKey, executor, {
+        executingAppId: managed.providerAppId,
+        pageReleaseId: pageRelease,
+      });
+      const envelope = mapDispatchFailureToEnvelope(err);
+      if (envelope.status === 404) {
+        state.serviceDispatches += 1;
+        state.lastServiceDispatch = {
+          alias,
+          providerAppId: managed.providerAppId,
+          providerReleaseId: managed.releaseId,
+          callerReleaseId: releaseId,
+          pageReleaseId: pageRelease,
+          status: 404,
+          runtime: 'workerd',
+          hostKey: providerHostKey,
+        };
+      }
+      answerDispatchFailureEnvelope(res, err, releaseId, 'managed service dispatch failed');
     }
-    answerDispatchFailureEnvelope(res, err, releaseId, 'managed service dispatch failed');
+  } finally {
+    state.inFlightDispatches -= 1;
   }
 }
 

@@ -82,7 +82,7 @@ export function buildPublicHtmlHeaders(
  * 9110. Same release + same bytes always yields the same value; a release
  * switch rotates it even when the bytes are unchanged.
  */
-export function publicEtag(releaseId: string, body: Buffer): string {
+function publicEtag(releaseId: string, body: Buffer): string {
   return `"${createHash('sha256').update(releaseId, 'utf8').update(body).digest('hex')}"`;
 }
 

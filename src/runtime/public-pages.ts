@@ -48,7 +48,7 @@ export function publicPageArtifactRole(normalizedPath: string): string {
 }
 
 /** True when `pathname` collides with a built-in runtime route or namespace. */
-export function isReservedPublicPagePath(pathname: string): boolean {
+function isReservedPublicPagePath(pathname: string): boolean {
   if (RESERVED_EXACT_PATHS.has(pathname)) return true;
   for (const prefix of RESERVED_PREFIX_PATHS) {
     if (pathname === prefix || pathname.startsWith(`${prefix}/`)) return true;

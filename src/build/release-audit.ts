@@ -5,6 +5,7 @@ import { ContractError } from '../contracts/errors.js';
 import { canonicalJson, digestOf, digestOfJson, parseCompositionLock } from '../contracts/index.js';
 import type { CompositionLock, Digest } from '../contracts/types.js';
 import { fmt } from '../contracts/validate.js';
+import { redactHostPaths } from './artifact-hygiene.js';
 import {
   integrityForBytes,
   isServedHtmlArtifactRole,
@@ -108,7 +109,9 @@ function readLock(workDir: string): CompositionLock {
     lockText = readFileSync(lockPath, 'utf8');
   } catch (err) {
     throw new ContractError(
-      `auditAssembledRelease: cannot read ${lockPath} — a release without its lock is not auditable: ${errText(err)}`,
+      redactHostPaths(
+        `auditAssembledRelease: cannot read ${lockPath} — a release without its lock is not auditable: ${errText(err)}`,
+      ),
     );
   }
   let lockJson: unknown;
@@ -128,7 +131,9 @@ export function auditAssembledRelease(args: AuditAssembledReleaseArgs): Assemble
   try {
     entries = readdirSync(artifactsDir, { withFileTypes: true });
   } catch (err) {
-    throw new ContractError(`auditAssembledRelease: cannot read the artifact tree at ${artifactsDir}: ${errText(err)}`);
+    throw new ContractError(
+      redactHostPaths(`auditAssembledRelease: cannot read the artifact tree at ${artifactsDir}: ${errText(err)}`),
+    );
   }
 
   const declaredByHex = new Map<string, CompositionLock['artifacts'][number]>();
@@ -271,8 +276,10 @@ export function assertAssembledReleaseAudit(args: AuditAssembledReleaseArgs): As
   if (report.violations.length > 0) {
     const lines = report.violations.map(formatAssembledReleaseAuditViolation);
     throw new ContractError(
-      `assembled release audit gate: ${String(report.violations.length)} violation(s) in the release tree at ` +
-        `${args.workDir} (audit digest ${report.digest}):\n  - ${lines.join('\n  - ')}`,
+      redactHostPaths(
+        `assembled release audit gate: ${String(report.violations.length)} violation(s) in the release tree at ` +
+          `${args.workDir} (audit digest ${report.digest}):\n  - ${lines.join('\n  - ')}`,
+      ),
     );
   }
   return report;

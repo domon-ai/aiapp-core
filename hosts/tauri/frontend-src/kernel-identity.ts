@@ -21,21 +21,11 @@ export interface VerifiedKernelIdentity {
   runtimeProof: RuntimeKernelProof;
 }
 
-interface BundleManifestShape {
-  bundledHostSha256?: unknown;
-  declaredSelection?: {
-    kernelVersion?: unknown;
-    upstreamTag?: unknown;
-    upstreamCommit?: unknown;
-    targetHost?: unknown;
-    transformId?: unknown;
-    manifestSha256?: unknown;
-  };
-  executionTarget?: {
-    kernelArtifactSha256?: unknown;
-    kernelByteSize?: unknown;
-    moduleGraphDigest?: unknown;
-  };
+export interface KernelIdentityEndpoints {
+  /** Fetch URL for the bundled manifest (default `./bundle-manifest.json`). */
+  readonly manifestUrl?: string;
+  /** Fetch URL for the bundled kernel bytes (default `./dsh-kernel-base.js`). */
+  readonly kernelUrl?: string;
 }
 
 class KernelIdentityError extends Error {
@@ -48,11 +38,28 @@ class KernelIdentityError extends Error {
   }
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function expectNonEmptyString(value: unknown, field: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
     throw new KernelIdentityError('kernel_identity_invalid', `Missing or invalid ${field} in bundle-manifest.json`);
   }
   return value;
+}
+
+/**
+ * Strict boundary parse of the fetched manifest document: a non-object or
+ * unparsable document is a named refusal carrying a fixed sentence — never the
+ * raw JSON.parse prose (V8 embeds a snippet of the document) and never a
+ * TypeError from downstream property access on a foreign shape.
+ */
+function parseManifestDocument(raw: unknown): Record<string, unknown> {
+  if (!isPlainRecord(raw)) {
+    throw new KernelIdentityError('kernel_manifest_invalid', 'bundle-manifest.json must be a JSON object');
+  }
+  return raw;
 }
 
 async function computeSha256Prefixed(bytes: ArrayBuffer): Promise<string> {
@@ -76,10 +83,11 @@ async function computeSha256Prefixed(bytes: ArrayBuffer): Promise<string> {
  */
 export async function resolveAndVerifyKernelIdentity(
   loaderActive: boolean,
+  endpoints?: KernelIdentityEndpoints,
 ): Promise<VerifiedKernelIdentity> {
   const [manifestRes, kernelRes] = await Promise.all([
-    fetch('./bundle-manifest.json', { cache: 'no-store' }),
-    fetch('./dsh-kernel-base.js', { cache: 'no-store' }),
+    fetch(endpoints?.manifestUrl ?? './bundle-manifest.json', { cache: 'no-store' }),
+    fetch(endpoints?.kernelUrl ?? './dsh-kernel-base.js', { cache: 'no-store' }),
   ]);
 
   if (!manifestRes.ok) {
@@ -95,13 +103,29 @@ export async function resolveAndVerifyKernelIdentity(
     );
   }
 
-  const manifest = (await manifestRes.json()) as BundleManifestShape;
+  let manifestDocument: unknown;
+  try {
+    manifestDocument = await manifestRes.json();
+  } catch {
+    throw new KernelIdentityError(
+      'kernel_manifest_invalid',
+      'bundle-manifest.json is not a parseable JSON document',
+    );
+  }
+  const manifest = parseManifestDocument(manifestDocument);
   const kernelBytes = await kernelRes.arrayBuffer();
   const loadedKernelByteSize = kernelBytes.byteLength;
   const loadedKernelSha256 = await computeSha256Prefixed(kernelBytes);
 
-  const expectedSha256 = manifest.executionTarget?.kernelArtifactSha256;
-  const expectedByteSize = manifest.executionTarget?.kernelByteSize;
+  const executionTarget = manifest['executionTarget'];
+  if (!isPlainRecord(executionTarget)) {
+    throw new KernelIdentityError(
+      'kernel_digest_mismatch',
+      'kernel_digest_mismatch: missing executionTarget.kernelArtifactSha256 or kernelByteSize',
+    );
+  }
+  const expectedSha256 = executionTarget['kernelArtifactSha256'];
+  const expectedByteSize = executionTarget['kernelByteSize'];
   if (typeof expectedSha256 !== 'string' || typeof expectedByteSize !== 'number') {
     throw new KernelIdentityError(
       'kernel_digest_mismatch',
@@ -116,8 +140,8 @@ export async function resolveAndVerifyKernelIdentity(
     );
   }
 
-  const sel = manifest.declaredSelection;
-  if (!sel || typeof sel !== 'object') {
+  const sel = manifest['declaredSelection'];
+  if (!isPlainRecord(sel)) {
     throw new KernelIdentityError(
       'kernel_identity_invalid',
       'Missing declaredSelection in bundle-manifest.json',
@@ -125,20 +149,20 @@ export async function resolveAndVerifyKernelIdentity(
   }
 
   const declaredSelection: DeclaredKernelSelection = {
-    kernelVersion: expectNonEmptyString(sel.kernelVersion, 'declaredSelection.kernelVersion'),
-    upstreamTag: expectNonEmptyString(sel.upstreamTag, 'declaredSelection.upstreamTag'),
-    upstreamCommit: expectNonEmptyString(sel.upstreamCommit, 'declaredSelection.upstreamCommit'),
-    targetHost: expectNonEmptyString(sel.targetHost, 'declaredSelection.targetHost'),
-    transformId: expectNonEmptyString(sel.transformId, 'declaredSelection.transformId'),
-    manifestSha256: expectNonEmptyString(sel.manifestSha256, 'declaredSelection.manifestSha256'),
+    kernelVersion: expectNonEmptyString(sel['kernelVersion'], 'declaredSelection.kernelVersion'),
+    upstreamTag: expectNonEmptyString(sel['upstreamTag'], 'declaredSelection.upstreamTag'),
+    upstreamCommit: expectNonEmptyString(sel['upstreamCommit'], 'declaredSelection.upstreamCommit'),
+    targetHost: expectNonEmptyString(sel['targetHost'], 'declaredSelection.targetHost'),
+    transformId: expectNonEmptyString(sel['transformId'], 'declaredSelection.transformId'),
+    manifestSha256: expectNonEmptyString(sel['manifestSha256'], 'declaredSelection.manifestSha256'),
   };
 
   const moduleGraphDigest = expectNonEmptyString(
-    manifest.executionTarget?.moduleGraphDigest,
+    executionTarget['moduleGraphDigest'],
     'executionTarget.moduleGraphDigest',
   );
   const pluginHostSha256 = expectNonEmptyString(
-    manifest.bundledHostSha256,
+    manifest['bundledHostSha256'],
     'bundledHostSha256',
   );
 
