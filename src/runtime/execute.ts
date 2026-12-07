@@ -372,21 +372,19 @@ export class HostModuleInvalid extends Error {
  * the locked digest. The executor refuses to hand tampered bytes to the loader
  * (500-class): the bytes are never dispatched. Not cached — the next dispatch
  * re-reads and re-verifies, so a repaired file can be served without a new
- * executor. The message identifies the artifact by digest only — never by
- * filesystem path (zero path leakage on the log face).
+ * executor. The artifact is identified by digest only — the whole error
+ * surface (message and own properties) carries zero filesystem paths.
  */
 export class HostArtifactDigestMismatch extends Error {
-  readonly artifactPath: string;
   readonly expectedDigest: Digest;
   readonly computedDigest: Digest;
 
-  constructor(artifactPath: string, expectedDigest: Digest, computedDigest: Digest) {
+  constructor(expectedDigest: Digest, computedDigest: Digest) {
     super(
       `aiapp-core: host artifact digest mismatch: lock expects ${expectedDigest} ` +
         `but the artifact file hashes to ${computedDigest}`,
     );
     this.name = 'HostArtifactDigestMismatch';
-    this.artifactPath = artifactPath;
     this.expectedDigest = expectedDigest;
     this.computedDigest = computedDigest;
   }
@@ -1012,7 +1010,7 @@ export class HostExecutor {
     }
     const computed = `sha256:${sha256Hex(bytes)}`;
     if (computed !== this.#digest) {
-      throw new HostArtifactDigestMismatch(this.#artifactPath, this.#digest, computed);
+      throw new HostArtifactDigestMismatch(this.#digest, computed);
     }
     return bytes.toString('utf8');
   }
@@ -1041,7 +1039,7 @@ export class HostExecutor {
     }
     const computed = `sha256:${sha256Hex(bytes)}`;
     if (computed !== pin.runtimeArtifactSha256) {
-      throw new HostArtifactDigestMismatch(kernelPath, pin.runtimeArtifactSha256, computed);
+      throw new HostArtifactDigestMismatch(pin.runtimeArtifactSha256, computed);
     }
     return bytes.toString('utf8');
   }

@@ -2774,7 +2774,8 @@ async function readJsonRequestBody(
         connection: 'close',
       });
     } else {
-      sendJsonError(res, 400, `invalid JSON body: ${describeError(err)}`);
+      process.stderr.write(`aiapp-core: dispatch request body refused: ${describeError(err)}\n`);
+      sendJson(res, 400, { error: 'invalid-json', message: 'request body must be valid JSON' });
     }
     return { ok: false };
   }

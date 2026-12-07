@@ -54,7 +54,7 @@
  * - `POST /store-publish/1/publish`
  *     Body JSON (exact 5 fields):
  *       `{ operationId, appId, environment, candidateReleaseId, expectedGeneration }`
- *     Responses: 200 | 400 | 401 | 403 | 404 | 405 | 409 | 413 | 422 | 500
+ *     Responses: 200 | 400 | 401 | 403 | 404 | 405 | 409 | 413 | 422 | 500 | 504
  *     409 distinguishes `operation-conflict` vs `generation-conflict`
  *     (the latter includes `currentGeneration` and `currentPointer`).
  * - `GET /store-publish/1/operations/:operationId`
@@ -67,13 +67,22 @@
  *     record flagged `revoked`/`active`. Every 200 carries a deterministic weak
  *     `ETag` (sha256 of the exact response payload) and honors `If-None-Match`
  *     with 304. Invalid `limit` or query parameters -> 400; out-of-scope
- *     app/environment -> 403. Responses: 200 | 304 | 400 | 401 | 403 | 405 | 500
+ *     app/environment -> 403. Responses: 200 | 304 | 400 | 401 | 403 | 405 | 500 | 504
  * - `POST /v1/apps/:appId/rollback`
  *     Body JSON (strict, `unknown`-parsed): `{ environment, expectedGeneration,
  *     targetReleaseId? }`. Calls the Wave 11 `rollbackRelease` guarded CAS.
  *     Responses: 200 (`rolled-back` | idempotent `already-at-target`) | 400
  *     (revoked target, no default target available) | 401 | 403 | 404 (unknown
- *     target) | 405 | 409 (`generation-conflict`) | 413 | 422 | 500
+ *     target) | 405 | 409 (`generation-conflict`) | 413 | 422 | 500 | 504
+ *
+ * Every route that reaches the operate backend runs it under a bounded
+ * upstream deadline (`upstreamDeadlineMs`, default
+ * {@link DEFAULT_STORE_PUBLISH_UPSTREAM_DEADLINE_MS}): a backend that never
+ * settles is answered the deterministic `504 upstream-timeout` envelope, its
+ * injected `AbortSignal` is aborted so a cooperative backend can unwind, the
+ * deadline timer is cleared the moment the backend settles, and a late
+ * backend settle/reject after the deadline is a no-op (never forwarded, never
+ * an unhandled rejection).
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
@@ -87,6 +96,8 @@ import type { StorePublishListedRelease, StorePublishReleaseList, StoreRollbackR
 export const STORE_PUBLISH_API_VERSION = 'store-publish/1' as const;
 export const STORE_PUBLISH_LOOPBACK_HOST = '127.0.0.1' as const;
 export const STORE_PUBLISH_MAX_BODY_BYTES = 64 * 1024;
+/** Bounded wall-clock deadline for one operate-backend call (the upstream face). */
+export const DEFAULT_STORE_PUBLISH_UPSTREAM_DEADLINE_MS = 10_000 as const;
 
 export const STORE_PUBLISH_SECURITY_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   'cache-control': 'no-store',
@@ -167,6 +178,11 @@ export interface StorePublishInput {
   allowedOrigins: readonly string[];
   allowedCandidateReleaseIds?: readonly string[];
   expectedGeneration: number;
+  /**
+   * Aborted by the server when the bounded upstream deadline fires, so a
+   * cooperative backend can unwind instead of holding the request forever.
+   */
+  signal?: AbortSignal;
 }
 
 export interface StorePublishSuccess {
@@ -182,12 +198,16 @@ export interface StoreGetResultInput {
   dbPath: string;
   publisher: string;
   operationId: string;
+  /** Aborted by the bounded upstream deadline (see {@link StorePublishInput}). */
+  signal?: AbortSignal;
 }
 
 export interface StoreStatusInput {
   dbPath: string;
   appId: string;
   environment: string;
+  /** Aborted by the bounded upstream deadline (see {@link StorePublishInput}). */
+  signal?: AbortSignal;
 }
 
 export interface StoreStatusRelease {
@@ -214,6 +234,8 @@ export interface StoreReleaseListQuery {
   environment: string;
   /** Bounded 1..100; omitted reads as the operate-layer default (20). */
   limit?: number;
+  /** Aborted by the bounded upstream deadline (see {@link StorePublishInput}). */
+  signal?: AbortSignal;
 }
 
 export interface StoreRollbackCommand {
@@ -223,6 +245,8 @@ export interface StoreRollbackCommand {
   expectedGeneration: number;
   /** Explicit target release; omitted selects the newest unrevoked release that is not active. */
   targetReleaseId?: string;
+  /** Aborted by the bounded upstream deadline (see {@link StorePublishInput}). */
+  signal?: AbortSignal;
 }
 
 export interface StorePublishFailStage {
@@ -254,6 +278,15 @@ export interface StorePublishServerOptions {
   config: ServerConfig | ResolvedServerConfig;
   /** Base directory for resolving relative paths when `config` is raw. */
   configBaseDir?: string;
+  /**
+   * Bounded wall-clock deadline in milliseconds for one operate-backend call
+   * (publish / getResult / status / listReleases / rollback). Must be a
+   * positive safe integer; defaults to
+   * {@link DEFAULT_STORE_PUBLISH_UPSTREAM_DEADLINE_MS}. When the deadline
+   * fires, the route answers the deterministic `504 upstream-timeout`
+   * envelope and the AbortSignal injected into the backend input is aborted.
+   */
+  upstreamDeadlineMs?: number;
   /** Authenticated publisher identity (from `STORE_PUBLISH_IDENTITY`). */
   identity: string;
   /** Shared secret token (from `STORE_PUBLISH_TOKEN`). */
@@ -729,6 +762,103 @@ async function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<
   });
 }
 
+// Bounded upstream deadline (the operate-backend seam must never hang a route)
+
+type StorePublishBackendOp = 'publish' | 'getResult' | 'status' | 'listReleases' | 'rollback';
+
+/**
+ * Thrown when an operate-backend call outlives the bounded upstream deadline.
+ * The route maps it to the deterministic `504 upstream-timeout` envelope; the
+ * backend's injected AbortSignal is aborted at the same moment.
+ */
+class UpstreamDeadlineError extends Error {
+  readonly op: StorePublishBackendOp;
+  readonly deadlineMs: number;
+
+  constructor(op: StorePublishBackendOp, deadlineMs: number) {
+    super(`store-publish upstream ${op} did not settle within ${String(deadlineMs)}ms`);
+    this.name = 'UpstreamDeadlineError';
+    this.op = op;
+    this.deadlineMs = deadlineMs;
+  }
+}
+
+/**
+ * Race one backend call against the bounded deadline. On deadline fire the
+ * injected signal is aborted first, then the named error rejects. A backend
+ * that throws SYNCHRONOUSLY still clears the deadline timer before the named
+ * error propagates. The losing backend promise gets a no-op rejection handler
+ * (defense-in-depth symmetry with the P22 gateway race; the race's own
+ * handlers already cover a late settle/reject) and the deadline timer is
+ * always cleared.
+ */
+function withUpstreamDeadline<T>(
+  op: StorePublishBackendOp,
+  deadlineMs: number,
+  work: (signal: AbortSignal) => Promise<T> | T,
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new UpstreamDeadlineError(op, deadlineMs));
+    }, deadlineMs);
+    timer.unref?.();
+  });
+  let workPromise: Promise<T>;
+  try {
+    workPromise = Promise.resolve(work(controller.signal));
+  } catch (err) {
+    clearTimeout(timer);
+    throw err;
+  }
+  workPromise.catch(() => {});
+  return Promise.race([workPromise, deadline]).finally(() => {
+    clearTimeout(timer);
+  });
+}
+
+/**
+ * Wrap every backend seam under the bounded upstream deadline: each call gets
+ * an `AbortSignal` injected into its input DTO and races the deadline. The
+ * optional seams stay optional (absent methods stay absent on the bounded view).
+ */
+function boundStorePublishBackend(backend: StorePublishBackend, deadlineMs: number): StorePublishBackend {
+  const listReleases = backend.listReleases;
+  const rollback = backend.rollback;
+  return {
+    publish: (input: StorePublishInput) =>
+      withUpstreamDeadline('publish', deadlineMs, (signal) =>
+        backend.publish({ ...input, signal }),
+      ),
+    getResult: (input: StoreGetResultInput) =>
+      withUpstreamDeadline('getResult', deadlineMs, (signal) =>
+        backend.getResult({ ...input, signal }),
+      ),
+    status: (input: StoreStatusInput) =>
+      withUpstreamDeadline('status', deadlineMs, (signal) =>
+        backend.status({ ...input, signal }),
+      ),
+    ...(typeof listReleases === 'function'
+      ? {
+          listReleases: (input: StoreReleaseListQuery) =>
+            withUpstreamDeadline('listReleases', deadlineMs, (signal) =>
+              listReleases({ ...input, signal }),
+            ),
+        }
+      : {}),
+    ...(typeof rollback === 'function'
+      ? {
+          rollback: (input: StoreRollbackCommand) =>
+            withUpstreamDeadline('rollback', deadlineMs, (signal) =>
+              rollback({ ...input, signal }),
+            ),
+        }
+      : {}),
+  };
+}
+
 // Sanitization & contract error mapping (never leak SQL/paths/handles)
 
 function redactPathLikeText(input: string): string {
@@ -774,6 +904,17 @@ function mapOperateError(
   const code = typeof readErrorField(err, 'code') === 'string' ? String(readErrorField(err, 'code')) : '';
   const rawStatus = readErrorField(err, 'statusCode') ?? readErrorField(err, 'httpStatus');
   const statusCode = typeof rawStatus === 'number' && Number.isInteger(rawStatus) ? rawStatus : undefined;
+
+  // 504 bounded upstream deadline (never a hang, never backend internals)
+  if (err instanceof UpstreamDeadlineError) {
+    return {
+      statusCode: 504,
+      body: {
+        error: 'upstream-timeout',
+        message: 'the store-publish operation did not settle within the bounded upstream deadline',
+      },
+    };
+  }
 
   // 409 generation-conflict (also matches aiapp-core's ReleaseGenerationConflict)
   if (code === 'generation-conflict' || name === 'ReleaseGenerationConflict') {
@@ -1202,7 +1343,15 @@ export async function startStorePublishServer(
     throw new Error(`invalid port: ${String(options.port)} (expected integer 0..65535)`);
   }
 
+  const upstreamDeadlineMs = options.upstreamDeadlineMs ?? DEFAULT_STORE_PUBLISH_UPSTREAM_DEADLINE_MS;
+  if (!Number.isSafeInteger(upstreamDeadlineMs) || upstreamDeadlineMs <= 0) {
+    throw new Error(
+      `store-publish upstreamDeadlineMs must be a positive safe integer, got ${String(options.upstreamDeadlineMs)}`,
+    );
+  }
+
   const backend = options.backend ?? (await loadOperateBackend(options.operateModulePath));
+  const boundedBackend = boundStorePublishBackend(backend, upstreamDeadlineMs);
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const method = (req.method ?? 'GET').toUpperCase();
@@ -1368,7 +1517,7 @@ async function readJsonRequestBody(
       }
 
       try {
-        const result = await backend.publish({
+        const result = await boundedBackend.publish({
           dbPath,
           publisher: identity,
           operationId: payload.operationId,
@@ -1409,7 +1558,7 @@ async function readJsonRequestBody(
       }
 
       try {
-        const result = await backend.getResult({
+        const result = await boundedBackend.getResult({
           dbPath,
           publisher: identity,
           operationId: operationId.trim(),
@@ -1493,7 +1642,7 @@ async function readJsonRequestBody(
         limit = parsedLimit;
       }
 
-      if (typeof backend.listReleases !== 'function') {
+      if (typeof boundedBackend.listReleases !== 'function') {
         sendJson(res, 500, {
           error: 'internal-error',
           message: 'release listing is not available in this backend',
@@ -1502,7 +1651,7 @@ async function readJsonRequestBody(
       }
 
       try {
-        const result = await backend.listReleases({
+        const result = await boundedBackend.listReleases({
           dbPath,
           appId: config.appId,
           environment: config.environment,
@@ -1546,7 +1695,7 @@ async function readJsonRequestBody(
         return;
       }
 
-      if (typeof backend.rollback !== 'function') {
+      if (typeof boundedBackend.rollback !== 'function') {
         sendJson(res, 500, {
           error: 'internal-error',
           message: 'rollback is not available in this backend',
@@ -1555,7 +1704,7 @@ async function readJsonRequestBody(
       }
 
       try {
-        const result = await backend.rollback({
+        const result = await boundedBackend.rollback({
           dbPath,
           appId: config.appId,
           environment: config.environment,
@@ -1605,7 +1754,7 @@ async function readJsonRequestBody(
     }
 
     try {
-      const result = await backend.status({
+      const result = await boundedBackend.status({
         dbPath,
         appId: config.appId,
         environment: config.environment,

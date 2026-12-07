@@ -164,7 +164,6 @@ test.describe('P20-C: zero path leakage on the dispatch log face', () => {
 
   test('HostArtifactDigestMismatch messages identify artifacts by digest, not by path', () => {
     const err = new HostArtifactDigestMismatch(
-      '/abs/tmp/never-a-real-path/artifact',
       'sha256:' + 'a'.repeat(64),
       'sha256:' + 'b'.repeat(64),
     );

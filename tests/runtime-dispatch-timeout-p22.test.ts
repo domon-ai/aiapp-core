@@ -116,9 +116,10 @@ test.describe('P22 Face C: dispatch timeout and explicit error-code mapping', ()
       status: 500,
       errorCode: 'internal_error',
     });
-    expect(
-      mapDispatchFailureToEnvelope(new HostArtifactDigestMismatch('/x', 'sha256:a', 'sha256:b')),
-    ).toEqual({ status: 500, errorCode: 'internal_error' });
+    expect(mapDispatchFailureToEnvelope(new HostArtifactDigestMismatch('sha256:a', 'sha256:b'))).toEqual({
+      status: 500,
+      errorCode: 'internal_error',
+    });
     expect(mapDispatchFailureToEnvelope(new HostExecutorDisposed())).toEqual({
       status: 500,
       errorCode: 'internal_error',
