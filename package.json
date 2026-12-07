@@ -48,6 +48,10 @@
       "types": "./dist/control/staging-config.d.ts",
       "import": "./dist/control/staging-config.js"
     },
+    "./control/host-conformance": {
+      "types": "./dist/control/host-conformance.d.ts",
+      "import": "./dist/control/host-conformance.js"
+    },
     "./control/store-publish": {
       "types": "./dist/control/store-publish/index.d.ts",
       "import": "./dist/control/store-publish/index.js"

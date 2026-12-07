@@ -40,6 +40,7 @@ test('pure Node imports root and all subpaths without tsx loader', async () => {
     runtimeServer,
     control,
     stagingConfig,
+    hostConformance,
     storePublish,
     storePublishOperate,
     storePublishServer,
@@ -56,6 +57,7 @@ test('pure Node imports root and all subpaths without tsx loader', async () => {
     import('aiapp-core/runtime/server'),
     import('aiapp-core/control'),
     import('aiapp-core/control/staging-config'),
+    import('aiapp-core/control/host-conformance'),
     import('aiapp-core/control/store-publish'),
     import('aiapp-core/control/store-publish/operate'),
     import('aiapp-core/control/store-publish/server'),
@@ -108,6 +110,12 @@ test('pure Node imports root and all subpaths without tsx loader', async () => {
   assert.equal(runtimeServer.startDevServer, runtime.startDevServer);
   assert.equal(typeof stagingConfig.evaluateStagingDeployPreflight, 'function');
   assert.equal(typeof stagingConfig.parseWranglerStagingConfig, 'function');
+
+  assert.equal(hostConformance.runHostConformance, control.runHostConformance);
+  assert.equal(typeof hostConformance.runAppDataHostConformance, 'function');
+  assert.equal(typeof hostConformance.runSecretsConformance, 'function');
+  assert.equal(typeof hostConformance.runCustomHostnamesConformance, 'function');
+  assert.equal(typeof hostConformance.runReleaseManifestConformance, 'function');
 });
 
 test('dist/control runMigrations resolves db/migrations relative to dist/', async () => {
