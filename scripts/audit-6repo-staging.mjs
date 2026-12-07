@@ -442,7 +442,7 @@ export function parseCliArgs(argv) {
 
 const USAGE_TEXT = [
   'Usage: node scripts/audit-6repo-staging.mjs [options]',
-  '  --json                   Emit structured JSON StagingTopologyAuditReport to stdout',
+  '  --json                   Emit the structured JSON staging topology audit report to stdout',
   '  --mode <template|deploy> Validation mode (default: template)',
   `  --repos <comma-list>     Audit only the specified repositories (${STAGING_REPO_IDS.join(',')})`,
   '  --topology <path>        Explicit staging-topology.json path (fail-closed on digest/schema error)',

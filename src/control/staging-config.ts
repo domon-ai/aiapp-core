@@ -1231,32 +1231,11 @@ export interface StagingWorkerAuditResult {
   readonly verdict: StagingTopologyAuditVerdict;
 }
 
-export interface StagingRepoAuditSummary {
-  readonly repoId: StagingRepoId;
-  readonly repoName: string;
-  readonly verdict: StagingTopologyAuditVerdict;
-  readonly workers: NonEmpty<StagingWorkerAuditResult>;
-}
-
 export interface StagingTopologyAuditCounts {
   readonly total: number;
   readonly aligned: number;
   readonly templateOnly: number;
   readonly drifted: number;
-}
-
-export interface StagingTopologyAuditReport {
-  readonly schemaVersion: typeof STAGING_TOPOLOGY_SCHEMA_VERSION;
-  readonly mode: StagingValidationMode;
-  readonly topologySource: 'artifact-file' | 'default-builtin';
-  readonly topologyPath: string | null;
-  readonly topologyDigest: Digest;
-  readonly repos: Readonly<Record<StagingRepoId, StagingRepoAuditSummary>>;
-  readonly workers: readonly StagingWorkerAuditResult[];
-  readonly summary: {
-    readonly repos: StagingTopologyAuditCounts;
-    readonly workers: StagingTopologyAuditCounts;
-  };
 }
 
 export function isStagingRepoId(input: unknown): input is StagingRepoId {
