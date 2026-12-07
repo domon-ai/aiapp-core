@@ -133,9 +133,7 @@ const SITEMAP_NS = 'http://www.sitemaps.org/schemas/sitemap/0.9';
 const RELOAD_REQUIRED_BODY: Record<string, string> = { error: 'reload_required' };
 const DEFAULT_MAX_HOST_BODY_BYTES = 1024 * 1024;
 
-// ---------------------------------------------------------------------------
 // Structural bridges to concurrently evolving sibling modules
-// ---------------------------------------------------------------------------
 // The origin fields on EntryOk (catalog.ts) and the executor surface
 // (execute.ts: construction via { gateway, appId, environment, kernel,
 // workDir, hostDigest, hostInterfaceVersion }, info().lastDispatch, dispose())
@@ -210,9 +208,7 @@ export function sitemapXml(target: string | null): string {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="${SITEMAP_NS}">\n${urlEntry}</urlset>\n`;
 }
 
-// ---------------------------------------------------------------------------
 // Page startup information (Server-Timing) and the lock interface version
-// ---------------------------------------------------------------------------
 
 /** A desc value safe for a Server-Timing header (printable ASCII, no delimiters). */
 function timingDesc(value: string): string | null {
@@ -271,9 +267,7 @@ function readKernelId(): string {
   return `aiapp-core@${parsed['version']}`;
 }
 
-// ---------------------------------------------------------------------------
 // Per-server state
-// ---------------------------------------------------------------------------
 
 /**
  * Remember `hostKey` as the host key that dispatched last — but only when its
@@ -899,9 +893,7 @@ async function closeServer(server: http.Server, sockets: Set<Socket>, state: Run
   state.advisoryBlockedByReleaseId.clear();
 }
 
-// ---------------------------------------------------------------------------
 // Request handling
-// ---------------------------------------------------------------------------
 
 export async function handleRequest(state: RuntimeState, req: IncomingMessage, res: ServerResponse): Promise<void> {
   applyBaselineSecurityHeaders(res);
@@ -2297,9 +2289,7 @@ function describeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-// ---------------------------------------------------------------------------
 // Dispatch-time revocation re-verification (Face A)
-// ---------------------------------------------------------------------------
 
 /**
  * Stable discriminable error codes for the dispatch refusal envelopes
@@ -2541,9 +2531,7 @@ function parseJsonSafe(text: string, fallback: unknown): unknown {
   }
 }
 
-// ---------------------------------------------------------------------------
 // JSON response helpers (internal GET /_aiapp/stats and POST routes)
-// ---------------------------------------------------------------------------
 
 /** String `code` property of an error-like value, or null (unknown boundary:
  * `'code' in` narrowing, never a cast). */

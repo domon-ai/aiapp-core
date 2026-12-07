@@ -127,9 +127,7 @@ const CONFIG_ALLOWED_KEYS = new Set([
 ]);
 const CANDIDATE_ALLOWED_KEYS = new Set(['releaseId', 'workDir', 'lockDigest']);
 
-// ---------------------------------------------------------------------------
 // Local structural types for `server-config.json` & `./operate.ts` bridge
-// ---------------------------------------------------------------------------
 
 export interface ServerCandidateConfig {
   releaseId: string;
@@ -289,9 +287,7 @@ export interface StorePublishServer {
   close(): Promise<void>;
 }
 
-// ---------------------------------------------------------------------------
 // Path containment & config validation (fail-closed)
-// ---------------------------------------------------------------------------
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -472,9 +468,7 @@ export function loadServerConfig(configPath: string): ResolvedServerConfig {
   return validateServerConfig(parsed, path.dirname(absPath));
 }
 
-// ---------------------------------------------------------------------------
 // Dynamic import loader for `./operate.js` (or external stub during self-test)
-// ---------------------------------------------------------------------------
 
 function pickFn(mod: Record<string, unknown>, names: readonly string[]): ((...args: never[]) => unknown) | undefined {
   for (const name of names) {
@@ -598,9 +592,7 @@ export async function loadOperateBackend(operateModulePath?: string): Promise<St
   };
 }
 
-// ---------------------------------------------------------------------------
 // Constant-time authentication & HTTP helpers
-// ---------------------------------------------------------------------------
 
 function constantTimeEquals(a: string, b: string): boolean {
   const hashA = createHash('sha256').update(a, 'utf8').digest();
@@ -741,9 +733,7 @@ async function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<
   });
 }
 
-// ---------------------------------------------------------------------------
 // Sanitization & contract error mapping (never leak SQL/paths/handles)
-// ---------------------------------------------------------------------------
 
 function redactPathLikeText(input: string): string {
   // Replace absolute Unix/Windows path-like substrings to guarantee no host paths leak.
@@ -907,9 +897,7 @@ function mapOperateError(
   };
 }
 
-// ---------------------------------------------------------------------------
 // Response whitelisting (strict contract fields only)
-// ---------------------------------------------------------------------------
 
 function formatPublishResponse(raw: StorePublishSuccess): Record<string, unknown> {
   if (
@@ -1036,9 +1024,7 @@ function formatRollbackResponse(raw: StoreRollbackResult): Record<string, unknow
   throw malformed();
 }
 
-// ---------------------------------------------------------------------------
 // Request payload validation
-// ---------------------------------------------------------------------------
 
 interface ValidatedPublishRequest {
   operationId: string;
@@ -1194,9 +1180,7 @@ function checkPathAppId(match: RegExpExecArray, configAppId: string): PathScopeC
   return { ok: true };
 }
 
-// ---------------------------------------------------------------------------
 // Server startup & route dispatch
-// ---------------------------------------------------------------------------
 
 export async function startStorePublishServer(
   options: StorePublishServerOptions,

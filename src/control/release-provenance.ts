@@ -30,7 +30,7 @@ import {
   type ReleasePermission,
 } from './release-sources.js';
 import type { AssembledMultiSourceReleaseManifest } from '../contracts/release-manifest-sources.js';
-import { expectDigest, expectKnownFields, expectObject, fmt, isRecord } from '../contracts/validate.js';
+import { expectDigest, expectKnownFields, expectObject, fmt } from '../contracts/validate.js';
 
 export type ProvenanceRefusalCode =
   | 'malformed-allowlist'

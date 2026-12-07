@@ -649,9 +649,7 @@ export function rollbackRelease(opts: {
   }
 }
 
-// ---------------------------------------------------------------------------
 // Shared gates (verification helpers — none of them write anything).
-// ---------------------------------------------------------------------------
 
 /** Refuse unless `releaseId` is registered and belongs to (appId, environment); returns the row. */
 function requireOwnedReleaseRow(

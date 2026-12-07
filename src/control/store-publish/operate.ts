@@ -577,9 +577,7 @@ function mapRollbackContractError(
   return null;
 }
 
-// ---------------------------------------------------------------------------
 // Input, scope, path-containment, and Phase 1 verification helpers
-// ---------------------------------------------------------------------------
 
 function validateInput(input: StorePublishOperationInput): void {
   if (typeof input.dbPath !== 'string' || input.dbPath.trim() === '') {
@@ -755,9 +753,7 @@ function verifyCandidatePhase1(
   return lock;
 }
 
-// ---------------------------------------------------------------------------
 // Ledger read/resolve helpers
-// ---------------------------------------------------------------------------
 
 function readLedgerFastPath(dbPath: string, publisher: string, operationId: string): LedgerRow | null {
   if (!existsSync(dbPath)) return null;
@@ -936,9 +932,7 @@ function resolveExistingLedgerRow(row: LedgerRow, actualRequestHash: string): St
   };
 }
 
-// ---------------------------------------------------------------------------
 // In-transaction catalog registration, gating, and CAS helpers
-// ---------------------------------------------------------------------------
 
 function assertOwnedAndUnrevokedReleaseRow(
   row: Row,
@@ -1318,9 +1312,7 @@ function resolveBoundOriginInTx(
   );
 }
 
-// ---------------------------------------------------------------------------
 // Writable DB & SQLite lock helpers (replicated from src/control/release-admin.ts:91-154)
-// ---------------------------------------------------------------------------
 
 function validateBusyTimeoutMs(busyTimeoutMs: number | undefined, operation: string): number {
   if (busyTimeoutMs === undefined) return DEFAULT_BUSY_TIMEOUT_MS;

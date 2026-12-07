@@ -5,9 +5,7 @@
 // ok-state snapshot) into a deterministically ordered export-impact report
 // aligned with Z17-LANES.md.
 
-// ---------------------------------------------------------------------------
 // Input Types (structurally compatible with Z171 ok-state raw facts)
-// ---------------------------------------------------------------------------
 
 export interface ExportImpactQuery {
   readonly sourceKind?: string;
@@ -188,9 +186,7 @@ export interface ClassifyInput {
   readonly unprovable: readonly UnprovableFactInput[];
 }
 
-// ---------------------------------------------------------------------------
 // Output Types (aligned with Z17-LANES.md & CLI contract)
-// ---------------------------------------------------------------------------
 
 export type ExportDependencyScope = 'static' | 'host' | 'both' | 'unknown';
 
@@ -275,9 +271,7 @@ export interface ClassifyOutput {
   readonly unprovable: string[];
 }
 
-// ---------------------------------------------------------------------------
 // Internal Normalized Structures
-// ---------------------------------------------------------------------------
 
 interface NormalizedTarget {
   readonly sourceKind: string;
@@ -362,9 +356,7 @@ interface ReleaseDependencyAssessment {
   readonly dependencyKind: ExportDependencyKind;
 }
 
-// ---------------------------------------------------------------------------
 // Pure Helpers
-// ---------------------------------------------------------------------------
 
 const STATIC_AS_ROLES = new Set<string>(['shell', 'public-detail', 'public-page', 'view', 'client']);
 
@@ -952,9 +944,7 @@ function assessReleaseDependency(
   };
 }
 
-// ---------------------------------------------------------------------------
 // Main Pure Classifier
-// ---------------------------------------------------------------------------
 
 /**
  * Purely classifies export-impact facts from a catalog snapshot into

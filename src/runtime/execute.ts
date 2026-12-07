@@ -85,9 +85,7 @@ export type {
   WorkerModuleSnapshot,
 };
 
-// ---------------------------------------------------------------------------
 // Loader contract (imported from src/runtime/loader/index.js)
-// ---------------------------------------------------------------------------
 
 /** The exported surface of `src/runtime/loader/index.js` the runtime consumes. */
 export interface HostLoaderModule {
@@ -143,9 +141,7 @@ export function computeExecutorHostKey(init: {
   });
 }
 
-// ---------------------------------------------------------------------------
 // Session release binding
-// ---------------------------------------------------------------------------
 
 /** The release pointer a request resolved against (never cached across requests). */
 export interface ActiveReleaseBinding {
@@ -200,9 +196,7 @@ export function checkSessionReleaseBinding(
   return { status: 'ok' };
 }
 
-// ---------------------------------------------------------------------------
 // Executor result/error taxonomy
-// ---------------------------------------------------------------------------
 
 /** Load/dispatch counters plus last-dispatch evidence for one host executor. */
 export interface HostDispatchInfo {
@@ -474,9 +468,7 @@ export class HostCircuitOpen extends Error {
   }
 }
 
-// ---------------------------------------------------------------------------
 // HostExecutor
-// ---------------------------------------------------------------------------
 
 const CONTRACT_VIOLATION_BODY_PREFIX = '{"error":"host bundle violates the HostModule contract:';
 const MODULE_DIGEST_FAILURE_PREFIX = '{"error":"module_digest_verification_failed:';
