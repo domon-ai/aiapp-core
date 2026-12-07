@@ -65,7 +65,7 @@ import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, digestOfJson, parseCompositionLock } from '../contracts/index.js';
 import type { CompositionLock, Digest } from '../contracts/index.js';
-import { requireVerifiedDshKernelBaseForLock } from './kernel-admin.js';
+import { requireVerifiedDshKernelBaseForLock, requireVerifiedRegisteredDshKernelBase } from './kernel-admin.js';
 // Function-level cycle with ./index.js (which re-exports this module): safe
 // because its exports are only referenced inside function bodies, i.e. after
 // both modules have finished evaluating (same pattern as entry-admin.ts).
@@ -595,11 +595,17 @@ export function rollbackRelease(opts: {
       // Effect-time gates inside the write transaction ("目标仍获准"): registered,
       // owned by this tuple, not revoked, stored lock_json still hashes to the
       // release id, no revoked export deps, and the tuple still has a live
-      // entry to serve. Disk artifacts are deliberately NOT re-verified here:
-      // initHello fully verified them at registration and an older release's
-      // workDir may legitimately no longer exist.
+      // entry to serve. Release disk artifacts are deliberately NOT re-verified
+      // here: initHello fully verified them at registration and an older
+      // release's workDir may legitimately no longer exist. The rollback
+      // target's registered kernel generation is different — its base is
+      // catalog-registered with a persistent artifact_path, so it must still
+      // digest- and size-verify before the pointer may move onto it.
       const lockJson = requireEligibleRegisteredRelease(db, targetReleaseId, appId, environment, 'rollbackRelease');
-      parseStoredLock(targetReleaseId, lockJson, 'rollbackRelease');
+      const lock = parseStoredLock(targetReleaseId, lockJson, 'rollbackRelease');
+      if (lock.dshKernel !== undefined) {
+        requireVerifiedRegisteredDshKernelBase(db, lock.dshKernel, 'rollbackRelease');
+      }
       requireNoRevokedExportDeps(db, targetReleaseId, 'rollbackRelease');
       requireLiveEntry(db, appId, environment, 'rollbackRelease');
       if (currentPointer === targetReleaseId) {

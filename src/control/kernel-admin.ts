@@ -2048,43 +2048,20 @@ export function listDshKernelBases(dbPath: string): ListedDshKernelBase[] {
   }
 }
 
-export function requireVerifiedDshKernelBaseForLock(
+/**
+ * Verify a DSH kernel pin against its catalog registration and the registered
+ * artifact bytes on disk: the dsh_kernel_bases row must exist for
+ * (version, commit, runtimeArtifactSha256), the row metadata must match the
+ * pin, and the registered artifact file must still digest- and size-verify.
+ * Unlike {@link requireVerifiedDshKernelBaseForLock} this gate needs no
+ * release workDir, so it also guards operations whose target release's
+ * workDir may legitimately be gone (e.g. rollbackRelease).
+ */
+export function requireVerifiedRegisteredDshKernelBase(
   db: DatabaseSync,
-  lock: CompositionLock,
-  workDir: string,
+  pin: DshKernelPin,
   operation: string,
-): void {
-  const pin = lock.dshKernel;
-  if (pin === undefined) return;
-
-  if (pin.sdkSha256 !== undefined && pin.sdkSha256 === pin.runtimeArtifactSha256) {
-    throw new ContractError(
-      `${operation}: lock.dshKernel.sdkSha256 cannot equal runtimeArtifactSha256 (${pin.runtimeArtifactSha256})`,
-    );
-  }
-  if (SUPPORTED_DSH_KERNELS.some((k) => k.sdkSha256 === pin.runtimeArtifactSha256)) {
-    throw new ContractError(
-      `${operation}: lock.dshKernel.runtimeArtifactSha256 ${pin.runtimeArtifactSha256} is an SDK digest, not a runtime kernel base`,
-    );
-  }
-
-  const kernelArtifact = lock.artifacts.find((a) => a.role === 'dsh-kernel-base');
-  if (kernelArtifact === undefined || kernelArtifact.digest !== pin.runtimeArtifactSha256) {
-    throw new ContractError(
-      `${operation}: lock.artifacts is missing dsh-kernel-base matching ${pin.runtimeArtifactSha256}`,
-    );
-  }
-
-  const hex = kernelArtifact.digest.slice('sha256:'.length);
-  const workDirArtifactPath = join(workDir, 'artifacts', hex);
-  readAndVerifyKernelFile(
-    workDirArtifactPath,
-    pin.runtimeArtifactSha256,
-    kernelArtifact.byteSize,
-    pin.sdkSha256,
-    operation,
-  );
-
+): { sdkSha256: Digest; byteSize: number; artifactPath: string } {
   const row = db
     .prepare(
       `SELECT upstream_tag AS upstreamTag,
@@ -2128,6 +2105,47 @@ export function requireVerifiedDshKernelBaseForLock(
     sdkSha256,
     operation,
   );
+  return { sdkSha256, byteSize, artifactPath: dbArtifactPath };
+}
+
+export function requireVerifiedDshKernelBaseForLock(
+  db: DatabaseSync,
+  lock: CompositionLock,
+  workDir: string,
+  operation: string,
+): void {
+  const pin = lock.dshKernel;
+  if (pin === undefined) return;
+
+  if (pin.sdkSha256 !== undefined && pin.sdkSha256 === pin.runtimeArtifactSha256) {
+    throw new ContractError(
+      `${operation}: lock.dshKernel.sdkSha256 cannot equal runtimeArtifactSha256 (${pin.runtimeArtifactSha256})`,
+    );
+  }
+  if (SUPPORTED_DSH_KERNELS.some((k) => k.sdkSha256 === pin.runtimeArtifactSha256)) {
+    throw new ContractError(
+      `${operation}: lock.dshKernel.runtimeArtifactSha256 ${pin.runtimeArtifactSha256} is an SDK digest, not a runtime kernel base`,
+    );
+  }
+
+  const kernelArtifact = lock.artifacts.find((a) => a.role === 'dsh-kernel-base');
+  if (kernelArtifact === undefined || kernelArtifact.digest !== pin.runtimeArtifactSha256) {
+    throw new ContractError(
+      `${operation}: lock.artifacts is missing dsh-kernel-base matching ${pin.runtimeArtifactSha256}`,
+    );
+  }
+
+  const hex = kernelArtifact.digest.slice('sha256:'.length);
+  const workDirArtifactPath = join(workDir, 'artifacts', hex);
+  readAndVerifyKernelFile(
+    workDirArtifactPath,
+    pin.runtimeArtifactSha256,
+    kernelArtifact.byteSize,
+    pin.sdkSha256,
+    operation,
+  );
+
+  const { sdkSha256 } = requireVerifiedRegisteredDshKernelBase(db, pin, operation);
 
   // If execution targets are registered in the catalog, verify the active
   // execution target's module bytes on disk (and any extended Z1 pin fields

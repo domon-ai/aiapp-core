@@ -22,6 +22,7 @@ export type VersionRangeSpec = string & { readonly __brand: 'VersionRangeSpec' }
 const MAX_VERSION_COMPONENT = 2_147_483_647;
 const MAX_COMPARATORS = 16;
 const MAX_RANGE_LENGTH = 256;
+const MAX_VERSION_LENGTH = 256;
 
 const COMPONENT_RE = /^(0|[1-9][0-9]*)$/;
 const NUMERIC_RE = /^[0-9]+$/;
@@ -340,17 +341,10 @@ export function intersectVersionRanges(
   return descriptor(bounds);
 }
 
-/**
- * Parse a strict exact semver version (no range operators): MAJOR.MINOR.PATCH
- * optionally with a prerelease, decimal components without leading zeros and
- * within the numeric bound. Used wherever the host negotiates concrete
- * versions, so an out-of-grammar version is refused instead of silently
- * compared.
- */
-export function parseExactSemverVersion(input: unknown, where = 'version'): string {
-  if (typeof input !== 'string') {
+function parseExactVersionBody(input: string, where: string): ParsedVersion {
+  if (input.length > MAX_VERSION_LENGTH) {
     throw new ContractError(
-      `${where}: expected an exact semver version (e.g. "1.2.3", "0.2.2-rc.4"), got ${fmt(input)}`,
+      `${where}: exact semver version exceeds ${String(MAX_VERSION_LENGTH)} characters (got ${String(input.length)})`,
     );
   }
   if (/[^0-9.\-A-Za-z]/.test(input) || !/^[0-9]+(\.[0-9]+){2}(-[0-9A-Za-z.-]+)?$/.test(input)) {
@@ -362,12 +356,123 @@ export function parseExactSemverVersion(input: unknown, where = 'version'): stri
   const mainPart = dashIndex === -1 ? input : input.slice(0, dashIndex);
   const prerelease = dashIndex === -1 ? undefined : input.slice(dashIndex + 1);
   try {
-    parseVersionBody(mainPart, prerelease);
+    return parseVersionBody(mainPart, prerelease);
   } catch (err) {
     if (err instanceof VersionSyntaxError) {
       throw new ContractError(`${where}: expected an exact semver version, got ${fmt(input)} (${err.reason})`);
     }
     throw err;
   }
+}
+
+/**
+ * Parse a strict exact semver version (no range operators): MAJOR.MINOR.PATCH
+ * optionally with a prerelease, decimal components without leading zeros and
+ * within the numeric and length bounds. Used wherever the host negotiates
+ * concrete versions, so an out-of-grammar version is refused instead of
+ * silently compared.
+ */
+export function parseExactSemverVersion(input: unknown, where = 'version'): string {
+  if (typeof input !== 'string') {
+    throw new ContractError(
+      `${where}: expected an exact semver version (e.g. "1.2.3", "0.2.2-rc.4"), got ${fmt(input)}`,
+    );
+  }
+  parseExactVersionBody(input, where);
   return input;
+}
+
+/**
+ * Negotiate a declared range against one provided exact version: either the
+ * version is admitted by the range, or a ContractError names the where, the
+ * declared range, and the provided version. Parse failures on either side
+ * propagate — an unparsable declaration is never "out of range" silently.
+ *
+ * Prerelease admission follows the semver spec, fail-closed: a version with a
+ * prerelease satisfies the range only when the range explicitly declares a
+ * prerelease on the same MAJOR.MINOR.PATCH core, and only when that declared
+ * prerelease is on the same release channel chain (first identifier equality:
+ * a range declaring alpha never admits a provided rc, and vice versa).
+ * Release versions are admitted by bounds alone.
+ */
+export function requireVersionInRange(range: string, version: string, where = 'versionInRange'): void {
+  parseVersionRange(range, `${where}.declared`);
+  const candidate = parseExactVersionBody(version, `${where}.provided`);
+  const comparators = parseRangeParts(range, `${where}.declared`);
+  const bounds = combineBounds(
+    comparators.map((comparator) => comparatorBounds(comparator, `${where}.declared`)),
+  );
+  assertWithinBounds(bounds, candidate, range, version, where);
+  if (candidate.prerelease.length > 0 && !prereleaseAdmission(comparators, candidate)) {
+    const declaredChain = declaredPrereleaseChain(comparators, candidate);
+    const detail =
+      declaredChain === undefined
+        ? 'a prerelease version satisfies only a range that explicitly declares a prerelease on the same MAJOR.MINOR.PATCH core (semver prerelease exclusion)'
+        : `declared prerelease channel "${declaredChain}" does not admit provided channel "${String(candidate.prerelease[0])}" (mixed prerelease chains fail closed)`;
+    throw new ContractError(
+      `${where}: prerelease version ${version} is refused by the declared range ${range} (${detail})`,
+    );
+  }
+}
+
+function assertWithinBounds(
+  bounds: RangeBounds,
+  candidate: ParsedVersion,
+  range: string,
+  version: string,
+  where: string,
+): void {
+  const refuse = () =>
+    new ContractError(
+      `${where}: version ${version} is outside the declared range ${range} (required ${descriptor(bounds)})`,
+    );
+  const lower = bounds.lower;
+  if (lower !== undefined) {
+    const order = compareVersions(candidate, lower.version);
+    if (order < 0 || (order === 0 && !lower.inclusive)) throw refuse();
+  }
+  const upper = bounds.upper;
+  if (upper !== undefined) {
+    const order = compareVersions(candidate, upper.version);
+    if (order > 0 || (order === 0 && !upper.inclusive)) throw refuse();
+  }
+}
+
+/** First identifier of a prerelease declared on the candidate's core, if any comparator declares one. */
+function declaredPrereleaseChain(comparators: readonly Comparator[], candidate: ParsedVersion): string | undefined {
+  for (const comparator of comparators) {
+    const declared = comparator.version.prerelease;
+    if (
+      declared.length > 0 &&
+      comparator.version.major === candidate.major &&
+      comparator.version.minor === candidate.minor &&
+      comparator.version.patch === candidate.patch
+    ) {
+      return String(declared[0]!);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Semver prerelease admission: the candidate's core must have an explicitly
+ * prerelease-declaring comparator on the same release channel chain (first
+ * identifier equality). Release-declared comparators never admit prereleases,
+ * and a declared chain never admits a different provided chain.
+ */
+function prereleaseAdmission(comparators: readonly Comparator[], candidate: ParsedVersion): boolean {
+  const providedChain = String(candidate.prerelease[0]!);
+  for (const comparator of comparators) {
+    const declared = comparator.version.prerelease;
+    if (
+      declared.length > 0 &&
+      comparator.version.major === candidate.major &&
+      comparator.version.minor === candidate.minor &&
+      comparator.version.patch === candidate.patch &&
+      String(declared[0]!) === providedChain
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
