@@ -160,3 +160,17 @@ export interface DevServerOptions {
 export { startDevServer } from './server.js';
 export { evaluateDevOnlyDispatchGate } from './dev-profile-gate.js';
 export type { DevOnlyDispatchGateVerdict } from './dev-profile-gate.js';
+export { createPluginIsolateDispatcher } from './isolate-dispatcher.js';
+export type {
+  IsolateDispatchOutcome,
+  IsolateExecutionPolicy,
+  IsolateWorkerBinder,
+  IsolateWorkerConfig,
+  LoadedIsolate,
+  LoaderEnvironment,
+  LoaderIsolateEntrypoint,
+  LoaderPlugin,
+  LoaderWorkerFactory,
+  PluginIsolateDispatcher,
+  PluginIsolateDispatcherDeps,
+} from './isolate-dispatcher.js';

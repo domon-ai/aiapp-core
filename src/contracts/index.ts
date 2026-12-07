@@ -42,6 +42,13 @@
  *   'dev-only'`), judgeDevOnlyAdmission (the single shared judgment behind
  *   BOTH production zero-leak doors — build-time release assembly refusal and
  *   runtime dispatch 403 — pinned code `dev-only-artifact-outside-dev`)
+ * - Plugin-isolate dispatch contract: parsePluginIsolateDispatchRequest,
+ *   parseIsolateLimits, parseIsolateConsent, deriveIsolateConsentToken,
+ *   judgeIsolateConsent, judgeIsolateCapabilities, judgeArtifactDigestPin
+ *   (source-free dispatch face for closed-source cloud isolates — the request
+ *   shape provably admits no source-like field — with domain-separated
+ *   consent tokens, whitelisted capability minimization and SHA-256 digest
+ *   pins; every refusal is a named 403)
  * - Build-time disk verification: verifyPluginManifestEntriesOnDisk
  * - AppData capability contract: parseAppDataQuotaDecl, createAppDataStore,
  *   openAppDataScope, parseAppDataKey, validateAppDataValue, AppDataLimitError
@@ -67,6 +74,7 @@ export * from './appdata.js';
 export * from './cross-plugin-permission.js';
 export * from './dev-profile.js';
 export * from './custom-hostnames.js';
+export * from './isolate-dispatch.js';
 export * from './permission-policy.js';
 export * from './errors.js';
 export * from './hash.js';
