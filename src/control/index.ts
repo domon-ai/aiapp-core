@@ -577,3 +577,20 @@ export function advisoryObserverFromStore(
   const store = opts.store;
   return (subject) => findAffected(store, { subject, now: now() });
 }
+
+// Multi-source release manifest admission (SPEC: 来源签名/摘要一致性校验与
+// 冲突 fail-closed), implemented in release-sources.ts as a pure admission
+// gate over the contracts layer: the unknown boundary parses once, sources
+// cross-verify (source-bound signatures, canonical digests, field conflicts),
+// and any disagreement refuses with a structured, classified refusal —
+// never a merge.
+export {
+  admitMultiSourceReleaseManifest,
+  tryAdmitMultiSourceReleaseManifest,
+} from './release-sources.js';
+export type {
+  AdmitMultiSourceReleaseOptions,
+  ReleaseSourceRefusal,
+  ReleaseSourceRefusalCode,
+  TryAdmitResult,
+} from './release-sources.js';

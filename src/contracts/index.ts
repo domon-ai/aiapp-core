@@ -27,6 +27,10 @@
  *   deriveLegacyDshKernelPin
  * - Cross-document pinning: assertExactVersionMatch (exact version or refuse,
  *   no fallback)
+ * - Multi-source release manifests: signReleaseSourceManifest /
+ *   verifyReleaseSourceSignature / crossVerifyReleaseManifestContents /
+ *   assembleMultiSourceReleaseManifest (source-bound signatures, canonical
+ *   digest cross-verification, conflict fail-closed, deterministic detection)
  * - Cross-plugin permissions: parseCrossPluginPermissions,
  *   evaluateCrossPluginPermissionMinimization (subset passes, superset
  *   rejected, undeclared calls fail closed, granularity classes distinct)
@@ -43,6 +47,7 @@ export * from './kernel.js';
 export * from './on-disk.js';
 export * from './parse.js';
 export * from './plugin-manifest.js';
+export * from './release-manifest-sources.js';
 export * from './types.js';
 export * from './version-range.js';
 export * from './versioning.js';
