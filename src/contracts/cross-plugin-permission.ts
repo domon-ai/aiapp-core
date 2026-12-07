@@ -166,13 +166,6 @@ export function evaluateCrossPluginPermissionMinimization(args: {
   return { kind: 'allow' };
 }
 
-/** Evidence the dispatch face needs to gate one cross-plugin call. */
-export interface CrossPluginPermissionEvidence {
-  readonly declared: readonly CrossPluginPermission[];
-  readonly required: readonly CrossPluginPermission[];
-  readonly invocation: CrossPluginPermission;
-}
-
 /** Format one refusal verdict for the dispatch decision surface. */
 export function formatCrossPluginPermissionRefusal(verdict: {
   readonly code: CrossPluginPermissionRefusalCode;

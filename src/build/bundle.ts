@@ -124,11 +124,6 @@ export function bundleHostForTarget(
   });
 }
 
-/** Bundle a node/workerd host export: ESM (default export preserved), unminified. */
-export function bundleHost(pluginDir: string, ctx: BundleContext): Promise<Uint8Array> {
-  return bundleHostForTarget(pluginDir, ctx, ctx.target ?? 'workerd');
-}
-
 /** Bundle a reusable library export: ESM, neutral, es2022, unminified. */
 export function bundleLibrary(pluginDir: string, ctx: BundleContext): Promise<Uint8Array> {
   return runBundle(pluginDir, ctx, { format: 'esm', platform: 'neutral', target: 'es2022' });

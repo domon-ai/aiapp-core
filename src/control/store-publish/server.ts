@@ -6,9 +6,7 @@
  * module typechecks independently during parallel development and links to the
  * real implementation at integration time).
  *
- * ---------------------------------------------------------------------------
  * `server-config.json` Schema (trusted operator-supplied scope configuration)
- * ---------------------------------------------------------------------------
  * ALL authorization scope is sourced strictly from this file and server
  * environment variables (`STORE_PUBLISH_IDENTITY`, `STORE_PUBLISH_TOKEN`).
  * Request fields are NEVER trusted to expand scope, pick paths, or override
@@ -44,9 +42,7 @@
  * - `dbPath` (optional string): default catalog sqlite path when CLI `--db` is
  *   not supplied.
  *
- * ---------------------------------------------------------------------------
  * HTTP Surface (`store-publish/1`, bound exclusively to `127.0.0.1`)
- * ---------------------------------------------------------------------------
  * Every endpoint requires matching `X-Store-Identity` and `X-Store-Token`
  * headers (constant-time verified; mismatch -> 401). Non-whitelisted paths
  * return 404. Every response carries the four headers in
@@ -1327,7 +1323,7 @@ async function readJsonRequestBody(
   }
 }
 
-    // --- POST /store-publish/1/publish ---
+    // POST /store-publish/1/publish
     if (isPublishRoute) {
       const parsed = await readJsonRequestBody(req, res, STORE_PUBLISH_MAX_BODY_BYTES);
       if (parsed === undefined) return;
@@ -1393,7 +1389,7 @@ async function readJsonRequestBody(
       return;
     }
 
-    // --- GET /store-publish/1/operations/:operationId ---
+    // GET /store-publish/1/operations/:operationId
     if (opMatch) {
       let operationId: string;
       try {
@@ -1430,7 +1426,7 @@ async function readJsonRequestBody(
       return;
     }
 
-    // --- GET /v1/apps/:appId/releases?environment=&limit= ---
+    // GET /v1/apps/:appId/releases?environment=&limit=
     if (releasesMatch !== null) {
       const scope = checkPathAppId(releasesMatch, config.appId);
       if (!scope.ok) {
@@ -1526,7 +1522,7 @@ async function readJsonRequestBody(
       return;
     }
 
-    // --- POST /v1/apps/:appId/rollback ---
+    // POST /v1/apps/:appId/rollback
     if (rollbackMatch !== null) {
       const scope = checkPathAppId(rollbackMatch, config.appId);
       if (!scope.ok) {
@@ -1574,7 +1570,7 @@ async function readJsonRequestBody(
       return;
     }
 
-    // --- GET /store-publish/1/status?appId=&environment= ---
+    // GET /store-publish/1/status?appId=&environment=
     const appIds = url.searchParams.getAll('appId');
     const envs = url.searchParams.getAll('environment');
     if (appIds.length !== 1 || envs.length !== 1) {

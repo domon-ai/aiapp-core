@@ -115,11 +115,6 @@ export function hostLoader(): Promise<HostLoaderModule> {
   return Promise.resolve(STATIC_HOST_LOADER);
 }
 
-/** Synchronous access to the host loader module. */
-export function requireHostLoader(): HostLoaderModule {
-  return STATIC_HOST_LOADER;
-}
-
 /** Compute the dynamic worker id for a host tuple via the native loader. */
 export function computeExecutorHostKey(init: {
   appId: string;

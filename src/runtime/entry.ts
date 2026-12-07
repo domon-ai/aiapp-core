@@ -91,8 +91,6 @@ export interface ServiceLastDispatch {
   hostKey: string;
 }
 
-export type ServiceDispatchRecord = ServiceLastDispatch;
-
 /** A started dev server bound to 127.0.0.1. */
 export interface DevServer {
   origin: string;

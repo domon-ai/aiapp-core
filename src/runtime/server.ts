@@ -639,30 +639,6 @@ function pluginQuotaFor(
   return resolved;
 }
 
-/**
- * The per-plugin quota observability snapshot (programmatic control-plane
- * surface; never part of `RuntimeStats` and never the executor's frozen
- * `info()` keys).
- */
-export function quotaObservabilityOf(state: RuntimeState): Array<{
-  appId: string;
-  environment: string;
-  declaration: PluginResourceQuota;
-  inFlight: number;
-  violations: number;
-}> {
-  return [...state.quotaLedgers.entries()].map(([key, resolved]) => {
-    const separator = key.indexOf('\u0000');
-    return {
-      appId: key.slice(0, separator),
-      environment: key.slice(separator + 1),
-      declaration: resolved.declaration,
-      inFlight: resolved.ledger.inFlight,
-      violations: resolved.ledger.violations,
-    };
-  });
-}
-
 export async function startDevServer(opts: StartDevServerOptions): Promise<DevServer> {
   if (opts.port !== undefined && (!Number.isSafeInteger(opts.port) || opts.port < 0 || opts.port > 65535)) {
     throw new Error(`aiapp-core: port must be an integer in 0..65535, got ${String(opts.port)}`);

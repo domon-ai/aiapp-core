@@ -47,7 +47,6 @@ import {
 } from './validate.js';
 
 export const APP_OAUTH_PKCE_METHODS = ['S256'] as const;
-export type AppOAuthPkceMethod = (typeof APP_OAUTH_PKCE_METHODS)[number];
 
 export const APP_OAUTH_VERIFIER_PATTERN = /^[A-Za-z0-9_-]{43,128}$/;
 export const APP_OAUTH_VERIFIER_DESCRIPTION =

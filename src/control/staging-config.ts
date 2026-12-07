@@ -32,21 +32,10 @@ export type StagingValidationMode = 'deploy' | 'template';
 
 export const REQUIRED_STAGING_D1_BINDINGS = ['CATALOG_DB'] as const;
 export const REQUIRED_STAGING_R2_BINDINGS = ['ARTIFACTS_BUCKET'] as const;
-export const REQUIRED_STAGING_VAR_KEYS = [
-  'AIAPP_ENV',
-  'AIAPP_ALLOWED_ORIGINS',
-  'AIAPP_RELEASE_CATALOG_MODE',
-  'AIAPP_SSO_ISSUER',
-] as const;
 export const REQUIRED_STAGING_SECRET_ENV_KEYS = [
   'AIAPP_SESSION_SECRET',
   'STORE_PUBLISH_IDENTITY',
   'STORE_PUBLISH_TOKEN',
-] as const;
-export const REQUIRED_DEPLOY_ENV_KEYS = [
-  'CLOUDFLARE_API_TOKEN',
-  'CLOUDFLARE_ACCOUNT_ID',
-  ...REQUIRED_STAGING_SECRET_ENV_KEYS,
 ] as const;
 
 const WORKER_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
