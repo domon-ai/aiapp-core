@@ -435,6 +435,21 @@ export class HostDispatchFailed extends Error {
 }
 
 /**
+ * Thrown when the loader gateway refused a dispatch BEFORE any downstream
+ * execution: module-digest verification failed or the host-key module graph
+ * collided. This is a GATEWAY-side binding refusal, not a downstream outcome,
+ * so the circuit breaker treats it as neutral (zero breaker movement) while
+ * every other `HostDispatchFailed` face — the HTTP mapping table, counters,
+ * `lastDispatch` — keeps treating it as a 500-class dispatch failure.
+ */
+export class HostDispatchBindingRefused extends HostDispatchFailed {
+  constructor(service: string, message: string, bodyText?: string) {
+    super(service, 500, message, bodyText);
+    this.name = 'HostDispatchBindingRefused';
+  }
+}
+
+/**
  * Thrown by {@link HostExecutor.dispatch} while this executor's downstream
  * circuit breaker is open (or while a half-open probe is already in flight):
  * the plugin's downstream 5xx/timeout failures crossed the configured
@@ -521,12 +536,14 @@ function bodyErrorMessage(text: string): string {
 /**
  * Breaker verdict for a failed dispatch (P28 Face C): downstream 5xx
  * (`HostDispatchFailed` with status >= 500) and wall-clock/runtime timeouts
- * (`HostDispatchTimeout`) are failures; 404 unknown operations, binding
- * failures (`HostModuleInvalid`, digest mismatches, unreadable artifacts),
- * quota rejections, and anything else are neutral — zero breaker movement.
+ * (`HostDispatchTimeout`) are failures; 404 unknown operations, gateway-side
+ * binding refusals (`HostDispatchBindingRefused`), binding failures
+ * (`HostModuleInvalid`, digest mismatches, unreadable artifacts), quota
+ * rejections, and anything else are neutral — zero breaker movement.
  */
 function circuitVerdict(err: unknown): 'failure' | 'neutral' {
   if (err instanceof HostDispatchTimeout) return 'failure';
+  if (err instanceof HostDispatchBindingRefused) return 'neutral';
   if (err instanceof HostDispatchFailed && err.status >= 500) return 'failure';
   return 'neutral';
 }
@@ -879,9 +896,8 @@ export class HostExecutor {
       (text.startsWith(MODULE_DIGEST_FAILURE_PREFIX) || text.startsWith(HOST_KEY_COLLISION_PREFIX))
     ) {
       // Pre-load digest verification failure: rejected before env.LOADER.get.
-      throw new HostDispatchFailed(
+      throw new HostDispatchBindingRefused(
         service,
-        status,
         `aiapp-core: loader refused dispatch for service ${service}: ${bodyErrorMessage(text)}`,
         text,
       );

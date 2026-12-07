@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hello — aiapp-core</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #f6f7f9;
+        color: #1c2430;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        line-height: 1.6;
+      }
+      main {
+        max-width: 34rem;
+        margin: 2rem 1rem;
+        padding: 2rem;
+        border: 1px solid #d7dce3;
+        border-radius: 12px;
+        background: #ffffff;
+      }
+      h1 {
+        margin: 0 0 0.75rem;
+        font-size: 1.6rem;
+      }
+      .hint {
+        margin: 0 0 1.25rem;
+        color: #5b6675;
+      }
+      button {
+        font: inherit;
+        padding: 0.5rem 1.25rem;
+        border: 1px solid #2b6cb0;
+        border-radius: 8px;
+        background: #2b6cb0;
+        color: #ffffff;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.6;
+        cursor: wait;
+      }
+      #hello-response {
+        margin: 1.25rem 0 0;
+        padding: 0.75rem 1rem;
+        border: 1px dashed #b9c2cd;
+        border-radius: 8px;
+        background: #f0f3f7;
+        min-height: 1.5rem;
+      }
+      @media (prefers-color-scheme: dark) {
+        body {
+          background: #14181d;
+          color: #e6eaf0;
+        }
+        main {
+          border-color: #2c3440;
+          background: #1b2129;
+        }
+        .hint {
+          color: #9aa6b5;
+        }
+        #hello-response {
+          border-color: #39434f;
+          background: #222a34;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Hello, aiapp-core</h1>
+      <p class="hint">
+        This is the static shell of the hello app. The content below is fully readable even when
+        JS is disabled; the button only gains its live behavior once the browser client loads.
+      </p>
+      <button id="hello-button" type="button">Say hello</button>
+      <p id="hello-response" role="status">No interaction yet.</p>
+    </main>
+  </body>
+</html>

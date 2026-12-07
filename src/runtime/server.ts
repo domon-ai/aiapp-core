@@ -415,6 +415,8 @@ export interface RuntimeState {
   isLoopback: boolean;
   /** Maximum accepted `POST /host/<service>` request body size in bytes. */
   readonly maxHostBodyBytes: number;
+  /** Maximum serialized dispatch response body size forwarded to a client in bytes. */
+  readonly maxHostResponseBytes: number;
   /** Wall-clock deadline for one host dispatch in milliseconds. */
   readonly hostDispatchTimeoutMs: number;
   /** Validated frame-embedding policy; deny keeps the exact W9 posture. */
@@ -450,6 +452,7 @@ export function createRuntimeState(init: {
   gateway: LoaderGateway;
   ownsGateway?: boolean;
   maxHostBodyBytes?: number;
+  maxHostResponseBytes?: number;
   hostDispatchTimeoutMs?: number;
   syntheticAuthSecret?: string;
   demoSessionUser?: SyntheticUser;
@@ -481,6 +484,7 @@ export function createRuntimeState(init: {
     verifySession: init.verifySession,
     isLoopback: init.isLoopback ?? false,
     maxHostBodyBytes: init.maxHostBodyBytes ?? DEFAULT_MAX_HOST_BODY_BYTES,
+    maxHostResponseBytes: init.maxHostResponseBytes ?? DEFAULT_MAX_HOST_BODY_BYTES,
     hostDispatchTimeoutMs: init.hostDispatchTimeoutMs ?? DEFAULT_HOST_DISPATCH_TIMEOUT_MS,
     frameEmbeddingPolicy: init.frameEmbeddingPolicy ?? FRAME_EMBEDDING_DENY_POLICY,
     onBeforeHostDispatch: init.onBeforeHostDispatch,
@@ -563,6 +567,15 @@ export type StartDevServerOptions = DevServerOptions & {
    * before any dispatch.
    */
   maxHostBodyBytes?: number;
+  /**
+   * Maximum serialized `POST /host/<service>` (and managed `/service/<alias>`)
+   * dispatch RESPONSE body size in bytes. Defaults to 1 MiB; an oversized
+   * business result is NEVER forwarded — the dispatch face answers the named
+   * 502 `response_too_large` envelope instead (the request-payload 413 face
+   * stays reserved for request bodies). The business dispatch itself executed;
+   * the refusal is a forwarding decision.
+   */
+  maxHostResponseBytes?: number;
   /**
    * Optional frame-embedding policy for public HTML routes. Absent (or
    * `{ kind: 'deny' }`) keeps the exact W9 posture: the
@@ -668,6 +681,12 @@ export async function startDevServer(opts: StartDevServerOptions): Promise<DevSe
       `aiapp-core: maxHostBodyBytes must be a positive integer, got ${String(opts.maxHostBodyBytes)}`,
     );
   }
+  const maxHostResponseBytes = opts.maxHostResponseBytes ?? DEFAULT_MAX_HOST_BODY_BYTES;
+  if (!Number.isSafeInteger(maxHostResponseBytes) || maxHostResponseBytes < 1) {
+    throw new Error(
+      `aiapp-core: maxHostResponseBytes must be a positive integer, got ${String(opts.maxHostResponseBytes)}`,
+    );
+  }
   const hostDispatchTimeoutMs = opts.hostDispatchTimeoutMs ?? DEFAULT_HOST_DISPATCH_TIMEOUT_MS;
   if (!Number.isSafeInteger(hostDispatchTimeoutMs) || hostDispatchTimeoutMs <= 0) {
     throw new Error(
@@ -760,6 +779,7 @@ export async function startDevServer(opts: StartDevServerOptions): Promise<DevSe
     gateway,
     ownsGateway,
     maxHostBodyBytes,
+    maxHostResponseBytes,
     hostDispatchTimeoutMs,
     syntheticAuthSecret: opts.syntheticAuthSecret,
     demoSessionUser: opts.demoSessionUser,
@@ -1462,7 +1482,7 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
           executingAppId: resolution.appId,
           pageReleaseId: pageRelease,
         });
-        sendJson(res, 200, result, releaseId);
+        sendJson(res, 200, result, releaseId, undefined, false, state.maxHostResponseBytes);
       } catch (err) {
         noteLastDispatch(state, hostKey, executor, {
           executingAppId: resolution.appId,
@@ -2152,7 +2172,7 @@ async function handleServiceDispatch(
     };
     sendJson(res, 200, result, releaseId, {
       'x-aiapp-provider-release': managed.releaseId,
-    });
+    }, false, state.maxHostResponseBytes);
   } catch (err) {
     noteLastDispatch(state, providerHostKey, executor, {
       executingAppId: managed.providerAppId,
@@ -2803,11 +2823,33 @@ function sendJson(
   releaseId?: string,
   extra?: Record<string, string>,
   headOnly = false,
+  maxBytes?: number,
 ): void {
   const body = JSON.stringify(value) ?? 'null';
+  const bodyBytes = Buffer.byteLength(body);
+  if (maxBytes !== undefined && bodyBytes > maxBytes) {
+    // Response-size gate (P29 Face B): the serialized business body is judged
+    // BEFORE any byte is written; the oversized value is never forwarded —
+    // the dispatch face answers the small named 502 envelope instead. The
+    // envelope itself is sent uncapped so the refusal can never recurse.
+    sendJson(
+      res,
+      502,
+      {
+        error: 'response_too_large',
+        message:
+          `the dispatch response body (${String(bodyBytes)} bytes) exceeds the ` +
+          `${String(maxBytes)} byte response limit; nothing was forwarded`,
+      },
+      releaseId,
+      undefined,
+      headOnly,
+    );
+    return;
+  }
   res.statusCode = code;
   res.setHeader('content-type', 'application/json; charset=utf-8');
-  res.setHeader('content-length', String(Buffer.byteLength(body)));
+  res.setHeader('content-length', String(bodyBytes));
   if (code >= 400 && res.getHeader('cache-control') === undefined) {
     res.setHeader('cache-control', 'no-store');
   }
