@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 
 import { ContractError } from '../contracts/errors.js';
 import { digestOfJson } from '../contracts/hash.js';
@@ -883,6 +883,16 @@ export function loadWranglerStagingConfigFile(
   filePath: string,
   options?: { readonly mode?: StagingValidationMode },
 ): WranglerStagingConfig {
+  let fileStat;
+  try {
+    fileStat = lstatSync(filePath);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new ContractError(`wranglerStaging: cannot read ${filePath}: ${detail}`);
+  }
+  if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+    throw new ContractError(`wranglerStaging: ${filePath} must be a regular non-symlink file`);
+  }
   let rawText: string;
   try {
     rawText = readFileSync(filePath, 'utf8');
@@ -2269,6 +2279,16 @@ export function loadStagingTopologyArtifact(
   filePath: string,
   options?: { readonly expectedDigest?: Digest },
 ): StagingTopologyArtifact {
+  let fileStat;
+  try {
+    fileStat = lstatSync(filePath);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new ContractError(`stagingTopologyArtifact: cannot read ${filePath}: ${detail}`);
+  }
+  if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+    throw new ContractError(`stagingTopologyArtifact: ${filePath} must be a regular non-symlink file`);
+  }
   let rawText: string;
   try {
     rawText = readFileSync(filePath, 'utf8');

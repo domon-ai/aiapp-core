@@ -560,8 +560,14 @@ export function readVendorKernelManifest(
   const entry = findSupportedKernel(version, 'readVendorKernelManifest');
   const dir = resolve(vendorVersionDir ?? join(vendorKernelRoot(), entry.version));
   const manifestPath = join(dir, 'MANIFEST.json');
-  if (!existsSync(manifestPath)) {
+  let manifestStat;
+  try {
+    manifestStat = lstatSync(manifestPath);
+  } catch {
     throw new ContractError(`readVendorKernelManifest: missing MANIFEST.json at ${manifestPath}`);
+  }
+  if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+    throw new ContractError(`readVendorKernelManifest: MANIFEST.json at ${manifestPath} must be a regular non-symlink file`);
   }
   const raw = readFileSync(manifestPath, 'utf8');
   for (const marker of FORBIDDEN_PATH_MARKERS) {

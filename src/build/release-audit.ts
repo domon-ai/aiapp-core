@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, type Dirent } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
 
 import { ContractError } from '../contracts/errors.js';
@@ -105,6 +105,21 @@ function compareViolations(a: AssembledReleaseAuditViolation, b: AssembledReleas
 
 function readLock(workDir: string): CompositionLock {
   const lockPath = join(workDir, 'lock.json');
+  let lockStat;
+  try {
+    lockStat = lstatSync(lockPath);
+  } catch (err) {
+    throw new ContractError(
+      redactHostPaths(
+        `auditAssembledRelease: cannot read ${lockPath} — a release without its lock is not auditable: ${errText(err)}`,
+      ),
+    );
+  }
+  if (lockStat.isSymbolicLink() || !lockStat.isFile()) {
+    throw new ContractError(
+      redactHostPaths(`auditAssembledRelease: ${lockPath} must be a regular non-symlink file`),
+    );
+  }
   let lockText: string;
   try {
     lockText = readFileSync(lockPath, 'utf8');
@@ -123,6 +138,19 @@ export function auditAssembledRelease(args: AuditAssembledReleaseArgs): Assemble
   const lock = readLock(args.workDir);
 
   const artifactsDir = join(args.workDir, 'artifacts');
+  let artifactsStat;
+  try {
+    artifactsStat = lstatSync(artifactsDir);
+  } catch (err) {
+    throw new ContractError(
+      redactHostPaths(`auditAssembledRelease: cannot read the artifact tree at ${artifactsDir}: ${errText(err)}`),
+    );
+  }
+  if (artifactsStat.isSymbolicLink() || !artifactsStat.isDirectory()) {
+    throw new ContractError(
+      redactHostPaths(`auditAssembledRelease: artifact tree at ${artifactsDir} must be a non-symlink directory`),
+    );
+  }
   let entries: Dirent<string>[];
   try {
     entries = readdirSync(artifactsDir, { withFileTypes: true });
