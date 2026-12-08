@@ -112,6 +112,7 @@ import {
 import type { SyntheticUser } from './identity.js';
 import { HostQuotaExceeded, QuotaLedger, parsePluginResourceQuota } from './quota.js';
 import type { PluginResourceQuota } from './quota.js';
+import { redactDiagnosticMessage } from './redact-diagnostic.js';
 import { resolvePublicPage, validateLockPublicPages } from './public-pages.js';
 import { assertHtmlWithinCspSurface, isServedHtmlArtifactRole } from '../build/html-integrity.js';
 import {
@@ -2371,7 +2372,7 @@ export function readBody(
 }
 
 function describeError(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return redactDiagnosticMessage(err instanceof Error ? err.message : String(err));
 }
 
 // Dispatch-time revocation re-verification (Face A)
@@ -2464,7 +2465,7 @@ function answerDispatchFailureEnvelope(
     sendJson(
       res,
       501,
-      parseJsonSafe(envelope.passthroughBodyText, { error: err instanceof Error ? err.message : String(err) }),
+      parseJsonSafe(envelope.passthroughBodyText, { error: describeError(err) }),
       releaseId,
     );
     return;
