@@ -1253,14 +1253,8 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
       // POST /service/<alias> -> managed cross-app service dispatch
       const serviceMatch = /^\/service\/([^/]+)$/.exec(pathname);
       if (serviceMatch !== null) {
-        let alias: string;
-        try {
-          alias = decodeURIComponent(serviceMatch[1] ?? '');
-        } catch {
-          sendEmpty(res, 404);
-          return;
-        }
-        if (alias.length === 0) {
+        const alias = decodePathSegmentStrict(serviceMatch[1] ?? '');
+        if (alias === null) {
           sendEmpty(res, 404);
           return;
         }
@@ -1692,6 +1686,36 @@ function headerValue(req: IncomingMessage, name: string): string | null {
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 /** Extract a named cookie value from a Cookie header, or null if absent, duplicated, or malformed. */
+const MAX_PATH_SEGMENT_DECODE_ROUNDS = 4;
+
+export function decodePathSegmentStrict(raw: string): string | null {
+  if (raw.length === 0 || raw.length > 512) return null;
+  let current = raw;
+  for (let round = 0; round < MAX_PATH_SEGMENT_DECODE_ROUNDS; round += 1) {
+    if (!current.includes('%')) break;
+    let next: string;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      return null;
+    }
+    if (next === current) break;
+    current = next;
+  }
+  if (
+    current.length === 0 ||
+    current.includes('%') ||
+    current.includes('/') ||
+    current.includes('\\') ||
+    current === '.' ||
+    current === '..' ||
+    CONTROL_CHAR_RE.test(current)
+  ) {
+    return null;
+  }
+  return current;
+}
+
 export function parseCookieValue(cookieHeader: string | null, name: string): string | null {
   if (cookieHeader === null || cookieHeader.length === 0 || name.length === 0) return null;
   if (CONTROL_CHAR_RE.test(cookieHeader)) return null;
@@ -2289,12 +2313,20 @@ export function readBody(
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
+    const cleanup = (): void => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('aborted', onAborted);
+      req.off('close', onClose);
+      req.off('error', fail);
+    };
     const fail = (err: unknown): void => {
       if (settled) return;
       settled = true;
+      cleanup();
       reject(err);
     };
-    req.on('data', (chunk: Buffer) => {
+    const onData = (chunk: Buffer): void => {
       if (settled) return;
       total += chunk.byteLength;
       if (maxBytes !== undefined && total > maxBytes) {
@@ -2308,8 +2340,8 @@ export function readBody(
         return;
       }
       chunks.push(chunk);
-    });
-    req.on('end', () => {
+    };
+    const onEnd = (): void => {
       if (settled) return;
       if (declared !== null && total !== declared) {
         fail(
@@ -2320,14 +2352,19 @@ export function readBody(
         return;
       }
       settled = true;
+      cleanup();
       resolve(Buffer.concat(chunks, total));
-    });
-    req.on('aborted', () => fail(new Error('request body stream aborted')));
-    req.on('close', () => {
+    };
+    const onAborted = (): void => fail(new Error('request body stream aborted'));
+    const onClose = (): void => {
       if (!settled && !req.complete) {
         fail(new Error('request body stream truncated'));
       }
-    });
+    };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('aborted', onAborted);
+    req.on('close', onClose);
     req.on('error', fail);
   });
 }

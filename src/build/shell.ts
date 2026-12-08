@@ -2101,7 +2101,19 @@ function inspectUnsupportedSrcAttr(
   }
   const cleaned = stripFragmentAndQuery(value);
   if (cleaned.length > 0) {
-    const resolved = path.resolve(baseDir, safeDecode(cleaned));
+    const decoded = decodeShellRefIteratively(cleaned);
+    if (!decoded.ok) {
+      violations.push({
+        index: attr.index,
+        length: attr.length,
+        message:
+          decoded.kind === 'malformed'
+            ? `attribute "src" value "${value}" has malformed or over-encoded percent escapes`
+            : `attribute "src" value "${value}" contains forbidden path characters`,
+      });
+      return;
+    }
+    const resolved = path.resolve(baseDir, decoded.value);
     const rel = path.relative(pluginDirAbs, resolved);
     if (!isStrictlyInside(rel)) {
       violations.push({
@@ -2214,7 +2226,19 @@ function inspectNonLinkHrefAttr(
     });
     return;
   }
-  const resolved = path.resolve(baseDir, safeDecode(cleaned));
+  const decoded = decodeShellRefIteratively(cleaned);
+  if (!decoded.ok) {
+    violations.push({
+      index: attr.index,
+      length: attr.length,
+      message:
+        decoded.kind === 'malformed'
+          ? `attribute "${attr.name}" value "${value}" has malformed or over-encoded percent escapes`
+          : `attribute "${attr.name}" value "${value}" contains forbidden path characters`,
+    });
+    return;
+  }
+  const resolved = path.resolve(baseDir, decoded.value);
   const rel = path.relative(pluginDirAbs, resolved);
   if (!isStrictlyInside(rel)) {
     violations.push({
@@ -2724,14 +2748,6 @@ function stripFragmentAndQuery(value: string): string {
     cleaned = cleaned.slice(0, q);
   }
   return cleaned;
-}
-
-function safeDecode(value: string): string {
-  try {
-    return decodeURIComponent(value);
-  } catch {
-    return value;
-  }
 }
 
 function lineColOf(text: string, index: number): { line: number; col: number } {

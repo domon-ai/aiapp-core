@@ -998,6 +998,7 @@ export async function createLoaderGateway(
 
       const res = await mf.dispatchFetch('https://gateway.invalid/dispatch', {
         method: 'POST',
+        redirect: 'manual',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           hostKey: req.hostKey,
@@ -1029,6 +1030,10 @@ export async function createLoaderGateway(
         }),
       });
 
+      if (!res.ok) {
+        await res.body?.cancel?.().catch(() => {});
+        throw new Error(`aiapp-core: loader gateway returned HTTP ${String(res.status)}`);
+      }
       const payload = parseLoaderGatewayWireResponse(await res.json());
       loaderGets = Math.max(loaderGets, payload.loaderGets);
       loaderBinds = Math.max(loaderBinds, payload.loaderBinds);

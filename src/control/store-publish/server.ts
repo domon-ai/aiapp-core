@@ -740,13 +740,22 @@ async function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<
     let total = 0;
     let settled = false;
 
+    const cleanup = (): void => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAborted);
+      req.off('close', onClose);
+    };
+
     const fail = (err: Error): void => {
       if (settled) return;
       settled = true;
+      cleanup();
       rejectBody(err);
     };
 
-    req.on('data', (chunk: Buffer | string) => {
+    const onData = (chunk: Buffer | string): void => {
       if (settled) return;
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
       total += buf.byteLength;
@@ -756,20 +765,32 @@ async function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<
         return;
       }
       chunks.push(buf);
-    });
+    };
 
-    req.on('end', () => {
+    const onEnd = (): void => {
       if (settled) return;
       settled = true;
+      cleanup();
       try {
         resolveBody(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, total)));
       } catch (err) {
         rejectBody(err instanceof Error ? err : new Error('invalid UTF-8 body'));
       }
-    });
+    };
 
-    req.on('error', (err) => fail(err));
-    req.on('aborted', () => fail(new Error('request aborted')));
+    const onError = (err: Error): void => fail(err);
+    const onAborted = (): void => fail(new Error('request aborted'));
+    const onClose = (): void => {
+      if (!settled && !req.complete) {
+        fail(new Error('request body stream truncated'));
+      }
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+    req.on('close', onClose);
   });
 }
 
@@ -1299,19 +1320,40 @@ function validateRollbackBody(
 
 type PathScopeCheck = { ok: true } | { ok: false; statusCode: number; body: Record<string, unknown> };
 
+const MAX_PATH_SEGMENT_DECODE_ROUNDS = 4;
+
+function decodePathSegmentStrict(raw: string): string | null {
+  if (raw.length === 0 || raw.length > 512) return null;
+  let current = raw;
+  for (let round = 0; round < MAX_PATH_SEGMENT_DECODE_ROUNDS; round += 1) {
+    if (!current.includes('%')) break;
+    let next: string;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      return null;
+    }
+    if (next === current) break;
+    current = next;
+  }
+  if (
+    current.length === 0 ||
+    current.includes('%') ||
+    current.includes('/') ||
+    current.includes('\\') ||
+    current === '.' ||
+    current === '..' ||
+    CONTROL_CHAR_RE.test(current)
+  ) {
+    return null;
+  }
+  return current;
+}
+
 /** Validate the decoded `:appId` path segment against the pinned server scope. */
 function checkPathAppId(match: RegExpExecArray, configAppId: string): PathScopeCheck {
-  let appId: string;
-  try {
-    appId = decodeURIComponent(match[1] ?? '');
-  } catch {
-    return {
-      ok: false,
-      statusCode: 400,
-      body: { error: 'invalid-request', message: 'invalid appId encoding' },
-    };
-  }
-  if (appId.length === 0 || appId.includes('/') || CONTROL_CHAR_RE.test(appId)) {
+  const appId = decodePathSegmentStrict(match[1] ?? '');
+  if (appId === null) {
     return {
       ok: false,
       statusCode: 400,
@@ -1551,19 +1593,8 @@ async function readJsonRequestBody(
 
     // GET /store-publish/1/operations/:operationId
     if (opMatch) {
-      let operationId: string;
-      try {
-        operationId = decodeURIComponent(opMatch[1] ?? '');
-      } catch {
-        sendJson(res, 400, { error: 'invalid-request', message: 'invalid operationId encoding' });
-        return;
-      }
-      if (
-        operationId.trim().length === 0 ||
-        operationId.length > 256 ||
-        operationId.includes('/') ||
-        CONTROL_CHAR_RE.test(operationId)
-      ) {
+      const operationId = decodePathSegmentStrict(opMatch[1] ?? '');
+      if (operationId === null || operationId.trim().length === 0 || operationId.length > 256) {
         sendJson(res, 400, { error: 'invalid-request', message: 'invalid operationId' });
         return;
       }
