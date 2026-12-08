@@ -13,13 +13,25 @@ import {
   InvalidContentLengthError,
   parseContentLengthHeader,
 } from '../../src/runtime/server.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
 const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const HELLO_APP_JSON = join(REPO_ROOT, 'examples', 'hello', 'app.json');
 const HELLO_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'hello', 'plugin');
 
-const PORT_W42 = 19719;
+let PORT_W42 = 19719;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    PORT_W42 = await pickPort();
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts(PORT_W42);
+  }
+});
 
 const tempDirs: string[] = [];
 

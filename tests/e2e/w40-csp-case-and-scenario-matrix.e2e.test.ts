@@ -12,7 +12,7 @@ import {
   applyBaselineSecurityHeaders,
   sendPublicBytes,
 } from '../../src/runtime/public-response.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
 const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const PUBLIC_DETAIL_APP_JSON = join(REPO_ROOT, 'examples', 'public-detail', 'app.json');
@@ -20,9 +20,27 @@ const PUBLIC_DETAIL_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'public-detail', 'p
 const GUIDE_APP_JSON = join(REPO_ROOT, 'examples', 'public-guide', 'app.json');
 const GUIDE_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'public-guide', 'plugin');
 
-const PORT_PD = 19714;
-const PORT_GUIDE = 19715;
-const PORT_MIXED_CSP = 19716;
+let PORT_PD = 19714;
+let PORT_GUIDE = 19715;
+let PORT_MIXED_CSP = 19716;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    const picked = new Set<number>();
+    PORT_PD = await pickPort({ exclude: picked });
+    picked.add(PORT_PD);
+    PORT_GUIDE = await pickPort({ exclude: picked });
+    picked.add(PORT_GUIDE);
+    PORT_MIXED_CSP = await pickPort({ exclude: picked });
+    picked.add(PORT_MIXED_CSP);
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts([PORT_PD, PORT_GUIDE, PORT_MIXED_CSP]);
+  }
+});
 
 const tempDirs: string[] = [];
 

@@ -18,13 +18,25 @@ import { fileURLToPath } from 'node:url';
 import { buildApp } from '../../src/build/index.js';
 import { initHello, prepareDshKernel, runMigrations } from '../../src/control/index.js';
 import { startDevServer, type DevServer } from '../../src/runtime/entry.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
 const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const HELLO_APP_JSON = join(REPO_ROOT, 'examples', 'hello', 'app.json');
 const HELLO_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'hello', 'plugin');
 
-const PORT_ATOMIC_BUILD = 19711;
+let PORT_ATOMIC_BUILD = 19711;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    PORT_ATOMIC_BUILD = await pickPort();
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts(PORT_ATOMIC_BUILD);
+  }
+});
 
 const tempDirs: string[] = [];
 

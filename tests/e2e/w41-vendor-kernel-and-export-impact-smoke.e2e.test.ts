@@ -16,7 +16,7 @@ import {
   verifyExecutionTarget,
 } from '../../src/control/index.js';
 import { launchDev } from '../../src/launcher/index.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
 type DevHandle = Awaited<ReturnType<typeof launchDev>>;
 
@@ -36,8 +36,24 @@ const FIXTURE_IMPACT_DB = join(
   'catalog.sqlite',
 );
 
-const PORT_HELLO = 19717;
-const PORT_GUIDE = 19718;
+let PORT_HELLO = 19717;
+let PORT_GUIDE = 19718;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    const picked = new Set<number>();
+    PORT_HELLO = await pickPort({ exclude: picked });
+    picked.add(PORT_HELLO);
+    PORT_GUIDE = await pickPort({ exclude: picked });
+    picked.add(PORT_GUIDE);
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts([PORT_HELLO, PORT_GUIDE]);
+  }
+});
 
 const tempDirs: string[] = [];
 

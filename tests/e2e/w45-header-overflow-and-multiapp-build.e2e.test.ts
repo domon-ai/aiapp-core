@@ -10,7 +10,7 @@ import { buildApp, buildPackageExport } from '../../src/build/index.js';
 import { initHello, prepareDshKernel, publishExport, readPublishedExport, runMigrations } from '../../src/control/index.js';
 import { launchDev } from '../../src/launcher/index.js';
 import { mintSyntheticSessionToken, DEFAULT_LOCAL_SYNTHETIC_SECRET } from '../../src/runtime/identity.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 import { cliStatus } from '../helpers/releaseAdminCli.js';
 
 type DevHandle = Awaited<ReturnType<typeof launchDev>>;
@@ -21,8 +21,18 @@ const PROVIDER_B1_PKG_DIR = join(REPO_ROOT, 'examples', 'cross-app', 'hello-prov
 const PEER_APP_JSON = join(REPO_ROOT, 'examples', 'cross-app', 'hello-peer', 'app.json');
 const PEER_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'cross-app', 'hello-peer', 'plugin');
 
-const PORT_PROVIDER = 19600;
-const PORT_PEER = 19601;
+let PORT_PROVIDER = 19600;
+let PORT_PEER = 19601;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    const picked = new Set<number>();
+    PORT_PROVIDER = await pickPort({ exclude: picked });
+    picked.add(PORT_PROVIDER);
+    PORT_PEER = await pickPort({ exclude: picked });
+    picked.add(PORT_PEER);
+  }
+});
 
 let fixture: {
   readonly scratch: string;
@@ -43,6 +53,9 @@ test.afterAll(async () => {
     await fixture.devHandle.close().catch(() => {});
     rmSync(fixture.scratch, { recursive: true, force: true });
     fixture = undefined;
+  }
+  if (parseConfiguredPortBand()) {
+    releasePorts([PORT_PROVIDER, PORT_PEER]);
   }
 });
 

@@ -6,9 +6,21 @@ import { join } from 'node:path';
 
 import { startScopedHostLifecycleServer } from '../../examples/scoped-host-lifecycle/demo/dev.js';
 import { mintSyntheticSessionToken } from '../../src/runtime/identity.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
-const PORT_THREE_USER = 19716;
+let PORT_THREE_USER = 19716;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    PORT_THREE_USER = await pickPort();
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts(PORT_THREE_USER);
+  }
+});
 
 const tempDirs: string[] = [];
 

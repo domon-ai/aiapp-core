@@ -8,7 +8,7 @@ import { buildApp } from '../../src/build/index.js';
 import { initHello, prepareDshKernel, runMigrations } from '../../src/control/index.js';
 import { launchDev } from '../../src/launcher/index.js';
 import { startDevServer, type DevServer } from '../../src/runtime/entry.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
 type DevHandle = Awaited<ReturnType<typeof launchDev>>;
 
@@ -17,9 +17,27 @@ const HELLO_APP_JSON = join(REPO_ROOT, 'examples', 'hello', 'app.json');
 const HELLO_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'hello', 'plugin');
 const REACT_FS_DIR = join(REPO_ROOT, 'examples', 'react-first-screen');
 
-const PORT_LAUNCH_A = 19717;
-const PORT_LAUNCH_B = 19718;
-const PORT_REBIND = 19719;
+let PORT_LAUNCH_A = 19717;
+let PORT_LAUNCH_B = 19718;
+let PORT_REBIND = 19719;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    const picked = new Set<number>();
+    PORT_LAUNCH_A = await pickPort({ exclude: picked });
+    picked.add(PORT_LAUNCH_A);
+    PORT_LAUNCH_B = await pickPort({ exclude: picked });
+    picked.add(PORT_LAUNCH_B);
+    PORT_REBIND = await pickPort({ exclude: picked });
+    picked.add(PORT_REBIND);
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts([PORT_LAUNCH_A, PORT_LAUNCH_B, PORT_REBIND]);
+  }
+});
 
 const tempDirs: string[] = [];
 
