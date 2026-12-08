@@ -87,10 +87,16 @@ class CliUsageError extends Error {
   }
 }
 
+const FORBIDDEN_OWN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function isPlainObject(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+  if (proto !== Object.prototype && proto !== null) return false;
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_OWN_KEYS.has(key)) return false;
+  }
+  return true;
 }
 
 function isRelativeContained(rootAbs, targetAbs) {

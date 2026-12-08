@@ -29,8 +29,14 @@ const WHITESPACE_RE = /\s/;
 const PRINTABLE_NON_WS_ASCII_RE = /^[\x21-\x7E]+$/;
 const PATH_FORBIDDEN_CHARS_RE = /[?#\\<>"]/;
 
+const FORBIDDEN_OWN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_OWN_KEYS.has(key)) return false;
+  }
+  return true;
 }
 
 function policyError(detail: string): Error {

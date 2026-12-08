@@ -61,7 +61,7 @@
 // migrations (prepareActivation) guarantee a current schema first (same
 // discipline as entry-admin/initHello). getReleaseStatus and listReleases open
 // their connection strictly read-only and run no migrations.
-import { existsSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, digestOfJson, parseCompositionLock } from '../contracts/index.js';
 import type { CompositionLock, Digest } from '../contracts/index.js';
@@ -122,8 +122,32 @@ function validateBusyTimeoutMs(busyTimeoutMs: number | undefined, operation: str
   return busyTimeoutMs;
 }
 
+const FORBIDDEN_OWN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_OWN_KEYS.has(key)) return false;
+  }
+  return true;
+}
+
+function assertCatalogDbFile(dbPath: string, caller: string): void {
+  let stat;
+  try {
+    stat = lstatSync(dbPath);
+  } catch (err: unknown) {
+    const code = typeof err === 'object' && err !== null && 'code' in err ? err.code : undefined;
+    if (code === 'ENOENT') {
+      throw new ContractError(
+        `${caller}: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`,
+      );
+    }
+    throw err;
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new ContractError(`${caller}: catalog database must be a regular file (not a symlink): ${dbPath}`);
+  }
 }
 
 function isSqliteBusyError(err: unknown): boolean {
@@ -198,9 +222,7 @@ export interface ReleaseStatus {
 
 export function getReleaseStatus(opts: { dbPath: string; appId: string; environment: string }): ReleaseStatus {
   const { dbPath, appId, environment } = opts;
-  if (!existsSync(dbPath)) {
-    throw new ContractError(`getReleaseStatus: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`);
-  }
+  assertCatalogDbFile(dbPath, 'getReleaseStatus');
   // Strictly read-only: no migrations, no pragmas, no writes (the runtime's
   // openRuntimeReadOnly could open the same file concurrently without conflict).
   const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -300,11 +322,7 @@ export function listReleases(opts: {
 }): ReleaseList {
   const { dbPath, appId, environment } = opts;
   const limit = validateListLimit(opts.limit);
-  if (!existsSync(dbPath)) {
-    throw new ContractError(
-      `listReleases: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`,
-    );
-  }
+  assertCatalogDbFile(dbPath, 'listReleases');
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const envRow = db
@@ -400,9 +418,7 @@ export function prepareActivation(opts: {
   } else {
     targetReleaseId = opts.targetReleaseId;
   }
-  if (!existsSync(dbPath)) {
-    throw new ContractError(`prepareActivation: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`);
-  }
+  assertCatalogDbFile(dbPath, 'prepareActivation');
   const db = openWritableControlDb(dbPath, busyTimeoutMs, 'prepareActivation');
   try {
     const lockJson = requireEligibleRegisteredRelease(db, targetReleaseId, appId, environment, 'prepareActivation');
@@ -450,9 +466,7 @@ export function activateRelease(opts: {
     );
   }
   const busyTimeoutMs = validateBusyTimeoutMs(opts.busyTimeoutMs, 'activateRelease');
-  if (!existsSync(dbPath)) {
-    throw new ContractError(`activateRelease: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`);
-  }
+  assertCatalogDbFile(dbPath, 'activateRelease');
   const db = openWritableControlDb(dbPath, busyTimeoutMs, 'activateRelease');
   try {
     try {
@@ -510,9 +524,7 @@ export function revokeRelease(opts: {
   const { dbPath, appId, environment, releaseId } = opts;
   validateTargetReleaseId(releaseId, 'revokeRelease');
   const busyTimeoutMs = validateBusyTimeoutMs(opts.busyTimeoutMs, 'revokeRelease');
-  if (!existsSync(dbPath)) {
-    throw new ContractError(`revokeRelease: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`);
-  }
+  assertCatalogDbFile(dbPath, 'revokeRelease');
   const db = openWritableControlDb(dbPath, busyTimeoutMs, 'revokeRelease');
   try {
     try {
@@ -580,9 +592,7 @@ export function rollbackRelease(opts: {
     );
   }
   const busyTimeoutMs = validateBusyTimeoutMs(opts.busyTimeoutMs, 'rollbackRelease');
-  if (!existsSync(dbPath)) {
-    throw new ContractError(`rollbackRelease: catalog database does not exist at ${dbPath} (register a release first, e.g. pnpm db:init:hello)`);
-  }
+  assertCatalogDbFile(dbPath, 'rollbackRelease');
   const db = openWritableControlDb(dbPath, busyTimeoutMs, 'rollbackRelease');
   try {
     try {
