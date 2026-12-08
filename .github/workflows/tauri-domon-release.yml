@@ -153,7 +153,7 @@ jobs:
             --profile "${PROFILE}" \
             --version "${VERSION}" \
             --env "${APP_ENV}" \
-            "${URL_ARGS[@]}" \
+            ${URL_ARGS[@]+"${URL_ARGS[@]}"} \
             --out /tmp/tauri.brand.preview.json
           node --test --test-concurrency=1 tests/tauri-brand-profile.test.mjs
 
@@ -257,7 +257,7 @@ jobs:
             --profile "${PROFILE}" \
             --version "${VERSION}" \
             --env "${APP_ENV}" \
-            "${URL_ARGS[@]}" \
+            ${URL_ARGS[@]+"${URL_ARGS[@]}"} \
             --out hosts/tauri/src-tauri/tauri.brand.conf.json
 
       - name: Build Tauri installers
@@ -369,7 +369,7 @@ jobs:
             --version "${VERSION}" \
             --tag "${RELEASE_TAG}" \
             --download-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}" \
-            "${APP_URL_ARGS[@]}" \
+            ${APP_URL_ARGS[@]+"${APP_URL_ARGS[@]}"} \
             --artifacts-dir release-artifacts \
             --out "release-artifacts/${MANIFEST_FILENAME}" \
             --checksums-out release-artifacts/SHA256SUMS.txt

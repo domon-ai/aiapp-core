@@ -7,26 +7,18 @@ const THIS_FILE = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '..');
 const STAGING_CONFIG_DIST = path.join(REPO_ROOT, 'dist', 'control', 'staging-config.js');
 
-if (!existsSync(STAGING_CONFIG_DIST)) {
-  process.stderr.write(
-    `Missing built module ${STAGING_CONFIG_DIST}. Run "pnpm run build" before executing scripts/audit-6repo-staging.mjs.\n`,
-  );
-  process.exit(1);
-}
+const stagingConfigModule = existsSync(STAGING_CONFIG_DIST)
+  ? await import(pathToFileURL(STAGING_CONFIG_DIST).href)
+  : null;
 
-const {
-  DEFAULT_STAGING_TOPOLOGY,
-  DEFAULT_STAGING_TOPOLOGY_ARTIFACT_PATH,
-  STAGING_REPO_IDS,
-  aggregateRepoAuditVerdict,
-  auditRepoConfigAgainstTopology,
-  buildStagingTopologyArtifact,
-  formatStagingTopologyAuditIssue,
-  isStagingRepoId,
-  loadStagingTopologyArtifact,
-  parseJsonc,
-  summarizeStagingAuditVerdicts,
-} = await import(pathToFileURL(STAGING_CONFIG_DIST).href);
+function requireStagingConfig() {
+  if (stagingConfigModule === null) {
+    throw new Error(
+      `Missing built module ${STAGING_CONFIG_DIST}. Run "pnpm run build" before executing scripts/audit-6repo-staging.mjs.`,
+    );
+  }
+  return stagingConfigModule;
+}
 
 function resolveWorktreeMainRepo(rootDir) {
   const dotGitPath = path.join(rootDir, '.git');
@@ -67,6 +59,7 @@ function hasSiblingRepos(dir) {
 }
 
 export function parseRepoSelectionList(raw) {
+  const { STAGING_REPO_IDS, isStagingRepoId } = requireStagingConfig();
   if (typeof raw !== 'string' || raw.trim().length === 0) {
     throw new Error(`--repos requires a comma-separated list of repo IDs (${STAGING_REPO_IDS.join(', ')})`);
   }
@@ -91,6 +84,7 @@ export function parseRepoSelectionList(raw) {
 }
 
 export function normalizeSelectedRepos(reposInput) {
+  const { STAGING_REPO_IDS, isStagingRepoId } = requireStagingConfig();
   if (reposInput === undefined || reposInput === null) {
     return [...STAGING_REPO_IDS];
   }
@@ -159,6 +153,7 @@ export function resolveRepoDirs({
   repoOverrides = {},
   coreRootDir = REPO_ROOT,
 }) {
+  const { STAGING_REPO_IDS } = requireStagingConfig();
   const resolvedWorkspace =
     workspaceDir !== null ? path.resolve(workspaceDir) : resolveDefaultWorkspaceDir(coreRootDir);
   const dirs = {};
@@ -175,6 +170,12 @@ export function resolveRepoDirs({
 }
 
 export function loadAuditTopology({ topologyPath = null, useDefaultTopology = false } = {}) {
+  const {
+    DEFAULT_STAGING_TOPOLOGY,
+    DEFAULT_STAGING_TOPOLOGY_ARTIFACT_PATH,
+    buildStagingTopologyArtifact,
+    loadStagingTopologyArtifact,
+  } = requireStagingConfig();
   if (useDefaultTopology) {
     return {
       artifact: buildStagingTopologyArtifact(DEFAULT_STAGING_TOPOLOGY),
@@ -205,6 +206,12 @@ export function loadAuditTopology({ topologyPath = null, useDefaultTopology = fa
 }
 
 export function auditSixRepoStaging(options = {}) {
+  const {
+    aggregateRepoAuditVerdict,
+    auditRepoConfigAgainstTopology,
+    parseJsonc,
+    summarizeStagingAuditVerdicts,
+  } = requireStagingConfig();
   const mode = options.mode ?? 'template';
   if (mode !== 'template' && mode !== 'deploy') {
     throw new Error(`Invalid mode "${String(mode)}": expected "template" or "deploy"`);
@@ -319,6 +326,7 @@ export function auditSixRepoStaging(options = {}) {
 }
 
 function formatTextReport(report) {
+  const { formatStagingTopologyAuditIssue } = requireStagingConfig();
   const lines = [
     `6-repo staging topology audit (mode=${report.mode}, source=${report.topologySource}, repos=${report.selectedRepos.join(',')})`,
     `topologyDigest=${report.topologyDigest}`,
@@ -355,6 +363,7 @@ function formatTextReport(report) {
 }
 
 export function parseCliArgs(argv) {
+  const { isStagingRepoId } = requireStagingConfig();
   const opts = {
     json: false,
     mode: 'template',
@@ -443,20 +452,23 @@ export function parseCliArgs(argv) {
   return opts;
 }
 
-const USAGE_TEXT = [
-  'Usage: node scripts/audit-6repo-staging.mjs [options]',
-  '  --json                   Emit the structured JSON staging topology audit report to stdout',
-  '  --mode <template|deploy> Validation mode (default: template)',
-  `  --repos <comma-list>     Audit only the specified repositories (${STAGING_REPO_IDS.join(',')})`,
-  '  --topology <path>        Explicit staging-topology.json path (fail-closed on digest/schema error)',
-  '  --use-default-topology   Use built-in DEFAULT_STAGING_TOPOLOGY without reading the sync file',
-  '  --workspace-dir <dir>    Parent directory containing all six aiapp-* repositories',
-  '  --repo-dir <id>=<dir>    Override the directory for a single repository (repeatable)',
-  '  --fail-on-drift          Exit 1 if any selected worker or repository verdict is drifted',
-  '  --require-aligned        Exit 1 if any selected worker or repository verdict is not aligned',
-  '  --help, -h               Show this help text',
-  '',
-].join('\n');
+function usageText() {
+  const { STAGING_REPO_IDS } = requireStagingConfig();
+  return [
+    'Usage: node scripts/audit-6repo-staging.mjs [options]',
+    '  --json                   Emit the structured JSON staging topology audit report to stdout',
+    '  --mode <template|deploy> Validation mode (default: template)',
+    `  --repos <comma-list>     Audit only the specified repositories (${STAGING_REPO_IDS.join(',')})`,
+    '  --topology <path>        Explicit staging-topology.json path (fail-closed on digest/schema error)',
+    '  --use-default-topology   Use built-in DEFAULT_STAGING_TOPOLOGY without reading the sync file',
+    '  --workspace-dir <dir>    Parent directory containing all six aiapp-* repositories',
+    '  --repo-dir <id>=<dir>    Override the directory for a single repository (repeatable)',
+    '  --fail-on-drift          Exit 1 if any selected worker or repository verdict is drifted',
+    '  --require-aligned        Exit 1 if any selected worker or repository verdict is not aligned',
+    '  --help, -h               Show this help text',
+    '',
+  ].join('\n');
+}
 
 const isDirectCli =
   process.argv[1] !== undefined &&
@@ -464,9 +476,15 @@ const isDirectCli =
 
 if (isDirectCli) {
   try {
+    requireStagingConfig();
+  } catch (err) {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  }
+  try {
     const cli = parseCliArgs(process.argv.slice(2));
     if (cli.help) {
-      process.stdout.write(USAGE_TEXT);
+      process.stdout.write(usageText());
       process.exit(0);
     }
     const report = auditSixRepoStaging(cli);

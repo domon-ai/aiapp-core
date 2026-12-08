@@ -1201,6 +1201,10 @@ test.describe('staging-config: 6-repo unified staging topology contract', () => 
   });
 
   test('scripts/audit-6repo-staging.mjs audits all 6 repos read-only and separates aligned, template-only, and drifted', () => {
+    test.skip(
+      !existsSync(path.join(REPO_ROOT, 'dist', 'control', 'staging-config.js')),
+      'audit-6repo-staging CLI requires built dist/ build products; exercised with dist/ by check-all core-regression-suites',
+    );
     const scriptPath = path.join(REPO_ROOT, 'scripts', 'audit-6repo-staging.mjs');
     expect(existsSync(scriptPath)).toBe(true);
 

@@ -1039,6 +1039,10 @@ interface CheckAllHelpers {
 
 test.describe('downstream-contracts: audit-6repo-staging --repos/--fail-on-drift and handshake-no-tmp-paths gates', () => {
   test('filters repositories via --repos <comma-list>, enforces --fail-on-drift on selected subset only, and rejects invalid repo lists', () => {
+    test.skip(
+      !existsSync(path.join(CORE_ROOT, 'dist', 'control', 'staging-config.js')),
+      'audit-6repo-staging CLI requires built dist/ build products; exercised with dist/ by check-all core-regression-suites',
+    );
     const scriptPath = path.join(CORE_ROOT, 'scripts', 'audit-6repo-staging.mjs');
     const coreStagingConfigPath = path.join(CORE_ROOT, 'config', 'wrangler-staging.jsonc');
     expect(existsSync(scriptPath)).toBe(true);

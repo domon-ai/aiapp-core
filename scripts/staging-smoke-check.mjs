@@ -11,14 +11,18 @@ const THIS_FILE = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '..');
 const STAGING_CONFIG_DIST = path.join(REPO_ROOT, 'dist', 'control', 'staging-config.js');
 
-if (!existsSync(STAGING_CONFIG_DIST)) {
-  process.stderr.write(
-    `Missing built module ${STAGING_CONFIG_DIST}. Run "pnpm run build" before executing scripts/staging-smoke-check.mjs.\n`,
-  );
-  process.exit(1);
-}
+const stagingConfigModule = existsSync(STAGING_CONFIG_DIST)
+  ? await import(pathToFileURL(STAGING_CONFIG_DIST).href)
+  : null;
 
-const { STAGING_REPO_IDS } = await import(pathToFileURL(STAGING_CONFIG_DIST).href);
+function requireStagingConfig() {
+  if (stagingConfigModule === null) {
+    throw new Error(
+      `Missing built module ${STAGING_CONFIG_DIST}. Run "pnpm run build" before executing scripts/staging-smoke-check.mjs.`,
+    );
+  }
+  return stagingConfigModule;
+}
 
 const HEALTH_ENDPOINTS = ['/health', '/healthz', '/_aiapp/health'];
 const DEFAULT_TIMEOUT_MS = 10000;
@@ -83,8 +87,8 @@ export function evaluateSecurityHeaders(headers) {
 
 function topologyDomains(topology) {
   const domains = [];
-  for (const repoId of STAGING_REPO_IDS) {
-    domains.push(...topology.repos[repoId].domains);
+  for (const repo of Object.values(topology.repos)) {
+    domains.push(...repo.domains);
   }
   return domains;
 }
@@ -378,6 +382,7 @@ export async function runSmokeProbes({
   concurrency = DEFAULT_CONCURRENCY,
   verifyEtag = false,
 }) {
+  const { STAGING_REPO_IDS } = requireStagingConfig();
   const startedAt = Date.now();
   const discoveryTarget = deriveDiscoveryTarget(topology);
   const workerTargets = [];
@@ -613,6 +618,12 @@ const isDirectCli =
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isDirectCli) {
+  try {
+    requireStagingConfig();
+  } catch (err) {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  }
   runSmokeCheckCli(process.argv.slice(2)).then((exitCode) => {
     if (exitCode !== 0) {
       process.exit(exitCode);

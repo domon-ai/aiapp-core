@@ -8,27 +8,17 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { buildStagingTopologyArtifact, DEFAULT_STAGING_TOPOLOGY } from '../src/control/staging-config.js';
 import { parseConfiguredPortBand } from './helpers/pickPort.js';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '..');
-const STAGING_CONFIG_DIST = path.join(REPO_ROOT, 'dist', 'control', 'staging-config.js');
 const SMOKE_SCRIPT = path.join(REPO_ROOT, 'scripts', 'staging-smoke-check.mjs');
 
-if (!existsSync(STAGING_CONFIG_DIST)) {
-  throw new Error(`Missing built module ${STAGING_CONFIG_DIST}. Run "pnpm run build" first.`);
-}
-
-const stagingConfig = (await import(pathToFileURL(STAGING_CONFIG_DIST).href)) as {
-  buildStagingTopologyArtifact: (
-    topology?: unknown,
-  ) => Record<string, unknown>;
-  DEFAULT_STAGING_TOPOLOGY: unknown;
-};
 interface CapturedStream {
   write(chunk: string | Uint8Array): boolean;
 }
@@ -234,7 +224,7 @@ function smokeArgs(rootDir: string, originMapPath: string): string[] {
   const topologyPath = path.join(rootDir, 'staging-topology.json');
   writeFileSync(
     topologyPath,
-    `${JSON.stringify(stagingConfig.buildStagingTopologyArtifact(stagingConfig.DEFAULT_STAGING_TOPOLOGY), null, 2)}\n`,
+    `${JSON.stringify(buildStagingTopologyArtifact(DEFAULT_STAGING_TOPOLOGY), null, 2)}\n`,
   );
   return ['--json', '--timeout-ms', '2000', '--topology', topologyPath, '--origin-map', originMapPath];
 }
