@@ -31,7 +31,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
-import { sha256Hex } from '../contracts/index.js';
+import { ContractError, sha256Hex } from '../contracts/index.js';
 import type { Digest, DshKernelPin } from '../contracts/index.js';
 import { HostQuotaExceeded } from './quota.js';
 import type { PluginResourceQuota, QuotaLedger } from './quota.js';
@@ -726,6 +726,12 @@ export class HostExecutor {
     }
     const serialized = JSON.stringify(input ?? null) ?? 'null';
     const jsonInput: unknown = JSON.parse(serialized);
+    const forbiddenInputKey = findForbiddenIsolateKey(jsonInput);
+    if (forbiddenInputKey !== null) {
+      throw new ContractError(
+        `aiapp-core: host dispatch input carries forbidden key "${forbiddenInputKey}"`,
+      );
+    }
     // Per-plugin quota gate (declared dimensions only; undeclared plugins keep
     // the exact baseline behavior). The input-bytes check runs before any
     // artifact read; the concurrency slot is acquired before the gateway call

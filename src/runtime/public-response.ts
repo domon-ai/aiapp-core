@@ -24,6 +24,23 @@
 import { createHash } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 
+const SAFE_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const FORBIDDEN_HEADER_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
+const UNSAFE_HEADER_VALUE_RE = /[\r\n\x00]/;
+
+function setSafeExtraHeaders(res: ServerResponse, extra: Record<string, string>): void {
+  for (const name of Object.getOwnPropertyNames(extra)) {
+    if (FORBIDDEN_HEADER_NAMES.has(name) || !SAFE_HEADER_NAME_RE.test(name)) {
+      throw new Error(`aiapp-core: unsafe response header name ${JSON.stringify(name)}`);
+    }
+    const value = extra[name];
+    if (typeof value !== 'string' || UNSAFE_HEADER_VALUE_RE.test(value)) {
+      throw new Error(`aiapp-core: unsafe response header value for ${JSON.stringify(name)}`);
+    }
+    res.setHeader(name, value);
+  }
+}
+
 const BASELINE_SECURITY_HEADERS: Record<string, string> = {
   'x-content-type-options': 'nosniff',
   'x-frame-options': 'DENY',
@@ -296,7 +313,7 @@ export function sendText(
     res.setHeader('cache-control', 'no-store');
   }
   if (extra !== undefined) {
-    for (const [name, value] of Object.entries(extra)) res.setHeader(name, value);
+    setSafeExtraHeaders(res, extra);
   }
   if (headOnly) {
     res.end();
@@ -345,7 +362,7 @@ export function sendPublicBytes(
     res.setHeader('content-type', contentType);
     res.setHeader('x-aiapp-release', releaseId);
     if (includeExtra && extra !== undefined) {
-      for (const [name, value] of Object.entries(extra)) res.setHeader(name, value);
+      setSafeExtraHeaders(res, extra);
     }
     if (needsCspFallback) {
       res.setHeader('content-security-policy', FALLBACK_HTML_CONTENT_SECURITY_POLICY);
