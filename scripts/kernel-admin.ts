@@ -68,6 +68,19 @@ function parseJsonObject(raw: string, flagName: string): Record<string, unknown>
   return parsed as Record<string, unknown>;
 }
 
+function parseExpectedGeneration(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid --expected-generation: expected a non-negative decimal integer, got "${raw}"`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(`Invalid --expected-generation: expected a safe non-negative integer, got "${raw}"`);
+  }
+  return parsed;
+}
+
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   if (argv.length === 0) usage();
@@ -144,8 +157,7 @@ async function main(): Promise<void> {
       baseSourcePath: values['base-source'],
       vendorVersionDir: values['vendor-dir'],
       activate: !booleans.has('no-activate'),
-      expectedGeneration:
-        values['expected-generation'] !== undefined ? Number(values['expected-generation']) : undefined,
+      expectedGeneration: parseExpectedGeneration(values['expected-generation']),
     });
     console.log(JSON.stringify(res, null, 2));
     return;
@@ -195,8 +207,7 @@ async function main(): Promise<void> {
       baseSourcePath: values['base-source'],
       vendorVersionDir: values['vendor-dir'],
       activate: !booleans.has('no-activate'),
-      expectedGeneration:
-        values['expected-generation'] !== undefined ? Number(values['expected-generation']) : undefined,
+      expectedGeneration: parseExpectedGeneration(values['expected-generation']),
     });
     console.log(JSON.stringify(res, null, 2));
     return;
