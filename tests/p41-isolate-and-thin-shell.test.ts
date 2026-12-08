@@ -107,7 +107,7 @@ function createFakeLoaderPlugin(artifacts: Record<string, Record<string, string>
       state.loaderGets += 1;
       const modules = artifacts[key];
       if (modules === undefined) {
-        throw new Error(`fake loader: unregistered isolate key ${JSON.stringify(key)}`);
+        throw new ContractError(`fake loader: unregistered isolate key ${JSON.stringify(key)}`);
       }
       const env: LoaderEnvironment = { plugins: [plugin] };
       state.seenEnvironments.push(env);

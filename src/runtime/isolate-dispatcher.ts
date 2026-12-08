@@ -18,6 +18,17 @@
  * artifact the control plane did not pin. The forwarded request body is the
  * canonical JSON of `input`, so downstream digest evidence is stable under
  * key reordering.
+ *
+ * Every failure that crosses this face is a freshly created error naming its
+ * envelope — 'aiapp-core: isolate dispatch aborted',
+ * 'aiapp-core: isolate dispatch timed out after <ms>ms',
+ * 'aiapp-core: isolate load failed' (loader.get / bindWorker failures),
+ * 'aiapp-core: isolate execution failed' — never the underlying error object,
+ * so no loader-internal path, upstream text, source text, or abort-signal
+ * dispatch frames reach the caller. The single exception is the loader seam's
+ * typed refusal channel: a `ContractError` from loader.get / bindWorker is a
+ * named control-plane refusal about caller-owned handles (e.g. an
+ * unregistered isolate key) and propagates verbatim — no silent fallback.
  */
 import {
   judgeArtifactDigestPin,
@@ -28,6 +39,7 @@ import {
   type IsolateLimits,
   type IsolateRefusal,
 } from '../contracts/isolate-dispatch.js';
+import { ContractError } from '../contracts/errors.js';
 import type { Digest } from '../contracts/types.js';
 import { canonicalJson } from '../contracts/hash.js';
 import { parseReleaseEnvironment } from '../contracts/dev-profile.js';
@@ -256,11 +268,25 @@ export function createPluginIsolateDispatcher(
       };
 
       try {
-        const loaderTask = deps.loader.get(parsed.handle.key, (env) =>
-          deps.bindWorker(parsed.handle.key, env, policy),
-        );
-        loaderTask.catch(() => {});
-        const isolate = await Promise.race([loaderTask, abortPromise]);
+        let isolate: LoadedIsolate;
+        try {
+          const loaderTask = deps.loader.get(parsed.handle.key, (env) =>
+            deps.bindWorker(parsed.handle.key, env, policy),
+          );
+          loaderTask.catch(() => {});
+          isolate = await Promise.race([loaderTask, abortPromise]);
+        } catch (caught: unknown) {
+          if (timedOut) {
+            throw new Error(`aiapp-core: isolate dispatch timed out after ${String(effectiveTimeoutMs)}ms`);
+          }
+          if (abortedBySignal || externalSignal?.aborted) {
+            throw new Error('aiapp-core: isolate dispatch aborted');
+          }
+          if (caught instanceof ContractError) {
+            throw caught;
+          }
+          throw new Error('aiapp-core: isolate load failed');
+        }
 
         const pin = judgeArtifactDigestPin({
           pin: parsed.handle.artifactDigest,
