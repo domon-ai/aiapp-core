@@ -122,7 +122,7 @@ const NAMESPACE_GET_SQL =
   'SELECT max_total_bytes, max_value_bytes, max_entries, default_ttl_seconds, max_ttl_seconds ' +
   'FROM appdata_namespaces WHERE app_id = ? AND user_id = ?';
 const NAMESPACE_INSERT_SQL =
-  'INSERT INTO appdata_namespaces (app_id, user_id, max_total_bytes, max_value_bytes, max_entries, default_ttl_seconds, max_ttl_seconds) ' +
+  'INSERT OR IGNORE INTO appdata_namespaces (app_id, user_id, max_total_bytes, max_value_bytes, max_entries, default_ttl_seconds, max_ttl_seconds) ' +
   'VALUES (?, ?, ?, ?, ?, ?, ?)';
 const ENTRY_GET_SQL =
   'SELECT value_json, byte_size, expires_at FROM appdata_entries WHERE app_id = ? AND user_id = ? AND key = ?';
@@ -493,8 +493,8 @@ function buildD1Scope(
     delete(key: string): boolean {
       const parsedKey = parseAppDataKey(key, 'appData.key');
       if (liveEntry(parsedKey) === undefined) return false;
-      db.prepare(ENTRY_DELETE_SQL).run(appId, userId, parsedKey);
-      return true;
+      const delRes = db.prepare(ENTRY_DELETE_SQL).run(appId, userId, parsedKey);
+      return readRunChanges(delRes) !== 0;
     },
     list(): string[] {
       purgeExpired();
@@ -511,6 +511,12 @@ function buildD1Scope(
   };
 }
 
+function readRunChanges(result: unknown): number | null {
+  if (typeof result !== 'object' || result === null) return null;
+  const raw = Reflect.get(result, 'changes');
+  return typeof raw === 'number' && Number.isSafeInteger(raw) ? raw : null;
+}
+
 function openD1Scope(
   handle: D1Handle,
   appId: string,
@@ -522,9 +528,15 @@ function openD1Scope(
   if (existing) {
     assertSameDeclaration(appId, userId, existing.quota, existing.ttl, quota, ttl);
   } else {
-    handle.db
+    const insertRes = handle.db
       .prepare(NAMESPACE_INSERT_SQL)
       .run(appId, userId, quota.maxTotalBytes, quota.maxValueBytes, quota.maxEntries, ttl.defaultTtlSeconds, ttl.maxTtlSeconds);
+    if (readRunChanges(insertRes) === 0) {
+      const raced = parseNamespaceRow(handle.db.prepare(NAMESPACE_GET_SQL).get(appId, userId));
+      if (raced) {
+        assertSameDeclaration(appId, userId, raced.quota, raced.ttl, quota, ttl);
+      }
+    }
   }
   return buildD1Scope(handle, appId, userId, quota, ttl);
 }
