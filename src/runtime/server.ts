@@ -2711,7 +2711,7 @@ function controlPlaneJsonContentType(req: IncomingMessage): { ok: true } | { ok:
   const length = contentLength === null ? Number.NaN : Number(contentLength);
   const bodyPresent =
     rawHeaderValue(req, 'transfer-encoding') !== null ||
-    (contentLength !== null && !(Number.isInteger(length) && length === 0));
+    (contentLength !== null && !(Number.isSafeInteger(length) && length === 0));
   if (declared === null) {
     if (!bodyPresent) return { ok: true };
     return { ok: false, reason: 'a request body requires a Content-Type of application/json' };

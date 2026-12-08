@@ -393,7 +393,7 @@ function planLaunch(
   // one-to-one match with the active registered origins.
   const seen = new Set<number>();
   for (const port of ports) {
-    if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
       throw new LaunchError(`aiapp-core launcher: invalid port ${String(port)}; expected an integer in 1..65535.`);
     }
     if (seen.has(port)) {

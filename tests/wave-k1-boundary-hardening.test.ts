@@ -179,14 +179,16 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     ).toThrow(/malformed-url/);
   });
 
-  test('Wave K4: src/ and hosts/tauri/ have zero unsafe casts and zero non-fatal TextDecoder', () => {
+  test('Wave K4: src/ and hosts/tauri/ have zero unsafe casts, zero non-fatal TextDecoder, and zero Number.isInteger', () => {
     const FORBIDDEN_UNSAFE_CAST_RE = /\bas\s+any\b|\bas\s+unknown\s+as\b|@ts-ignore/;
     const FORBIDDEN_NON_FATAL_DECODER_RE = /\bnew\s+TextDecoder\s*\((?![^)]*\bfatal\s*:\s*true\b)/;
+    const FORBIDDEN_IS_INTEGER_RE = /\bNumber\.isInteger\s*\(/;
 
     const scanSource = (text: string): readonly string[] => {
       const hits: string[] = [];
       if (FORBIDDEN_UNSAFE_CAST_RE.test(text)) hits.push('unsafe-cast');
       if (FORBIDDEN_NON_FATAL_DECODER_RE.test(text)) hits.push('non-fatal-decoder');
+      if (FORBIDDEN_IS_INTEGER_RE.test(text)) hits.push('unsafe-is-integer');
       return hits;
     };
 
@@ -194,6 +196,7 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     expect(scanSource('const x = y as unknown as string;')).toContain('unsafe-cast');
     expect(scanSource('// @ts-ignore\nconst x = 1;')).toContain('unsafe-cast');
     expect(scanSource('const d = new TextDecoder();')).toContain('non-fatal-decoder');
+    expect(scanSource('const ok = Number.isInteger(x);')).toContain('unsafe-is-integer');
     expect(scanSource("const d = new TextDecoder('utf-8', { fatal: true });")).toEqual([]);
 
     const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');

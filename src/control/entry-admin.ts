@@ -133,7 +133,7 @@ function validateOrigin(input: unknown, operation: string): string {
   }
   if (url.port !== '') {
     const port = Number(url.port);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
       throw new ContractError(
         `${where}: port must be an integer between 1 and 65535, got ${JSON.stringify(url.port)}`,
       );

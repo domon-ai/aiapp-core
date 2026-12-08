@@ -903,7 +903,7 @@ function mapOperateError(
   const name = err instanceof Error ? err.name : typeof readErrorField(err, 'name') === 'string' ? String(readErrorField(err, 'name')) : '';
   const code = typeof readErrorField(err, 'code') === 'string' ? String(readErrorField(err, 'code')) : '';
   const rawStatus = readErrorField(err, 'statusCode') ?? readErrorField(err, 'httpStatus');
-  const statusCode = typeof rawStatus === 'number' && Number.isInteger(rawStatus) ? rawStatus : undefined;
+  const statusCode = typeof rawStatus === 'number' && Number.isSafeInteger(rawStatus) ? rawStatus : undefined;
 
   // 504 bounded upstream deadline (never a hang, never backend internals)
   if (err instanceof UpstreamDeadlineError) {
@@ -1339,7 +1339,7 @@ export async function startStorePublishServer(
   const dbPath = path.resolve(rawDbPath);
 
   const listenPort = options.port ?? 0;
-  if (!Number.isInteger(listenPort) || listenPort < 0 || listenPort > 65535) {
+  if (!Number.isSafeInteger(listenPort) || listenPort < 0 || listenPort > 65535) {
     throw new Error(`invalid port: ${String(options.port)} (expected integer 0..65535)`);
   }
 
