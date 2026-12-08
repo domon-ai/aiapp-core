@@ -2708,7 +2708,8 @@ function validateJsonContentTypeCharset(declared: string): { ok: true } | { ok: 
 function controlPlaneJsonContentType(req: IncomingMessage): { ok: true } | { ok: false; reason: string } {
   const declared = rawHeaderValue(req, 'content-type');
   const contentLength = rawHeaderValue(req, 'content-length');
-  const length = contentLength === null ? Number.NaN : Number(contentLength);
+  const trimmedLength = contentLength === null ? '' : contentLength.trim();
+  const length = /^\d+$/.test(trimmedLength) ? Number(trimmedLength) : Number.NaN;
   const bodyPresent =
     rawHeaderValue(req, 'transfer-encoding') !== null ||
     (contentLength !== null && !(Number.isSafeInteger(length) && length === 0));

@@ -183,7 +183,7 @@ export function portOfOrigin(origin: string): number | null {
   const match = LOCAL_ORIGIN_PATTERN.exec(origin);
   if (match === null) return null;
   const port = Number(match[1]);
-  return port > 0 && port <= 65535 ? port : null;
+  return Number.isSafeInteger(port) && port > 0 && port <= 65535 ? port : null;
 }
 
 /**

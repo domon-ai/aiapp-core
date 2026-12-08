@@ -15,7 +15,9 @@ import {
 import { buildApp } from '../src/build/index.js';
 import { parseJsonText } from '../src/build/repro-json.js';
 import { ContractError } from '../src/contracts/errors.js';
+import { parseExactSemverVersion, parseVersionRange } from '../src/contracts/version-range.js';
 import { initHello, prepareDshKernel, runMigrations } from '../src/control/index.js';
+import { portOfOrigin } from '../src/launcher/index.js';
 import { verifySyntheticSessionToken } from '../src/runtime/identity.js';
 import {
   HOST_NODE_FS_PROMISES_GUARD,
@@ -254,5 +256,45 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     expect(
       gateProductionAssemblyArtifacts({ environment: 'dev', artifacts: [devPlan] }),
     ).toHaveLength(1);
+  });
+
+  test('Wave K7: strict numeric parsing rejects unsafe prerelease integers and malformed Content-Length headers', async () => {
+    expect(() => parseExactSemverVersion('1.0.0-99999999999999999999')).toThrow(ContractError);
+    expect(() => parseVersionRange('^1.0.0-2147483648')).toThrow(ContractError);
+    expect(parseExactSemverVersion('1.0.0-2147483647')).toBe('1.0.0-2147483647');
+
+    expect(portOfOrigin('http://127.0.0.1:8080')).toBe(8080);
+    expect(portOfOrigin('http://127.0.0.1:0')).toBeNull();
+    expect(portOfOrigin('http://127.0.0.1:65536')).toBeNull();
+
+    const sendPost = (headers: Record<string, string>, body?: string) =>
+      new Promise<{ status: number; body: string }>((resolveReq, rejectReq) => {
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: '/host/greet',
+            method: 'POST',
+            headers,
+          },
+          (res) => {
+            let data = '';
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => {
+              data += chunk;
+            });
+            res.on('end', () => resolveReq({ status: res.statusCode ?? 0, body: data }));
+          },
+        );
+        req.on('error', rejectReq);
+        if (body !== undefined) req.write(body);
+        req.end();
+      });
+
+    const zeroLengthRes = await sendPost({ 'content-length': '0' });
+    expect(zeroLengthRes.status).not.toBe(415);
+
+    const nonZeroNoTypeRes = await sendPost({ 'content-length': '2' }, '{}');
+    expect(nonZeroNoTypeRes.status).toBe(415);
   });
 });

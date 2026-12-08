@@ -89,7 +89,13 @@ function parsePrerelease(raw: string): (number | string)[] {
           `numeric prerelease identifier ${JSON.stringify(identifier)} has a leading zero`,
         );
       }
-      parsed.push(Number(identifier));
+      const value = Number(identifier);
+      if (!Number.isSafeInteger(value) || value > MAX_VERSION_COMPONENT) {
+        throw new VersionSyntaxError(
+          `numeric prerelease identifier ${JSON.stringify(identifier)} exceeds the numeric bound ${String(MAX_VERSION_COMPONENT)}`,
+        );
+      }
+      parsed.push(value);
       continue;
     }
     parsed.push(identifier);
