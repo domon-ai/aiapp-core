@@ -351,6 +351,11 @@ function canonicalJson(value) {
   const t = typeof value;
   if (t === 'boolean' || t === 'number' || t === 'string') return JSON.stringify(value);
   if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new Error('canonicalJson: prototype-pollution key "' + key + '"');
+    }
+  }
   const keys = Object.keys(value).sort();
   return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(value[k])).join(',') + '}';
 }
@@ -442,7 +447,26 @@ export default {
       });
     }
 
-    const sortedNames = Object.keys(modules).sort(compareName);
+    const sortedNames = Object.getOwnPropertyNames(modules).sort(compareName);
+    for (const name of sortedNames) {
+      if (name === '__proto__' || name === 'constructor' || name === 'prototype') {
+        digestFailures += 1;
+        return Response.json({
+          status: 500,
+          body: JSON.stringify({ error: 'module_digest_verification_failed: prototype-pollution module key ' + name }),
+          loaderGets,
+          loaderBinds,
+          codeFetches,
+          businessDispatches,
+          unregisteredRejects,
+          contractViolations,
+          digestFailures,
+          didBind: false,
+          businessHandlerInvoked: false,
+          actualAudit: null,
+        });
+      }
+    }
     const workerModules = {};
     const actualSnapshots = [];
     for (const name of sortedNames) {

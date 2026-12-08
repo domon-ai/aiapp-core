@@ -54,12 +54,12 @@ export function parsePluginResourceQuota(input: unknown, where = 'pluginResource
   if (typeof input !== 'object' || input === null || Array.isArray(input)) {
     throw new ContractError(`${where}: expected a quota declaration object, got ${fmt(input)}`);
   }
-  const record: Record<string, unknown> = { ...input };
-  for (const key of Object.keys(record)) {
+  for (const key of Object.getOwnPropertyNames(input)) {
     if (!(QUOTA_DIMENSIONS as readonly string[]).includes(key)) {
       throw new ContractError(`${where}: unknown quota dimension ${JSON.stringify(key)} (known: ${QUOTA_DIMENSIONS.join(', ')})`);
     }
   }
+  const record: Record<string, unknown> = { ...input };
   return Object.freeze({
     maxDispatchWallMs: parseQuotaDimension(record, 'maxDispatchWallMs', where),
     maxConcurrentDispatches: parseQuotaDimension(record, 'maxConcurrentDispatches', where),

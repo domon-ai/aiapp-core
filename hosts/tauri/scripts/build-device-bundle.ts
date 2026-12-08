@@ -271,6 +271,11 @@ function canonicalJson(value: unknown): string {
     return `[${value.map(canonicalJson).join(',')}]`;
   }
   if (value !== null && typeof value === 'object') {
+    for (const key of Object.getOwnPropertyNames(value)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+        throw new Error(`canonicalJson: prototype-pollution key "${key}"`);
+      }
+    }
     const record = value as Record<string, unknown>;
     const keys = Object.keys(record).sort(compareCodePoint);
     return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(record[k])}`).join(',')}}`;

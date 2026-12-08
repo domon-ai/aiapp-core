@@ -124,7 +124,15 @@ export const CONTRACT_VIOLATION_PREFIX = '{"error":"host bundle violates the Hos
 export const WRAPPER_SOURCE = `export default {
   async fetch(req) {
     const url = new URL(req.url);
-    const service = decodeURIComponent(url.pathname.replace(/^\\/+/, ''));
+    let service;
+    try {
+      service = decodeURIComponent(url.pathname.replace(/^\\/+/, ''));
+    } catch {
+      return Response.json(
+        { error: 'malformed service path' },
+        { status: 400, headers: { 'x-aiapp-business-invoked': '0' } },
+      );
+    }
     let host;
     try {
       const mod = await import('./host.js');
@@ -542,7 +550,15 @@ export const DSH_WRAPPER_SOURCE = `import { openTrustedAppBaseContext, hostLoade
 export default {
   async fetch(req) {
     const url = new URL(req.url);
-    const service = decodeURIComponent(url.pathname.replace(/^\\/+/, ''));
+    let service;
+    try {
+      service = decodeURIComponent(url.pathname.replace(/^\\/+/, ''));
+    } catch {
+      return Response.json(
+        { error: 'malformed service path' },
+        { status: 400, headers: { 'x-aiapp-business-invoked': '0' } },
+      );
+    }
     let input;
     try {
       input = await req.json();
