@@ -17,9 +17,9 @@ import {
 
 export type ManifestPackageId = string & { readonly __brand: 'ManifestPackageId' };
 
-export const PLUGIN_ID_MAX_LENGTH = 214;
+const PLUGIN_ID_MAX_LENGTH = 214;
 export const PLUGIN_ID_PATTERN = /^(?:@[a-z0-9][a-z0-9-]*\/)?[a-z][a-z0-9-]*$/;
-export const PLUGIN_ID_DESCRIPTION =
+const PLUGIN_ID_DESCRIPTION =
   'a plugin/package id matching /^[a-z][a-z0-9-]*$/ or a scoped id "@scope/name"';
 
 const VERSION_DESCRIPTION = 'a semver version like "1.2.3" with optional "-prerelease"';
@@ -273,7 +273,7 @@ export function normalizeSharedExternalSpecifier(
   return raw;
 }
 
-export function parseSharedExternalEntry(
+function parseSharedExternalEntry(
   input: unknown,
   where = 'sharedExternal',
 ): SharedExternalEntry {
@@ -373,7 +373,7 @@ export function packageNameOfSpecifier(specifier: string): string {
   return firstSlash === -1 ? specifier : specifier.slice(0, firstSlash);
 }
 
-export function matchesSharedExternalSpecifier(
+function matchesSharedExternalSpecifier(
   importSpecifier: string,
   externalRule: string,
 ): boolean {

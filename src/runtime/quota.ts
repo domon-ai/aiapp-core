@@ -24,7 +24,7 @@ export interface PluginResourceQuota {
   readonly maxInputBytes: number | null;
 }
 
-export const QUOTA_DIMENSIONS = ['maxDispatchWallMs', 'maxConcurrentDispatches', 'maxInputBytes'] as const;
+const QUOTA_DIMENSIONS = ['maxDispatchWallMs', 'maxConcurrentDispatches', 'maxInputBytes'] as const;
 
 /** The unparsed declaration: every dimension unbounded / server-default. */
 export const UNBOUNDED_PLUGIN_QUOTA: PluginResourceQuota = Object.freeze({

@@ -45,10 +45,10 @@ import { ContractError } from './errors.js';
 import { sha256Hex } from './hash.js';
 import { ID_PATTERN, expectPattern, fmt } from './validate.js';
 
-export const CUSTOM_HOSTNAME_MAX_TOTAL = 253;
-export const CUSTOM_HOSTNAME_MAX_LABEL = 63;
-export const CUSTOM_HOSTNAME_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
-export const MIN_CUSTOM_HOSTNAME_LABELS = 2;
+const CUSTOM_HOSTNAME_MAX_TOTAL = 253;
+const CUSTOM_HOSTNAME_MAX_LABEL = 63;
+const CUSTOM_HOSTNAME_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+const MIN_CUSTOM_HOSTNAME_LABELS = 2;
 export const RESERVED_CUSTOM_HOSTNAME_SUFFIXES: readonly string[] = [
   'localhost',
   'local',
@@ -63,9 +63,9 @@ export const RESERVED_CUSTOM_HOSTNAME_SUFFIXES: readonly string[] = [
   'ip6.arpa',
 ];
 
-export const HOSTNAME_TOKEN_DOMAIN = 'aiapp-hostname-ownership';
+const HOSTNAME_TOKEN_DOMAIN = 'aiapp-hostname-ownership';
 export const HOSTNAME_TOKEN_PREFIX = 'aiapp-ownership-verify=';
-export const OWNERSHIP_TXT_LABEL = '_aiapp-ownership';
+const OWNERSHIP_TXT_LABEL = '_aiapp-ownership';
 
 export const APP_ID_PATTERN = ID_PATTERN;
 const APP_ID_DESCRIPTION =

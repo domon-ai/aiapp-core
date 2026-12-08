@@ -36,15 +36,15 @@ import {
   isRecord,
 } from './validate.js';
 
-export const APPDATA_USER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$/;
-export const APPDATA_USER_ID_DESCRIPTION =
+const APPDATA_USER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$/;
+const APPDATA_USER_ID_DESCRIPTION =
   'a user id matching /^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$/';
 export const APPDATA_KEY_SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/;
 export const APPDATA_KEY_SEGMENT_DESCRIPTION =
   'a key segment matching /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/';
 export const APPDATA_MAX_KEY_LENGTH = 200;
-export const APPDATA_MAX_KEY_SEGMENTS = 16;
-export const APPDATA_MAX_VALUE_DEPTH = 32;
+const APPDATA_MAX_KEY_SEGMENTS = 16;
+const APPDATA_MAX_VALUE_DEPTH = 32;
 
 export type AppDataLimitCode = 'payload-too-large' | 'quota-exceeded';
 

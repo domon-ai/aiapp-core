@@ -64,7 +64,7 @@ function compareLockedDependencies(
  * assembly and are refused with a deterministic error instead of being
  * walked (or overflowing the call stack).
  */
-export const MAX_EXPORT_DEPENDENCY_DEPTH = 64;
+const MAX_EXPORT_DEPENDENCY_DEPTH = 64;
 
 interface DependencyFrame {
   readonly key: string;

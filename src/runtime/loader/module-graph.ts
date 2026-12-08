@@ -281,7 +281,7 @@ export default {
 `;
 
 /** Default empty VFS assets module when a host declares no bundled read-only assets. */
-export const EMPTY_VFS_ASSETS_MODULE_SOURCE =
+const EMPTY_VFS_ASSETS_MODULE_SOURCE =
   'export const VFS_ASSETS = Object.freeze({});\nexport default VFS_ASSETS;\n';
 
 function normalizeDeclaredVfsAssetPath(raw: string): string {

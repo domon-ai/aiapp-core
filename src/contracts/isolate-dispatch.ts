@@ -73,17 +73,17 @@ export type IsolateAdmission = { readonly verdict: 'admit' } | IsolateRefusal;
 export const ISOLATE_CAPABILITIES = ['appdata', 'secrets'] as const;
 export type IsolateCapability = (typeof ISOLATE_CAPABILITIES)[number];
 
-export const ISOLATE_CONSENT_DOMAIN = 'aiapp-isolate-consent';
-export const ISOLATE_CONSENT_TOKEN_PREFIX = 'aiapp-isolate-consent=';
+const ISOLATE_CONSENT_DOMAIN = 'aiapp-isolate-consent';
+const ISOLATE_CONSENT_TOKEN_PREFIX = 'aiapp-isolate-consent=';
 
-export const ISOLATE_HANDLE_KEY_PATTERN = /^aiapp-isolate:[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const ISOLATE_HANDLE_KEY_PATTERN = /^aiapp-isolate:[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ISOLATE_HANDLE_KEY_DESCRIPTION =
   'an isolate handle key "aiapp-isolate:" followed by 1..128 letters, digits, ".", "_" or "-"';
 
-export const ISOLATE_HANDLE_FIELDS = ['key', 'artifactDigest'] as const;
-export const ISOLATE_CONSENT_FIELDS = ['pluginId', 'artifactDigest', 'decision', 'token'] as const;
+const ISOLATE_HANDLE_FIELDS = ['key', 'artifactDigest'] as const;
+const ISOLATE_CONSENT_FIELDS = ['pluginId', 'artifactDigest', 'decision', 'token'] as const;
 export const ISOLATE_LIMIT_FIELDS = ['cpuMs', 'subRequests'] as const;
-export const ISOLATE_DISPATCH_REQUEST_FIELDS = [
+const ISOLATE_DISPATCH_REQUEST_FIELDS = [
   'pluginId',
   'environment',
   'handle',

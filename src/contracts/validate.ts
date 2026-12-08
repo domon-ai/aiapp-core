@@ -20,7 +20,7 @@ export const VERSION_PATTERN = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
 export const DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 export const COMMIT_SHA1_PATTERN = /^[0-9a-f]{40}$/;
 export const LOCAL_ORIGIN_PATTERN = /^http:\/\/(127\.0\.0\.1|localhost):\d+$/;
-export const PUBLIC_PAGE_SEGMENT_PATTERN = /^[a-z0-9-]+$/;
+const PUBLIC_PAGE_SEGMENT_PATTERN = /^[a-z0-9-]+$/;
 
 /** Maximum number of author-declared `publicPages` entries per app. */
 export const MAX_PUBLIC_PAGES = 4;

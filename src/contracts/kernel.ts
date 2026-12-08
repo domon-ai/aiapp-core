@@ -65,26 +65,26 @@ import {
   fmt,
 } from './validate.js';
 
-export const KERNEL_CONTRACT_VERSION = 'kernel-v1' as const;
-export const NATIVE_BRIDGE_CONTRACT_VERSION = 'native-v1' as const;
-export const COMPOSITION_LOCK_SCOPE = 'composition-release' as const;
-export const MODULE_GRAPH_DIGEST_SCHEMA = 'aiapp-kernel-module-graph-v1' as const;
-export const HOST_CACHE_KEY_SCHEMA = 'aiapp-host-kernel-v1' as const;
+const KERNEL_CONTRACT_VERSION = 'kernel-v1' as const;
+const NATIVE_BRIDGE_CONTRACT_VERSION = 'native-v1' as const;
+const COMPOSITION_LOCK_SCOPE = 'composition-release' as const;
+const MODULE_GRAPH_DIGEST_SCHEMA = 'aiapp-kernel-module-graph-v1' as const;
+const HOST_CACHE_KEY_SCHEMA = 'aiapp-host-kernel-v1' as const;
 
-export const KERNEL_EXECUTION_PLATFORMS = [
+const KERNEL_EXECUTION_PLATFORMS = [
   'workerd',
   'tauri-desktop',
   'tauri-android',
   'tauri-ios',
 ] as const;
 
-export const NATIVE_FS_PLATFORMS = [
+const NATIVE_FS_PLATFORMS = [
   'linux',
   'android-saf',
   'ios-security-scoped',
 ] as const;
 
-export const PLATFORM_TO_NATIVE_FS: Readonly<
+const PLATFORM_TO_NATIVE_FS: Readonly<
   Record<Exclude<KernelExecutionPlatform, 'workerd'>, NativeFsPlatform>
 > = Object.freeze({
   'tauri-desktop': 'linux',
@@ -92,7 +92,7 @@ export const PLATFORM_TO_NATIVE_FS: Readonly<
   'tauri-ios': 'ios-security-scoped',
 });
 
-export const KERNEL_MODULE_ROLES = [
+const KERNEL_MODULE_ROLES = [
   'kernel-base',
   'wrapper',
   'shim',

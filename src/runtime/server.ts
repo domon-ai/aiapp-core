@@ -225,7 +225,7 @@ function timingDesc(value: string): string | null {
  * only — it never enters any artifact byte. null when the release id is not
  * header-safe (fail the header, never the page).
  */
-export function serverTimingHeader(releaseId: string, hostInterfaceVersion: number | null): string | null {
+function serverTimingHeader(releaseId: string, hostInterfaceVersion: number | null): string | null {
   const pageDesc = timingDesc(releaseId);
   if (pageDesc === null) return null;
   return `aiapppage;desc="${pageDesc}", aiapphost;desc="${String(hostInterfaceVersion)}"`;
@@ -2742,6 +2742,26 @@ function findForbiddenPrototypeKey(value: unknown, depth = 0): string | null {
   return null;
 }
 
+/**
+ * Well-formedness verdict for one request body. Node's `toString('utf8')`
+ * silently replaces malformed sequences (overlong forms, truncated multibyte,
+ * CESU-encoded surrogates) with U+FFFD, silently mutating the caller's bytes
+ * into a dispatchable document; the fatal decoder refuses them instead.
+ * `ignoreBOM: true` keeps a leading BOM in the decoded text so BOM-prefixed
+ * bodies keep flowing into `JSON.parse` and answering the pinned
+ * `invalid-json` verdict exactly as before.
+ */
+const wellFormedUtf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function isWellFormedUtf8(raw: Buffer): boolean {
+  try {
+    wellFormedUtf8Decoder.decode(raw);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function readJsonRequestBody(
   req: IncomingMessage,
   res: ServerResponse,
@@ -2771,6 +2791,10 @@ async function readJsonRequestBody(
   }
   try {
     const raw = await readBody(req, maxBytes);
+    if (raw.length > 0 && !isWellFormedUtf8(raw)) {
+      sendJson(res, 400, { error: 'invalid-utf-8', message: 'request body must be well-formed UTF-8' });
+      return { ok: false };
+    }
     const value: unknown = raw.length === 0 ? null : JSON.parse(raw.toString('utf8'));
     const forbiddenKey = findForbiddenPrototypeKey(value);
     if (forbiddenKey !== null) {

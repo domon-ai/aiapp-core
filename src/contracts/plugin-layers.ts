@@ -36,10 +36,10 @@ export type LocalOrigin = string & { readonly __brand: 'LocalOrigin' };
 export type ExternalModuleSpecifier = string & { readonly __brand: 'ExternalModuleSpecifier' };
 
 export const PLUGIN_LAYER_CONTRACT_SCHEMA_VERSION = 1 as const;
-export const STORE_PUBLISH_PROTOCOL = 'store-publish/1' as const;
-export const MAX_PACKAGE_ID_LENGTH = 214;
+const STORE_PUBLISH_PROTOCOL = 'store-publish/1' as const;
+const MAX_PACKAGE_ID_LENGTH = 214;
 
-export const SCOPED_PACKAGE_ID_PATTERN = /^@[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9._-]*$/;
+const SCOPED_PACKAGE_ID_PATTERN = /^@[a-z0-9][a-z0-9-]*\/[a-z0-9][a-z0-9._-]*$/;
 
 export {
   CROSS_PLUGIN_PERMISSION_LEVELS,
@@ -71,7 +71,7 @@ function parseHostCapabilityName(input: unknown, where: string): string {
 const EXTERNAL_SPECIFIER_PATTERN =
   /^(?:@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*|[a-z0-9][a-z0-9._-]*)(?:\/[A-Za-z0-9._-]+)*$/;
 
-export const KERNEL_PLATFORMS = [
+const KERNEL_PLATFORMS = [
   'workerd',
   'tauri-desktop',
   'tauri-android',
@@ -91,7 +91,7 @@ export function isNonEmpty<T>(items: readonly T[]): items is NonEmpty<T> {
   return items.length > 0;
 }
 
-export function isContentDigest(input: unknown): input is ContentDigest {
+function isContentDigest(input: unknown): input is ContentDigest {
   return typeof input === 'string' && DIGEST_PATTERN.test(input);
 }
 
@@ -102,7 +102,7 @@ export function parseContentDigest(input: unknown, where = 'digest'): ContentDig
   return input;
 }
 
-export function isPluginPackageId(input: unknown): input is PluginPackageId {
+function isPluginPackageId(input: unknown): input is PluginPackageId {
   if (typeof input !== 'string' || input.length === 0 || input.length > MAX_PACKAGE_ID_LENGTH) {
     return false;
   }
@@ -135,7 +135,7 @@ export function splitPluginPackageId(id: PluginPackageId): {
   };
 }
 
-export function isSemverVersion(input: unknown): input is SemverVersion {
+function isSemverVersion(input: unknown): input is SemverVersion {
   return typeof input === 'string' && VERSION_PATTERN.test(input);
 }
 
@@ -148,7 +148,7 @@ export function parseSemverVersion(input: unknown, where = 'version'): SemverVer
   return input;
 }
 
-export function isCanonicalPublicRoute(input: unknown): input is CanonicalPublicRoute {
+function isCanonicalPublicRoute(input: unknown): input is CanonicalPublicRoute {
   if (typeof input !== 'string') {
     return false;
   }
@@ -172,7 +172,7 @@ export function parseCanonicalPublicRoute(input: unknown, where = 'route'): Cano
   return input;
 }
 
-export function isLocalOrigin(input: unknown): input is LocalOrigin {
+function isLocalOrigin(input: unknown): input is LocalOrigin {
   if (typeof input !== 'string' || !LOCAL_ORIGIN_PATTERN.test(input)) {
     return false;
   }
@@ -189,7 +189,7 @@ export function parseLocalOrigin(input: unknown, where = 'origin'): LocalOrigin 
   return input;
 }
 
-export function isExternalModuleSpecifier(input: unknown): input is ExternalModuleSpecifier {
+function isExternalModuleSpecifier(input: unknown): input is ExternalModuleSpecifier {
   if (typeof input !== 'string' || input.length === 0 || input.length > MAX_PACKAGE_ID_LENGTH) {
     return false;
   }

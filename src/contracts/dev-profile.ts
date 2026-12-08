@@ -29,7 +29,7 @@ import {
 export const DEV_PROFILE_RUNTIME_MODES = ['dev-only'] as const;
 export type DevProfileRuntimeMode = (typeof DEV_PROFILE_RUNTIME_MODES)[number];
 
-export const RELEASE_ENVIRONMENTS = ['dev', 'production'] as const;
+const RELEASE_ENVIRONMENTS = ['dev', 'production'] as const;
 export type ReleaseEnvironment = (typeof RELEASE_ENVIRONMENTS)[number];
 
 export const DEV_ONLY_REFUSAL_CODE = 'dev-only-artifact-outside-dev' as const;

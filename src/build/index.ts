@@ -26,7 +26,7 @@ import { mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { version as ESBUILD_VERSION } from 'esbuild';
+import { version as esbuildVersion } from 'esbuild';
 
 import {
   ContractError,
@@ -158,9 +158,7 @@ import {
 export { DevArtifactProductionLeakError, gateProductionAssemblyArtifacts };
 export type { AssemblyArtifactPlan } from './dev-profile-guard.js';
 
-/** Version of the esbuild bundler that buildApp records in build-info.json traces. */
 export {
-  ESBUILD_VERSION,
   assembleWorkerdModuleMap,
   CORDIS_SHIM_SOURCE,
   DEVICE_FS_UNSUPPORTED_STUB_SOURCE,
@@ -691,63 +689,6 @@ export async function buildPackageExport(
   return locked.exportItem;
 }
 
-/**
- * Repeatable, target-parameterized plugin build interface for A5 / cross-host consumers.
- * Builds the exact same plugin source for `'workerd'` (with build-time `WorkerdModuleMap`)
- * or `'device'` (excluding cloud-private host/map artifacts and keeping `aiapp:device/fs`
- * external for the native device bridge).
- */
-export async function buildPluginForTarget(
-  opts: BuildPluginForTargetOptions,
-): Promise<TargetPluginBundle> {
-  if (typeof opts !== 'object' || opts === null) {
-    throw new ContractError('buildPluginForTarget: options must be an object');
-  }
-  assertBuildTarget(opts.target, 'buildPluginForTarget');
-  const built = await buildPackageExport({
-    pluginDir: opts.pluginDir,
-    exportName: opts.exportName,
-    ...(opts.publishedDeps !== undefined ? { publishedDeps: opts.publishedDeps } : {}),
-    ...(opts.sharedExternals !== undefined ? { sharedExternals: opts.sharedExternals } : {}),
-    ...(opts.hostProvidedExternals !== undefined
-      ? { hostProvidedExternals: opts.hostProvidedExternals }
-      : {}),
-    target: opts.target,
-  });
-
-  if (opts.target === 'workerd' && built.exportKind === 'host') {
-    const moduleMap = assembleWorkerdModuleMap({
-      hostBytes: built.bytes,
-      ...(opts.dshKernelBytes !== undefined ? { dshKernelBytes: opts.dshKernelBytes } : {}),
-    });
-    return {
-      target: 'workerd',
-      packageId: built.packageId,
-      version: built.version,
-      exportName: built.exportName,
-      exportKind: built.exportKind,
-      bytes: built.bytes,
-      artifactDigest: built.artifactDigest,
-      byteSize: built.byteSize,
-      mediaType: built.mediaType,
-      moduleMap,
-      cloudHostExcluded: false,
-    };
-  }
-
-  return {
-    target: opts.target,
-    packageId: built.packageId,
-    version: built.version,
-    exportName: built.exportName,
-    exportKind: built.exportKind,
-    bytes: built.bytes,
-    artifactDigest: built.artifactDigest,
-    byteSize: built.byteSize,
-    mediaType: built.mediaType,
-    cloudHostExcluded: opts.target === 'device',
-  };
-}
 
 /** Build an app release from an app declaration and local plugin sources. */
 export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
@@ -1274,7 +1215,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     builtAt: new Date().toISOString(),
     pluginDirs: Object.fromEntries(plugins.map((p) => [p.ref.id, p.pluginDir])),
     kernelVersion,
-    esbuildVersion: ESBUILD_VERSION,
+    esbuildVersion,
   };
   // Invariant: never emit a trace the contract layer itself would reject.
   parseBuildInfo(buildInfo);

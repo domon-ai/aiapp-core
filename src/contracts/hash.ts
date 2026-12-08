@@ -18,12 +18,22 @@ export function sha256Hex(data: string | Uint8Array): string {
   return createHash('sha256').update(data).digest('hex');
 }
 
+/**
+ * Pinned nesting cap for canonical serialization. V8's `JSON.parse` is
+ * iterative and accepts documents far deeper than a recursive canonicalizer
+ * can traverse, so an uncapped `canonicalJson` turns a parseable document
+ * into an unkeyed `RangeError: Maximum call stack size exceeded` (observed at
+ * depth ~2500). Every legitimate artifact this kernel serializes (locks,
+ * manifests, module graphs, dispatch inputs) nests far below 512.
+ */
+export const MAX_CANONICAL_JSON_DEPTH = 512;
+
 /** Deterministic serialization: recursively key-sorted, no extra whitespace. */
 export function canonicalJson(value: unknown): string {
-  return canonicalize(value, 'root');
+  return canonicalize(value, 'root', 0);
 }
 
-function canonicalize(value: unknown, where: string): string {
+function canonicalize(value: unknown, where: string, depth: number): string {
   if (value === null) return 'null';
   switch (typeof value) {
     case 'boolean':
@@ -45,8 +55,13 @@ function canonicalize(value: unknown, where: string): string {
     case 'bigint':
       throw new ContractError(`canonicalJson: ${typeof value} is not JSON-serializable at ${where}`);
   }
+  if (depth >= MAX_CANONICAL_JSON_DEPTH) {
+    throw new ContractError(
+      `canonicalJson: nesting exceeds the canonical depth cap of ${MAX_CANONICAL_JSON_DEPTH} at ${where}`,
+    );
+  }
   if (Array.isArray(value)) {
-    const items = value.map((item, index) => canonicalize(item, `${where}[${index}]`));
+    const items = value.map((item, index) => canonicalize(item, `${where}[${index}]`, depth + 1));
     return `[${items.join(',')}]`;
   }
   if (!isRecord(value)) {
@@ -61,7 +76,7 @@ function canonicalize(value: unknown, where: string): string {
     );
   }
   const keys = Object.keys(value).sort();
-  const parts = keys.map((key) => `${JSON.stringify(key)}:${canonicalize(value[key], `${where}.${key}`)}`);
+  const parts = keys.map((key) => `${JSON.stringify(key)}:${canonicalize(value[key], `${where}.${key}`, depth + 1)}`);
   return `{${parts.join(',')}}`;
 }
 

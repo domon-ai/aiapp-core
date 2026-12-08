@@ -701,7 +701,7 @@ export default {
 };
 `;
 
-interface GatewayWireResponse {
+export interface GatewayWireResponse {
   status: number;
   body: string;
   loaderGets: number;
@@ -742,8 +742,12 @@ function isWorkerModuleSnapshot(value: unknown): value is WorkerModuleSnapshot {
     isWorkerModuleRole(value['role']) &&
     isDigestString(value['sha256']) &&
     isDigestString(value['digest']) &&
-    typeof value['byteSize'] === 'number'
+    isNonNegativeSafeInt(value['byteSize'])
   );
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 function parseLastDispatchModuleAudit(value: unknown): LastDispatchModuleAudit | null {
@@ -752,12 +756,12 @@ function parseLastDispatchModuleAudit(value: unknown): LastDispatchModuleAudit |
     !isPlainRecord(value) ||
     typeof value['hostKey'] !== 'string' ||
     typeof value['service'] !== 'string' ||
-    typeof value['status'] !== 'number' ||
+    !isNonNegativeSafeInt(value['status']) ||
     typeof value['isDsh'] !== 'boolean' ||
     typeof value['didBind'] !== 'boolean' ||
     typeof value['businessHandlerInvoked'] !== 'boolean' ||
     (value['executedKernelDigest'] !== null && !isDigestString(value['executedKernelDigest'])) ||
-    (value['executedKernelByteSize'] !== null && typeof value['executedKernelByteSize'] !== 'number') ||
+    (value['executedKernelByteSize'] !== null && !isNonNegativeSafeInt(value['executedKernelByteSize'])) ||
     !isDigestString(value['graphDigest']) ||
     !isDigestString(value['adapterGraphDigest']) ||
     !Array.isArray(value['modules']) ||
@@ -789,18 +793,25 @@ function parseLastDispatchModuleAudit(value: unknown): LastDispatchModuleAudit |
   };
 }
 
-function parseGatewayWireResponse(raw: unknown): GatewayWireResponse {
+/**
+ * Strict parse of the loader gateway's IPC answer. Every numeric face
+ * (status, loader counters) must be a non-negative safe integer: the parent
+ * feeds these through `Math.max` bookkeeping, and one NaN on the wire would
+ * permanently poison the stats surface. A broken or mismatched gateway answer
+ * refuses here by name instead.
+ */
+export function parseLoaderGatewayWireResponse(raw: unknown): GatewayWireResponse {
   if (
     !isPlainRecord(raw) ||
-    typeof raw['status'] !== 'number' ||
+    !isNonNegativeSafeInt(raw['status']) ||
     typeof raw['body'] !== 'string' ||
-    typeof raw['loaderGets'] !== 'number' ||
-    typeof raw['loaderBinds'] !== 'number' ||
-    typeof raw['codeFetches'] !== 'number' ||
-    typeof raw['businessDispatches'] !== 'number' ||
-    typeof raw['unregisteredRejects'] !== 'number' ||
-    typeof raw['contractViolations'] !== 'number' ||
-    typeof raw['digestFailures'] !== 'number' ||
+    !isNonNegativeSafeInt(raw['loaderGets']) ||
+    !isNonNegativeSafeInt(raw['loaderBinds']) ||
+    !isNonNegativeSafeInt(raw['codeFetches']) ||
+    !isNonNegativeSafeInt(raw['businessDispatches']) ||
+    !isNonNegativeSafeInt(raw['unregisteredRejects']) ||
+    !isNonNegativeSafeInt(raw['contractViolations']) ||
+    !isNonNegativeSafeInt(raw['digestFailures']) ||
     typeof raw['didBind'] !== 'boolean' ||
     typeof raw['businessHandlerInvoked'] !== 'boolean'
   ) {
@@ -985,7 +996,7 @@ export async function createLoaderGateway(
         }),
       });
 
-      const payload = parseGatewayWireResponse(await res.json());
+      const payload = parseLoaderGatewayWireResponse(await res.json());
       loaderGets = Math.max(loaderGets, payload.loaderGets);
       loaderBinds = Math.max(loaderBinds, payload.loaderBinds);
       codeFetches = Math.max(codeFetches, payload.codeFetches);

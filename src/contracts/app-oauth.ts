@@ -177,7 +177,7 @@ export function parseAppOAuthCodeVerifier(value: unknown, where = 'codeVerifier'
   return expectPattern(value, where, APP_OAUTH_VERIFIER_PATTERN, APP_OAUTH_VERIFIER_DESCRIPTION);
 }
 
-export function parseAppOAuthCodeChallenge(value: unknown, where = 'codeChallenge'): string {
+function parseAppOAuthCodeChallenge(value: unknown, where = 'codeChallenge'): string {
   return expectPattern(value, where, APP_OAUTH_CHALLENGE_PATTERN, APP_OAUTH_CHALLENGE_DESCRIPTION);
 }
 
