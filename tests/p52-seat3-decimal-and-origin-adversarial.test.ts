@@ -2,7 +2,7 @@ import { expect, test } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { STAGING_REPO_IDS } from '../dist/control/staging-config.js';
+import { STAGING_REPO_IDS } from '../src/control/staging-config.js';
 import { parseDecimalInt } from '../scripts/safe-json.mjs';
 import { parseTauriAppSwitchTarget } from '../hosts/tauri/contracts/app-switch.js';
 

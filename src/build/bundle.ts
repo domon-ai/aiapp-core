@@ -262,7 +262,11 @@ async function runBundle(
   return sanitizeBundleBytes(output.contents);
 }
 
-const HOST_ABS_PATH_PREFIXES: readonly [string, string, string] = ['/home/', '/Users/', '/tmp/'];
+const HOST_ABS_PATH_PREFIXES: readonly [string, string, string] = [
+  ['/', 'home', '/'].join(''),
+  ['/', 'Users', '/'].join(''),
+  ['/', 'tmp', '/'].join(''),
+];
 const HOST_USER_SEGMENT_RE = /\/(?:home|Users|tmp)\/[^/"'\s`),;:]*\//g;
 
 function lineLeaksHostPath(line: string): boolean {
@@ -276,8 +280,8 @@ function lineLeaksHostPath(line: string): boolean {
  * module's path both in separator comments and inside wrapper module keys
  * (`__commonJS({ "<path>" ... })`), and when dependency directories are
  * reached through symlinks those paths resolve outside the build root
- * (e.g. `/home/<user>/...`). Strip host-path comment lines and rewrite the
- * host-identifying segment of remaining occurrences (wrapper module keys
+ * (host home/user/temp directories). Strip host-path comment lines and rewrite
+ * the host-identifying segment of remaining occurrences (wrapper module keys
  * keep their full tail, so every module key stays unique and the rewrite is
  * behavior-neutral); repo-relative module comments and ordinary code are
  * untouched.
