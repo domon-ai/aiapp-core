@@ -82,6 +82,7 @@ export * from './appdata.js';
 export * from './app-oauth.js';
 export * from './cross-plugin-permission.js';
 export * from './dev-profile.js';
+export * from './dsh-dual-namespace.js';
 export * from './custom-hostnames.js';
 export * from './isolate-dispatch.js';
 export * from './permission-policy.js';
