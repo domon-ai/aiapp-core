@@ -250,8 +250,16 @@ function assertSameDeclaration(
 }
 
 function resolveExpiry(ttl: AppDataHostTtlDecl, ttlSeconds: number | undefined, now: number): number | null {
+  if (typeof now !== 'number' || !Number.isSafeInteger(now) || now < 0) {
+    throw new ContractError(`appdata set: clock now() must return a non-negative safe integer, got ${fmt(now)}`);
+  }
   if (ttlSeconds === undefined) {
-    return ttl.defaultTtlSeconds === null ? null : now + ttl.defaultTtlSeconds;
+    if (ttl.defaultTtlSeconds === null) return null;
+    const expiresAt = now + ttl.defaultTtlSeconds;
+    if (!Number.isSafeInteger(expiresAt)) {
+      throw new ContractError(`appdata set: defaultTtlSeconds ${ttl.defaultTtlSeconds} overflows safe integer expiry`);
+    }
+    return expiresAt;
   }
   if (typeof ttlSeconds !== 'number' || !Number.isSafeInteger(ttlSeconds) || ttlSeconds < 1) {
     throw new ContractError(
@@ -268,7 +276,11 @@ function resolveExpiry(ttl: AppDataHostTtlDecl, ttlSeconds: number | undefined, 
       `appdata set: ttlSeconds ${ttlSeconds} exceeds the declared maxTtlSeconds limit ${ttl.maxTtlSeconds}`,
     );
   }
-  return now + ttlSeconds;
+  const expiresAt = now + ttlSeconds;
+  if (!Number.isSafeInteger(expiresAt)) {
+    throw new ContractError(`appdata set: ttlSeconds ${ttlSeconds} overflows safe integer expiry`);
+  }
+  return expiresAt;
 }
 
 function judgeAppDataWrite(
