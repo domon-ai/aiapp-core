@@ -19,7 +19,7 @@ import {
   DEFAULT_LOCAL_SYNTHETIC_SECRET,
   mintSyntheticSessionToken,
 } from '../../src/runtime/identity.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
 type DevHandle = Awaited<ReturnType<typeof launchDev>>;
 
@@ -30,9 +30,27 @@ const PUBLIC_DETAIL_APP_JSON = join(REPO_ROOT, 'examples', 'public-detail', 'app
 const PUBLIC_DETAIL_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'public-detail', 'plugin');
 const REACT_FS_DIR = join(REPO_ROOT, 'examples', 'react-first-screen');
 
-const PORT_APP_A = 19715;
-const PORT_APP_B = 19716;
-const PORT_CONCURRENT_STUB = 19717;
+let PORT_APP_A = 19715;
+let PORT_APP_B = 19716;
+let PORT_CONCURRENT_STUB = 19717;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    const picked = new Set<number>();
+    PORT_APP_A = await pickPort({ exclude: picked });
+    picked.add(PORT_APP_A);
+    PORT_APP_B = await pickPort({ exclude: picked });
+    picked.add(PORT_APP_B);
+    PORT_CONCURRENT_STUB = await pickPort({ exclude: picked });
+    picked.add(PORT_CONCURRENT_STUB);
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts([PORT_APP_A, PORT_APP_B, PORT_CONCURRENT_STUB]);
+  }
+});
 
 const tempDirs: string[] = [];
 

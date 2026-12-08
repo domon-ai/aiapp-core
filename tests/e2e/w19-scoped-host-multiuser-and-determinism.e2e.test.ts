@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { startScopedHostLifecycleServer } from '../../examples/scoped-host-lifecycle/demo/dev.js';
 import { assertArtifactTreeHygiene } from '../../src/build/artifact-hygiene.js';
 import { buildApp } from '../../src/build/index.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
 const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const HELLO_APP_JSON = join(REPO_ROOT, 'examples', 'hello', 'app.json');
@@ -15,7 +15,19 @@ const HELLO_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'hello', 'plugin');
 const PUBLIC_DETAIL_APP_JSON = join(REPO_ROOT, 'examples', 'public-detail', 'app.json');
 const PUBLIC_DETAIL_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'public-detail', 'plugin');
 
-const PORT_SCOPED_MULTIUSER = 19710;
+let PORT_SCOPED_MULTIUSER = 19710;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    PORT_SCOPED_MULTIUSER = await pickPort();
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts(PORT_SCOPED_MULTIUSER);
+  }
+});
 
 const tempDirs: string[] = [];
 

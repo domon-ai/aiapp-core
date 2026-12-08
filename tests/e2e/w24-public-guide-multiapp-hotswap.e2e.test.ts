@@ -20,7 +20,7 @@ import {
   runMigrations,
 } from '../../src/control/index.js';
 import { launchDev } from '../../src/launcher/index.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
 type DevHandle = Awaited<ReturnType<typeof launchDev>>;
 
@@ -30,9 +30,27 @@ const GUIDE_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'public-guide', 'plugin');
 const HELLO_APP_JSON = join(REPO_ROOT, 'examples', 'hello', 'app.json');
 const HELLO_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'hello', 'plugin');
 
-const PORT_GUIDE_PRIMARY = 19715;
-const PORT_GUIDE_SECONDARY = 19716;
-const PORT_HELLO = 19717;
+let PORT_GUIDE_PRIMARY = 19715;
+let PORT_GUIDE_SECONDARY = 19716;
+let PORT_HELLO = 19717;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    const picked = new Set<number>();
+    PORT_GUIDE_PRIMARY = await pickPort({ exclude: picked });
+    picked.add(PORT_GUIDE_PRIMARY);
+    PORT_GUIDE_SECONDARY = await pickPort({ exclude: picked });
+    picked.add(PORT_GUIDE_SECONDARY);
+    PORT_HELLO = await pickPort({ exclude: picked });
+    picked.add(PORT_HELLO);
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts([PORT_GUIDE_PRIMARY, PORT_GUIDE_SECONDARY, PORT_HELLO]);
+  }
+});
 
 const tempDirs: string[] = [];
 

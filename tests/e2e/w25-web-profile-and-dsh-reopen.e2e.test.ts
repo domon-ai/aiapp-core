@@ -12,10 +12,26 @@ import {
   performOrdinaryUserRecoveryFromVisiblePage,
   verifyRealEditorMountedAndEditable,
 } from '../web-profile-retry-r10/helpers.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
-const PORT_WEB_PROFILE = 19718;
-const PORT_DSH_REOPEN = 19719;
+let PORT_WEB_PROFILE = 19718;
+let PORT_DSH_REOPEN = 19719;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    const picked = new Set<number>();
+    PORT_WEB_PROFILE = await pickPort({ exclude: picked });
+    picked.add(PORT_WEB_PROFILE);
+    PORT_DSH_REOPEN = await pickPort({ exclude: picked });
+    picked.add(PORT_DSH_REOPEN);
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts([PORT_WEB_PROFILE, PORT_DSH_REOPEN]);
+  }
+});
 
 const EDITOR_INPUT_SELECTOR =
   '[data-composer-layer="official-dsh-editor"] [data-composer-input][contenteditable="true"]';

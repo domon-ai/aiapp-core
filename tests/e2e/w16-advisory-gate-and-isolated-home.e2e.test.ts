@@ -20,7 +20,7 @@ import {
   type AdvisoryStore,
 } from '../../src/control/index.js';
 import { startDevServer, type DevServer } from '../../src/runtime/entry.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -28,10 +28,30 @@ const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const HELLO_APP_JSON = join(REPO_ROOT, 'examples', 'hello', 'app.json');
 const HELLO_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'hello', 'plugin');
 
-const PORT_PHASED_GATE = 19710;
-const PORT_MALFORMED_GATE = 19712;
-const PORT_ISOLATED_PRIMARY = 19715;
-const PORT_ISOLATED_SECONDARY = 19716;
+let PORT_PHASED_GATE = 19710;
+let PORT_MALFORMED_GATE = 19712;
+let PORT_ISOLATED_PRIMARY = 19715;
+let PORT_ISOLATED_SECONDARY = 19716;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    const picked = new Set<number>();
+    PORT_PHASED_GATE = await pickPort({ exclude: picked });
+    picked.add(PORT_PHASED_GATE);
+    PORT_MALFORMED_GATE = await pickPort({ exclude: picked });
+    picked.add(PORT_MALFORMED_GATE);
+    PORT_ISOLATED_PRIMARY = await pickPort({ exclude: picked });
+    picked.add(PORT_ISOLATED_PRIMARY);
+    PORT_ISOLATED_SECONDARY = await pickPort({ exclude: picked });
+    picked.add(PORT_ISOLATED_SECONDARY);
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts([PORT_PHASED_GATE, PORT_MALFORMED_GATE, PORT_ISOLATED_PRIMARY, PORT_ISOLATED_SECONDARY]);
+  }
+});
 
 const EFFECTIVE_PAST = '2026-05-01T00:00:00.000Z';
 const T_NOTIFY = '2026-05-15T00:00:00.000Z';

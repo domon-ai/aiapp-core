@@ -20,14 +20,32 @@ import {
   runMigrations,
 } from '../../src/control/index.js';
 import { startDevServer, type DevServer } from '../../src/runtime/entry.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
 const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const SHARE_DIR = join(REPO_ROOT, 'examples', 'published-guide-share');
 
-const PORT_A10_PROVIDER = 19710;
-const PORT_A10_CONSUMER = 19711;
-const PORT_A11_SCOPED = 19712;
+let PORT_A10_PROVIDER = 19710;
+let PORT_A10_CONSUMER = 19711;
+let PORT_A11_SCOPED = 19712;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    const picked = new Set<number>();
+    PORT_A10_PROVIDER = await pickPort({ exclude: picked });
+    picked.add(PORT_A10_PROVIDER);
+    PORT_A10_CONSUMER = await pickPort({ exclude: picked });
+    picked.add(PORT_A10_CONSUMER);
+    PORT_A11_SCOPED = await pickPort({ exclude: picked });
+    picked.add(PORT_A11_SCOPED);
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts([PORT_A10_PROVIDER, PORT_A10_CONSUMER, PORT_A11_SCOPED]);
+  }
+});
 
 const tempDirs: string[] = [];
 

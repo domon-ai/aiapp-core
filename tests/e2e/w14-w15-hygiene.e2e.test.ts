@@ -37,7 +37,7 @@ import {
   DEFAULT_LOCAL_SYNTHETIC_SECRET,
   mintSyntheticSessionToken,
 } from '../../src/runtime/identity.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
 const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const PUBLIC_DETAIL_APP_JSON = join(REPO_ROOT, 'examples', 'public-detail', 'app.json');
@@ -49,11 +49,33 @@ const PROVIDER_B1_PKG_DIR = join(REPO_ROOT, 'examples', 'cross-app', 'hello-prov
 const PEER_APP_JSON = join(REPO_ROOT, 'examples', 'cross-app', 'hello-peer', 'app.json');
 const PEER_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'cross-app', 'hello-peer', 'plugin');
 
-const PORT_DETAIL_PRIMARY = 19710;
-const PORT_DETAIL_SECONDARY = 19711;
-const PORT_DETAIL_HELLO = 19714;
-const PORT_GATE_PROVIDER = 19712;
-const PORT_GATE_PEER = 19713;
+let PORT_DETAIL_PRIMARY = 19710;
+let PORT_DETAIL_SECONDARY = 19711;
+let PORT_DETAIL_HELLO = 19714;
+let PORT_GATE_PROVIDER = 19712;
+let PORT_GATE_PEER = 19713;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    const picked = new Set<number>();
+    PORT_DETAIL_PRIMARY = await pickPort({ exclude: picked });
+    picked.add(PORT_DETAIL_PRIMARY);
+    PORT_DETAIL_SECONDARY = await pickPort({ exclude: picked });
+    picked.add(PORT_DETAIL_SECONDARY);
+    PORT_DETAIL_HELLO = await pickPort({ exclude: picked });
+    picked.add(PORT_DETAIL_HELLO);
+    PORT_GATE_PROVIDER = await pickPort({ exclude: picked });
+    picked.add(PORT_GATE_PROVIDER);
+    PORT_GATE_PEER = await pickPort({ exclude: picked });
+    picked.add(PORT_GATE_PEER);
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts([PORT_DETAIL_PRIMARY, PORT_DETAIL_SECONDARY, PORT_DETAIL_HELLO, PORT_GATE_PROVIDER, PORT_GATE_PEER]);
+  }
+});
 
 const tempDirs: string[] = [];
 

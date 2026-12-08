@@ -8,16 +8,34 @@ import { startScopedHostLifecycleServer } from '../../examples/scoped-host-lifec
 import { buildApp } from '../../src/build/index.js';
 import { initHello, prepareDshKernel, runMigrations } from '../../src/control/index.js';
 import { startDevServer, type DevServer } from '../../src/runtime/entry.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
 const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const PUBLIC_DETAIL_APP_JSON = join(REPO_ROOT, 'examples', 'public-detail', 'app.json');
 const PUBLIC_DETAIL_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'public-detail', 'plugin');
 const REACT_FS_DIR = join(REPO_ROOT, 'examples', 'react-first-screen');
 
-const PORT_PUBLIC_DETAIL = 19713;
-const PORT_REACT_FS = 19714;
-const PORT_SCOPED_HOST = 19715;
+let PORT_PUBLIC_DETAIL = 19713;
+let PORT_REACT_FS = 19714;
+let PORT_SCOPED_HOST = 19715;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    const picked = new Set<number>();
+    PORT_PUBLIC_DETAIL = await pickPort({ exclude: picked });
+    picked.add(PORT_PUBLIC_DETAIL);
+    PORT_REACT_FS = await pickPort({ exclude: picked });
+    picked.add(PORT_REACT_FS);
+    PORT_SCOPED_HOST = await pickPort({ exclude: picked });
+    picked.add(PORT_SCOPED_HOST);
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts([PORT_PUBLIC_DETAIL, PORT_REACT_FS, PORT_SCOPED_HOST]);
+  }
+});
 
 const tempDirs: string[] = [];
 

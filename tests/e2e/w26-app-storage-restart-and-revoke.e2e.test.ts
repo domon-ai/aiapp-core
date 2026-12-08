@@ -6,9 +6,21 @@ import { join } from 'node:path';
 import { startScopedHostLifecycleServer } from '../../examples/scoped-host-lifecycle/demo/dev.js';
 import { revokeRelease } from '../../src/control/index.js';
 import { startDevServer, type DevServer } from '../../src/runtime/entry.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
-const PORT_RESTART = 19713;
+let PORT_RESTART = 19713;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    PORT_RESTART = await pickPort();
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts(PORT_RESTART);
+  }
+});
 
 const tempDirs: string[] = [];
 

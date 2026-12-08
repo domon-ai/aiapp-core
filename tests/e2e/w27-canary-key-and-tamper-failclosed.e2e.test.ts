@@ -18,7 +18,7 @@ import {
   DEFAULT_LOCAL_SYNTHETIC_SECRET,
   mintSyntheticSessionToken,
 } from '../../src/runtime/identity.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
 type DevHandle = Awaited<ReturnType<typeof launchDev>>;
 
@@ -30,9 +30,27 @@ const PEER_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'cross-app', 'hello-peer', '
 const PUBLIC_DETAIL_APP_JSON = join(REPO_ROOT, 'examples', 'public-detail', 'app.json');
 const PUBLIC_DETAIL_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'public-detail', 'plugin');
 
-const PORT_PROVIDER = 19710;
-const PORT_PEER = 19711;
-const PORT_TAMPER = 19712;
+let PORT_PROVIDER = 19710;
+let PORT_PEER = 19711;
+let PORT_TAMPER = 19712;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    const picked = new Set<number>();
+    PORT_PROVIDER = await pickPort({ exclude: picked });
+    picked.add(PORT_PROVIDER);
+    PORT_PEER = await pickPort({ exclude: picked });
+    picked.add(PORT_PEER);
+    PORT_TAMPER = await pickPort({ exclude: picked });
+    picked.add(PORT_TAMPER);
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts([PORT_PROVIDER, PORT_PEER, PORT_TAMPER]);
+  }
+});
 
 const tempDirs: string[] = [];
 

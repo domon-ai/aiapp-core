@@ -25,14 +25,26 @@ import {
   DEFAULT_LOCAL_SYNTHETIC_SECRET,
   mintSyntheticSessionToken,
 } from '../../src/runtime/identity.js';
-import { expectPortBindable } from '../helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort, releasePorts } from '../helpers/pickPort.js';
 
 const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const HELLO_APP_JSON = join(REPO_ROOT, 'examples', 'hello', 'app.json');
 const HELLO_PLUGIN_DIR = join(REPO_ROOT, 'examples', 'hello', 'plugin');
 const REACT_FS_DIR = join(REPO_ROOT, 'examples', 'react-first-screen');
 
-const PORT_TELEMETRY_E2E = 19714;
+let PORT_TELEMETRY_E2E = 19714;
+
+test.beforeAll(async () => {
+  if (parseConfiguredPortBand()) {
+    PORT_TELEMETRY_E2E = await pickPort();
+  }
+});
+
+test.afterAll(() => {
+  if (parseConfiguredPortBand()) {
+    releasePorts(PORT_TELEMETRY_E2E);
+  }
+});
 const EFFECTIVE_PAST = '2026-05-01T00:00:00.000Z';
 const T_EXIT_BY = '2026-07-01T00:00:00.000Z';
 
