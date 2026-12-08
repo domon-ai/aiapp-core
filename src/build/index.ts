@@ -157,6 +157,15 @@ import {
 } from './dev-profile-guard.js';
 export { DevArtifactProductionLeakError, gateProductionAssemblyArtifacts };
 export type { AssemblyArtifactPlan } from './dev-profile-guard.js';
+import {
+  validateAssemblyDualNamespaces,
+  validatePluginDirDualNamespaces,
+} from './dual-namespace-guard.js';
+export { validateAssemblyDualNamespaces, validatePluginDirDualNamespaces };
+export type {
+  AssemblyDualNamespaceEntry,
+  ValidatedAssemblyDualNamespaces,
+} from './dual-namespace-guard.js';
 
 export {
   assembleWorkerdModuleMap,
@@ -704,6 +713,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   // 1. Resolve plugins and assembledExports: mapping, manifest, selected exports, entry files.
   //    (Everything through step 5 runs before a single byte is written.)
   const plugins = await resolvePlugins(opts.pluginDirs, app);
+  await validatePluginDirDualNamespaces(opts.pluginDirs, 'buildApp');
   const selection = collectSelection(plugins);
   const assembled = resolveAssembledExports(app, app.assembledExports ?? [], publishedMap);
   enforceSlotConstraints(app, selection, plugins, assembled, app.publicPages);

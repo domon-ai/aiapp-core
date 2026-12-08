@@ -1,0 +1,137 @@
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+
+import {
+  assertDshProfileExcludesBuildPlugins,
+  parseDshDualNamespacePackage,
+  type ParsedDualNamespacePackage,
+} from '../contracts/dsh-dual-namespace.js';
+import { ContractError } from '../contracts/errors.js';
+import { parseJsonText } from './repro-json.js';
+
+export interface AssemblyDualNamespaceEntry {
+  readonly pluginId: string;
+  readonly pluginDir?: string;
+  readonly packageJson: unknown;
+  readonly cordisPatchYaml?: string;
+  readonly cordisPatchYamls?: readonly string[];
+}
+
+export interface ValidatedAssemblyDualNamespaces {
+  readonly packages: ReadonlyMap<string, ParsedDualNamespacePackage>;
+}
+
+function isInsertOnlyCordisPatch(yamlText: string): boolean {
+  const topLevelLines = yamlText
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0 && !line.trim().startsWith('#'))
+    .filter((line) => !/^\s/.test(line));
+  return topLevelLines.length > 0 && topLevelLines.every((line) => /^-\s*insert\s*:/.test(line.trim()));
+}
+
+function hasDualNamespaceFields(packageJson: unknown): boolean {
+  if (typeof packageJson !== 'object' || packageJson === null || Array.isArray(packageJson)) {
+    return false;
+  }
+  return Object.hasOwn(packageJson, 'dsh') || Object.hasOwn(packageJson, 'aiapp');
+}
+
+export function validateAssemblyDualNamespaces(
+  entries: readonly AssemblyDualNamespaceEntry[],
+  where = 'buildAssembly',
+): ValidatedAssemblyDualNamespaces {
+  const parsedList: Array<{ readonly pluginId: string; readonly parsed: ParsedDualNamespacePackage }> = [];
+  const catalogByName = new Map<string, ParsedDualNamespacePackage>();
+
+  for (const entry of entries) {
+    if (!hasDualNamespaceFields(entry.packageJson)) {
+      continue;
+    }
+    const entryWhere = `${where}.plugins[${JSON.stringify(entry.pluginId)}].packageJson`;
+    const parsed = parseDshDualNamespacePackage(entry.packageJson, entryWhere);
+    parsedList.push({ pluginId: entry.pluginId, parsed });
+    catalogByName.set(entry.pluginId, parsed);
+    if (parsed.name.length > 0) {
+      catalogByName.set(parsed.name, parsed);
+    }
+
+    if (parsed.dsh?.bundle !== undefined) {
+      const yamlTexts =
+        entry.cordisPatchYamls ??
+        (entry.cordisPatchYaml !== undefined ? [entry.cordisPatchYaml] : []);
+      for (const yamlText of yamlTexts) {
+        if (!isInsertOnlyCordisPatch(yamlText)) {
+          throw new ContractError(
+            `${entryWhere}.dsh.bundle.patch: cordis.patch.yml must contain only top-level "- insert:" entries`,
+          );
+        }
+      }
+    }
+  }
+
+  for (const { pluginId, parsed } of parsedList) {
+    if (parsed.dsh?.profile?.bundles !== undefined) {
+      assertDshProfileExcludesBuildPlugins(
+        parsed,
+        catalogByName,
+        `${where}.plugins[${JSON.stringify(pluginId)}].packageJson.dsh.profile.bundles`,
+      );
+    }
+  }
+
+  return { packages: new Map(parsedList.map((item) => [item.pluginId, item.parsed])) };
+}
+
+export async function validatePluginDirDualNamespaces(
+  pluginDirs: Readonly<Record<string, string>>,
+  where = 'buildApp',
+): Promise<ValidatedAssemblyDualNamespaces> {
+  const entries: AssemblyDualNamespaceEntry[] = [];
+
+  for (const [pluginId, dir] of Object.entries(pluginDirs)) {
+    const pkgPath = path.join(path.resolve(dir), 'package.json');
+    let rawPkgText: string;
+    try {
+      rawPkgText = await readFile(pkgPath, 'utf8');
+    } catch {
+      continue;
+    }
+    const pkgJson = parseJsonText(rawPkgText, pkgPath, `plugin "${pluginId}" package.json`);
+    if (!hasDualNamespaceFields(pkgJson)) {
+      continue;
+    }
+    const parsed = parseDshDualNamespacePackage(
+      pkgJson,
+      `${where}.plugins[${JSON.stringify(pluginId)}].packageJson`,
+    );
+    const cordisPatchYamls: string[] = [];
+    const patchRel = parsed.dsh?.bundle?.patch;
+    if (patchRel !== undefined) {
+      const patchList = Array.isArray(patchRel) ? patchRel : [patchRel];
+      const pluginAbs = path.resolve(dir);
+      for (const rel of patchList) {
+        const patchAbs = path.resolve(dir, rel);
+        if (patchAbs !== pluginAbs && !patchAbs.startsWith(`${pluginAbs}${path.sep}`)) {
+          throw new ContractError(
+            `${where}.plugins[${JSON.stringify(pluginId)}].packageJson.dsh.bundle.patch: path escapes plugin directory`,
+          );
+        }
+        try {
+          cordisPatchYamls.push(await readFile(patchAbs, 'utf8'));
+        } catch {
+          throw new ContractError(
+            `${where}.plugins[${JSON.stringify(pluginId)}].packageJson.dsh.bundle.patch: missing cordis.patch.yml at ${JSON.stringify(rel)}`,
+          );
+        }
+      }
+    }
+    entries.push({
+      pluginId,
+      pluginDir: dir,
+      packageJson: pkgJson,
+      ...(cordisPatchYamls.length > 0 ? { cordisPatchYamls } : {}),
+    });
+  }
+
+  return validateAssemblyDualNamespaces(entries, where);
+}
