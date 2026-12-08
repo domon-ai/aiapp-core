@@ -414,4 +414,173 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
       await gateway.dispose();
     }
   });
+
+  test('Wave K9: PluginIsolateDispatcher handles concurrent revocation, cold-start timeout, and pre-aborted signal', async () => {
+    const digest: `sha256:${string}` = `sha256:${'b'.repeat(64)}`;
+    let loaderGets = 0;
+
+    const dispatcher = createPluginIsolateDispatcher({
+      timeoutMs: 25,
+      loader: {
+        async get(key) {
+          loaderGets += 1;
+          if (key === 'aiapp-isolate:hung-cold-start') {
+            return await new Promise(() => {});
+          }
+          return {
+            artifactDigest: digest,
+            entrypoint: {
+              getEntrypoint: () => ({
+                fetch: async () => new Response('{"ok":true}', { status: 200 }),
+              }),
+            },
+          };
+        },
+      },
+      async bindWorker() {
+        return {
+          compatibilityDate: '2025-01-01',
+          compatibilityFlags: [],
+          mainModule: 'index.js',
+          modules: { 'index.js': { js: 'export default {}' } },
+          env: {},
+          limits: { cpuMs: 50, subRequests: 0 },
+          globalOutbound: null,
+        };
+      },
+    });
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      dispatcher.dispatch(
+        {
+          pluginId: 'demo-plugin',
+          environment: 'production',
+          handle: { key: 'aiapp-isolate:ok-key', artifactDigest: digest },
+          service: 'greet',
+          input: {},
+          consent: {
+            decision: 'granted',
+            pluginId: 'demo-plugin',
+            artifactDigest: digest,
+            token: deriveIsolateConsentToken({ pluginId: 'demo-plugin', artifactDigest: digest }),
+          },
+          declaredCapabilities: ['appdata'],
+          requestedCapabilities: ['appdata'],
+          limits: { cpuMs: 50, subRequests: 0 },
+        },
+        { signal: preAborted.signal },
+      ),
+    ).rejects.toThrow(/isolate dispatch aborted/);
+    expect(loaderGets).toBe(0);
+
+    const grantedConsent = {
+      decision: 'granted',
+      pluginId: 'demo-plugin',
+      artifactDigest: digest,
+      token: deriveIsolateConsentToken({ pluginId: 'demo-plugin', artifactDigest: digest }),
+    };
+    const revokedConsent = {
+      ...grantedConsent,
+      decision: 'revoked',
+    };
+
+    const [revokedRes, hungColdRes, okRes] = await Promise.allSettled([
+      dispatcher.dispatch({
+        pluginId: 'demo-plugin',
+        environment: 'production',
+        handle: { key: 'aiapp-isolate:ok-key', artifactDigest: digest },
+        service: 'greet',
+        input: {},
+        consent: revokedConsent,
+        declaredCapabilities: ['appdata'],
+        requestedCapabilities: ['appdata'],
+        limits: { cpuMs: 50, subRequests: 0 },
+      }),
+      dispatcher.dispatch({
+        pluginId: 'demo-plugin',
+        environment: 'production',
+        handle: { key: 'aiapp-isolate:hung-cold-start', artifactDigest: digest },
+        service: 'greet',
+        input: {},
+        consent: grantedConsent,
+        declaredCapabilities: ['appdata'],
+        requestedCapabilities: ['appdata'],
+        limits: { cpuMs: 50, subRequests: 0 },
+      }),
+      dispatcher.dispatch({
+        pluginId: 'demo-plugin',
+        environment: 'production',
+        handle: { key: 'aiapp-isolate:ok-key', artifactDigest: digest },
+        service: 'greet',
+        input: {},
+        consent: grantedConsent,
+        declaredCapabilities: ['appdata'],
+        requestedCapabilities: ['appdata'],
+        limits: { cpuMs: 50, subRequests: 0 },
+      }),
+    ]);
+
+    expect(revokedRes.status).toBe('fulfilled');
+    if (revokedRes.status === 'fulfilled') {
+      expect(revokedRes.value.outcome).toBe('refuse');
+    }
+    expect(hungColdRes.status).toBe('rejected');
+    if (hungColdRes.status === 'rejected') {
+      expect(String(hungColdRes.reason)).toContain('timed out after 25ms');
+    }
+    expect(okRes.status).toBe('fulfilled');
+    if (okRes.status === 'fulfilled') {
+      expect(okRes.value.outcome).toBe('dispatched');
+    }
+  });
+
+  test('Wave K9: server readJsonRequestBody rejects non-JSON Content-Type (415), oversized body (413), and recovers after truncated stream', async () => {
+    const sendRaw = (headers: Record<string, string>, body: string) =>
+      new Promise<{ status: number; body: string }>((resolveReq, rejectReq) => {
+        const req = http.request(
+          { hostname: '127.0.0.1', port, path: '/host/greet', method: 'POST', headers },
+          (res) => {
+            let data = '';
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => {
+              data += chunk;
+            });
+            res.on('end', () => resolveReq({ status: res.statusCode ?? 0, body: data }));
+          },
+        );
+        req.on('error', rejectReq);
+        req.write(body);
+        req.end();
+      });
+
+    const nonJsonRes = await sendRaw({ 'content-type': 'text/plain' }, '{"name":"k9"}');
+    expect(nonJsonRes.status).toBe(415);
+    expect(nonJsonRes.body).toContain('unsupported-media-type');
+
+    const oversizedRes = await sendRaw(
+      { 'content-type': 'application/json', 'content-length': String(10 * 1024 * 1024) },
+      '{}',
+    );
+    expect(oversizedRes.status).toBe(413);
+    expect(oversizedRes.body).toContain('payload_too_large');
+
+    await new Promise<void>((resolveTruncated) => {
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port,
+        path: '/host/greet',
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': '64' },
+      });
+      req.on('error', () => resolveTruncated());
+      req.write('{"partial":');
+      req.destroy();
+      setTimeout(resolveTruncated, 30);
+    });
+
+    const healthyRes = await postJsonRaw(port, '/host/greet', '{"name":"k9-after-truncated"}');
+    expect(healthyRes.status).toBe(200);
+  });
 });

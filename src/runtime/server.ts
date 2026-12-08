@@ -2252,22 +2252,34 @@ export function readBody(req: IncomingMessage, maxBytes?: number): Promise<Buffe
     }
     const chunks: Buffer[] = [];
     let total = 0;
-    let overLimit = false;
+    let settled = false;
+    const fail = (err: unknown): void => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
     req.on('data', (chunk: Buffer) => {
-      if (overLimit) return;
+      if (settled) return;
       total += chunk.byteLength;
       if (maxBytes !== undefined && total > maxBytes) {
-        overLimit = true;
         req.pause();
-        reject(new RequestBodyTooLargeError(maxBytes));
+        fail(new RequestBodyTooLargeError(maxBytes));
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
-      if (!overLimit) resolve(Buffer.concat(chunks));
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
     });
-    req.on('error', reject);
+    req.on('aborted', () => fail(new Error('request body stream aborted')));
+    req.on('close', () => {
+      if (!settled && !req.complete) {
+        fail(new Error('request body stream truncated'));
+      }
+    });
+    req.on('error', fail);
   });
 }
 

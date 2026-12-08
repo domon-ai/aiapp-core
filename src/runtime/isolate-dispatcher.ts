@@ -134,92 +134,101 @@ export function createPluginIsolateDispatcher(
         return refusalOutcome(capabilities);
       }
 
+      const externalSignal = options?.signal;
+      if (externalSignal?.aborted) {
+        throw new Error('aiapp-core: isolate dispatch aborted');
+      }
+      const effectiveTimeoutMs = options?.timeoutMs ?? deps.timeoutMs;
+      const controller = new AbortController();
+      let timedOut = false;
+      let abortedBySignal = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let rejectAbort: ((err: Error) => void) | undefined;
+
+      const abortPromise = new Promise<never>((_, reject) => {
+        rejectAbort = reject;
+      });
+      abortPromise.catch(() => {});
+
+      const onExternalAbort = (): void => {
+        abortedBySignal = true;
+        controller.abort();
+        rejectAbort?.(new Error('aiapp-core: isolate dispatch aborted'));
+      };
+      externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+      if (effectiveTimeoutMs !== undefined && Number.isFinite(effectiveTimeoutMs) && effectiveTimeoutMs > 0) {
+        timer = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+          rejectAbort?.(
+            new Error(`aiapp-core: isolate dispatch timed out after ${String(effectiveTimeoutMs)}ms`),
+          );
+        }, effectiveTimeoutMs);
+        timer.unref?.();
+      }
+
       const policy: IsolateExecutionPolicy = {
         environment: parsed.environment,
         limits: parsed.limits,
         capabilities: parsed.requestedCapabilities,
       };
-      const isolate = await deps.loader.get(parsed.handle.key, (env) =>
-        deps.bindWorker(parsed.handle.key, env, policy),
-      );
 
-      const pin = judgeArtifactDigestPin({
-        pin: parsed.handle.artifactDigest,
-        attestedDigest: isolate.artifactDigest,
-      });
-      if (pin.verdict === 'refuse') {
-        return refusalOutcome(pin);
-      }
-
-      const target = `${ISOLATE_ORIGIN}/${parsed.service}`;
-      const requestBody = canonicalJson(parsed.input);
-      const effectiveTimeoutMs = options?.timeoutMs ?? deps.timeoutMs;
-      const externalSignal = options?.signal;
-      if (externalSignal?.aborted) {
-        throw new Error('aiapp-core: isolate dispatch aborted');
-      }
-
-      const controller = new AbortController();
-      const onExternalAbort = (): void => {
-        controller.abort();
-      };
-      externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
-
-      let timedOut = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeoutPromise =
-        effectiveTimeoutMs !== undefined && Number.isFinite(effectiveTimeoutMs) && effectiveTimeoutMs > 0
-          ? new Promise<never>((_, reject) => {
-              timer = setTimeout(() => {
-                timedOut = true;
-                controller.abort();
-                reject(
-                  new Error(`aiapp-core: isolate dispatch timed out after ${String(effectiveTimeoutMs)}ms`),
-                );
-              }, effectiveTimeoutMs);
-              timer.unref?.();
-            })
-          : undefined;
-
-      const fetchTask = (async (): Promise<{ status: number; body: string }> => {
-        const response = await isolate.entrypoint.getEntrypoint().fetch(
-          new Request(target, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: requestBody,
-            signal: controller.signal,
-          }),
-        );
-        const body = await response.text();
-        return { status: response.status, body };
-      })();
-      fetchTask.catch(() => {});
-
-      let result: { status: number; body: string };
       try {
-        result =
-          timeoutPromise !== undefined
-            ? await Promise.race([fetchTask, timeoutPromise])
-            : await fetchTask;
-      } catch {
-        if (timedOut) {
-          throw new Error(`aiapp-core: isolate dispatch timed out after ${String(effectiveTimeoutMs)}ms`);
+        const loaderTask = deps.loader.get(parsed.handle.key, (env) =>
+          deps.bindWorker(parsed.handle.key, env, policy),
+        );
+        loaderTask.catch(() => {});
+        const isolate = await Promise.race([loaderTask, abortPromise]);
+
+        const pin = judgeArtifactDigestPin({
+          pin: parsed.handle.artifactDigest,
+          attestedDigest: isolate.artifactDigest,
+        });
+        if (pin.verdict === 'refuse') {
+          return refusalOutcome(pin);
         }
-        if (externalSignal?.aborted) {
-          throw new Error('aiapp-core: isolate dispatch aborted');
+
+        const target = `${ISOLATE_ORIGIN}/${parsed.service}`;
+        const requestBody = canonicalJson(parsed.input);
+
+        const fetchTask = (async (): Promise<{ status: number; body: string }> => {
+          const response = await isolate.entrypoint.getEntrypoint().fetch(
+            new Request(target, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: requestBody,
+              signal: controller.signal,
+            }),
+          );
+          const body = await response.text();
+          return { status: response.status, body };
+        })();
+        fetchTask.catch(() => {});
+
+        let result: { status: number; body: string };
+        try {
+          result = await Promise.race([fetchTask, abortPromise]);
+        } catch {
+          if (timedOut) {
+            throw new Error(`aiapp-core: isolate dispatch timed out after ${String(effectiveTimeoutMs)}ms`);
+          }
+          if (abortedBySignal || externalSignal?.aborted) {
+            throw new Error('aiapp-core: isolate dispatch aborted');
+          }
+          throw new Error('aiapp-core: isolate execution failed');
         }
-        throw new Error('aiapp-core: isolate execution failed');
+
+        return {
+          outcome: 'dispatched',
+          artifactDigest: isolate.artifactDigest,
+          status: result.status,
+          body: result.body,
+        };
       } finally {
         clearTimeout(timer);
         externalSignal?.removeEventListener('abort', onExternalAbort);
       }
-
-      return {
-        outcome: 'dispatched',
-        artifactDigest: isolate.artifactDigest,
-        status: result.status,
-        body: result.body,
-      };
     },
   };
 }
