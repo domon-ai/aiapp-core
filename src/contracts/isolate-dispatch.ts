@@ -39,6 +39,19 @@ import {
 import { parseReleaseEnvironment } from './dev-profile.js';
 import { isHostCapabilityName } from './cross-plugin-permission.js';
 
+const UTF8_ENCODER = new TextEncoder();
+
+function constantTimeStringEqual(a: string, b: string): boolean {
+  const aBytes = UTF8_ENCODER.encode(a);
+  const bBytes = UTF8_ENCODER.encode(b);
+  const maxLen = Math.max(aBytes.length, bBytes.length);
+  let diff = aBytes.length ^ bBytes.length;
+  for (let i = 0; i < maxLen; i += 1) {
+    diff |= (aBytes[i] ?? 0) ^ (bBytes[i] ?? 0);
+  }
+  return diff === 0;
+}
+
 export const ISOLATE_REFUSAL_HTTP_STATUS = 403 as const;
 
 export type IsolateDispatchRefusalCode =
@@ -312,7 +325,7 @@ export function judgeIsolateConsent(input: unknown): IsolateAdmission {
     );
   }
   const expectedToken = deriveIsolateConsentToken({ pluginId, artifactDigest });
-  if (consent.token !== expectedToken) {
+  if (!constantTimeStringEqual(consent.token, expectedToken)) {
     return consentRefusal(
       'isolate-consent-token-mismatch',
       `consent token does not reproduce the domain-separated binding for (${pluginId}, ${artifactDigest})`,
