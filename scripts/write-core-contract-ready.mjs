@@ -31,6 +31,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { auditHandshakeNoTmpPaths } from './check-all.mjs';
+import { parseSafeJson } from './safe-json.mjs';
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, '..');
@@ -148,7 +149,7 @@ async function main() {
     process.exit(1);
   }
 
-  const templateDoc = JSON.parse(readFileSync(template, 'utf8'));
+  const templateDoc = parseSafeJson(readFileSync(template, 'utf8'));
   const coreRepo = resolveMainRepoRoot(REPO_ROOT);
   const coreHeadSha = coreHeadShaOf(coreRepo);
   const pluginLayersModule = await import(pathToFileURL(pluginLayersPath).href);
@@ -158,7 +159,7 @@ async function main() {
     stagingConfig.parseStagingTopology(artifact, 'write-core-contract-ready'),
   );
   const topologyRepoCount = Object.keys(stagingConfig.parseStagingTopology(artifact, 'write-core-contract-ready').repos).length;
-  const packageExports = Object.keys(JSON.parse(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8')).exports).sort();
+  const packageExports = Object.keys(parseSafeJson(readFileSync(resolve(REPO_ROOT, 'package.json'), 'utf8')).exports).sort();
 
   const doc = buildHandshakeDocument(templateDoc, {
     now: new Date().toISOString(),
@@ -182,7 +183,7 @@ async function main() {
       const { generatedAt: _g, updatedAt: _u, coreHeadSha: _h, ...rest } = document;
       return rest;
     };
-    const existing = JSON.parse(readFileSync(out, 'utf8'));
+    const existing = parseSafeJson(readFileSync(out, 'utf8'));
     if (JSON.stringify(strip(existing)) !== JSON.stringify(strip(doc))) {
       process.stderr.write('write-core-contract-ready: --check found computed-surface drift against the existing document\n');
       process.exit(1);

@@ -13,6 +13,7 @@ import { buildApp } from '../src/build/index.js';
 import { stableJsonStringify } from '../src/build/repro-json.js';
 import { digestOfJson } from '../src/contracts/index.js';
 import { verifyLockArtifacts, verifyWorkDirArtifacts } from '../src/control/index.js';
+import { parseSafeJson } from './safe-json.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const HELLO_APP_JSON = join(REPO_ROOT, 'examples', 'hello', 'app.json');
@@ -66,7 +67,7 @@ async function buildCandidate(versionLabel, targetWorkDir) {
     const stagedWorkDir = join(scratchRoot, 'work');
 
     // Stage examples/hello/app.json with fixed loopback origins.
-    const appDecl = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8'));
+    const appDecl = parseSafeJson(readFileSync(HELLO_APP_JSON, 'utf8'));
     appDecl.domains = [...ALLOWED_ORIGINS];
     writeFileSync(stagedAppJsonPath, `${stableJsonStringify(appDecl)}\n`, 'utf8');
 

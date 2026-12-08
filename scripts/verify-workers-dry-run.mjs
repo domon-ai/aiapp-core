@@ -14,6 +14,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 import { Miniflare } from 'miniflare';
+import { parseSafeJson, readBoundedResponseText } from './safe-json.mjs';
+
+const MAX_HEALTH_BODY_BYTES = 1024 * 1024;
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '..');
@@ -72,7 +75,7 @@ function loadStagingWranglerConfig() {
     throw new Error(`Missing Workers staging config: ${WRANGLER_CONFIG_PATH}`);
   }
   const raw = readFileSync(WRANGLER_CONFIG_PATH, 'utf8');
-  const parsed = JSON.parse(stripJsoncComments(raw));
+  const parsed = parseSafeJson(stripJsoncComments(raw));
   if (typeof parsed.compatibility_date !== 'string' || parsed.compatibility_date.length === 0) {
     throw new Error('config/wrangler-staging.jsonc must define compatibility_date');
   }
@@ -230,11 +233,11 @@ export async function verifyWorkersDryRun(options = {}) {
     });
 
     const response = await mf.dispatchFetch('http://127.0.0.1/_aiapp/worker-health');
-    const bodyText = await response.text();
+    const bodyText = await readBoundedResponseText(response, MAX_HEALTH_BODY_BYTES);
     if (response.status !== 200) {
       throw new Error(`Bundled Worker health check returned HTTP ${String(response.status)}: ${bodyText}`);
     }
-    const payload = JSON.parse(bodyText);
+    const payload = parseSafeJson(bodyText);
     if (payload.ok !== true || typeof payload.digest !== 'string' || payload.digest.length === 0) {
       throw new Error(`Unexpected Worker health payload: ${bodyText}`);
     }

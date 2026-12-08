@@ -1,0 +1,148 @@
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import { expect, test } from '@playwright/test';
+
+import {
+  ResponseTooLargeError,
+  SAFE_JSON_MAX_DEPTH,
+  UnsafeJsonError,
+  discardResponseBody,
+  parseDecimalInt,
+  parseSafeJson,
+  readBoundedResponseText,
+} from '../scripts/safe-json.mjs';
+
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const SAFE_JSON_FILE = 'safe-json.mjs';
+
+interface ForbiddenPattern {
+  readonly re: RegExp;
+  readonly label: string;
+  readonly allowedFile?: string;
+}
+
+const FORBIDDEN_PATTERNS: readonly ForbiddenPattern[] = [
+  { re: /\bas\s+any\b|\bas\s+unknown\s+as\b/, label: 'unsafe cast' },
+  { re: /@ts-ignore|@ts-expect-error/, label: '@ts-ignore / @ts-expect-error' },
+  { re: /\bNumber\.isInteger\s*\(/, label: 'Number.isInteger( (use Number.isSafeInteger()' },
+  { re: /\bnew\s+TextDecoder\s*\((?![^)]*\bfatal\s*:\s*true\b)/, label: 'non-fatal new TextDecoder(' },
+  { re: /\bJSON\.parse\s*\(/, label: 'bare JSON.parse( (use parseSafeJson)', allowedFile: SAFE_JSON_FILE },
+  { re: /\.(?:text|json)\s*\(\s*\)/, label: 'unbounded .text() / .json() (use readBoundedResponseText)' },
+];
+
+function productionScripts(dir: string): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && /\.(?:[cm]?js|[cm]?ts)$/.test(entry.name) && !/\.(?:test|spec)\./.test(entry.name))
+      .map((entry) => join(dir, entry.name));
+  } catch {
+    return [];
+  }
+}
+
+function scanViolations(root: string): { readonly fileCount: number; readonly violations: readonly string[] } {
+  const violations: string[] = [];
+  const files = productionScripts(join(root, 'scripts'));
+  for (const file of files) {
+    const lines = readFileSync(file, 'utf8').split(/\r?\n/);
+    for (const { re, label, allowedFile } of FORBIDDEN_PATTERNS) {
+      if (allowedFile !== undefined && basename(file) === allowedFile) continue;
+      lines.forEach((line, index) => {
+        if (re.test(line)) violations.push(`${label}: ${relative(root, file)}:${index + 1}: ${line.trim()}`);
+      });
+    }
+  }
+  return { fileCount: files.length, violations };
+}
+
+function nested(depth: number): string {
+  return '['.repeat(depth) + ']'.repeat(depth);
+}
+
+test.describe('scripts/ boundary: zero-allowlist structural scan and safe input behavior', () => {
+  test('scripts/ production sources carry zero unsafe casts, Number.isInteger(, non-fatal TextDecoder, bare JSON.parse(, or unbounded .text()/.json()', () => {
+    const { fileCount, violations } = scanViolations(REPO_ROOT);
+    expect(fileCount).toBeGreaterThan(0);
+    expect(violations).toEqual([]);
+  });
+
+  test('the scripts scan fails closed on fixtures and exempts only scripts/safe-json.mjs and test files', () => {
+    const fixtureRoot = mkdtempSync(join(tmpdir(), 'scripts-boundary-scan-'));
+    try {
+      mkdirSync(join(fixtureRoot, 'scripts'), { recursive: true });
+      writeFileSync(
+        join(fixtureRoot, 'scripts', 'bad.mjs'),
+        [
+          'export const a = (v) => Number.isInteger(v);',
+          'export const b = new TextDecoder().decode(new Uint8Array());',
+          'export const c = JSON.parse("{}");',
+          'export const d = async (r) => r.text();',
+          'export const e = async (r) => r.json();',
+          'export const f = 1 as any;',
+          '// @ts-ignore',
+        ].join('\n'),
+      );
+      writeFileSync(join(fixtureRoot, 'scripts', SAFE_JSON_FILE), 'export const p = (t) => JSON.parse(t);\n');
+      writeFileSync(join(fixtureRoot, 'scripts', 'bad.test.mjs'), 'export const t = JSON.parse("{}");\n');
+      writeFileSync(join(fixtureRoot, 'scripts', 'good.mjs'), "export const d = new TextDecoder('utf-8', { fatal: true });\n");
+      const { violations } = scanViolations(fixtureRoot);
+      expect(violations).toHaveLength(7);
+      expect(violations.every((entry) => entry.includes('bad.mjs'))).toBe(true);
+    } finally {
+      rmSync(fixtureRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('parseSafeJson refuses prototype-pollution keys at any nesting and enforces the iterative depth ceiling', () => {
+    expect(parseSafeJson('{"a":[{"b":1}]}')).toEqual({ a: [{ b: 1 }] });
+    for (const raw of ['{"__proto__":{"x":1}}', '{"a":{"constructor":{}}}', '[{"ok":1},{"deep":{"prototype":true}}]']) {
+      expect(() => parseSafeJson(raw)).toThrow(UnsafeJsonError);
+    }
+    expect(() => parseSafeJson(nested(SAFE_JSON_MAX_DEPTH))).not.toThrow();
+    expect(() => parseSafeJson(nested(SAFE_JSON_MAX_DEPTH + 1))).toThrow(UnsafeJsonError);
+    expect(() => parseSafeJson('{')).toThrow(SyntaxError);
+    expect(({} as Record<string, unknown>)['x']).toBeUndefined();
+  });
+
+  test('readBoundedResponseText caps oversized bodies, rejects invalid UTF-8, and discardResponseBody cancels the stream', async () => {
+    expect(await readBoundedResponseText(new Response('hello'), 16)).toBe('hello');
+    expect(await readBoundedResponseText({ body: null }, 16)).toBe('');
+    await expect(readBoundedResponseText(new Response('x'.repeat(64)), 16)).rejects.toBeInstanceOf(ResponseTooLargeError);
+    await expect(readBoundedResponseText(new Response(new Uint8Array([0xc3, 0x28])), 16)).rejects.toBeInstanceOf(TypeError);
+
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(8));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    await discardResponseBody(new Response(stream));
+    expect(cancelled).toBe(true);
+  });
+
+  test('parseDecimalInt accepts only plain decimal safe integers', () => {
+    expect(parseDecimalInt('15000')).toBe(15000);
+    expect(parseDecimalInt(' 80 ')).toBe(80);
+    for (const raw of ['', '  ', '0x10', '1e2', '-1', '1.5', '10abc', '9007199254740993', undefined, 15000]) {
+      expect(Number.isNaN(parseDecimalInt(raw))).toBe(true);
+    }
+  });
+
+  test('staging-smoke-check CLI refuses hex, scientific, and trailing-garbage --timeout-ms and --concurrency values that Number() used to accept', async () => {
+    const moduleUrl = pathToFileURL(join(REPO_ROOT, 'scripts', 'staging-smoke-check.mjs')).href;
+    const { parseSmokeCliArgs } = await import(moduleUrl);
+    for (const flag of ['--timeout-ms', '--concurrency']) {
+      for (const value of ['0x10', '1e2', '10abc', '0', '-5', '1.5']) {
+        expect(() => parseSmokeCliArgs([flag, value]), `${flag} ${value}`).toThrow(/requires a positive integer/);
+      }
+    }
+    expect(parseSmokeCliArgs(['--timeout-ms', '15000']).timeoutMs).toBe(15000);
+    expect(parseSmokeCliArgs(['--concurrency', '4']).concurrency).toBe(4);
+  });
+});

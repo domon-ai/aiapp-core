@@ -22,6 +22,7 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseSafeJson } from './safe-json.mjs';
 
 export const PNPM_VERSION = '11.28.5';
 export const PINNED_TARBALL_SHA256 =
@@ -163,7 +164,7 @@ function verifyPackageDir(packageDir) {
   }
   assertNoSymlinks(packageDir);
 
-  const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8'));
+  const pkg = parseSafeJson(readFileSync(pkgJsonPath, 'utf8'));
   if (pkg.name !== 'pnpm' || pkg.version !== PNPM_VERSION) {
     throw new Error(
       `Unexpected package identity in ${pkgJsonPath}: expected pnpm@${PNPM_VERSION}, got ${pkg.name}@${pkg.version}`,

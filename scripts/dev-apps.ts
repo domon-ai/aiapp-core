@@ -42,6 +42,7 @@ import {
 } from '../src/control/index.js';
 import { formatLaunchSummary, launchDev, portOfOrigin } from '../src/launcher/index.js';
 import type { LaunchResult } from '../src/launcher/index.js';
+import { parseSafeJson } from './safe-json.mjs';
 
 export const DEV_APPS_SCHEMA = 'dev-apps-launch.v1';
 const CANDIDATE_MANIFEST_SCHEMA = 'app-candidate.v1';
@@ -343,7 +344,7 @@ export function loadMultiAppConfig(configPathInput: string): LoadedMultiAppConfi
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawText);
+    parsed = parseSafeJson(rawText);
   } catch (err) {
     throw new Error(`invalid JSON in config ${configPath}: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -407,7 +408,7 @@ function verifyCandidateManifestIfPresent(
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    parsed = parseSafeJson(readFileSync(manifestPath, 'utf8'));
   } catch (err) {
     throw new Error(
       `[${entryName}] candidate.json is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,

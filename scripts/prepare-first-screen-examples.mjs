@@ -23,6 +23,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseSafeJson } from './safe-json.mjs';
 
 export const APPROVED_EXAMPLES = Object.freeze([
   'examples/react-first-screen',
@@ -132,7 +133,7 @@ function parseArgs(argv) {
 }
 
 function readJsonFile(filePath) {
-  return JSON.parse(readFileSync(filePath, 'utf8'));
+  return parseSafeJson(readFileSync(filePath, 'utf8'));
 }
 
 function isExistingFile(filePath) {

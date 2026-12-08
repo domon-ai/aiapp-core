@@ -61,6 +61,7 @@ import {
   parseManifestPackageId,
 } from '../src/contracts/index.js';
 import { verifyLockArtifacts, verifyWorkDirArtifacts } from '../src/control/index.js';
+import { parseSafeJson } from './safe-json.mjs';
 
 export const CANDIDATE_SCHEMA = 'app-candidate.v1';
 export const CANDIDATE_SOURCE_MODE = 'core-build';
@@ -363,7 +364,7 @@ export function verifyCandidateDir(candidateDir) {
 
   let manifest;
   try {
-    manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    manifest = parseSafeJson(readFileSync(manifestPath, 'utf8'));
   } catch (err) {
     throw new Error(`candidate.json is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -674,7 +675,7 @@ export async function packAppCandidate({
 
   let rawAppDecl;
   try {
-    rawAppDecl = JSON.parse(readFileSync(absAppJson, 'utf8'));
+    rawAppDecl = parseSafeJson(readFileSync(absAppJson, 'utf8'));
   } catch (err) {
     throw new Error(`failed to parse app.json (${absAppJson}): ${err instanceof Error ? err.message : String(err)}`);
   }

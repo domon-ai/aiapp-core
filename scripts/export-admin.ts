@@ -15,6 +15,7 @@ import {
   revokeAppService,
   revokePublishedExport,
 } from '../src/control/index.js';
+import { parseSafeJson } from './safe-json.mjs';
 
 function usage(): never {
   console.error(
@@ -50,7 +51,7 @@ async function main(): Promise<void> {
       }
     }
     if (!pluginDir || exportNames.length === 0) usage();
-    const manifest = parsePluginManifest(JSON.parse(readFileSync(join(pluginDir, 'plugin.json'), 'utf8')));
+    const manifest = parsePluginManifest(parseSafeJson(readFileSync(join(pluginDir, 'plugin.json'), 'utf8')));
     for (const exportName of exportNames) {
       const decl = manifest.exports[exportName];
       const publishedDeps: PublishedExportInput[] = [];

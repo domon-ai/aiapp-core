@@ -8,6 +8,7 @@ import { parseAppDeclaration, parsePluginManifest } from '../src/contracts/index
 import type { PublishedExportInput } from '../src/contracts/index.js';
 import { readDshKernelBase, readPublishedExport } from '../src/control/index.js';
 import type { BuildOptions } from '../src/build/index.js';
+import { parseSafeJson } from './safe-json.mjs';
 
 function parseArgs(argv: string[]): {
   positionals: string[];
@@ -53,7 +54,7 @@ function collectPublishedExports(
   dbPath: string,
   exportWorkDir: string,
 ): PublishedExportInput[] {
-  const app = parseAppDeclaration(JSON.parse(readFileSync(appJsonPath, 'utf8')));
+  const app = parseAppDeclaration(parseSafeJson(readFileSync(appJsonPath, 'utf8')));
   const seen = new Map<string, PublishedExportInput>();
   const artifactDir = join(exportWorkDir, 'artifacts');
   const add = (packageId: string, version: string, exportName: string): void => {
@@ -71,7 +72,7 @@ function collectPublishedExports(
   for (const p of app.plugins) {
     const dir = plugins[p.id];
     if (!dir) continue;
-    const manifest = parsePluginManifest(JSON.parse(readFileSync(join(dir, 'plugin.json'), 'utf8')));
+    const manifest = parsePluginManifest(parseSafeJson(readFileSync(join(dir, 'plugin.json'), 'utf8')));
     for (const exportName of p.exports) {
       const decl = manifest.exports[exportName];
       for (const dep of decl?.dependencies ?? []) {
@@ -94,7 +95,7 @@ async function main(): Promise<void> {
   let publishedExports: PublishedExportInput[] | undefined;
   let dshKernelBase: BuildOptions['dshKernelBase'];
   if (catalog !== undefined) {
-    const app = parseAppDeclaration(JSON.parse(readFileSync(appJsonPath, 'utf8')));
+    const app = parseAppDeclaration(parseSafeJson(readFileSync(appJsonPath, 'utf8')));
     publishedExports = collectPublishedExports(appJsonPath, workDir, plugins, catalog, exportWorkDir ?? dirname(catalog));
     if (app.dshKernel !== undefined) {
       const kernelRecord = readDshKernelBase({ dbPath: catalog, pin: app.dshKernel });

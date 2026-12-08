@@ -12,6 +12,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseSafeJson } from './safe-json.mjs';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '..');
@@ -153,7 +154,7 @@ function checkWorkersDryRun() {
     [path.join(REPO_ROOT, 'scripts', 'verify-workers-dry-run.mjs'), '--json'],
     'node scripts/verify-workers-dry-run.mjs --json',
   );
-  const report = JSON.parse(stdout);
+  const report = parseSafeJson(stdout);
   assert.equal(report.ok, true, 'workers dry-run report.ok must be true');
   assert.equal(report.healthStatus, 200, 'workers dry-run healthStatus must be 200');
   assert.equal(report.tmpCleaned, true, 'workers dry-run must clean temporary directory');
@@ -175,7 +176,7 @@ function checkDistAndExportsParity(rebuildDist) {
     runSubprocess(process.execPath, [path.join(REPO_ROOT, 'scripts', 'build-package.mjs')], 'build-package');
   }
 
-  const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  const pkg = parseSafeJson(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const exportsMap = pkg.exports;
   if (typeof exportsMap !== 'object' || exportsMap === null) {
     throw new Error('package.json is missing an "exports" map.');
@@ -367,7 +368,7 @@ async function checkScopedIdPolicy() {
   const violations = [];
   for (const rel of manifestFiles) {
     const abs = path.join(examplesDir, rel);
-    const doc = JSON.parse(readFileSync(abs, 'utf8'));
+    const doc = parseSafeJson(readFileSync(abs, 'utf8'));
     if (rel.endsWith('plugin.json')) {
       if (!manifestMod.isManifestPackageId(doc.id)) {
         violations.push(`examples/${rel}: invalid plugin id ${JSON.stringify(doc.id)}`);
@@ -554,7 +555,7 @@ async function checkSharedExternalsDeduplication() {
   );
   let auditedExternals = 0;
   for (const rel of pluginFiles) {
-    const doc = JSON.parse(readFileSync(path.join(examplesDir, rel), 'utf8'));
+    const doc = parseSafeJson(readFileSync(path.join(examplesDir, rel), 'utf8'));
     const manifestExternals = Array.isArray(doc.sharedExternals) ? doc.sharedExternals : [];
     for (const [expName, expDecl] of Object.entries(doc.exports ?? {})) {
       const exportExternals = Array.isArray(expDecl?.sharedExternals)
@@ -590,7 +591,7 @@ async function checkStagingTopologyAndContract() {
   const syncPath = path.join(tmpdir(), 'aiapp-6repo-sync', 'staging-topology.json');
   let syncDetail = 'sync artifact absent (CI/isolated mode)';
   if (existsSync(syncPath)) {
-    const syncRaw = JSON.parse(readFileSync(syncPath, 'utf8'));
+    const syncRaw = parseSafeJson(readFileSync(syncPath, 'utf8'));
     const parsedSync = stagingMod.parseStagingTopology(syncRaw, syncPath);
     const syncComputedDigest = stagingMod.computeStagingTopologyDigest(parsedSync);
     assert.equal(
@@ -663,7 +664,7 @@ async function checkStagingAuditZRepos() {
   let report = null;
   if (typeof result.stdout === 'string' && result.stdout.trim().length > 0) {
     try {
-      report = JSON.parse(result.stdout);
+      report = parseSafeJson(result.stdout);
     } catch {
       report = null;
     }
@@ -807,7 +808,7 @@ export function checkHandshakeNoTmpPaths(handshakePath = null) {
 
   let parsed;
   try {
-    parsed = JSON.parse(readFileSync(targetPath, 'utf8'));
+    parsed = parseSafeJson(readFileSync(targetPath, 'utf8'));
   } catch (err) {
     throw new Error(
       `Failed to parse ${targetPath}: ${err instanceof Error ? err.message : String(err)}`,

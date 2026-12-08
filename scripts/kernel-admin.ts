@@ -18,6 +18,7 @@ import {
   verifyExecutionTarget,
 } from '../src/control/index.js';
 import type { ExecutionModuleInput } from '../src/control/index.js';
+import { parseSafeJson } from './safe-json.mjs';
 
 function usage(): never {
   console.error(
@@ -52,7 +53,7 @@ function parseFlagMap(args: string[]): { values: Record<string, string>; boolean
 
 function parseModulesFile(filePath: string): ExecutionModuleInput[] {
   const raw = readFileSync(filePath, 'utf8');
-  const parsed = JSON.parse(raw) as unknown;
+  const parsed = parseSafeJson(raw);
   if (!Array.isArray(parsed)) {
     throw new Error(`--modules-file ${filePath} must contain a JSON array of ExecutionModuleInput objects`);
   }
@@ -60,7 +61,7 @@ function parseModulesFile(filePath: string): ExecutionModuleInput[] {
 }
 
 function parseJsonObject(raw: string, flagName: string): Record<string, unknown> {
-  const parsed = JSON.parse(raw) as unknown;
+  const parsed = parseSafeJson(raw);
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`${flagName} must be a JSON object`);
   }

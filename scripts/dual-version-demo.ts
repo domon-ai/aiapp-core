@@ -48,6 +48,9 @@ import {
 import { launchDev } from '../src/launcher/index.js';
 import { getLastLoaderDispatchSample } from '../src/runtime/loader/index.js';
 import { distillRelease, verifyDistilledDirectory } from '../tools/dsh-distill/index.js';
+import { parseSafeJson, readBoundedResponseText } from './safe-json.mjs';
+
+const MAX_DEMO_BODY_BYTES = 1024 * 1024;
 
 const DEFAULT_VERSIONS = ['0.2.2-rc.4', '0.2.2-rc.5'];
 const DEFAULT_TARGET = 'cloudflare-workers';
@@ -506,7 +509,7 @@ async function main(): Promise<void> {
     const coldStatuses = new Map<string, number>();
     for (const app of builtApps) {
       const homeRes = await fetch(`${app.origin}/`);
-      const homeHtml = await homeRes.text();
+      const homeHtml = await readBoundedResponseText(homeRes, MAX_DEMO_BODY_BYTES);
       if (homeRes.status !== 200 || !homeHtml.includes('Official DSH Storage')) {
         throw new Error(`cold open failed for ${app.appId} at ${app.origin}/ (HTTP ${homeRes.status})`);
       }
@@ -531,7 +534,11 @@ async function main(): Promise<void> {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ key: probeKey, value: probeValue }),
       });
-      const probeJson = (await probeRes.json()) as Record<string, unknown>;
+      const probeParsed = parseSafeJson(await readBoundedResponseText(probeRes, MAX_DEMO_BODY_BYTES));
+      if (probeParsed === null || typeof probeParsed !== 'object' || Array.isArray(probeParsed)) {
+        throw new Error(`storage-probe for ${app.appId} did not return a JSON object`);
+      }
+      const probeJson: Record<string, unknown> = Object.fromEntries(Object.entries(probeParsed));
       const sample = getLastLoaderDispatchSample();
       if (sample === null) {
         throw new Error(`no LOADER.get module sample captured after dispatching ${app.appId}`);

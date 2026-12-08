@@ -44,6 +44,9 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseSafeJson, readBoundedResponseText } from './safe-json.mjs';
+
+const MAX_REGISTRY_METADATA_BYTES = 8 * 1024 * 1024;
 
 export const PINNED_DSH_VERSION = '0.2.2-rc.4';
 export const PINNED_DSH_TAG = 'dsh-v0.2.2-rc.4';
@@ -261,7 +264,7 @@ function preparePnpmToolchain(repoRoot, pnpmDir, opts) {
     timeout: 120_000,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  const parsed = JSON.parse(stdout);
+  const parsed = parseSafeJson(stdout);
   if (!parsed.ok || parsed.materialStatus !== 'prepared-executable' || !parsed.binPath) {
     throw new Error(
       `prepare-pnpm-11-28-5.mjs did not produce prepared-executable material: ${stdout}`,
@@ -282,7 +285,7 @@ async function fetchPackageVersionMeta(registry, pkgName, version) {
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} fetching npm metadata ${url}`);
   }
-  const data = await res.json();
+  const data = parseSafeJson(await readBoundedResponseText(res, MAX_REGISTRY_METADATA_BYTES));
   return {
     metadataUrl: url,
     name: data.name,
@@ -562,7 +565,7 @@ function verifyAssembledDistribution(distRootDir, expectPinnedNpmArtifactDigests
     };
   }
 
-  const rootPkg = JSON.parse(readFileSync(rootPkgPath, 'utf8'));
+  const rootPkg = parseSafeJson(readFileSync(rootPkgPath, 'utf8'));
   if (rootPkg.version !== PINNED_DSH_VERSION) {
     throw new Error(
       `Root package.json version mismatch at ${rootPkgPath}: expected ${PINNED_DSH_VERSION}, got ${rootPkg.version}`,
@@ -784,7 +787,7 @@ function assembleFromGitSource(outDir, distRootDir, pnpmBinPath, pnpmStoreDir, o
 
     // Stamp verified commit & tag metadata into root package.json for distribution validator
     const pkgPath = join(stageDir, 'package.json');
-    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+    const pkg = parseSafeJson(readFileSync(pkgPath, 'utf8'));
     pkg.dsh = { ...(pkg.dsh ?? {}), commit: PINNED_DSH_COMMIT, tag: PINNED_DSH_TAG };
     writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8');
 

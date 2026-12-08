@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseSafeJson } from './safe-json.mjs';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '..');
@@ -33,7 +34,7 @@ const ROOT_BARREL = [
 
 function verifyPackageExports() {
   const pkgPath = path.join(REPO_ROOT, 'package.json');
-  const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+  const pkg = parseSafeJson(readFileSync(pkgPath, 'utf8'));
   const exportsField = pkg.exports;
   if (typeof exportsField !== 'object' || exportsField === null) {
     throw new Error('package.json is missing an exports map');

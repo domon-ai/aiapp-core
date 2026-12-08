@@ -3,6 +3,9 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadAuditTopology } from './audit-6repo-staging.mjs';
+import { discardResponseBody, parseDecimalInt, parseSafeJson, readBoundedResponseText } from './safe-json.mjs';
+
+const MAX_SMOKE_BODY_BYTES = 1024 * 1024;
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '..');
@@ -90,9 +93,9 @@ export function parseOriginMap(raw, topology) {
   const trimmed = String(raw).trim();
   let parsed;
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    parsed = JSON.parse(trimmed);
+    parsed = parseSafeJson(trimmed);
   } else {
-    parsed = JSON.parse(readFileSync(path.resolve(trimmed), 'utf8'));
+    parsed = parseSafeJson(readFileSync(path.resolve(trimmed), 'utf8'));
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new Error('--origin-map must be a JSON object mapping staging domains to http(s) origins');
@@ -226,7 +229,7 @@ async function verifyEntryEtag(origin, entryHeaders, timeoutMs) {
       error: `etag revalidation request failed: ${revalidation.error}`,
     };
   }
-  await revalidation.response.text();
+  await discardResponseBody(revalidation.response);
   if (revalidation.status !== 304) {
     return {
       ok: false,
@@ -250,7 +253,7 @@ async function probeWorkerEntry(origin, timeoutMs, { verifyEtag = false } = {}) 
       checks: [],
     };
   }
-  await probe.response.text();
+  await discardResponseBody(probe.response);
   if (!probe.ok) {
     return {
       ok: false,
@@ -292,7 +295,7 @@ async function probeDiscovery(target, originByDomain, timeoutMs) {
       error: probe.error,
     };
   }
-  const bodyText = await probe.response.text();
+  const bodyText = await readBoundedResponseText(probe.response, MAX_SMOKE_BODY_BYTES).catch(() => null);
   if (!probe.ok) {
     return {
       ok: false,
@@ -306,7 +309,7 @@ async function probeDiscovery(target, originByDomain, timeoutMs) {
   }
   let issuer = null;
   try {
-    const parsed = JSON.parse(bodyText);
+    const parsed = parseSafeJson(bodyText ?? '');
     issuer = typeof parsed.issuer === 'string' ? parsed.issuer : null;
   } catch {
     return {
@@ -481,16 +484,16 @@ export function parseSmokeCliArgs(argv) {
       i += 1;
     } else if (arg === '--timeout-ms') {
       const value = readValue(arg, i, '--timeout-ms');
-      const parsed = Number(value);
-      if (!Number.isInteger(parsed) || parsed <= 0) {
+      const parsed = parseDecimalInt(value);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
         throw new Error(`--timeout-ms requires a positive integer, got ${JSON.stringify(value)}`);
       }
       opts.timeoutMs = parsed;
       i += 1;
     } else if (arg === '--concurrency') {
       const value = readValue(arg, i, '--concurrency');
-      const parsed = Number(value);
-      if (!Number.isInteger(parsed) || parsed <= 0) {
+      const parsed = parseDecimalInt(value);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
         throw new Error(`--concurrency requires a positive integer, got ${JSON.stringify(value)}`);
       }
       opts.concurrency = parsed;

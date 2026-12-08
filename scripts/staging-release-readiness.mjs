@@ -10,6 +10,7 @@ import {
   parseRepoSelectionList,
   resolveRepoDirs,
 } from './audit-6repo-staging.mjs';
+import { parseSafeJson } from './safe-json.mjs';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '..');
@@ -196,7 +197,7 @@ function loadCandidateHandshake(syncDir, file) {
   }
   let doc;
   try {
-    doc = JSON.parse(readFileSync(filePath, 'utf8'));
+    doc = parseSafeJson(readFileSync(filePath, 'utf8'));
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(`Failed to parse candidate handshake ${filePath}: ${detail}`);

@@ -3,6 +3,7 @@
 // Usage: tsx scripts/db-init.ts <db.sqlite> <workDir> --origins <origins.json>
 import { readFileSync } from 'node:fs';
 import { initHello } from '../src/control/index.js';
+import { parseSafeJson } from './safe-json.mjs';
 
 function parseArgs(argv: string[]): { positionals: string[]; originsPath?: string } {
   const positionals: string[] = [];
@@ -30,7 +31,7 @@ function main(): void {
   }
   let allowedOrigins: string[];
   try {
-    const parsed: unknown = JSON.parse(readFileSync(originsPath, 'utf8'));
+    const parsed: unknown = parseSafeJson(readFileSync(originsPath, 'utf8'));
     const list = (parsed as { allowedOrigins?: unknown }).allowedOrigins;
     if (!Array.isArray(list) || list.some((o) => typeof o !== 'string')) {
       throw new Error('expected {"allowedOrigins": [string, ...]}');

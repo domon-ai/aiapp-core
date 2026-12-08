@@ -1,0 +1,77 @@
+export const SAFE_JSON_MAX_DEPTH = 64;
+
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export class UnsafeJsonError extends Error {
+  constructor(reason) {
+    super(`unsafe JSON payload: ${reason}`);
+    this.name = 'UnsafeJsonError';
+  }
+}
+
+export class ResponseTooLargeError extends Error {
+  constructor(limitBytes) {
+    super(`response body exceeded the ${limitBytes}-byte read budget`);
+    this.name = 'ResponseTooLargeError';
+    this.limitBytes = limitBytes;
+  }
+}
+
+export const parseSafeJson = (text) => {
+  const parsed = JSON.parse(text);
+  const pending = [{ value: parsed, depth: 1 }];
+  for (;;) {
+    const item = pending.pop();
+    if (item === undefined) return parsed;
+    if (item.value === null || typeof item.value !== 'object') continue;
+    if (item.depth > SAFE_JSON_MAX_DEPTH) throw new UnsafeJsonError('too-deep');
+    if (Array.isArray(item.value)) {
+      for (const element of item.value) pending.push({ value: element, depth: item.depth + 1 });
+      continue;
+    }
+    for (const key of Object.getOwnPropertyNames(item.value)) {
+      if (FORBIDDEN_JSON_KEYS.has(key)) throw new UnsafeJsonError('forbidden-key');
+      pending.push({ value: Reflect.get(item.value, key), depth: item.depth + 1 });
+    }
+  }
+};
+
+export const readBoundedResponseText = async (source, limitBytes) => {
+  if (source.body === null) return '';
+  const reader = source.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      total += chunk.value.byteLength;
+      if (total > limitBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new ResponseTooLargeError(limitBytes);
+      }
+      chunks.push(chunk.value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder('utf-8', { fatal: true }).decode(merged);
+};
+
+export const discardResponseBody = async (response) => {
+  await response.body?.cancel().catch(() => undefined);
+};
+
+export const parseDecimalInt = (raw) => {
+  if (typeof raw !== 'string') return Number.NaN;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return Number.NaN;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) ? value : Number.NaN;
+};

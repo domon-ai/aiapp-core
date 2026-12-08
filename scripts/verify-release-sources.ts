@@ -50,6 +50,7 @@ import { tryAdmitMultiSourceReleaseManifest } from '../src/control/release-sourc
 import type { ReleaseSourceRefusalCode } from '../src/control/release-sources.js';
 import { verifyReleaseProvenance } from '../src/control/release-provenance.js';
 import type { ProvenanceRefusalCode, ProvenanceVerdict } from '../src/control/release-provenance.js';
+import { parseSafeJson } from './safe-json.mjs';
 
 export const EXIT_CODES = { ok: 0, refused: 1, invalidInput: 2 } as const;
 
@@ -238,7 +239,7 @@ function readJsonFile(path: string, what: string): Step<unknown> {
     return { ok: false, payload: invalidInput(`cannot read ${what} ${path}: ${messageOf(err)}`) };
   }
   try {
-    return { ok: true, value: JSON.parse(text) };
+    return { ok: true, value: parseSafeJson(text) };
   } catch (err) {
     return { ok: false, payload: invalidInput(`${what} ${path} is not valid JSON: ${messageOf(err)}`) };
   }
