@@ -430,7 +430,7 @@ function toBytes(data) {
 
 function formatReadResult(bytes, options) {
   if (isUtf8Encoding(options)) {
-    return new TextDecoder().decode(bytes);
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   }
   if (typeof Buffer !== 'undefined' && typeof Buffer.from === 'function') {
     return Buffer.from(bytes);

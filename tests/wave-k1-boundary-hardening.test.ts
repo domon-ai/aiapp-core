@@ -1,0 +1,115 @@
+import * as http from 'node:http';
+import { pathToFileURL } from 'node:url';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { expect, test } from '@playwright/test';
+
+import { buildApp } from '../src/build/index.js';
+import { initHello, prepareDshKernel, runMigrations } from '../src/control/index.js';
+import {
+  HOST_NODE_FS_PROMISES_GUARD,
+  createVfsAssetsModuleSource,
+} from '../src/runtime/loader/module-graph.js';
+import { startDevServer } from '../src/runtime/server.js';
+import type { DevServer } from '../src/runtime/entry.js';
+import { exampleFullAppJson, helloPluginDir } from './helpers/modules.js';
+import { makeScenario, type Scenario } from './helpers/makeScenario.js';
+import { pickPort } from './helpers/pickPort.js';
+
+const RUNTIME_PORT_BAND = { min: 19910, max: 19919 } as const;
+
+function postJsonRaw(
+  port: number,
+  path: string,
+  body: string,
+): Promise<{ readonly status: number; readonly body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path,
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body, 'utf8'),
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') });
+        });
+      },
+    );
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+test.describe('Wave K1 — boundary hardening in module-graph and runtime server', () => {
+  test.describe.configure({ mode: 'serial' });
+
+  let scenario: Scenario | undefined;
+  let server: DevServer | undefined;
+  let port = 0;
+
+  test.beforeAll(async () => {
+    port = await pickPort(RUNTIME_PORT_BAND);
+    scenario = makeScenario({ name: 'wave-k1-server', fixturePath: exampleFullAppJson(), ports: [port] });
+    await buildApp({
+      appJsonPath: scenario.appJsonPath,
+      workDir: scenario.workDir,
+      pluginDirs: { 'hello-plugin': helloPluginDir() },
+    });
+    runMigrations(scenario.dbPath);
+    prepareDshKernel({ dbPath: scenario.dbPath, workDir: scenario.workDir, version: '0.2.2-rc.4' });
+    initHello({ dbPath: scenario.dbPath, workDir: scenario.workDir, allowedOrigins: scenario.origins });
+    server = await startDevServer({
+      dbPath: scenario.dbPath,
+      workDir: scenario.workDir,
+      port,
+    });
+  });
+
+  test.afterAll(async () => {
+    if (server !== undefined) {
+      await server.close();
+      server = undefined;
+    }
+  });
+
+  test('server rejects >64-depth JSON payload fail-closed with 400 __max_depth__', async () => {
+    let deep: Record<string, unknown> = { ok: true };
+    for (let i = 0; i < 70; i += 1) {
+      deep = { child: deep };
+    }
+    const res = await postJsonRaw(port, '/host/greet', JSON.stringify(deep));
+    expect(res.status).toBe(400);
+    expect(res.body).toContain('__max_depth__');
+  });
+
+  test('HOST_NODE_FS_PROMISES_GUARD rejects malformed UTF-8 bytes via fatal TextDecoder', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'aiapp-core-w-k1-'));
+    try {
+      const assetsSource = createVfsAssetsModuleSource({
+        '/bad.txt': Buffer.from([0xff, 0xfe, 0x80]),
+      });
+      writeFileSync(join(tmpDir, 'host-vfs-assets.mjs'), assetsSource, 'utf8');
+      writeFileSync(
+        join(tmpDir, 'guard.mjs'),
+        HOST_NODE_FS_PROMISES_GUARD.replace('./host-vfs-assets.js', './host-vfs-assets.mjs'),
+        'utf8',
+      );
+      const guardMod = (await import(pathToFileURL(join(tmpDir, 'guard.mjs')).href)) as {
+        readFile: (target: string, options: string) => Promise<unknown>;
+      };
+      await expect(guardMod.readFile('/bad.txt', 'utf8')).rejects.toThrow();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

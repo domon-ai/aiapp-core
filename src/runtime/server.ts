@@ -2725,19 +2725,26 @@ function controlPlaneJsonContentType(req: IncomingMessage): { ok: true } | { ok:
 
 const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
-function findForbiddenPrototypeKey(value: unknown, depth = 0): string | null {
-  if (depth > 64 || value === null || typeof value !== 'object') return null;
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      const hit = findForbiddenPrototypeKey(item, depth + 1);
-      if (hit !== null) return hit;
+function findForbiddenPrototypeKey(value: unknown): string | null {
+  const stack: Array<{ readonly node: unknown; readonly depth: number }> = [{ node: value, depth: 0 }];
+  const seen = new Set<object>();
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    const { node, depth } = current;
+    if (node === null || typeof node !== 'object') continue;
+    if (depth > 64) return '__max_depth__';
+    if (seen.has(node)) continue;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        stack.push({ node: item, depth: depth + 1 });
+      }
+      continue;
     }
-    return null;
-  }
-  for (const key of Object.getOwnPropertyNames(value)) {
-    if (FORBIDDEN_PROTO_KEYS.has(key)) return key;
-    const hit = findForbiddenPrototypeKey(Reflect.get(value, key), depth + 1);
-    if (hit !== null) return hit;
+    for (const key of Object.getOwnPropertyNames(node)) {
+      if (FORBIDDEN_PROTO_KEYS.has(key)) return key;
+      stack.push({ node: Reflect.get(node, key), depth: depth + 1 });
+    }
   }
   return null;
 }
