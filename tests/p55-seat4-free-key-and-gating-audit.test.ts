@@ -21,6 +21,7 @@ import {
   validateServerConfig,
 } from '../src/control/store-publish/server.js';
 import type { StorePublishBackend, StorePublishServer } from '../src/control/store-publish/server.js';
+import { parseConfiguredPortBand } from './helpers/pickPort.js';
 
 const KERNEL = SUPPORTED_DSH_KERNELS[0]!;
 const DIGEST_A = `sha256:${'a'.repeat(64)}`;
@@ -28,7 +29,16 @@ const DIGEST_B = `sha256:${'b'.repeat(64)}`;
 const DIGEST_C = `sha256:${'c'.repeat(64)}`;
 const DIGEST_D = `sha256:${'d'.repeat(64)}`;
 const DIGEST_E = `sha256:${'e'.repeat(64)}`;
-const PORT_BAND = [19930, 19931, 19932, 19933, 19934, 19935, 19936, 19937, 19938, 19939];
+const DEFAULT_PORT_BAND = { min: 19930, max: 19939 } as const;
+
+function resolvePortBand(): number[] {
+  const band = parseConfiguredPortBand(process.env) ?? DEFAULT_PORT_BAND;
+  const ports: number[] = [];
+  for (let p = band.min; p <= band.max; p += 1) {
+    ports.push(p);
+  }
+  return ports;
+}
 
 function defineOwnKey<T extends object>(
   target: T,
@@ -299,7 +309,7 @@ test.describe('Class C gating audit: exports-admin, kernel-admin, store-publish/
 
     let server: StorePublishServer | null = null;
     try {
-      for (const port of PORT_BAND) {
+      for (const port of resolvePortBand()) {
         try {
           server = await startStorePublishServer({
             port,
