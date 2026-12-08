@@ -136,12 +136,19 @@ export async function resolveAndVerifyKernelIdentity(
   try {
     manifestDocument = parseSafeJson(await readBoundedResponseText(manifestRes, MAX_MANIFEST_BYTES));
   } catch {
+    await kernelRes.body?.cancel().catch(() => undefined);
     throw new KernelIdentityError(
       'kernel_manifest_invalid',
       'bundle-manifest.json is not a parseable JSON document',
     );
   }
-  const manifest = parseManifestDocument(manifestDocument);
+  let manifest: Record<string, unknown>;
+  try {
+    manifest = parseManifestDocument(manifestDocument);
+  } catch (err) {
+    await kernelRes.body?.cancel().catch(() => undefined);
+    throw err;
+  }
   let kernelBytes: Uint8Array;
   try {
     kernelBytes = await readBoundedResponseBytes(kernelRes, MAX_KERNEL_ARTIFACT_BYTES);

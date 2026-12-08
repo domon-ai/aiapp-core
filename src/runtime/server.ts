@@ -859,6 +859,7 @@ const MAX_TRACKED_BLOCKED_RELEASES = 256;
 
 async function closeServer(server: http.Server, sockets: Set<Socket>, state: RuntimeState): Promise<void> {
   for (const socket of sockets) socket.destroy();
+  sockets.clear();
   await new Promise<void>((resolve) => {
     server.close(() => {
       resolve();
@@ -2260,7 +2261,10 @@ export function parseContentLengthHeader(raw: string | string[] | undefined): nu
   return parsed;
 }
 
-export function readBody(req: IncomingMessage, maxBytes?: number): Promise<Buffer> {
+export function readBody(
+  req: IncomingMessage,
+  maxBytes: number = DEFAULT_MAX_HOST_BODY_BYTES,
+): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const hasTransferEncoding =
       Object.hasOwn(req.headers, 'transfer-encoding') && req.headers['transfer-encoding'] !== undefined;
@@ -2316,7 +2320,7 @@ export function readBody(req: IncomingMessage, maxBytes?: number): Promise<Buffe
         return;
       }
       settled = true;
-      resolve(Buffer.concat(chunks));
+      resolve(Buffer.concat(chunks, total));
     });
     req.on('aborted', () => fail(new Error('request body stream aborted')));
     req.on('close', () => {
