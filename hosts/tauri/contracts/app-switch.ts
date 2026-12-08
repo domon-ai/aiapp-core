@@ -41,8 +41,11 @@ function parseSwitchUrl(value: unknown, where: string): string {
   if (typeof value !== 'string') {
     refuse('malformed-url', `${where}: expected a string URL, got ${fmt(value)}`);
   }
-  if (value.length === 0 || value.length > 2048) {
-    refuse('malformed-url', `${where}: expected a non-empty URL (<= 2048 chars), got length ${String(value.length)}`);
+  if (value.length === 0 || Buffer.byteLength(value, 'utf8') > 2048) {
+    refuse('malformed-url', `${where}: expected a non-empty URL (<= 2048 bytes), got length ${String(Buffer.byteLength(value, 'utf8'))}`);
+  }
+  if (/[\s\x00-\x1f\x7f\\]/.test(value)) {
+    refuse('malformed-url', `${where}: URL must not contain whitespace, control characters, or backslashes`);
   }
   let parsed: URL;
   try {

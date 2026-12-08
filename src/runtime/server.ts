@@ -878,6 +878,32 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
   const method = req.method ?? '';
   const headOnly = isHeadMethod(method);
 
+  const rawReqUrl = req.url ?? '/';
+  if (
+    !rawReqUrl.startsWith('/') ||
+    rawReqUrl.startsWith('//') ||
+    /[\x00-\x1f\x7f\\]/.test(rawReqUrl)
+  ) {
+    sendEmpty(res, 400);
+    return;
+  }
+  let requestUrl: URL;
+  try {
+    requestUrl = new URL(rawReqUrl, 'http://aiapp-core.invalid');
+  } catch {
+    sendEmpty(res, 404);
+    return;
+  }
+  if (
+    requestUrl.origin !== 'http://aiapp-core.invalid' ||
+    requestUrl.username !== '' ||
+    requestUrl.password !== ''
+  ) {
+    sendEmpty(res, 400);
+    return;
+  }
+  const pathname = requestUrl.pathname;
+
   // Step 1 (every request): re-resolve the active entry from the catalog.
   // The exact Host header forms the origin; verdicts are never cached. The
   // resolved (releaseId, lock) pair is THE release of this whole request:
@@ -915,15 +941,6 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
   counters.entryOk += 1;
 
   const { releaseId, lock } = resolution;
-
-  let requestUrl: URL;
-  try {
-    requestUrl = new URL(req.url ?? '/', 'http://aiapp-core.invalid');
-  } catch {
-    sendEmpty(res, 404);
-    return;
-  }
-  const pathname = requestUrl.pathname;
 
   // Proxy-header smuggling gate: an upstream proxy sets each X-Forwarded-*
   // variant exactly once, so a repeated variant line is attacker input no
