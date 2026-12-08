@@ -125,6 +125,7 @@ import {
   sendPublicBytes,
   sendPublicXml,
   sendText,
+  setSafeExtraHeaders,
 } from './public-response.js';
 
 const SHA256_PREFIX = 'sha256:';
@@ -2914,9 +2915,9 @@ function sendJson(
   if (code >= 400 && res.getHeader('cache-control') === undefined) {
     res.setHeader('cache-control', 'no-store');
   }
-  if (releaseId !== undefined) res.setHeader('x-aiapp-release', releaseId);
+  if (releaseId !== undefined) setSafeExtraHeaders(res, { 'x-aiapp-release': releaseId });
   if (extra !== undefined) {
-    for (const [name, headerVal] of Object.entries(extra)) res.setHeader(name, headerVal);
+    setSafeExtraHeaders(res, extra);
   }
   if (headOnly) {
     res.end();

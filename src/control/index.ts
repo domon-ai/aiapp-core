@@ -256,7 +256,7 @@ export function initHello(opts: InitHelloOptions): InitHelloResult {
         );
       } else if (envRow['active_release_id'] === null) {
         // Only fill an empty pointer; an existing pointer (to any release) is never reset.
-        db.prepare('UPDATE app_environments SET active_release_id = ? WHERE app_id = ? AND environment = ?').run(
+        db.prepare('UPDATE app_environments SET active_release_id = ? WHERE app_id = ? AND environment = ? AND active_release_id IS NULL').run(
           releaseId,
           lock.app.id,
           lock.app.environment,

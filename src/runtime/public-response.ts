@@ -28,7 +28,7 @@ const SAFE_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const FORBIDDEN_HEADER_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
 const UNSAFE_HEADER_VALUE_RE = /[\r\n\x00]/;
 
-function setSafeExtraHeaders(res: ServerResponse, extra: Record<string, string>): void {
+export function setSafeExtraHeaders(res: ServerResponse, extra: Record<string, string>): void {
   for (const name of Object.getOwnPropertyNames(extra)) {
     if (FORBIDDEN_HEADER_NAMES.has(name) || !SAFE_HEADER_NAME_RE.test(name)) {
       throw new Error(`aiapp-core: unsafe response header name ${JSON.stringify(name)}`);

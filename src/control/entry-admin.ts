@@ -355,7 +355,21 @@ export function revokeEntry(opts: RevokeEntryOptions): RevokeEntryResult {
         commitQuietly(db);
         return { revoked: false, bindingGeneration };
       }
-      db.prepare('UPDATE entries SET revoked = 1, binding_generation = binding_generation + 1 WHERE origin = ?').run(origin);
+      const outcome = db
+        .prepare(
+          'UPDATE entries SET revoked = 1, binding_generation = binding_generation + 1 WHERE origin = ? AND revoked = 0 AND binding_generation = ?',
+        )
+        .run(origin, bindingGeneration);
+      if (Number(outcome.changes) !== 1) {
+        const latest = parseOptionalRow(
+          db.prepare('SELECT binding_generation FROM entries WHERE origin = ?').get(origin),
+        );
+        commitQuietly(db);
+        return {
+          revoked: false,
+          bindingGeneration: latest !== undefined ? readInt(latest, 'binding_generation') : bindingGeneration,
+        };
+      }
       commitQuietly(db);
       return { revoked: true, bindingGeneration: bindingGeneration + 1 };
     } catch (err) {
@@ -443,7 +457,23 @@ export function revokeEntries(opts: { dbPath: string; origins: string[] }): Revo
             outcomes.push({ origin, status: 'already-revoked', bindingGeneration });
             continue;
           }
-          db.prepare('UPDATE entries SET revoked = 1, binding_generation = binding_generation + 1 WHERE origin = ?').run(origin);
+          const outcome = db
+            .prepare(
+              'UPDATE entries SET revoked = 1, binding_generation = binding_generation + 1 WHERE origin = ? AND revoked = 0 AND binding_generation = ?',
+            )
+            .run(origin, bindingGeneration);
+          if (Number(outcome.changes) !== 1) {
+            const latest = parseOptionalRow(
+              db.prepare('SELECT binding_generation FROM entries WHERE origin = ?').get(origin),
+            );
+            commitQuietly(db);
+            outcomes.push({
+              origin,
+              status: 'already-revoked',
+              bindingGeneration: latest !== undefined ? readInt(latest, 'binding_generation') : bindingGeneration,
+            });
+            continue;
+          }
           commitQuietly(db);
           outcomes.push({ origin, status: 'revoked', bindingGeneration: bindingGeneration + 1 });
         } catch (err) {
