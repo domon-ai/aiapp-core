@@ -1233,13 +1233,17 @@ export async function handleRequest(state: RuntimeState, req: IncomingMessage, r
         if (!bodyResult.ok) return;
         res.setHeader('cache-control', 'no-store');
         const token = mintSyntheticSessionToken(state.demoSessionUser, state.syntheticAuthSecret);
+        const isSecureTransport =
+          ('encrypted' in req.socket && req.socket.encrypted === true) ||
+          rawHeaderValue(req, 'x-forwarded-proto')?.trim().toLowerCase() === 'https';
+        const secureAttr = isSecureTransport ? '; Secure' : '';
         sendJson(
           res,
           200,
           { ok: true, userId: state.demoSessionUser.id },
           releaseId,
           {
-            'set-cookie': `aiapp_session=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax`,
+            'set-cookie': `aiapp_session=${encodeURIComponent(token)}; HttpOnly; Path=/; SameSite=Lax${secureAttr}`,
           },
         );
         return;
@@ -1883,13 +1887,16 @@ const CROSS_SITE_REFUSAL_MISSING_ORIGIN = 'forbidden: cross-site write refused (
  * non-browser client and stays admitted.
  */
 function crossSiteWriteRefusal(req: IncomingMessage, ownOrigin: string): string | null {
-  const fetchSite = headerValue(req, 'sec-fetch-site');
-  if (fetchSite !== null && fetchSite.trim().toLowerCase() === 'cross-site') {
-    return CROSS_SITE_REFUSAL_FETCH_SITE;
+  const rawFetchSite = Object.hasOwn(req.headers, 'sec-fetch-site') ? rawHeaderValue(req, 'sec-fetch-site') : null;
+  if (rawFetchSite !== null) {
+    const tokens = rawFetchSite.split(',').map((token) => token.trim().toLowerCase());
+    if (tokens.includes('cross-site')) {
+      return CROSS_SITE_REFUSAL_FETCH_SITE;
+    }
   }
   const requestOrigin = Object.hasOwn(req.headers, 'origin') ? rawHeaderValue(req, 'origin') : null;
   if (requestOrigin === null) {
-    return fetchSite !== null ? CROSS_SITE_REFUSAL_MISSING_ORIGIN : null;
+    return rawFetchSite !== null ? CROSS_SITE_REFUSAL_MISSING_ORIGIN : null;
   }
   return requestOrigin === ownOrigin ? null : CROSS_SITE_REFUSAL_MISMATCH;
 }
