@@ -204,6 +204,9 @@ async function readBoundedIsolateResponseText(
         chunks.push(value);
       }
     }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
   } finally {
     reader.releaseLock();
   }

@@ -856,27 +856,31 @@ function withUpstreamDeadline<T>(
  * an `AbortSignal` injected into its input DTO and races the deadline. The
  * optional seams stay optional (absent methods stay absent on the bounded view).
  */
+function composeAbortSignal(callerSignal: AbortSignal | undefined, deadlineSignal: AbortSignal): AbortSignal {
+  return callerSignal !== undefined ? AbortSignal.any([callerSignal, deadlineSignal]) : deadlineSignal;
+}
+
 function boundStorePublishBackend(backend: StorePublishBackend, deadlineMs: number): StorePublishBackend {
   const listReleases = backend.listReleases;
   const rollback = backend.rollback;
   return {
     publish: (input: StorePublishInput) =>
       withUpstreamDeadline('publish', deadlineMs, (signal) =>
-        backend.publish({ ...input, signal }),
+        backend.publish({ ...input, signal: composeAbortSignal(input.signal, signal) }),
       ),
     getResult: (input: StoreGetResultInput) =>
       withUpstreamDeadline('getResult', deadlineMs, (signal) =>
-        backend.getResult({ ...input, signal }),
+        backend.getResult({ ...input, signal: composeAbortSignal(input.signal, signal) }),
       ),
     status: (input: StoreStatusInput) =>
       withUpstreamDeadline('status', deadlineMs, (signal) =>
-        backend.status({ ...input, signal }),
+        backend.status({ ...input, signal: composeAbortSignal(input.signal, signal) }),
       ),
     ...(typeof listReleases === 'function'
       ? {
           listReleases: (input: StoreReleaseListQuery) =>
             withUpstreamDeadline('listReleases', deadlineMs, (signal) =>
-              listReleases({ ...input, signal }),
+              listReleases({ ...input, signal: composeAbortSignal(input.signal, signal) }),
             ),
         }
       : {}),
@@ -884,7 +888,7 @@ function boundStorePublishBackend(backend: StorePublishBackend, deadlineMs: numb
       ? {
           rollback: (input: StoreRollbackCommand) =>
             withUpstreamDeadline('rollback', deadlineMs, (signal) =>
-              rollback({ ...input, signal }),
+              rollback({ ...input, signal: composeAbortSignal(input.signal, signal) }),
             ),
         }
       : {}),

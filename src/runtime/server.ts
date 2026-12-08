@@ -802,6 +802,7 @@ export async function startDevServer(opts: StartDevServerOptions): Promise<DevSe
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen({ host: '127.0.0.1', port: opts.port ?? 0 }, () => {
+        server.off('error', reject);
         resolve();
       });
     });
