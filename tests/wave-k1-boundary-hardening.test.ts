@@ -1,8 +1,9 @@
 import * as http from 'node:http';
 import { pathToFileURL } from 'node:url';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { expect, test } from '@playwright/test';
 
@@ -171,5 +172,44 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
         appProfile: 'alpha-app',
       }),
     ).toThrow(/malformed-url/);
+  });
+
+  test('Wave K4: src/ and hosts/tauri/ have zero unsafe casts and zero non-fatal TextDecoder', () => {
+    const FORBIDDEN_UNSAFE_CAST_RE = /\bas\s+any\b|\bas\s+unknown\s+as\b|@ts-ignore/;
+    const FORBIDDEN_NON_FATAL_DECODER_RE = /\bnew\s+TextDecoder\s*\((?![^)]*\bfatal\s*:\s*true\b)/;
+
+    const scanSource = (text: string): readonly string[] => {
+      const hits: string[] = [];
+      if (FORBIDDEN_UNSAFE_CAST_RE.test(text)) hits.push('unsafe-cast');
+      if (FORBIDDEN_NON_FATAL_DECODER_RE.test(text)) hits.push('non-fatal-decoder');
+      return hits;
+    };
+
+    expect(scanSource('const x = y as any;')).toContain('unsafe-cast');
+    expect(scanSource('const x = y as unknown as string;')).toContain('unsafe-cast');
+    expect(scanSource('// @ts-ignore\nconst x = 1;')).toContain('unsafe-cast');
+    expect(scanSource('const d = new TextDecoder();')).toContain('non-fatal-decoder');
+    expect(scanSource("const d = new TextDecoder('utf-8', { fatal: true });")).toEqual([]);
+
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+    const violations: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name === 'target') continue;
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+          continue;
+        }
+        if (!/\.(?:ts|tsx|mts|js|mjs)$/.test(entry.name) || entry.name.includes('.test.')) continue;
+        const hits = scanSource(readFileSync(full, 'utf8'));
+        if (hits.length > 0) {
+          violations.push(`${full}: ${hits.join(',')}`);
+        }
+      }
+    };
+    walk(join(repoRoot, 'src'));
+    walk(join(repoRoot, 'hosts', 'tauri'));
+    expect(violations).toEqual([]);
   });
 });
