@@ -1241,6 +1241,32 @@ function validateImgAttrs(
  * Reused by both `<img src="./mark.png">` and `<link rel="icon" href="./mark.png">`
  * so visible brand images and favicons always traverse one trusted pipeline.
  */
+const MAX_SHELL_REF_DECODE_ROUNDS = 4;
+
+export function decodeShellRefIteratively(
+  raw: string,
+): { ok: true; value: string } | { ok: false; kind: 'malformed' | 'forbidden' } {
+  let current = raw;
+  for (let round = 0; round < MAX_SHELL_REF_DECODE_ROUNDS; round += 1) {
+    if (!current.includes('%')) return { ok: true, value: current };
+    let next: string;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      return { ok: false, kind: 'malformed' };
+    }
+    if (next.includes('\0') || next.includes('\\')) {
+      return { ok: false, kind: 'forbidden' };
+    }
+    if (next === current) return { ok: true, value: current };
+    current = next;
+  }
+  if (current.includes('%')) {
+    return { ok: false, kind: 'malformed' };
+  }
+  return { ok: true, value: current };
+}
+
 async function resolveAndInlineLocalPng(params: {
   kind: 'img' | 'link-icon';
   attr: AttrInfo;
@@ -1291,17 +1317,19 @@ async function resolveAndInlineLocalPng(params: {
     return null;
   }
 
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(rawRef);
-  } catch {
+  const decodedResult = decodeShellRefIteratively(rawRef);
+  if (!decodedResult.ok) {
     violations.push({
       index: attr.index,
       length: attr.length,
-      message: `attribute "${attrLabel}" value "${rawRef}" contains malformed percent-encoding`,
+      message:
+        decodedResult.kind === 'forbidden'
+          ? `attribute "${attrLabel}" value "${rawRef}" contains forbidden path characters`
+          : `attribute "${attrLabel}" value "${rawRef}" contains malformed percent-encoding`,
     });
     return null;
   }
+  const decoded = decodedResult.value;
 
   if (decoded.includes('\0') || decoded.includes('\\')) {
     violations.push({
@@ -1924,17 +1952,19 @@ async function inspectLinkTag(
     return null;
   }
 
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(rawHref);
-  } catch {
+  const decodedResult = decodeShellRefIteratively(rawHref);
+  if (!decodedResult.ok) {
     violations.push({
       index: hrefAttr.index,
       length: hrefAttr.length,
-      message: `attribute "href" value "${rawHref}" contains malformed percent-encoding`,
+      message:
+        decodedResult.kind === 'forbidden'
+          ? `attribute "href" value "${rawHref}" contains forbidden path characters`
+          : `attribute "href" value "${rawHref}" contains malformed percent-encoding`,
     });
     return null;
   }
+  const decoded = decodedResult.value;
 
   if (decoded.includes('\0') || decoded.includes('\\')) {
     violations.push({

@@ -20,7 +20,7 @@ export const PUBLIC_PAGE_ROLE_PREFIX = 'public-page:';
 
 const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const PRINTABLE_NON_WS_ASCII_RE = /^[\x21-\x7E]+$/;
-const FORBIDDEN_PATH_CHARS_RE = /[?#\\<>"]/;
+const FORBIDDEN_PATH_CHARS_RE = /[?#\\<>"%]/;
 
 const RESERVED_EXACT_PATHS = new Set<string>(['/', '/detail', '/sitemap.xml']);
 const RESERVED_PREFIX_PATHS: readonly string[] = ['/assets', '/host', '/service', '/_aiapp'];
