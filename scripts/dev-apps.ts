@@ -263,7 +263,7 @@ function parseAppEntry(raw: unknown, index: number, configDir: string): MultiApp
   if (!isPlainObject(raw)) {
     throw new Error(`${prefix}: expected a JSON object`);
   }
-  for (const key of Object.keys(raw)) {
+  for (const key of Object.getOwnPropertyNames(raw)) {
     if (!ALLOWED_APP_ENTRY_KEYS.has(key)) {
       throw new Error(`${prefix}: unknown key "${key}"`);
     }
@@ -335,6 +335,15 @@ function parseAppEntry(raw: unknown, index: number, configDir: string): MultiApp
 
 export function loadMultiAppConfig(configPathInput: string): LoadedMultiAppConfig {
   const configPath = resolve(configPathInput);
+  let configStat;
+  try {
+    configStat = lstatSync(configPath);
+  } catch (err) {
+    throw new Error(`cannot read config ${configPath}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (configStat.isSymbolicLink() || !configStat.isFile()) {
+    throw new Error(`config ${configPath} must be a regular non-symlink file`);
+  }
   let rawText: string;
   try {
     rawText = readFileSync(configPath, 'utf8');
@@ -357,7 +366,7 @@ export function loadMultiAppConfig(configPathInput: string): LoadedMultiAppConfi
   if (Array.isArray(parsed)) {
     rawApps = parsed;
   } else if (isPlainObject(parsed)) {
-    for (const key of Object.keys(parsed)) {
+    for (const key of Object.getOwnPropertyNames(parsed)) {
       if (!ALLOWED_CONFIG_OBJECT_KEYS.has(key)) {
         throw new Error(`config: unknown top-level key "${key}"`);
       }

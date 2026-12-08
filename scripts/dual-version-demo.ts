@@ -23,7 +23,7 @@
 import { createHash } from 'node:crypto';
 import {
   cpSync,
-  existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -205,6 +205,7 @@ async function pickFreePort(): Promise<number> {
     server.unref();
     server.on('error', rejectPort);
     server.listen(0, '127.0.0.1', () => {
+      server.off('error', rejectPort);
       const address = server.address();
       if (!address || typeof address === 'string') {
         server.close(() => rejectPort(new Error('failed to resolve ephemeral loopback port')));
@@ -226,7 +227,18 @@ function prepareEmptyWorkDir(workDirOpt: string | undefined, allowExisting: bool
       ephemeral: true,
     };
   }
-  if (existsSync(workDirOpt)) {
+  let existingStat;
+  try {
+    existingStat = lstatSync(workDirOpt);
+  } catch (err) {
+    if (!(typeof err === 'object' && err !== null && 'code' in err && err.code === 'ENOENT')) {
+      throw err;
+    }
+  }
+  if (existingStat !== undefined) {
+    if (existingStat.isSymbolicLink() || !existingStat.isDirectory()) {
+      throw new Error(`workDir ${workDirOpt} must be a non-symlink directory`);
+    }
     const entries = readdirSync(workDirOpt);
     if (entries.length > 0 && !allowExisting) {
       throw new Error(

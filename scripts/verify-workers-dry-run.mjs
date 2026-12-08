@@ -71,8 +71,14 @@ function stripJsoncComments(source) {
 }
 
 function loadStagingWranglerConfig() {
-  if (!existsSync(WRANGLER_CONFIG_PATH)) {
+  let cfgStat;
+  try {
+    cfgStat = lstatSync(WRANGLER_CONFIG_PATH);
+  } catch {
     throw new Error(`Missing Workers staging config: ${WRANGLER_CONFIG_PATH}`);
+  }
+  if (cfgStat.isSymbolicLink() || !cfgStat.isFile()) {
+    throw new Error(`Workers staging config must be a regular non-symlink file: ${WRANGLER_CONFIG_PATH}`);
   }
   const raw = readFileSync(WRANGLER_CONFIG_PATH, 'utf8');
   const parsed = parseSafeJson(stripJsoncComments(raw));
@@ -141,8 +147,14 @@ function buildDefaultWorkerEntrySource() {
 }
 
 export async function verifyWorkersDryRun(options = {}) {
-  if (!existsSync(DIST_DIR)) {
+  let distStat;
+  try {
+    distStat = lstatSync(DIST_DIR);
+  } catch {
     throw new Error('dist/ directory is missing. Run "pnpm run build" before verify-workers-dry-run.');
+  }
+  if (distStat.isSymbolicLink() || !distStat.isDirectory()) {
+    throw new Error('dist/ must be a non-symlink directory.');
   }
 
   const config = loadStagingWranglerConfig();

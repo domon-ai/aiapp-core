@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync, type Dirent } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, type Dirent } from 'node:fs';
 import { join } from 'node:path';
 
 import { ContractError } from '../contracts/index.js';
@@ -128,10 +128,14 @@ export function auditArtifactTree(args: AuditArtifactTreeArgs): ArtifactHygieneR
     }
   };
 
+  let rootStat;
   try {
-    statSync(rootDir);
+    rootStat = lstatSync(rootDir);
   } catch (err) {
     throw new ContractError(redactHostPaths(`auditArtifactTree: artifact tree root is missing or unreadable at ${rootDir}: ${errText(err)}`));
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new ContractError(redactHostPaths(`auditArtifactTree: artifact tree root must be a non-symlink directory at ${rootDir}`));
   }
   visit(rootDir, '');
   violations.sort(compareViolations);
