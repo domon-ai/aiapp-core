@@ -20,6 +20,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { ContractError } from '../../../src/contracts/errors.js';
 import { canonicalJson, digestOfJson } from '../../../src/contracts/hash.js';
 import type { Digest } from '../../../src/contracts/types.js';
+import { parseSafeJson } from './safe-json.js';
 import {
   ID_PATTERN,
   VERSION_PATTERN,
@@ -218,7 +219,7 @@ function parseRawDocument(rawDocument: string): unknown {
     refuse('malformed-document', `rawDocument: expected a string document, got ${fmt(rawDocument)}`);
   }
   try {
-    return JSON.parse(rawDocument);
+    return parseSafeJson(rawDocument);
   } catch {
     const end = firstContainerEndIndex(rawDocument);
     if (end >= 0 && !/^\s*$/.test(rawDocument.slice(end))) {

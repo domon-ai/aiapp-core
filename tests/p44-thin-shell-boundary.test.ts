@@ -577,6 +577,7 @@ test.describe('P44 D4 — artifact size bound and module export-surface gate', (
       '../../../src/contracts/hash.js',
       '../../../src/contracts/types.js',
       '../../../src/contracts/validate.js',
+      './safe-json.js',
       'node:crypto',
     ]);
   });

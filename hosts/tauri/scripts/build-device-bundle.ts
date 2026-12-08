@@ -4,6 +4,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
 
+import { parseSafeJsonRecord } from '../contracts/safe-json.js';
+
 const FORBIDDEN_SYMBOLS = [
   'hello-provider',
   'dsh-host',
@@ -334,7 +336,7 @@ async function loadTrustedKernelManifest(
 ): Promise<LoadedTrustedManifest> {
   const manifestRaw = await readFile(manifestPath, 'utf8');
   const manifestSha256 = sha256Prefixed(manifestRaw);
-  const manifest = JSON.parse(manifestRaw) as Partial<TrustedKernelManifest>;
+  const manifest = parseSafeJsonRecord<TrustedKernelManifest>(manifestRaw);
 
   if (typeof manifest.version !== 'string' || manifest.version.length === 0) {
     throw new Error(`Invalid kernel manifest: missing version in ${manifestPath}`);
@@ -501,7 +503,7 @@ async function resolveKernelSelection(
   );
   const distillRaw = await readFile(distillPath, 'utf8');
   const manifestSha256 = sha256Prefixed(distillRaw);
-  const distill = JSON.parse(distillRaw) as Partial<DistillRecord>;
+  const distill = parseSafeJsonRecord<DistillRecord>(distillRaw);
 
   if (
     typeof distill.version !== 'string' ||
@@ -588,7 +590,7 @@ async function verifyBundle(
     readdir(outDir),
   ]);
 
-  const manifest = JSON.parse(manifestRaw) as Partial<BundleManifest>;
+  const manifest = parseSafeJsonRecord<BundleManifest>(manifestRaw);
 
   if (manifest.contractVersion !== 'kernel-v1') {
     throw new Error(
@@ -913,7 +915,11 @@ async function main(): Promise<void> {
     resolveKernelSelection(repoRoot, opts),
   ]);
 
-  const pluginJson = JSON.parse(pluginJsonRaw) as { id: string; version: string };
+  const pluginJsonParsed = parseSafeJsonRecord<{ id: string; version: string }>(pluginJsonRaw);
+  if (typeof pluginJsonParsed.id !== 'string' || typeof pluginJsonParsed.version !== 'string') {
+    throw new Error(`Invalid plugin manifest: ${pluginManifestPath} must declare string id and version`);
+  }
+  const pluginJson = { id: pluginJsonParsed.id, version: pluginJsonParsed.version };
   const { resolvedKernelPath, kernelPathDisplay, kernelBuf, kernelSha256, declaredSelection } =
     kernelSelection;
 

@@ -13,10 +13,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { parseSafeJsonRecord } from '../contracts/safe-json.js';
 import {
   runLinuxDesktopRealPickerTest,
   type LinuxDesktopRealPickerResult,
-} from '../../tests/native-r7/linux-desktop-real-picker.js';
+} from '../../../tests/native-r7/linux-desktop-real-picker.js';
 
 const BUILD_PROFILE = 'dev';
 const BUILD_FEATURES = 'default';
@@ -213,7 +214,7 @@ function findForbiddenTokensInBinary(binaryPath: string): string[] {
 function readCachedFingerprint(cachePath: string): BuildFingerprintCache | null {
   if (!existsSync(cachePath)) return null;
   try {
-    const parsed = JSON.parse(readFileSync(cachePath, 'utf8')) as Partial<BuildFingerprintCache>;
+    const parsed = parseSafeJsonRecord<BuildFingerprintCache>(readFileSync(cachePath, 'utf8'));
     if (
       typeof parsed.fingerprint === 'string' &&
       parsed.profile === BUILD_PROFILE &&

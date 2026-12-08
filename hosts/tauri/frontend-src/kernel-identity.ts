@@ -1,3 +1,7 @@
+import { parseSafeJson, readBoundedResponseText } from '../contracts/safe-json.js';
+
+const MAX_MANIFEST_BYTES = 1024 * 1024;
+
 export interface DeclaredKernelSelection {
   kernelVersion: string;
   upstreamTag: string;
@@ -105,7 +109,7 @@ export async function resolveAndVerifyKernelIdentity(
 
   let manifestDocument: unknown;
   try {
-    manifestDocument = await manifestRes.json();
+    manifestDocument = parseSafeJson(await readBoundedResponseText(manifestRes, MAX_MANIFEST_BYTES));
   } catch {
     throw new KernelIdentityError(
       'kernel_manifest_invalid',
