@@ -58,6 +58,9 @@ export async function readBoundedResponseText(
   source: { readonly body: ReadableStream<Uint8Array> | null },
   limitBytes: number,
 ): Promise<string> {
+  if (!Number.isSafeInteger(limitBytes) || limitBytes < 0) {
+    throw new RangeError(`readBoundedResponseText: limitBytes must be a non-negative safe integer, got ${String(limitBytes)}`);
+  }
   if (source.body === null) return '';
   const reader = source.body.getReader();
   const chunks: Uint8Array[] = [];

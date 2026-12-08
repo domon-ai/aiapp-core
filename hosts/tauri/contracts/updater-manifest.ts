@@ -47,6 +47,7 @@ const TAURI_UPDATER_ARTIFACT_FIELDS = ['name', 'sha256', 'size'] as const;
 const TAURI_UPDATER_SIGNATURE_FIELDS = ['keyId', 'mac'] as const;
 
 const KEY_ID_PATTERN = /^[A-Za-z][A-Za-z0-9._-]{0,127}$/;
+const FORBIDDEN_KEY_IDS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 const MAC_MAX_LENGTH = 1024;
 
 export interface TauriUpdaterArtifact {
@@ -114,11 +115,11 @@ export function parseTauriUpdaterKeystore(input: unknown, where = 'tauriUpdaterK
   }
   const keysRaw = expectObject(obj['keys'], `${where}.keys`);
   const keys: Record<string, string> = {};
-  for (const [keyId, secret] of Object.entries(keysRaw)) {
-    if (!KEY_ID_PATTERN.test(keyId)) {
+  for (const keyId of Object.getOwnPropertyNames(keysRaw)) {
+    if (FORBIDDEN_KEY_IDS.has(keyId) || !KEY_ID_PATTERN.test(keyId)) {
       refuse('malformed-keystore', `${where}.keys: key id ${JSON.stringify(keyId)} is not a valid key id`);
     }
-    keys[keyId] = expectNonEmptyString(secret, `${where}.keys.${keyId}`);
+    keys[keyId] = expectNonEmptyString(Reflect.get(keysRaw, keyId), `${where}.keys.${keyId}`);
   }
   return { keys };
 }
@@ -155,6 +156,9 @@ function parseSignature(input: unknown, where: string): TauriUpdaterSignature {
     KEY_ID_PATTERN,
     'a key id (a letter followed by letters, digits, ".", "_" or "-", up to 128 characters)',
   );
+  if (FORBIDDEN_KEY_IDS.has(keyId)) {
+    throw new ContractError(`${where}.keyId: forbidden key id ${JSON.stringify(keyId)}`);
+  }
   const macRaw = obj['mac'];
   const mac = expectNonEmptyString(macRaw, `${where}.mac`);
   if (mac.length > MAC_MAX_LENGTH || /[\s\x00-\x1f\x7f]/.test(mac)) {
