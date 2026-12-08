@@ -1175,8 +1175,8 @@ function validateImgAttrs(
     }
     if (attr.lowerName === 'width' || attr.lowerName === 'height') {
       const trimmed = attr.value.trim();
-      const parsed = NON_NEG_INT_RE.test(trimmed) ? Number.parseInt(trimmed, 10) : -1;
-      if (!attr.assigned || parsed < 0 || parsed > MAX_IMG_ATTR_DIMENSION) {
+      const parsed = NON_NEG_INT_RE.test(trimmed) ? Number(trimmed) : -1;
+      if (!attr.assigned || !Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_IMG_ATTR_DIMENSION) {
         valid = false;
         violations.push({
           index: attr.index,

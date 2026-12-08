@@ -314,7 +314,7 @@ async function fileExists(path: string): Promise<boolean> {
 
 function safeRepoRelativeOrBasename(repoRoot: string, targetPath: string): string {
   const rel = toPosixPath(relative(repoRoot, targetPath));
-  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+  if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) {
     return basename(targetPath);
   }
   return rel;

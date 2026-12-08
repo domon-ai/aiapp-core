@@ -327,7 +327,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 function isRelativeContained(rootAbs: string, targetAbs: string): boolean {
   const rel = path.relative(rootAbs, targetAbs);
   if (rel === '') return true;
-  return !rel.startsWith('..') && !path.isAbsolute(rel);
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
 
 /**

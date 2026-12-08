@@ -606,9 +606,18 @@ function main() {
   let presentCount = 0;
 
   for (const relPath of targets) {
+    if (typeof relPath !== 'string' || relPath.includes('\0')) {
+      results.push({
+        example: String(relPath),
+        ok: false,
+        status: 'invalid_path',
+        reason: 'path contains null byte or non-string value',
+      });
+      continue;
+    }
     const exampleDir = resolve(REPO_ROOT, relPath);
     const relCheck = relative(REPO_ROOT, exampleDir);
-    if (relCheck.startsWith('..') || relCheck.split(sep).includes('..')) {
+    if (relCheck === '..' || relCheck.startsWith(`..${sep}`) || relCheck.split(sep).includes('..')) {
       results.push({
         example: relPath,
         ok: false,
