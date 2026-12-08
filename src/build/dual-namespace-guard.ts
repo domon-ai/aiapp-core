@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 import {
@@ -89,11 +89,20 @@ export async function validatePluginDirDualNamespaces(
   const entries: AssemblyDualNamespaceEntry[] = [];
 
   for (const [pluginId, dir] of Object.entries(pluginDirs)) {
-    const pkgPath = path.join(path.resolve(dir), 'package.json');
+    const pluginAbs = path.resolve(dir);
+    const pluginReal = await realpath(pluginAbs).catch(() => pluginAbs);
+    const pkgPath = path.join(pluginAbs, 'package.json');
     let rawPkgText: string;
     try {
-      rawPkgText = await readFile(pkgPath, 'utf8');
-    } catch {
+      const pkgReal = await realpath(pkgPath);
+      if (pkgReal !== pluginReal && !pkgReal.startsWith(`${pluginReal}${path.sep}`)) {
+        throw new ContractError(
+          `${where}.plugins[${JSON.stringify(pluginId)}].packageJson: path escapes plugin directory via symlink`,
+        );
+      }
+      rawPkgText = await readFile(pkgReal, 'utf8');
+    } catch (err) {
+      if (err instanceof ContractError) throw err;
       continue;
     }
     const pkgJson = parseJsonText(rawPkgText, pkgPath, `plugin "${pluginId}" package.json`);
@@ -108,16 +117,28 @@ export async function validatePluginDirDualNamespaces(
     const patchRel = parsed.dsh?.bundle?.patch;
     if (patchRel !== undefined) {
       const patchList = Array.isArray(patchRel) ? patchRel : [patchRel];
-      const pluginAbs = path.resolve(dir);
       for (const rel of patchList) {
-        const patchAbs = path.resolve(dir, rel);
+        const patchAbs = path.resolve(pluginAbs, rel);
         if (patchAbs !== pluginAbs && !patchAbs.startsWith(`${pluginAbs}${path.sep}`)) {
           throw new ContractError(
             `${where}.plugins[${JSON.stringify(pluginId)}].packageJson.dsh.bundle.patch: path escapes plugin directory`,
           );
         }
+        let patchReal: string;
         try {
-          cordisPatchYamls.push(await readFile(patchAbs, 'utf8'));
+          patchReal = await realpath(patchAbs);
+        } catch {
+          throw new ContractError(
+            `${where}.plugins[${JSON.stringify(pluginId)}].packageJson.dsh.bundle.patch: missing cordis.patch.yml at ${JSON.stringify(rel)}`,
+          );
+        }
+        if (patchReal !== pluginReal && !patchReal.startsWith(`${pluginReal}${path.sep}`)) {
+          throw new ContractError(
+            `${where}.plugins[${JSON.stringify(pluginId)}].packageJson.dsh.bundle.patch: path escapes plugin directory via symlink`,
+          );
+        }
+        try {
+          cordisPatchYamls.push(await readFile(patchReal, 'utf8'));
         } catch {
           throw new ContractError(
             `${where}.plugins[${JSON.stringify(pluginId)}].packageJson.dsh.bundle.patch: missing cordis.patch.yml at ${JSON.stringify(rel)}`,

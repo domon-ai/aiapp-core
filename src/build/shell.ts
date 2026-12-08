@@ -2413,7 +2413,11 @@ function injectJsonManifestScript(
         `export "${ctx.exportName}" (${redactHostPaths(ctx.sourcePath)}): the shell has no </body> tag to inject the ${label} before`,
     );
   }
-  const json = canonicalJson(payload).replace(/</g, '\\u003c');
+  const json = canonicalJson(payload)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
   const tag = `<script id="${id}" type="application/json">${json}</script>`;
   return `${html.slice(0, last.index)}${tag}${html.slice(last.index)}`;
 }
