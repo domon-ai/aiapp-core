@@ -650,6 +650,7 @@ export default {
           method: 'POST',
           headers,
           body: JSON.stringify(input),
+          redirect: 'manual',
         },
       );
       body = await res.text();

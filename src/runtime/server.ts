@@ -2570,9 +2570,12 @@ function answerStaticRevocationRefusal(
   sendText(res, 410, 'aiapp-core: release revoked\n', undefined, headOnly);
 }
 
-function parseJsonSafe(text: string, fallback: unknown): unknown {
+export function parseJsonSafe(text: string, fallback: unknown): unknown {
   try {
     const parsed: unknown = JSON.parse(text);
+    if (findForbiddenPrototypeKey(parsed) !== null) {
+      return fallback;
+    }
     return parsed;
   } catch {
     return fallback;

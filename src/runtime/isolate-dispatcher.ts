@@ -316,6 +316,7 @@ export function createPluginIsolateDispatcher(
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: requestBody,
+              redirect: 'manual',
               signal: controller.signal,
             }),
           );

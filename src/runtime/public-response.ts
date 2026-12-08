@@ -351,7 +351,7 @@ export function sendPublicBytes(
   const isHtml = contentType.startsWith('text/html');
   const hasExtraCsp =
     extra !== undefined &&
-    Object.keys(extra).some((k) => k.toLowerCase() === 'content-security-policy');
+    Object.getOwnPropertyNames(extra).some((k) => k.toLowerCase() === 'content-security-policy');
   const needsCspFallback =
     isHtml &&
     !hasExtraCsp &&
