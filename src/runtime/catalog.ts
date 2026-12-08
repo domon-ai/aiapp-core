@@ -3,9 +3,12 @@
 // Every call opens a fresh read-only DatabaseSync (SQLite default journal mode,
 // no pragmas are issued) and closes it before returning. If the database cannot
 // be opened or read, CatalogUnavailableError is thrown: that is the runtime's
-// signal to answer 503.
+// signal to answer 503. Row values are validated at this boundary (typed
+// columns, the composition-lock contract, and lock_json hashing to its release
+// id) so corrupted storage always fails closed with the same named error —
+// it is never answered as data.
 import { DatabaseSync } from 'node:sqlite';
-import { parseCompositionLock } from '../contracts/index.js';
+import { digestOfJson, parseCompositionLock } from '../contracts/index.js';
 import type { CompositionLock, Digest } from '../contracts/index.js';
 
 export type EntryResolution =
@@ -110,7 +113,11 @@ function readInt(row: Row, column: string): number {
   if (typeof value !== 'number' && typeof value !== 'bigint') {
     throw new CatalogUnavailableError(`catalog read failed: column ${column} is not an integer`);
   }
-  return Number(value);
+  const converted = Number(value);
+  if (!Number.isInteger(converted)) {
+    throw new CatalogUnavailableError(`catalog read failed: column ${column} is not an integer`);
+  }
+  return converted;
 }
 
 function readEntryRow(row: Row): EntryRow {
@@ -163,11 +170,19 @@ function parseLockJson(lockJson: string, releaseId: string): CompositionLock {
   } catch (err) {
     throw new CatalogUnavailableError(`catalog inconsistent: lock_json of release ${releaseId} is not valid JSON`, { cause: err });
   }
+  let lock: CompositionLock;
   try {
-    return parseCompositionLock(parsed);
+    lock = parseCompositionLock(parsed);
   } catch (err) {
     throw new CatalogUnavailableError(`catalog inconsistent: lock_json of release ${releaseId} violates the composition lock contract`, { cause: err });
   }
+  const storedDigest = digestOfJson(lock);
+  if (storedDigest !== releaseId) {
+    throw new CatalogUnavailableError(
+      `catalog inconsistent: lock_json of release ${releaseId} hashes to ${storedDigest}`,
+    );
+  }
+  return lock;
 }
 
 function hasReleaseRevokedColumn(db: DatabaseSync): boolean {
@@ -200,10 +215,12 @@ function lockHostInterfaceVersionFromLock(lock: CompositionLock): number | null 
  * - entries.revoked != 0 or the active release's releases.revoked != 0 ->
  *   { status: 'revoked' } (revocation takes precedence over stale pointers,
  *   never falls back to another release or entry)
- * - otherwise join releases, parse lock_json and return { status: 'ok', ... }
- *   together with the tuple-level origin view: canonicalOrigin (is_canonical=1
- *   ∧ revoked=0 row of the same (app, environment), else null) and
- *   publicOrigins (all revoked=0 origins of the tuple, rowid order).
+ * - otherwise join releases, parse lock_json (which must satisfy the
+ *   composition lock contract and hash to the release id) and return
+ *   { status: 'ok', ... } together with the tuple-level origin view:
+ *   canonicalOrigin (is_canonical=1 ∧ revoked=0 row of the same
+ *   (app, environment), else null) and publicOrigins (all revoked=0 origins
+ *   of the tuple, rowid order).
  *
  * Compatible with pre-0003 databases that lack `releases.revoked` (treated as 0).
  * Opens and closes its own read-only connection on every call.
@@ -260,7 +277,7 @@ export function resolveActiveEntry(dbPath: string, origin: string): EntryResolut
         `catalog inconsistent: active entry for origin ${origin} points to missing release ${releaseId}`,
       );
     }
-    if (hasRevokedCol && Number(release['revoked']) !== 0) {
+    if (hasRevokedCol && readInt(release, 'revoked') !== 0) {
       return { status: 'revoked' };
     }
     let hostDepsRevoked = false;
@@ -285,7 +302,13 @@ export function resolveActiveEntry(dbPath: string, origin: string): EntryResolut
         }
         if (scope === 'host') {
           hostDepsRevoked = true;
+          continue;
         }
+        throw new CatalogUnavailableError(
+          `catalog inconsistent: revoked export dependency of release ${releaseId} carries scope ${
+            typeof scope === 'string' ? JSON.stringify(scope) : String(scope)
+          }`,
+        );
       }
     }
     const lock = parseLockJson(readString(release, 'lockJson'), releaseId);
@@ -356,7 +379,7 @@ export function verifyPageRelease(dbPath: string, releaseId: string, appId: stri
       .prepare('SELECT revoked FROM releases WHERE id = ? AND app_id = ? AND environment = ?')
       .get(releaseId, appId, environment);
     if (row === undefined) return false;
-    return Number(row['revoked']) === 0;
+    return readInt(row, 'revoked') === 0;
   } catch {
     return false;
   } finally {
@@ -393,7 +416,7 @@ export function resolvePageReleaseLock(
       )
       .get(releaseId, appId, environment);
     if (row === undefined) return { ok: false };
-    if (hasRevokedCol && Number(row['revoked']) !== 0) return { ok: false };
+    if (hasRevokedCol && readInt(row, 'revoked') !== 0) return { ok: false };
     const lock = parseLockJson(readString(row, 'lockJson'), releaseId);
     return { ok: true, lock };
   } catch {
@@ -418,23 +441,26 @@ export function listActiveReleases(dbPath: string): Array<{ appId: string; envir
         `SELECT ae.app_id AS appId,
                 ae.environment AS environment,
                 ae.active_release_id AS releaseId,
-                r.lock_json AS lockJson
+                r.lock_json AS lockJson${hasRevokedCol ? ',\n                r.revoked AS revoked' : ''}
          FROM app_environments ae
          JOIN releases r ON r.id = ae.active_release_id
-         WHERE ae.active_release_id IS NOT NULL${hasRevokedCol ? ' AND r.revoked = 0' : ''}
+         WHERE ae.active_release_id IS NOT NULL
          ORDER BY ae.app_id ASC, ae.environment ASC`,
       )
       .all();
-    return rows.map((row) => {
+    const listed: Array<{ appId: string; environment: string; releaseId: Digest; lock: CompositionLock }> = [];
+    for (const row of rows) {
       const active = readActiveReleaseRow(row);
+      if (hasRevokedCol && readInt(row, 'revoked') !== 0) continue;
       const lock = parseLockJson(active.lockJson, active.releaseId);
-      return {
+      listed.push({
         appId: active.appId,
         environment: active.environment,
         releaseId: active.releaseId,
         lock,
-      };
-    });
+      });
+    }
+    return listed;
   } catch (err) {
     if (err instanceof CatalogUnavailableError) throw err;
     throw new CatalogUnavailableError('catalog unavailable: failed to list active releases', { cause: err });
@@ -506,7 +532,7 @@ export function resolvePublicDetailDigest(dbPath: string, query: PublicDetailQue
         `catalog inconsistent: app ${query.appId}/${query.environment} points to missing release ${releaseId}`,
       );
     }
-    if (hasRevokedCol && Number(release['revoked']) !== 0) {
+    if (hasRevokedCol && readInt(release, 'revoked') !== 0) {
       return { status: 'not-found' };
     }
 
@@ -658,7 +684,7 @@ export function resolveManagedService(
         `catalog inconsistent: provider ${query.providerAppId}/${query.environment} points to missing release ${releaseId}`,
       );
     }
-    if (hasRevokedCol && Number(release['revoked']) !== 0) {
+    if (hasRevokedCol && readInt(release, 'revoked') !== 0) {
       return { status: 'revoked' };
     }
 
