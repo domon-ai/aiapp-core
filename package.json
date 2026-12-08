@@ -100,6 +100,9 @@
     "test:e2e": "playwright test",
     "typecheck": "tsc --noEmit",
     "prepare:pnpm-11.28.5": "node scripts/prepare-pnpm-11-28-5.mjs",
+    "tauri:brand:config": "node scripts/build-tauri-brand.mjs config",
+    "tauri:brand:icons": "node scripts/build-tauri-brand.mjs icons",
+    "tauri:brand:manifest": "node scripts/build-tauri-brand.mjs manifest",
     "test:live:official": "playwright test -c tests/official-web-live-r10/playwright.live.config.ts"
   },
   "devDependencies": {

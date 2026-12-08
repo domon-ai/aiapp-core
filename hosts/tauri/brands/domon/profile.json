@@ -1,0 +1,51 @@
+{
+  "kind": "aiapp-tauri-brand-profile/1",
+  "id": "domon",
+  "productName": "Domon",
+  "displayName": "Domon Desktop",
+  "identifier": "ai.domon.desktop",
+  "frontendMode": "remote-url",
+  "window": {
+    "title": "Domon",
+    "width": 1280,
+    "height": 840,
+    "minWidth": 960,
+    "minHeight": 640
+  },
+  "urls": {
+    "prod": "https://domon.ai",
+    "dev": "http://127.0.0.1:8787"
+  },
+  "theme": {
+    "primary": "#0F172A",
+    "backgroundLight": "#F9F3DE",
+    "backgroundDark": "#0F172A",
+    "accent": "#F3E6B3",
+    "link": "#7AA2F7"
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Productivity",
+    "shortDescription": "Domon Desktop client",
+    "longDescription": "Domon Desktop application built on the aiapp-core Tauri v2 desktop runtime.",
+    "copyright": "Copyright (c) Domon"
+  },
+  "icons": {
+    "dir": "icons",
+    "files": [
+      "32x32.png",
+      "128x128.png",
+      "128x128@2x.png",
+      "icon.icns",
+      "icon.ico",
+      "icon.png"
+    ],
+    "svg": "icon.svg"
+  },
+  "release": {
+    "githubRepo": "domon-ai/domon-desktop",
+    "downloadBaseUrl": "https://github.com/domon-ai/domon-desktop/releases/download",
+    "manifestFilename": "domon-downloads.json"
+  }
+}

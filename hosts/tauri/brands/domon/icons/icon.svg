@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Domon Desktop">
+  <rect x="30" y="30" width="452" height="452" rx="96" fill="#0F172A" />
+  <rect x="52" y="52" width="408" height="408" rx="76" fill="none" stroke="#F3E6B3" stroke-opacity="0.55" stroke-width="10" />
+  <path d="M168 144h74c68 0 118 46 118 112s-50 112-118 112h-74V144zm56 54v116h18c38 0 62-23 62-58s-24-58-62-58h-18z" fill="#F9F3DE" />
+  <circle cx="372" cy="140" r="22" fill="#7AA2F7" />
+</svg>

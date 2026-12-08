@@ -1,0 +1,396 @@
+name: Tauri Domon Multi-Platform Release
+
+on:
+  push:
+    tags:
+      - 'domon-v*'
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Brand profile ID under hosts/tauri/brands/
+        required: true
+        default: domon
+        type: choice
+        options:
+          - domon
+          - aiapp-core
+      version:
+        description: Semver override (defaults to tag version or package.json version)
+        required: false
+        default: ''
+        type: string
+      app_env:
+        description: Target application URL environment
+        required: true
+        default: prod
+        type: choice
+        options:
+          - prod
+          - dev
+      app_url:
+        description: Optional canonical URL override (e.g. https://domon.ai)
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: Create or update a GitHub Release on manual dispatch
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: Mark GitHub Release as prerelease
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    outputs:
+      profile: ${{ steps.meta.outputs.profile }}
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      app_env: ${{ steps.meta.outputs.app_env }}
+      app_url: ${{ steps.meta.outputs.app_url }}
+      manifest_filename: ${{ steps.meta.outputs.manifest_filename }}
+      publish_release: ${{ steps.meta.outputs.publish_release }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Resolve release metadata and validate brand profile
+        id: meta
+        env:
+          INPUT_PROFILE: ${{ inputs.profile }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_APP_ENV: ${{ inputs.app_env }}
+          INPUT_APP_URL: ${{ inputs.app_url }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          PROFILE="${INPUT_PROFILE:-domon}"
+          APP_ENV="${INPUT_APP_ENV:-prod}"
+
+          if [ -n "${INPUT_VERSION}" ]; then
+            VERSION="${INPUT_VERSION#domon-v}"
+            VERSION="${VERSION#v}"
+          elif [ "${REF_TYPE}" = "tag" ]; then
+            VERSION="${REF_NAME#domon-v}"
+            VERSION="${VERSION#v}"
+          else
+            VERSION="$(node -e "import { readFileSync } from 'node:fs'; import { parseSafeJson } from './scripts/safe-json.mjs'; const pkg = parseSafeJson(readFileSync('package.json', 'utf8')); process.stdout.write(String(pkg.version));")"
+          fi
+
+          if [ "${REF_TYPE}" = "tag" ]; then
+            RELEASE_TAG="${REF_NAME}"
+            PUBLISH="true"
+          else
+            RELEASE_TAG="${PROFILE}-v${VERSION}"
+            PUBLISH="${INPUT_PUBLISH_RELEASE:-false}"
+          fi
+
+          PRERELEASE="${INPUT_PRERELEASE:-false}"
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          MANIFEST_FILENAME="$(node -e "import { loadTauriBrandProfile } from './scripts/tauri-brand-contract.mjs'; const p = loadTauriBrandProfile('hosts/tauri/brands', process.argv[1]); process.stdout.write(p.release.manifestFilename);" "${PROFILE}")"
+          MANIFEST_FILENAME="${MANIFEST_FILENAME:-domon-downloads.json}"
+
+          write_output() {
+            local key="$1"
+            local val="$2"
+            if [[ "${val}" == *$'\n'* || "${val}" == *$'\r'* ]]; then
+              echo "Refusing multiline value for GITHUB_OUTPUT key ${key}" >&2
+              exit 1
+            fi
+            printf '%s=%s\n' "${key}" "${val}" >> "${GITHUB_OUTPUT}"
+          }
+
+          write_output "profile" "${PROFILE}"
+          write_output "version" "${VERSION}"
+          write_output "release_tag" "${RELEASE_TAG}"
+          write_output "app_env" "${APP_ENV}"
+          write_output "app_url" "${INPUT_APP_URL}"
+          write_output "manifest_filename" "${MANIFEST_FILENAME}"
+          write_output "publish_release" "${PUBLISH}"
+          write_output "prerelease" "${PRERELEASE}"
+
+      - name: Verify deterministic brand icons and brand unit tests
+        env:
+          PROFILE: ${{ steps.meta.outputs.profile }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          APP_ENV: ${{ steps.meta.outputs.app_env }}
+          APP_URL: ${{ steps.meta.outputs.app_url }}
+        run: |
+          set -euo pipefail
+          if [ "${PROFILE}" = "domon" ]; then
+            node scripts/build-tauri-brand.mjs icons --profile "${PROFILE}" --verify
+          fi
+          URL_ARGS=()
+          if [ -n "${APP_URL}" ]; then
+            URL_ARGS=(--url "${APP_URL}")
+          fi
+          node scripts/build-tauri-brand.mjs config \
+            --profile "${PROFILE}" \
+            --version "${VERSION}" \
+            --env "${APP_ENV}" \
+            "${URL_ARGS[@]}" \
+            --out /tmp/tauri.brand.preview.json
+          node --test --test-concurrency=1 tests/tauri-brand-profile.test.mjs
+
+  build:
+    needs: prepare
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-latest
+            rust_target: aarch64-apple-darwin
+            bundles: dmg
+            platform_id: darwin-aarch64
+            bundle_glob: '*.dmg'
+          - name: macos-x64
+            os: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            bundles: dmg
+            platform_id: darwin-x86_64
+            bundle_glob: '*.dmg'
+          - name: windows-x64
+            os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            bundles: nsis
+            platform_id: windows-x86_64
+            bundle_glob: '*-setup.exe'
+          - name: windows-arm64
+            os: windows-latest
+            rust_target: aarch64-pc-windows-msvc
+            bundles: nsis
+            platform_id: windows-aarch64
+            bundle_glob: '*-setup.exe'
+          - name: linux-x64
+            os: ubuntu-22.04
+            rust_target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb
+            platform_id: linux-x86_64
+            bundle_glob: '*.AppImage,*.deb'
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: hosts/tauri/src-tauri
+          key: ${{ matrix.name }}-${{ matrix.rust_target }}
+
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            build-essential \
+            curl \
+            wget \
+            file
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate branded Tauri v2 config
+        shell: bash
+        env:
+          PROFILE: ${{ needs.prepare.outputs.profile }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          APP_ENV: ${{ needs.prepare.outputs.app_env }}
+          APP_URL: ${{ needs.prepare.outputs.app_url }}
+        run: |
+          set -euo pipefail
+          URL_ARGS=()
+          if [ -n "${APP_URL}" ]; then
+            URL_ARGS=(--url "${APP_URL}")
+          fi
+          node scripts/build-tauri-brand.mjs config \
+            --profile "${PROFILE}" \
+            --version "${VERSION}" \
+            --env "${APP_ENV}" \
+            "${URL_ARGS[@]}" \
+            --out hosts/tauri/src-tauri/tauri.brand.conf.json
+
+      - name: Build Tauri installers
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          set -euo pipefail
+          (cd hosts/tauri && pnpm dlx @tauri-apps/cli@2 build --config src-tauri/tauri.brand.conf.json --target "${RUST_TARGET}" --bundles "${BUNDLES}")
+
+      - name: Stage normalized installer artifacts
+        shell: bash
+        env:
+          PROFILE: ${{ needs.prepare.outputs.profile }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RUST_TARGET: ${{ matrix.rust_target }}
+          PLATFORM_ID: ${{ matrix.platform_id }}
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="hosts/tauri/src-tauri/target/${RUST_TARGET}/release/bundle"
+          STAGE_DIR="release-staging/${PLATFORM_ID}"
+          mkdir -p "${STAGE_DIR}"
+
+          stage_one() {
+            local src_file="$1"
+            local plat_id="$2"
+            local target_name
+            target_name="$(node scripts/build-tauri-brand.mjs artifact-name --profile "${PROFILE}" --version "${VERSION}" --platform "${plat_id}")"
+            cp "${src_file}" "${STAGE_DIR}/${target_name}"
+            echo "Staged ${src_file} -> ${STAGE_DIR}/${target_name}"
+          }
+
+          if [ "${PLATFORM_ID}" = "linux-x86_64" ]; then
+            APPIMAGE_FILE="$(find "${BUNDLE_DIR}/appimage" -maxdepth 2 -type f -name '*.AppImage' | head -n 1 || true)"
+            DEB_FILE="$(find "${BUNDLE_DIR}/deb" -maxdepth 2 -type f -name '*.deb' | head -n 1 || true)"
+            if [ -z "${APPIMAGE_FILE}" ] || [ -z "${DEB_FILE}" ]; then
+              echo "Missing expected Linux bundle outputs under ${BUNDLE_DIR}" >&2
+              find "${BUNDLE_DIR}" -maxdepth 3 -ls >&2 || true
+              exit 1
+            fi
+            stage_one "${APPIMAGE_FILE}" "linux-x86_64-appimage"
+            stage_one "${DEB_FILE}" "linux-x86_64-deb"
+          elif [ "${PLATFORM_ID}" = "darwin-aarch64" ] || [ "${PLATFORM_ID}" = "darwin-x86_64" ]; then
+            DMG_FILE="$(find "${BUNDLE_DIR}/dmg" -maxdepth 2 -type f -name '*.dmg' | head -n 1 || true)"
+            if [ -z "${DMG_FILE}" ]; then
+              echo "Missing expected macOS DMG output under ${BUNDLE_DIR}/dmg" >&2
+              find "${BUNDLE_DIR}" -maxdepth 3 -ls >&2 || true
+              exit 1
+            fi
+            stage_one "${DMG_FILE}" "${PLATFORM_ID}"
+          elif [ "${PLATFORM_ID}" = "windows-x86_64" ] || [ "${PLATFORM_ID}" = "windows-aarch64" ]; then
+            EXE_FILE="$(find "${BUNDLE_DIR}/nsis" -maxdepth 2 -type f -name '*-setup.exe' | head -n 1 || true)"
+            if [ -z "${EXE_FILE}" ]; then
+              echo "Missing expected Windows NSIS installer under ${BUNDLE_DIR}/nsis" >&2
+              find "${BUNDLE_DIR}" -maxdepth 3 -ls >&2 || true
+              exit 1
+            fi
+            stage_one "${EXE_FILE}" "${PLATFORM_ID}"
+          else
+            echo "Unhandled platform_id: ${PLATFORM_ID}" >&2
+            exit 1
+          fi
+
+      - name: Upload platform installers
+        uses: actions/upload-artifact@v4
+        with:
+          name: tauri-installer-${{ matrix.name }}
+          path: release-staging/${{ matrix.platform_id }}/*
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Download all built platform installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tauri-installer-*
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate download manifest JSON and SHA256SUMS.txt
+        env:
+          PROFILE: ${{ needs.prepare.outputs.profile }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          APP_URL: ${{ needs.prepare.outputs.app_url }}
+          MANIFEST_FILENAME: ${{ needs.prepare.outputs.manifest_filename }}
+        run: |
+          set -euo pipefail
+          APP_URL_ARGS=()
+          if [ -n "${APP_URL}" ]; then
+            APP_URL_ARGS=(--app-url "${APP_URL}")
+          fi
+          node scripts/build-tauri-brand.mjs manifest \
+            --profile "${PROFILE}" \
+            --version "${VERSION}" \
+            --tag "${RELEASE_TAG}" \
+            --download-base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}" \
+            "${APP_URL_ARGS[@]}" \
+            --artifacts-dir release-artifacts \
+            --out "release-artifacts/${MANIFEST_FILENAME}" \
+            --checksums-out release-artifacts/SHA256SUMS.txt
+
+          (cd release-artifacts && sha256sum -c SHA256SUMS.txt)
+          cat "release-artifacts/${MANIFEST_FILENAME}"
+
+      - name: Upload combined release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.profile }}-release-${{ needs.prepare.outputs.version }}
+          path: release-artifacts/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: needs.prepare.outputs.publish_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.release_tag }}
+          name: "${{ needs.prepare.outputs.profile }} v${{ needs.prepare.outputs.version }}"
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            release-artifacts/*

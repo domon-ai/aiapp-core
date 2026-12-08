@@ -1,0 +1,43 @@
+{
+  "kind": "aiapp-tauri-brand-profile/1",
+  "id": "aiapp-core",
+  "productName": "aiapp-core-tauri-desktop",
+  "displayName": "aiapp-core Tauri Desktop",
+  "identifier": "com.aiapp.core.desktop",
+  "frontendMode": "local-dist",
+  "window": {
+    "title": "aiapp-core Tauri Desktop",
+    "width": 900,
+    "height": 680
+  },
+  "urls": {
+    "prod": "https://aiapp.dev",
+    "dev": "http://127.0.0.1:8787"
+  },
+  "theme": {
+    "primary": "#0F172A",
+    "backgroundLight": "#F8FAFC",
+    "backgroundDark": "#0F172A",
+    "accent": "#CBD5E1",
+    "link": "#2563EB"
+  },
+  "bundle": {
+    "active": false,
+    "targets": "all",
+    "category": "DeveloperTool",
+    "shortDescription": "aiapp-core Tauri Desktop runtime host",
+    "longDescription": "Reference Tauri v2 desktop runtime host for the aiapp-core composable kernel.",
+    "copyright": "Copyright (c) aiapp-core contributors"
+  },
+  "icons": {
+    "dir": "../../src-tauri/icons",
+    "files": [
+      "icon.png"
+    ]
+  },
+  "release": {
+    "githubRepo": "aiapp-core/aiapp-core",
+    "downloadBaseUrl": "https://github.com/aiapp-core/aiapp-core/releases/download",
+    "manifestFilename": "aiapp-core-downloads.json"
+  }
+}
