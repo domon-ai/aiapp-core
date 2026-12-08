@@ -10,7 +10,7 @@
  * fail-closed.
  */
 import { ContractError } from './errors.js';
-import { expectArray, fmt, isRecord } from './validate.js';
+import { expectArray, expectKnownFields, expectObject, fmt } from './validate.js';
 
 export const CROSS_PLUGIN_PERMISSION_LEVELS = ['read', 'write', 'admin'] as const;
 export type CrossPluginPermissionLevel = (typeof CROSS_PLUGIN_PERMISSION_LEVELS)[number];
@@ -77,13 +77,10 @@ export function parseCrossPluginPermissions(
   const out: CrossPluginPermission[] = [];
   for (const [idx, item] of arr.entries()) {
     const entryWhere = `${where}[${idx}]`;
-    if (!isRecord(item)) {
-      throw new ContractError(
-        `${entryWhere}: expected an object with "service" and "level", got ${fmt(item)}`,
-      );
-    }
-    const service = parsePermissionService(item['service'], `${entryWhere}.service`);
-    const level = parsePermissionLevel(item['level'], `${entryWhere}.level`);
+    const entry = expectObject(item, entryWhere);
+    expectKnownFields(entry, entryWhere, ['service', 'level']);
+    const service = parsePermissionService(entry['service'], `${entryWhere}.service`);
+    const level = parsePermissionLevel(entry['level'], `${entryWhere}.level`);
     const pairKey = `${service}\u0000${level}`;
     if (seenPairs.has(pairKey)) {
       throw new ContractError(
@@ -141,18 +138,30 @@ export function evaluateCrossPluginPermissionMinimization(args: {
   readonly required: readonly CrossPluginPermission[];
   readonly invocation: CrossPluginPermission;
 }): CrossPluginPermissionVerdict {
-  const levelByDeclaredService = new Map<string, CrossPluginPermissionLevel>(
-    args.declared.map((permission) => [permission.service, permission.level]),
-  );
+  const declaredLevelsByService = new Map<string, Set<CrossPluginPermissionLevel>>();
+  const declaredKeys = new Set<string>();
+  for (const permission of args.declared) {
+    let levels = declaredLevelsByService.get(permission.service);
+    if (levels === undefined) {
+      levels = new Set<CrossPluginPermissionLevel>();
+      declaredLevelsByService.set(permission.service, levels);
+    }
+    levels.add(permission.level);
+    declaredKeys.add(permissionKey(permission));
+  }
 
   for (const required of args.required) {
-    const declaredLevel = levelByDeclaredService.get(required.service);
-    if (declaredLevel !== undefined && declaredLevel !== required.level) {
-      return { kind: 'refuse', code: 'granularity-confusion', permission: required };
+    const declaredLevels = declaredLevelsByService.get(required.service);
+    if (declaredLevels !== undefined) {
+      for (const level of declaredLevels) {
+        if (level !== required.level) {
+          return { kind: 'refuse', code: 'granularity-confusion', permission: required };
+        }
+      }
     }
   }
 
-  if (!levelByDeclaredService.has(args.invocation.service)) {
+  if (!isPermissionLevel(args.invocation.level) || !declaredKeys.has(permissionKey(args.invocation))) {
     return { kind: 'refuse', code: 'undeclared-permission', permission: args.invocation };
   }
 

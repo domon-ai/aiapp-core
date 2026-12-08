@@ -214,16 +214,25 @@ function parsePermissionDocument(
   if (list.length > MAX_PERMISSION_ENTRIES) {
     permissionRefuse(code, `${what}.${listField}: more than ${String(MAX_PERMISSION_ENTRIES)} entries are outside the contract`);
   }
-  const entries = list.map((item, index) => parsePermissionEntry(item, `${what}.${listField}[${String(index)}]`, code));
-  for (let index = 1; index < entries.length; index += 1) {
-    const previous = entries[index - 1]!;
-    const current = entries[index]!;
-    if (previous.service === current.service && previous.level === current.level) {
-      permissionRefuse(code, `${what}.${listField}[${String(index)}]: duplicate permission ${JSON.stringify(current.service)} at level ${JSON.stringify(current.level)}`);
+  const entries: ReleasePermission[] = [];
+  const levelByService = new Map<string, ReleasePermissionLevel>();
+  for (let index = 0; index < list.length; index += 1) {
+    const current = parsePermissionEntry(list[index], `${what}.${listField}[${String(index)}]`, code);
+    const priorLevel = levelByService.get(current.service);
+    if (priorLevel !== undefined) {
+      if (priorLevel === current.level) {
+        permissionRefuse(
+          code,
+          `${what}.${listField}[${String(index)}]: duplicate permission ${JSON.stringify(current.service)} at level ${JSON.stringify(current.level)}`,
+        );
+      }
+      permissionRefuse(
+        code,
+        `${what}.${listField}[${String(index)}]: service ${JSON.stringify(current.service)} is declared at conflicting granularity levels ${JSON.stringify(priorLevel)} and ${JSON.stringify(current.level)} — one service carries exactly one permission level`,
+      );
     }
-    if (previous.service === current.service) {
-      permissionRefuse(code, `${what}.${listField}[${String(index)}]: service ${JSON.stringify(current.service)} is declared at conflicting granularity levels ${JSON.stringify(previous.level)} and ${JSON.stringify(current.level)} — one service carries exactly one permission level`);
-    }
+    levelByService.set(current.service, current.level);
+    entries.push(current);
   }
   return Object.freeze(entries.sort(comparePermissions));
 }
@@ -271,7 +280,17 @@ export function evaluatePermissionDeclarationVsAllowlist(args: {
   readonly allowlist: readonly ReleasePermission[];
   readonly declared: readonly ReleasePermission[];
 }): PermissionAllowlistVerdict {
-  const levelByService = new Map<string, ReleasePermissionLevel>(args.allowlist.map((permission) => [permission.service, permission.level]));
+  const levelByService = new Map<string, ReleasePermissionLevel>();
+  for (const permission of args.allowlist) {
+    const priorLevel = levelByService.get(permission.service);
+    if (priorLevel !== undefined && priorLevel !== permission.level) {
+      permissionRefuse(
+        'malformed-allowlist',
+        `service ${JSON.stringify(permission.service)} is declared at conflicting granularity levels ${JSON.stringify(priorLevel)} and ${JSON.stringify(permission.level)} — one service carries exactly one permission level`,
+      );
+    }
+    levelByService.set(permission.service, permission.level);
+  }
   const sortedDeclared = [...args.declared].sort(comparePermissions);
   for (const permission of sortedDeclared) {
     const allowedLevel = levelByService.get(permission.service);

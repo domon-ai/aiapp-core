@@ -197,14 +197,14 @@ export function parseCustomHostname(raw: unknown, where = 'customHostname'): str
   }
   for (const [index, label] of labels.entries()) {
     if (wildcardHead && index === 0) continue;
-    if (label.startsWith('xn--')) {
-      validatePunycodeLabel(label, where, raw);
-      continue;
-    }
     if (label.length > CUSTOM_HOSTNAME_MAX_LABEL) {
       throw new ContractError(
         `${where}: label ${JSON.stringify(label)} must be at most ${CUSTOM_HOSTNAME_MAX_LABEL} characters (got ${label.length})`,
       );
+    }
+    if (label.startsWith('xn--')) {
+      validatePunycodeLabel(label, where, raw);
+      continue;
     }
     if (!CUSTOM_HOSTNAME_LABEL_PATTERN.test(label)) {
       throw new ContractError(
@@ -488,7 +488,10 @@ function classifyIPv6(groups: readonly number[]): ResolvedAddressClass {
     return classifyIPv4(tailV4);
   }
   if (g0 === 0x2001 && g1 === 0x0000) return 'teredo';
+  if (g0 === 0x2001 && g1 === 0x0002 && g2 === 0x0000) return 'benchmarking';
+  if (g0 === 0x2001 && (g1 & 0xfe00) === 0x0000) return 'ietf-protocol';
   if (g0 === 0x2001 && g1 === 0x0db8) return 'documentation';
+  if (g0 === 0x3fff && (g1 & 0xf000) === 0x0000) return 'documentation';
   if (g0 === 0x2002) return '6to4';
   if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return 'discard';
   if ((g0 & 0xfe00) === 0xfc00) return 'private';
@@ -511,7 +514,7 @@ function parseIPv6Groups(s: string): number[] | undefined {
   const lastTail = tailGroups[tailGroups.length - 1];
   if (lastTail !== undefined && lastTail.includes('.')) {
     dotted = tailGroups.pop() as string;
-  } else if (tailGroups.length === 0 && headGroups.length > 0) {
+  } else if (!compressed && headGroups.length > 0) {
     const lastHead = headGroups[headGroups.length - 1]!;
     if (lastHead.includes('.')) {
       dotted = headGroups.pop() as string;
