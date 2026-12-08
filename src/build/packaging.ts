@@ -262,7 +262,8 @@ export function resolveSharedExternals(
     }
   }
 
-  for (const [hostPkg, hostVersion] of Object.entries(args.hostProvidedExternals)) {
+  for (const hostPkg of Object.getOwnPropertyNames(args.hostProvidedExternals)) {
+    const hostVersion = args.hostProvidedExternals[hostPkg]!;
     parseExactSemverVersion(hostVersion, `${args.where} hostProvidedExternals["${hostPkg}"]`);
   }
 
@@ -272,7 +273,7 @@ export function resolveSharedExternals(
       const exactWildcard = Object.hasOwn(args.hostProvidedExternals, entry.specifier)
         ? args.hostProvidedExternals[entry.specifier]
         : undefined;
-      const matchedKeys = Object.keys(args.hostProvidedExternals).filter(
+      const matchedKeys = Object.getOwnPropertyNames(args.hostProvidedExternals).filter(
         (key) => key.startsWith(prefix) && key.length > prefix.length,
       );
       if (exactWildcard === undefined && matchedKeys.length === 0) {

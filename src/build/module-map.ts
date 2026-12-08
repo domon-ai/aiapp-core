@@ -214,24 +214,32 @@ const WORKERD_LEGACY_WRAPPER_SOURCE = `export default {
     } catch {
       return Response.json({ error: 'invalid JSON body' }, { status: 400 });
     }
+    const hasUnsafeJson = (root) => {
+      const stack = [{ v: root, d: 0 }];
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        if (!cur || !cur.v || typeof cur.v !== 'object') continue;
+        if (cur.d > 64) return true;
+        if (Array.isArray(cur.v)) {
+          for (let i = 0; i < cur.v.length; i += 1) stack.push({ v: cur.v[i], d: cur.d + 1 });
+          continue;
+        }
+        for (const k of Object.getOwnPropertyNames(cur.v)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') return true;
+          if (Object.prototype.propertyIsEnumerable.call(cur.v, k)) {
+            stack.push({ v: cur.v[k], d: cur.d + 1 });
+          }
+        }
+      }
+      return false;
+    };
     const rawContext = req.headers.get('x-aiapp-internal-context');
     let trustedContext = null;
     if (rawContext) {
       try {
         trustedContext = JSON.parse(rawContext);
-        if (trustedContext && typeof trustedContext === 'object') {
-          const check = (v) => {
-            if (!v || typeof v !== 'object') return false;
-            if (Array.isArray(v)) return v.some(check);
-            for (const k of Object.getOwnPropertyNames(v)) {
-              if (k === '__proto__' || k === 'constructor' || k === 'prototype') return true;
-              if (Object.prototype.propertyIsEnumerable.call(v, k) && check(v[k])) return true;
-            }
-            return false;
-          };
-          if (check(trustedContext)) {
-            return Response.json({ error: 'invalid internal context' }, { status: 400 });
-          }
+        if (trustedContext && typeof trustedContext === 'object' && hasUnsafeJson(trustedContext)) {
+          return Response.json({ error: 'invalid internal context' }, { status: 400 });
         }
       } catch {
         return Response.json({ error: 'invalid internal context' }, { status: 400 });
@@ -277,24 +285,32 @@ export default {
     } catch {
       return Response.json({ error: 'invalid JSON body' }, { status: 400 });
     }
+    const hasUnsafeJson = (root) => {
+      const stack = [{ v: root, d: 0 }];
+      while (stack.length > 0) {
+        const cur = stack.pop();
+        if (!cur || !cur.v || typeof cur.v !== 'object') continue;
+        if (cur.d > 64) return true;
+        if (Array.isArray(cur.v)) {
+          for (let i = 0; i < cur.v.length; i += 1) stack.push({ v: cur.v[i], d: cur.d + 1 });
+          continue;
+        }
+        for (const k of Object.getOwnPropertyNames(cur.v)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') return true;
+          if (Object.prototype.propertyIsEnumerable.call(cur.v, k)) {
+            stack.push({ v: cur.v[k], d: cur.d + 1 });
+          }
+        }
+      }
+      return false;
+    };
     const rawContext = req.headers.get('x-aiapp-internal-context');
     let trustedContext = null;
     if (rawContext) {
       try {
         trustedContext = JSON.parse(rawContext);
-        if (trustedContext && typeof trustedContext === 'object') {
-          const check = (v) => {
-            if (!v || typeof v !== 'object') return false;
-            if (Array.isArray(v)) return v.some(check);
-            for (const k of Object.getOwnPropertyNames(v)) {
-              if (k === '__proto__' || k === 'constructor' || k === 'prototype') return true;
-              if (Object.prototype.propertyIsEnumerable.call(v, k) && check(v[k])) return true;
-            }
-            return false;
-          };
-          if (check(trustedContext)) {
-            return Response.json({ error: 'invalid internal context' }, { status: 400 });
-          }
+        if (trustedContext && typeof trustedContext === 'object' && hasUnsafeJson(trustedContext)) {
+          return Response.json({ error: 'invalid internal context' }, { status: 400 });
         }
       } catch {
         return Response.json({ error: 'invalid internal context' }, { status: 400 });
@@ -305,6 +321,9 @@ export default {
     if (rawPin) {
       try {
         dshKernelPin = JSON.parse(rawPin);
+        if (dshKernelPin && typeof dshKernelPin === 'object' && hasUnsafeJson(dshKernelPin)) {
+          return Response.json({ error: 'invalid dsh kernel pin' }, { status: 400 });
+        }
       } catch {
         return Response.json({ error: 'invalid dsh kernel pin' }, { status: 400 });
       }
