@@ -148,12 +148,14 @@ async function readBoundedIsolateResponseText(
   if (rawLength !== null) {
     const trimmed = rawLength.trim();
     if (!/^\d+$/.test(trimmed)) {
+      await response.body?.cancel().catch(() => {});
       throw new IsolateResponseBoundaryError(
         `aiapp-core: isolate response carries invalid content-length "${rawLength}"`,
       );
     }
     const declared = Number(trimmed);
     if (!Number.isSafeInteger(declared) || declared > maxBytes) {
+      await response.body?.cancel().catch(() => {});
       throw new IsolateResponseBoundaryError(
         `aiapp-core: isolate response exceeds max ${String(maxBytes)} bytes`,
       );

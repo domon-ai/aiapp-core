@@ -2,11 +2,11 @@
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -218,9 +218,9 @@ export async function verifyWorkersDryRun(options = {}) {
       throw new Error(`Workers dry-run produced no output bundle at ${bundlePath}`);
     }
 
-    const bundleStat = statSync(bundlePath);
-    if (bundleStat.size === 0) {
-      throw new Error('Workers dry-run produced an empty bundle');
+    const bundleStat = lstatSync(bundlePath);
+    if (bundleStat.isSymbolicLink() || !bundleStat.isFile() || bundleStat.size === 0) {
+      throw new Error('Workers dry-run produced an empty or non-regular bundle');
     }
 
     const localCompatDate = config.compatibilityDate > '2026-07-12' ? '2026-07-12' : config.compatibilityDate;

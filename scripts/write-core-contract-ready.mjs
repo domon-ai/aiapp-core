@@ -26,7 +26,7 @@
  *   `coreHeadSha` drifted.
  */
 import { execFileSync, } from 'node:child_process';
-import { existsSync, readFileSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -44,7 +44,12 @@ const DEFAULT_TEMPLATE = DEFAULT_OUT;
  * is already the main checkout. */
 export function resolveMainRepoRoot(rootDir = REPO_ROOT) {
   const dotGitPath = join(rootDir, '.git');
-  if (!existsSync(dotGitPath) || !statSync(dotGitPath).isFile()) return rootDir;
+  try {
+    const st = lstatSync(dotGitPath);
+    if (st.isSymbolicLink() || !st.isFile()) return rootDir;
+  } catch {
+    return rootDir;
+  }
   const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGitPath, 'utf8'));
   if (!match?.[1]) return rootDir;
   const gitDir = resolve(rootDir, match[1].trim());

@@ -40,6 +40,19 @@ export const readBoundedResponseBytes = async (source, limitBytes) => {
   if (!Number.isSafeInteger(limitBytes) || limitBytes < 0) {
     throw new RangeError(`readBoundedResponseBytes: limitBytes must be a non-negative safe integer, got ${String(limitBytes)}`);
   }
+  const rawLength = source.headers?.get?.('content-length') ?? null;
+  if (rawLength !== null) {
+    const trimmed = rawLength.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      await source.body?.cancel?.().catch(() => undefined);
+      throw new RangeError(`readBoundedResponseBytes: invalid content-length ${JSON.stringify(rawLength)}`);
+    }
+    const declared = Number(trimmed);
+    if (!Number.isSafeInteger(declared) || declared > limitBytes) {
+      await source.body?.cancel?.().catch(() => undefined);
+      throw new ResponseTooLargeError(limitBytes);
+    }
+  }
   if (source.body === null) return new Uint8Array(0);
   const reader = source.body.getReader();
   const chunks = [];

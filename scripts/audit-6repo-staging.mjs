@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -30,7 +30,10 @@ const {
 
 function resolveWorktreeMainRepo(rootDir) {
   const dotGitPath = path.join(rootDir, '.git');
-  if (!existsSync(dotGitPath) || !statSync(dotGitPath).isFile()) {
+  try {
+    const st = lstatSync(dotGitPath);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+  } catch {
     return null;
   }
   const match = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGitPath, 'utf8'));

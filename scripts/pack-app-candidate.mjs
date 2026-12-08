@@ -578,8 +578,14 @@ export function verifyCandidateDir(candidateDir) {
  * - Rejects any stray/unapproved file or subdirectory inside artifacts/
  */
 function verifyPrebuiltWorkDir(absFromWorkDir, { appId, expectedEnvironment, admittedOrigins }) {
-  if (!existsSync(absFromWorkDir) || !statSync(absFromWorkDir).isDirectory()) {
+  let workDirStat;
+  try {
+    workDirStat = lstatSync(absFromWorkDir);
+  } catch {
     throw new Error(`--from-work-dir does not exist or is not a directory: ${absFromWorkDir}`);
+  }
+  if (workDirStat.isSymbolicLink() || !workDirStat.isDirectory()) {
+    throw new Error(`--from-work-dir must be a non-symlink directory: ${absFromWorkDir}`);
   }
   const lockPath = join(absFromWorkDir, 'lock.json');
   if (!existsSync(lockPath)) {
@@ -613,8 +619,14 @@ function verifyPrebuiltWorkDir(absFromWorkDir, { appId, expectedEnvironment, adm
   }
 
   const artifactsRoot = join(absFromWorkDir, 'artifacts');
-  if (!existsSync(artifactsRoot) || !statSync(artifactsRoot).isDirectory()) {
+  let artifactsRootStat;
+  try {
+    artifactsRootStat = lstatSync(artifactsRoot);
+  } catch {
     throw new Error(`--from-work-dir is missing artifacts/ directory: ${absFromWorkDir}`);
+  }
+  if (artifactsRootStat.isSymbolicLink() || !artifactsRootStat.isDirectory()) {
+    throw new Error(`--from-work-dir artifacts/ must be a non-symlink directory: ${absFromWorkDir}`);
   }
 
   const expectedHexes = new Set();
@@ -677,8 +689,14 @@ export async function packAppCandidate({
   }
 
   const absAppJson = resolve(appJsonPath);
-  if (!existsSync(absAppJson) || !statSync(absAppJson).isFile()) {
+  let appJsonStat;
+  try {
+    appJsonStat = lstatSync(absAppJson);
+  } catch {
     throw new Error(`app.json does not exist or is not a file: ${absAppJson}`);
+  }
+  if (appJsonStat.isSymbolicLink() || !appJsonStat.isFile()) {
+    throw new Error(`app.json must be a regular non-symlink file: ${absAppJson}`);
   }
 
   let rawAppDecl;
