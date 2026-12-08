@@ -10,7 +10,7 @@
 //   affecting sibling exports in the same package, entries, or app_environments.
 // - revokeAppService: records (appId, environment, exportName, interfaceVersion)
 //   in revoked_app_services (idempotent; never touches static exports or entries).
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -361,20 +361,24 @@ function validateAndNormalizeInput(
   return { bytesBuf, depsJson, normalizedProviderAppId };
 }
 
+function isEnoentError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && 'code' in err && Reflect.get(err, 'code') === 'ENOENT';
+}
+
 function verifyExistingArtifactOnDisk(
   artifactPath: string,
   expectedBytes: Buffer,
   expectedDigest: Digest,
   operation: string,
 ): boolean {
-  if (!existsSync(artifactPath)) return false;
   let stat: Stats;
   try {
-    stat = statSync(artifactPath);
+    stat = lstatSync(artifactPath);
   } catch (err) {
+    if (isEnoentError(err)) return false;
     throw new ContractError(`${operation}: cannot stat existing artifact at ${artifactPath}: ${errText(err)}`);
   }
-  if (!stat.isFile()) {
+  if (stat.isSymbolicLink() || !stat.isFile()) {
     throw new ContractError(`${operation}: existing artifact path is not a regular file: ${artifactPath}`);
   }
   if (stat.size !== expectedBytes.byteLength) {
@@ -601,13 +605,13 @@ export function readPublishedExport(opts: ReadPublishedExportOptions): Published
     }
     let stat: Stats;
     try {
-      stat = statSync(artifactPath);
+      stat = lstatSync(artifactPath);
     } catch (err) {
       throw new ContractError(
         `readPublishedExport: artifact file missing at ${artifactPath} for ${packageId}@${version}#${exportName}: ${errText(err)}`,
       );
     }
-    if (!stat.isFile()) {
+    if (stat.isSymbolicLink() || !stat.isFile()) {
       throw new ContractError(`readPublishedExport: artifact path is not a regular file: ${artifactPath}`);
     }
     if (stat.size !== byteSize) {
@@ -677,11 +681,18 @@ export function revokePublishedExport(opts: RevokePublishedExportOptions): { rev
         db.exec('COMMIT');
         return { revoked: false };
       }
-      db.prepare(
-        `UPDATE published_exports
-         SET revoked = 1
-         WHERE source_kind = 'local' AND package_id = ? AND package_version = ? AND export_name = ? AND revoked = 0`,
-      ).run(packageId, version, exportName);
+      const outcome = db
+        .prepare(
+          `UPDATE published_exports
+           SET revoked = 1
+           WHERE source_kind = 'local' AND package_id = ? AND package_version = ? AND export_name = ? AND revoked = 0`,
+        )
+        .run(packageId, version, exportName);
+      if (Number(outcome.changes) !== 1) {
+        throw new ContractError(
+          `revokePublishedExport: export ${packageId}@${version}#${exportName} changed concurrently while revoking`,
+        );
+      }
       db.exec('COMMIT');
       return { revoked: true };
     } catch (err) {
@@ -727,10 +738,17 @@ export function revokeAppService(opts: RevokeAppServiceOptions): { revoked: bool
         return { revoked: false };
       }
       const now = new Date().toISOString();
-      db.prepare(
-        `INSERT INTO revoked_app_services(app_id, environment, export_name, interface_version, revoked_at)
-         VALUES (?, ?, ?, ?, ?)`,
-      ).run(appId, environment, exportName, interfaceVersion, now);
+      const outcome = db
+        .prepare(
+          `INSERT INTO revoked_app_services(app_id, environment, export_name, interface_version, revoked_at)
+           VALUES (?, ?, ?, ?, ?)`,
+        )
+        .run(appId, environment, exportName, interfaceVersion, now);
+      if (Number(outcome.changes) !== 1) {
+        throw new ContractError(
+          `revokeAppService: failed to record revocation for (${appId}, ${environment}, ${exportName}@${interfaceVersion})`,
+        );
+      }
       db.exec('COMMIT');
       return { revoked: true };
     } catch (err) {
