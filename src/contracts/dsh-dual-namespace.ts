@@ -240,9 +240,9 @@ export function assertNoBuildPluginInDshRuntime(
   pkg: Pick<ParsedDualNamespacePackage, 'name' | 'dsh' | 'aiapp'>,
   where = 'package.json',
 ): void {
-  if (pkg.aiapp?.phase === 'build' && pkg.dsh?.bundle !== undefined) {
+  if (pkg.aiapp?.phase === 'build' && (pkg.dsh?.bundle !== undefined || pkg.dsh?.profile !== undefined)) {
     throw new ContractError(
-      `${where}: package ${JSON.stringify(pkg.name)} with aiapp.phase="build" must not declare dsh.bundle or enter DSH runtime cordis.patch.yml`,
+      `${where}: package ${JSON.stringify(pkg.name)} with aiapp.phase="build" must not declare dsh.bundle or dsh.profile or enter DSH runtime cordis.patch.yml`,
     );
   }
 }

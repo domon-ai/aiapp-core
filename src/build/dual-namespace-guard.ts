@@ -21,6 +21,9 @@ export interface ValidatedAssemblyDualNamespaces {
   readonly packages: ReadonlyMap<string, ParsedDualNamespacePackage>;
 }
 
+const MAX_CORDIS_PATCH_BYTES = 64 * 1024;
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+
 function isInsertOnlyCordisPatch(yamlText: string): boolean {
   const topLevelLines = yamlText
     .split(/\r?\n/)
@@ -137,11 +140,24 @@ export async function validatePluginDirDualNamespaces(
             `${where}.plugins[${JSON.stringify(pluginId)}].packageJson.dsh.bundle.patch: path escapes plugin directory via symlink`,
           );
         }
+        let patchBytes: Buffer;
         try {
-          cordisPatchYamls.push(await readFile(patchReal, 'utf8'));
+          patchBytes = await readFile(patchReal);
         } catch {
           throw new ContractError(
             `${where}.plugins[${JSON.stringify(pluginId)}].packageJson.dsh.bundle.patch: missing cordis.patch.yml at ${JSON.stringify(rel)}`,
+          );
+        }
+        if (patchBytes.byteLength > MAX_CORDIS_PATCH_BYTES) {
+          throw new ContractError(
+            `${where}.plugins[${JSON.stringify(pluginId)}].packageJson.dsh.bundle.patch: cordis.patch.yml exceeds ${MAX_CORDIS_PATCH_BYTES} bytes limit`,
+          );
+        }
+        try {
+          cordisPatchYamls.push(UTF8_FATAL_DECODER.decode(patchBytes));
+        } catch {
+          throw new ContractError(
+            `${where}.plugins[${JSON.stringify(pluginId)}].packageJson.dsh.bundle.patch: cordis.patch.yml must be valid UTF-8`,
           );
         }
       }
