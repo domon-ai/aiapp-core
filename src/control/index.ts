@@ -18,7 +18,7 @@
 //   formal entry management — revocation flips only the entries row
 //   (revoked=1, binding_generation+1); releases and the app release
 //   generation never move because of it.
-import { mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -307,13 +307,13 @@ export function verifyLockArtifacts(workDir: string, lock: CompositionLock): voi
     const artifactPath = join(workDir, 'artifacts', hex);
     let stat: Stats;
     try {
-      stat = statSync(artifactPath);
+      stat = lstatSync(artifactPath);
     } catch (err) {
       throw new ContractError(
         `verifyWorkDir: artifact file for role "${artifact.role}" is missing at ${artifactPath}: ${errText(err)}`,
       );
     }
-    if (!stat.isFile()) {
+    if (stat.isSymbolicLink() || !stat.isFile()) {
       throw new ContractError(`verifyWorkDir: artifact path for role "${artifact.role}" is not a regular file: ${artifactPath}`);
     }
     if (stat.size !== artifact.byteSize) {
@@ -342,6 +342,15 @@ export function verifyLockArtifacts(workDir: string, lock: CompositionLock): voi
  */
 export function verifyWorkDirArtifacts(workDir: string): CompositionLock {
   const lockPath = join(workDir, 'lock.json');
+  let lockStat: Stats;
+  try {
+    lockStat = lstatSync(lockPath);
+  } catch (err) {
+    throw new ContractError(`verifyWorkDir: cannot read lock.json at ${lockPath} (was the app built?): ${errText(err)}`);
+  }
+  if (lockStat.isSymbolicLink() || !lockStat.isFile()) {
+    throw new ContractError(`verifyWorkDir: lock.json at ${lockPath} is not a regular file`);
+  }
   let raw: string;
   try {
     raw = readFileSync(lockPath, 'utf8');

@@ -19,7 +19,7 @@
 // - requireVerifiedDshKernelBaseForLock: gate for initHello, prepareActivation,
 //   and activateRelease when lock.dshKernel is present (also verifies active
 //   execution target modules when registered).
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -419,6 +419,17 @@ function assertNotSdkDigest(digest: Digest, forbiddenSdkSha: Digest | undefined,
   }
 }
 
+function lstatOrNull(filePath: string): Stats | null {
+  try {
+    return lstatSync(filePath);
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+}
+
 function readAndVerifyKernelFile(
   filePath: string,
   expectedSha: Digest,
@@ -427,16 +438,16 @@ function readAndVerifyKernelFile(
   operation: string,
 ): Buffer {
   assertNotSdkDigest(expectedSha, forbiddenSdkSha, `${operation}: expectedSha`);
-  if (!existsSync(filePath)) {
-    throw new ContractError(`${operation}: DSH kernel artifact file missing at ${filePath}`);
-  }
   let stat: Stats;
   try {
-    stat = statSync(filePath);
+    stat = lstatSync(filePath);
   } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+      throw new ContractError(`${operation}: DSH kernel artifact file missing at ${filePath}`);
+    }
     throw new ContractError(`${operation}: cannot stat DSH kernel artifact at ${filePath}: ${errText(err)}`);
   }
-  if (!stat.isFile()) {
+  if (stat.isSymbolicLink() || !stat.isFile()) {
     throw new ContractError(`${operation}: DSH kernel artifact path is not a regular file: ${filePath}`);
   }
   const bytes = readFileSync(filePath);
@@ -965,7 +976,8 @@ export function prepareDshKernel(opts: PrepareDshKernelOptions): PrepareDshKerne
   }
 
   const destPath = join(workDir, 'kernels', entry.version, 'base.mjs');
-  if (existsSync(destPath)) {
+  const existingDest = lstatOrNull(destPath);
+  if (existingDest !== null) {
     readAndVerifyKernelFile(
       destPath,
       entry.runtimeArtifactSha256,
@@ -975,14 +987,19 @@ export function prepareDshKernel(opts: PrepareDshKernelOptions): PrepareDshKerne
     );
   } else {
     mkdirSync(dirname(destPath), { recursive: true });
-    writeFileSync(destPath, bytes);
+    writeFileSync(destPath, bytes, { flag: 'wx' });
   }
 
   for (const target of preparedTargets) {
     for (const mod of target.modules) {
-      if (!existsSync(mod.artifactPath)) {
+      const existingMod = lstatOrNull(mod.artifactPath);
+      if (existingMod !== null) {
+        if (existingMod.isSymbolicLink() || !existingMod.isFile()) {
+          throw new ContractError(`prepareDshKernel: target module path is not a regular file: ${mod.artifactPath}`);
+        }
+      } else {
         mkdirSync(dirname(mod.artifactPath), { recursive: true });
-        writeFileSync(mod.artifactPath, mod.bytes);
+        writeFileSync(mod.artifactPath, mod.bytes, { flag: 'wx' });
       }
     }
   }
@@ -1226,7 +1243,8 @@ export function registerExecutionTarget(opts: RegisterExecutionTargetOptions): R
 
   // Materialize verified files into workDir.
   const destBasePath = join(workDir, 'kernels', entry.version, 'base.mjs');
-  if (existsSync(destBasePath)) {
+  const existingDestBase = lstatOrNull(destBasePath);
+  if (existingDestBase !== null) {
     readAndVerifyKernelFile(
       destBasePath,
       entry.runtimeArtifactSha256,
@@ -1236,13 +1254,18 @@ export function registerExecutionTarget(opts: RegisterExecutionTargetOptions): R
     );
   } else {
     mkdirSync(dirname(destBasePath), { recursive: true });
-    writeFileSync(destBasePath, baseBytes);
+    writeFileSync(destBasePath, baseBytes, { flag: 'wx' });
   }
 
   for (const mod of verifiedModules) {
-    if (!existsSync(mod.artifactPath)) {
+    const existingMod = lstatOrNull(mod.artifactPath);
+    if (existingMod !== null) {
+      if (existingMod.isSymbolicLink() || !existingMod.isFile()) {
+        throw new ContractError(`registerExecutionTarget: target module path is not a regular file: ${mod.artifactPath}`);
+      }
+    } else {
       mkdirSync(dirname(mod.artifactPath), { recursive: true });
-      writeFileSync(mod.artifactPath, mod.bytes);
+      writeFileSync(mod.artifactPath, mod.bytes, { flag: 'wx' });
     }
   }
 
