@@ -268,6 +268,16 @@ const HOST_ABS_PATH_PREFIXES: readonly [string, string, string] = [
   ['/', 'tmp', '/'].join(''),
 ];
 const HOST_USER_SEGMENT_RE = /\/(?:home|Users|tmp)\/[^/"'\s`),;:]*\//g;
+// esbuild renders dependency modules outside the build root as a `../` climb
+// followed by the absolute remainder. When that remainder reaches its first
+// `node_modules/` boundary, the climb length and the directory names in
+// between vary with the machine's checkout location, so the escape prefix is
+// canonicalized away (a climb that lands directly on `node_modules/` — the
+// in-tree dependency layout — is left untouched, as are keys that never pass
+// through a `node_modules/` segment).
+const ESCAPED_MODULE_KEY_RE =
+  /^(\s*)(\/\/ ?|")((?:\.\.\/)+)(?!\.\.\/)(?!node_modules\/)[^\s"'`]*?node_modules\//;
+const HOST_MODULE_KEY_RE = /^(\s*)(\/\/ ?|")(?:\.\.\/)*\/?\[host\]\/[^\s"'`]*?node_modules\//;
 
 function lineLeaksHostPath(line: string): boolean {
   const trimmed = line.trimStart();
@@ -276,26 +286,41 @@ function lineLeaksHostPath(line: string): boolean {
 }
 
 /**
- * Bundled JS must never carry host filesystem paths: esbuild quotes each
- * module's path both in separator comments and inside wrapper module keys
+ * Bundled JS must never carry host filesystem paths — and its identity must
+ * never depend on where the build ran: esbuild quotes each module's path both
+ * in separator comments and inside wrapper module keys
  * (`__commonJS({ "<path>" ... })`), and when dependency directories are
- * reached through symlinks those paths resolve outside the build root
- * (host home/user/temp directories). Strip host-path comment lines and rewrite
- * the host-identifying segment of remaining occurrences (wrapper module keys
- * keep their full tail, so every module key stays unique and the rewrite is
- * behavior-neutral); repo-relative module comments and ordinary code are
+ * reached through symlinks those paths resolve outside the build root (host
+ * home/user/temp directories, or a sibling checkout). Canonicalize escaped
+ * module keys and comments to their node_modules-relative tail, strip
+ * host-path comment lines, and rewrite the host-identifying segment of
+ * remaining occurrences so two machines building the same sources hash
+ * identically no matter where their checkouts or linked dependency trees
+ * live. Keys without a `node_modules/` segment keep their neutralized
+ * `[host]` form; repo-relative module comments and ordinary code are
  * untouched.
  */
 export function sanitizeBundleBytes(contents: Uint8Array): Uint8Array {
   const text = Buffer.from(contents).toString('utf8');
-  if (!HOST_ABS_PATH_PREFIXES.some((prefix) => text.includes(prefix))) {
-    return contents;
+  const canonicalized = text
+    .split('\n')
+    .map((line) => line.replace(ESCAPED_MODULE_KEY_RE, '$1$2node_modules/'))
+    .join('\n');
+  if (!HOST_ABS_PATH_PREFIXES.some((prefix) => canonicalized.includes(prefix))) {
+    if (canonicalized === text) {
+      return contents;
+    }
+    return Buffer.from(canonicalized, 'utf8');
   }
-  const noCommentLeaks = text
+  const noCommentLeaks = canonicalized
     .split('\n')
     .filter((line) => !lineLeaksHostPath(line))
     .join('\n');
-  const sanitized = noCommentLeaks.replace(HOST_USER_SEGMENT_RE, '/[host]/');
+  const neutralized = noCommentLeaks.replace(HOST_USER_SEGMENT_RE, '/[host]/');
+  const sanitized = neutralized
+    .split('\n')
+    .map((line) => line.replace(HOST_MODULE_KEY_RE, '$1$2node_modules/'))
+    .join('\n');
   return Buffer.from(sanitized, 'utf8');
 }
 

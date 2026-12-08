@@ -11,11 +11,13 @@
  * 4. Direct plugin `tsconfig.json`, JSONC + `extends`, and cross-directory
  *    byte-identical determinism.
  * 5. Zero-drift release/artifact identity on `examples/hello` and
- *    `examples/react-first-screen`.
+ *    `examples/react-first-screen`, including an escape layout whose
+ *    node_modules resolves from outside the build root.
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  copyFileSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -818,14 +820,55 @@ test.describe('jsx-build-r8: portable JSX assembly', () => {
         expect(reactAppBytes.toString('utf8').match(/React\.createElement/g) ?? []).toHaveLength(0);
 
         // When node_modules is a real local install (not a cross-repo symlink), assert exact canonical releaseId.
+        // The pin is updated only for deliberate release-surface changes: commit 889f58c added SRI
+        // integrity attributes to the assembled index HTML, which changed the release identity
+        // (sha256:258410e0... -> sha256:c440e3bb...) without touching any bundled artifact.
         if (!lstatSync(RFS_NODE_MODULES).isSymbolicLink()) {
           expect(rfs1.releaseId).toBe(
-            'sha256:258410e0b2923bdfd9b9f4098cd7acba968cbd25d9cb1dc39b06655e7ad59529',
+            'sha256:c440e3bba9e07c1eb59c99cc129415a52d70f30fe5938f69a12507635a07c340',
           );
           expect(reactAppArtifact.digest).toBe(
             'sha256:d0213885c06046c58eb388375e112492d06ad4057fe15182b59a567be8e05359',
           );
         }
+
+        // Escape-layout identity: build the same example from a synthesized workspace whose
+        // node_modules resolves back into this repo's install, so esbuild renders every React
+        // module path as a `../` climb that escapes the build root. The climb length and the
+        // directory tail in between vary with the machine's checkout location, so the bundle
+        // would hash differently per machine unless sanitizeBundleBytes canonicalizes escaped
+        // module keys to their node_modules-relative tail. The pinned digest below is
+        // machine-independent: it was reproduced byte-identically from two checkouts at
+        // different absolute paths with two different process working directories.
+        const escapeDir = path.join(tmp, 'escape-workspace');
+        mkdirSync(escapeDir, { recursive: true });
+        symlinkSync(RFS_NODE_MODULES, path.join(escapeDir, 'node_modules'));
+        for (const fileName of ['app.json', 'tsconfig.json', 'package.json']) {
+          copyFileSync(path.join(RFS_DIR, fileName), path.join(escapeDir, fileName));
+        }
+        const escapePluginDirs: Record<string, string> = {};
+        for (const [pluginId, pluginRel] of Object.entries({
+          'react-first-screen-shell': 'shell',
+          'react-first-screen-client': 'client',
+          'react-first-screen-deferred': 'deferred',
+          'react-first-screen-host': 'host',
+        })) {
+          cpSync(path.join(RFS_DIR, pluginRel), path.join(escapeDir, pluginRel), {
+            recursive: true,
+          });
+          escapePluginDirs[pluginId] = path.join(escapeDir, pluginRel);
+        }
+        const escape = await buildApp({
+          appJsonPath: path.join(escapeDir, 'app.json'),
+          workDir: path.join(tmp, 'escape-work'),
+          pluginDirs: escapePluginDirs,
+        });
+        const escapeReactAppArtifact = escape.lock.artifacts.find(
+          (a) => a.role === 'view-module:react-app',
+        )!;
+        expect(escapeReactAppArtifact.digest).toBe(
+          'sha256:da8cb32bffda8f231781f384a96c70d17b7c39df4231b4131ac41f8190dc1667',
+        );
       }
     } finally {
       rmSync(tmp, { recursive: true, force: true });

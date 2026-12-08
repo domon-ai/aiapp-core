@@ -183,6 +183,15 @@ test.describe('P20-C: zero path leakage on the dispatch log face', () => {
         'var require_react = __commonJS({',
         '  "../../../../../../../home/alice/repos/app/p/node_modules/react/cjs/react.development.js"(exports) {',
         '    exports.a = 1;',
+        '  },',
+        '  "/home/alice/repos/app/p/node_modules/react/index.js"(exports) {',
+        '    exports.b = 2;',
+        '  },',
+        '  "../../../tmp/cache/p/node_modules/react/jsx-runtime.js"(exports) {',
+        '    exports.c = 3;',
+        '  },',
+        '  "../../../../../../home/alice/repos/app/p/src/util.js"(exports) {',
+        '    exports.d = 4;',
         '  }',
         '});',
         'export { a };',
@@ -197,10 +206,20 @@ test.describe('P20-C: zero path leakage on the dispatch log face', () => {
       '// node_modules/.pnpm/clsx@2/dist/clsx.mjs',
     );
     expect(out, 'code survives').toContain('const note = "plain code stays";');
-    expect(out, 'wrapper structure survives with a neutralized key').toContain(
+    expect(out, 'wrapper structure survives with a canonical key').toContain(
       'var require_react = __commonJS({',
     );
-    expect(out).toContain('[host]/repos/app/p/node_modules/react/cjs/react.development.js');
+    expect(out).toContain('"node_modules/react/cjs/react.development.js"(exports)');
+    expect(out, 'absolute host keys canonicalize identically').toContain(
+      '"node_modules/react/index.js"(exports)',
+    );
+    expect(out, 'tmp-anchored keys canonicalize identically').toContain(
+      '"node_modules/react/jsx-runtime.js"(exports)',
+    );
+    expect(out, 'non-node_modules keys keep the neutralized form').toContain(
+      '[host]/repos/app/p/src/util.js',
+    );
     expect(out).toContain('exports.a = 1;');
+    expect(out).toContain('exports.d = 4;');
   });
 });
