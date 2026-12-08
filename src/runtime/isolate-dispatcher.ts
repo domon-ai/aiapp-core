@@ -76,15 +76,19 @@ export type IsolateWorkerBinder = (
   policy: IsolateExecutionPolicy,
 ) => Promise<IsolateWorkerConfig>;
 
+export const DEFAULT_MAX_ISOLATE_RESPONSE_BYTES = 1024 * 1024;
+
 export interface PluginIsolateDispatcherDeps {
   readonly loader: LoaderPlugin;
   readonly bindWorker: IsolateWorkerBinder;
   readonly timeoutMs?: number;
+  readonly maxResponseBytes?: number;
 }
 
 export interface IsolateDispatchOptions {
   readonly signal?: AbortSignal;
   readonly timeoutMs?: number;
+  readonly maxResponseBytes?: number;
 }
 
 export type IsolateDispatchOutcome =
@@ -106,6 +110,83 @@ export interface PluginIsolateDispatcher {
 }
 
 const ISOLATE_ORIGIN = 'https://isolate.invalid';
+const isolateUtf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+class IsolateResponseBoundaryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'IsolateResponseBoundaryError';
+  }
+}
+
+async function readBoundedIsolateResponseText(
+  response: Response,
+  maxBytes: number,
+): Promise<string> {
+  const rawLength = response.headers.get('content-length');
+  if (rawLength !== null) {
+    const trimmed = rawLength.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new IsolateResponseBoundaryError(
+        `aiapp-core: isolate response carries invalid content-length "${rawLength}"`,
+      );
+    }
+    const declared = Number(trimmed);
+    if (!Number.isSafeInteger(declared) || declared > maxBytes) {
+      throw new IsolateResponseBoundaryError(
+        `aiapp-core: isolate response exceeds max ${String(maxBytes)} bytes`,
+      );
+    }
+  }
+
+  if (response.body === null) {
+    const buf = new Uint8Array(await response.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new IsolateResponseBoundaryError(
+        `aiapp-core: isolate response exceeds max ${String(maxBytes)} bytes`,
+      );
+    }
+    try {
+      return isolateUtf8Decoder.decode(buf);
+    } catch {
+      throw new IsolateResponseBoundaryError('aiapp-core: isolate response is not valid UTF-8');
+    }
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value !== undefined) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new IsolateResponseBoundaryError(
+            `aiapp-core: isolate response exceeds max ${String(maxBytes)} bytes`,
+          );
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return isolateUtf8Decoder.decode(combined);
+  } catch {
+    throw new IsolateResponseBoundaryError('aiapp-core: isolate response is not valid UTF-8');
+  }
+}
 
 export function createPluginIsolateDispatcher(
   deps: PluginIsolateDispatcherDeps,
@@ -192,6 +273,10 @@ export function createPluginIsolateDispatcher(
         const target = `${ISOLATE_ORIGIN}/${parsed.service}`;
         const requestBody = canonicalJson(parsed.input);
 
+        const maxResponseBytes =
+          options?.maxResponseBytes ??
+          deps.maxResponseBytes ??
+          DEFAULT_MAX_ISOLATE_RESPONSE_BYTES;
         const fetchTask = (async (): Promise<{ status: number; body: string }> => {
           const response = await isolate.entrypoint.getEntrypoint().fetch(
             new Request(target, {
@@ -201,7 +286,7 @@ export function createPluginIsolateDispatcher(
               signal: controller.signal,
             }),
           );
-          const body = await response.text();
+          const body = await readBoundedIsolateResponseText(response, maxResponseBytes);
           return { status: response.status, body };
         })();
         fetchTask.catch(() => {});
@@ -209,12 +294,15 @@ export function createPluginIsolateDispatcher(
         let result: { status: number; body: string };
         try {
           result = await Promise.race([fetchTask, abortPromise]);
-        } catch {
+        } catch (err) {
           if (timedOut) {
             throw new Error(`aiapp-core: isolate dispatch timed out after ${String(effectiveTimeoutMs)}ms`);
           }
           if (abortedBySignal || externalSignal?.aborted) {
             throw new Error('aiapp-core: isolate dispatch aborted');
+          }
+          if (err instanceof IsolateResponseBoundaryError) {
+            throw err;
           }
           throw new Error('aiapp-core: isolate execution failed');
         }

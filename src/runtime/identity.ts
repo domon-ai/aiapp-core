@@ -69,6 +69,9 @@ export function mintSyntheticSessionToken(
   return `${payloadB64}.${sigB64}`;
 }
 
+const MAX_SYNTHETIC_TOKEN_BYTES = 16 * 1024;
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /**
  * Verify an HMAC-SHA256 signed synthetic session token using timing-safe comparison.
  * Returns null for any missing, malformed, forged, or tampered token.
@@ -78,6 +81,7 @@ export function verifySyntheticSessionToken(
   secret: string = DEFAULT_LOCAL_SYNTHETIC_SECRET,
 ): SyntheticUser | null {
   if (typeof token !== 'string' || token.length === 0) return null;
+  if (Buffer.byteLength(token, 'utf8') > MAX_SYNTHETIC_TOKEN_BYTES) return null;
   if (typeof secret !== 'string' || secret.length === 0) return null;
 
   const dotIdx = token.indexOf('.');
@@ -104,6 +108,11 @@ export function verifySyntheticSessionToken(
 
   if (!isPlainRecord(parsed)) {
     return null;
+  }
+  for (const key of Object.getOwnPropertyNames(parsed)) {
+    if (FORBIDDEN_PROTO_KEYS.has(key)) {
+      return null;
+    }
   }
   const userId = parsed['id'];
   if (typeof userId !== 'string' || userId.length === 0) {

@@ -69,7 +69,18 @@ export function parseJsonText(text: string, file: string, what: string): unknown
   return parsed;
 }
 
-function stableStringify(value: unknown, indent: string, where: string): string {
+function stableStringify(
+  value: unknown,
+  indent: string,
+  where: string,
+  depth: number,
+  ancestors: Set<object>,
+): string {
+  if (depth > MAX_REPRO_JSON_DEPTH) {
+    throw new ContractError(
+      `stableJsonStringify: exceeds max JSON nesting depth (${String(MAX_REPRO_JSON_DEPTH)}) at ${where}`,
+    );
+  }
   if (value === null) return 'null';
   switch (typeof value) {
     case 'boolean':
@@ -88,9 +99,20 @@ function stableStringify(value: unknown, indent: string, where: string): string 
       throw new ContractError(`stableJsonStringify: ${typeof value} is not JSON-serializable at ${where}`);
   }
   if (Array.isArray(value)) {
+    if (ancestors.has(value)) {
+      throw new ContractError(`stableJsonStringify: circular reference at ${where}`);
+    }
     if (value.length === 0) return '[]';
-    const items = value.map((item, index) => `${indent}  ${stableStringify(item, `${indent}  `, `${where}[${index}]`)}`);
-    return `[\n${items.join(',\n')}\n${indent}]`;
+    ancestors.add(value);
+    try {
+      const items = value.map(
+        (item, index) =>
+          `${indent}  ${stableStringify(item, `${indent}  `, `${where}[${index}]`, depth + 1, ancestors)}`,
+      );
+      return `[\n${items.join(',\n')}\n${indent}]`;
+    } finally {
+      ancestors.delete(value);
+    }
   }
   if (!isPlainRecord(value)) {
     throw new ContractError(`stableJsonStringify: only plain objects are serializable at ${where}`);
@@ -99,6 +121,9 @@ function stableStringify(value: unknown, indent: string, where: string): string 
   if (proto !== Object.prototype && proto !== null) {
     throw new ContractError(`stableJsonStringify: only plain objects are serializable at ${where}`);
   }
+  if (ancestors.has(value)) {
+    throw new ContractError(`stableJsonStringify: circular reference at ${where}`);
+  }
   for (const key of Object.getOwnPropertyNames(value)) {
     if (POLLUTION_KEYS.has(key)) {
       throw new ContractError(`stableJsonStringify: prototype-pollution key "${key}" at ${where}`);
@@ -106,13 +131,21 @@ function stableStringify(value: unknown, indent: string, where: string): string 
   }
   const keys = Object.keys(value);
   if (keys.length === 0) return '{}';
-  const parts = keys
-    .sort()
-    .map((key) => `${indent}  ${JSON.stringify(key)}: ${stableStringify(value[key], `${indent}  `, `${where}.${key}`)}`);
-  return `{\n${parts.join(',\n')}\n${indent}}`;
+  ancestors.add(value);
+  try {
+    const parts = keys
+      .sort()
+      .map(
+        (key) =>
+          `${indent}  ${JSON.stringify(key)}: ${stableStringify(value[key], `${indent}  `, `${where}.${key}`, depth + 1, ancestors)}`,
+      );
+    return `{\n${parts.join(',\n')}\n${indent}}`;
+  } finally {
+    ancestors.delete(value);
+  }
 }
 
 /** Byte-stable two-space serialization with recursively sorted object keys. */
 export function stableJsonStringify(value: unknown): string {
-  return stableStringify(value, '', 'root');
+  return stableStringify(value, '', 'root', 0, new Set<object>());
 }
