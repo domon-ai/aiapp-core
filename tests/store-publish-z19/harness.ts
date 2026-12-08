@@ -12,9 +12,9 @@ import { resolveActiveEntry } from '../../src/runtime/catalog.js';
 import { repoRoot } from '../helpers/modules.js';
 
 export const EXPECTED_V1_RELEASE_ID =
-  'sha256:d072378ff82b1cca01495dc7aa8e77759afc23cacf63267f99204f4d0d4fcf6d';
+  'sha256:41d5622f9f534c06a46d6aea6b82380a6e414511f63a0a789854c1a2324bfa01';
 export const EXPECTED_V2_RELEASE_ID =
-  'sha256:74a9a939615c63d38d8f77f8f0bd4a2a0a43d68065a5ca59a6b332abe4a31eb8';
+  'sha256:708ad19a7bb1e6e4ee1f1ddc6d9cb73575638c2241a14d5f5b1c932ef05e677c';
 export const DEFAULT_CANDIDATES_MANIFEST =
   '/tmp/aiapp-store-core-pilot-20261202/evidence/z19/candidates.json';
 

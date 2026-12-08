@@ -133,7 +133,7 @@ test.describe('Epoch 2 Wave 1: artifact hygiene, W15 public-detail discovery, an
       { kind: 'host_path_leak', path: 'tmp-leak.txt', leakedPrefix: '/tmp/' },
     ]);
     expect(() => verifyWorkDirArtifacts(detailWorkDir)).toThrow(ContractError);
-    expect(() => verifyWorkDirArtifacts(detailWorkDir)).toThrow(/host_path_leak: tmp-leak\.txt \(\/tmp\/\)/);
+    expect(() => verifyWorkDirArtifacts(detailWorkDir)).toThrow(/host_path_leak: tmp-leak\.txt \(<host-path>\)/);
   });
 
   test('2. W15 cross-app public-detail immutable digest discovery over real buildApp, dual-origin HTTP, and revocation', async () => {

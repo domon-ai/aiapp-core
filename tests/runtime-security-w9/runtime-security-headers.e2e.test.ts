@@ -145,7 +145,7 @@ function makeEchoGateway(calls: string[]): LoaderGateway {
       calls.push(req.service);
       return {
         status: 200,
-        body: JSON.stringify({ ok: true, service: req.service, input: req.input }),
+        body: JSON.stringify({ ok: true, service: req.service }),
         loaderGets: 1,
         loaderBinds: 1,
         codeFetches: 1,

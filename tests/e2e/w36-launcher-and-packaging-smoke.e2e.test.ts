@@ -130,10 +130,6 @@ test.describe('Epoch 2 Wave 22: launcher port release and sharedExternals worker
     const appJson = join(scratch, 'rfs.app.json');
     rewriteAppConfig(join(REACT_FS_DIR, 'app.json'), appJson, {
       domains: [origin],
-      sharedExternals: {
-        react: '19.3.1',
-        'react-dom': '19.3.1',
-      },
     });
 
     const built = await buildApp({

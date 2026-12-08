@@ -308,12 +308,12 @@ export function apply(ctx: { provide(key: string, value: unknown): void }): void
       });
 
       const res = await request.post(`${srv.origin}/host/greet`, { data: { name: 'leak' } });
-      expect(res.status(), '子 Worker 外网 fetch 应被拒绝并返回 500').toBe(500);
+      expect(res.status(), '子 Worker 外网 fetch 应被拒绝并返回 502 upstream_dispatch_error').toBe(502);
       const bodyText = await res.text();
       expect(
-        bodyText,
-        `外网拒绝信息应包含 "not permitted to access the internet"，实际：${bodyText}`,
-      ).toContain('not permitted to access the internet');
+        JSON.parse(bodyText),
+        `外网拒绝应返回 fail-closed envelope { error: "upstream_dispatch_error" }，实际：${bodyText}`,
+      ).toEqual({ error: 'upstream_dispatch_error' });
     } finally {
       if (srv) await srv.close().catch(() => {});
       await expectPortBindable(port);
