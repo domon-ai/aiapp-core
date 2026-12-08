@@ -11,7 +11,7 @@
 //   unparseable `releases.lock_json`).
 // - Returns raw catalog facts only; performs no current/historical impact
 //   classification (delegated to Z172) and never fabricates missing fields.
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import type { ExportDependencyDecl } from '../../contracts/index.js';
 import type {
@@ -622,8 +622,8 @@ export function readExportImpact(input: ExportImpactReadInput): ExportImpactRead
   }
 
   try {
-    const st = statSync(dbPath);
-    if (!st.isFile()) {
+    const st = lstatSync(dbPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
       return makeErrorResult('db-missing', `catalog database path is not a regular file: ${dbPath}`);
     }
   } catch (err) {

@@ -209,7 +209,7 @@ export function parsePluginManifest(input: unknown): PluginManifest {
       : parseManifestSharedExternals(root.sharedExternals, 'plugin.json.sharedExternals');
 
   const exportsRaw = expectObject(root.exports, 'plugin.json.exports');
-  const names = Object.keys(exportsRaw);
+  const names = Object.getOwnPropertyNames(exportsRaw);
   if (names.length === 0) {
     throw new ContractError('plugin.json.exports: must be a non-empty object');
   }
@@ -1357,9 +1357,12 @@ export function parseBuildInfo(input: unknown): BuildInfo {
   const builtAt = expectNonEmptyString(root.builtAt, 'build-info.builtAt');
   const pluginDirsRaw = expectObject(root.pluginDirs, 'build-info.pluginDirs');
   const pluginDirs: Record<string, string> = {};
-  for (const id of Object.keys(pluginDirsRaw)) {
+  for (const id of Object.getOwnPropertyNames(pluginDirsRaw)) {
     if (id.length === 0) {
       throw new ContractError('build-info.pluginDirs: plugin ids must be non-empty strings');
+    }
+    if (id === '__proto__' || id === 'constructor' || id === 'prototype') {
+      throw new ContractError(`build-info.pluginDirs: forbidden plugin id ${JSON.stringify(id)}`);
     }
     pluginDirs[id] = expectNonEmptyString(pluginDirsRaw[id], `build-info.pluginDirs["${id}"]`);
   }

@@ -126,7 +126,7 @@ function readKeystore(value: unknown, where = 'release manifest keystore'): Rele
     const record = expectObject(value, where);
     expectKnownFields(record, where, ['keys']);
     const keysRaw = expectObject(record['keys'], `${where}.keys`);
-    const ids = Object.keys(keysRaw);
+    const ids = Object.getOwnPropertyNames(keysRaw);
     if (ids.length === 0) {
       throw new ContractError(`${where}.keys: must carry at least one source key`);
     }

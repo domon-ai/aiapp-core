@@ -737,7 +737,7 @@ export function verifyExecutionModulesAgainstIdentity(
     expectedByName.set(mod.name, mod);
   }
 
-  const actualKeys = Object.keys(actualRecord);
+  const actualKeys = Object.getOwnPropertyNames(actualRecord);
   for (const rawKey of actualKeys) {
     const canonicalKey = expectCanonicalRelativePath(
       rawKey,

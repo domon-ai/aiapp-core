@@ -1397,7 +1397,7 @@ function parseStagingOAuthConfig(args: {
       );
     }
     const familiesObj = expectObject(obj['registeredFamilies'], `${where}.registeredFamilies`);
-    for (const key of Object.keys(familiesObj)) {
+    for (const key of Object.getOwnPropertyNames(familiesObj)) {
       if (!isManagedOAuthFamily(key)) {
         throw new ContractError(
           `${where}.registeredFamilies: unknown managed OAuth family ${fmt(key)}`,
@@ -2020,7 +2020,7 @@ export function parseStagingTopology(
   where = 'stagingTopology',
 ): StagingTopologyContract {
   const root = expectObject(input, where);
-  for (const key of Object.keys(root)) {
+  for (const key of Object.getOwnPropertyNames(root)) {
     if (!ALLOWED_TOPOLOGY_ROOT_KEYS.has(key)) {
       throw new ContractError(
         `${where}.${key}: unknown topology key (allowed: schemaVersion, environment, baseDomain, ssoIssuerOrigin, ssoIssuerUrl, repos, topologyDigest)`,
@@ -2066,7 +2066,7 @@ export function parseStagingTopology(
   }
 
   const reposObj = expectObject(root['repos'], `${where}.repos`);
-  for (const key of Object.keys(reposObj)) {
+  for (const key of Object.getOwnPropertyNames(reposObj)) {
     if (!isStagingRepoId(key)) {
       throw new ContractError(`${where}.repos: unknown repoId ${fmt(key)}`);
     }
@@ -3290,7 +3290,7 @@ export function auditRepoConfigAgainstTopology(args: {
     ...repo.bindings.forbiddenPlaintextVars,
     ...repo.bindings.secrets.map((entry) => entry.key),
   ]);
-  for (const key of Object.keys(varsObj)) {
+  for (const key of Object.getOwnPropertyNames(varsObj)) {
     if (forbiddenSet.has(key) || FORBIDDEN_PLAINTEXT_VAR_KEY_RE.test(key)) {
       pushIssue({
         kind: 'forbidden-plaintext-var',
