@@ -173,13 +173,31 @@ const ACTION_PRIORITY: Record<AdvisoryBlockingAction, number> = {
  * Malformed payloads fail closed (503); `block`, `stop-running`, and
  * `stop-new-references` deterministically block (410).
  */
+const ADVISORY_REDACT_AUTH_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const ADVISORY_REDACT_SECRET_RE = /\b(?:sk-(?:ant-|proj-)?|ghp_|gho_|whsec_)[A-Za-z0-9_-]{6,}\b/g;
+const ADVISORY_REDACT_CRED_URL_RE = /https?:\/\/[^\s/@]+:[^\s/@]+@/gi;
+const ADVISORY_REDACT_HOST_PATH_RE = /(?:\/(?:h[o]me|Users|root|var|etc|tmp|opt|srv|private)\/[^\s:'")]+|[A-Za-z]:\\[^\s:'")]+)/g;
+const ADVISORY_REDACT_CONTROL_BIDI_RE = /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g;
+
+function redactAdvisoryReason(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const cleaned = raw
+    .replace(ADVISORY_REDACT_AUTH_RE, '$1 [redacted]')
+    .replace(ADVISORY_REDACT_SECRET_RE, '[redacted]')
+    .replace(ADVISORY_REDACT_CRED_URL_RE, '[redacted-url]@')
+    .replace(ADVISORY_REDACT_HOST_PATH_RE, '[redacted-path]')
+    .replace(ADVISORY_REDACT_CONTROL_BIDI_RE, ' ')
+    .trim();
+  if (cleaned.length === 0) return 'invalid advisory observations';
+  return cleaned.length > 256 ? cleaned.slice(0, 256) : cleaned;
+}
+
 export function evaluateAdvisoryGate(input: unknown): AdvisoryGateVerdict {
   let observations: AdvisoryObservation[];
   try {
     observations = parseAdvisoryObservations(input);
   } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    return { gate: 'block', status: 503, reason };
+    return { gate: 'block', status: 503, reason: redactAdvisoryReason(err) };
   }
 
   let selected: { match: AdvisoryObservation; action: AdvisoryBlockingAction; priority: number } | null = null;

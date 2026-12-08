@@ -177,6 +177,17 @@ const WORKERD_LEGACY_WRAPPER_SOURCE = `export default {
     } catch {
       return Response.json({ error: 'malformed service path' }, { status: 400 });
     }
+    const redactErr = (err) => {
+      const raw = (err && err.message) || String(err);
+      return raw
+        .replace(/\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 [redacted]')
+        .replace(/\\b(?:sk-(?:ant-|proj-)?|ghp_|gho_|whsec_)[A-Za-z0-9_-]{6,}\\b/g, '[redacted]')
+        .replace(/https?:\\/\\/[^\\s/@]+:[^\\s/@]+@/gi, '[redacted-url]@')
+        .replace(/(?:\\/(?:h[o]me|Users|root|var|etc|tmp|opt|srv|private)\\/[^\\s:'")]+|[A-Za-z]:\\\\[^\\s:'")]+)/g, '[redacted-path]')
+        .replace(/[\\u0000-\\u001f\\u007f\\u202a-\\u202e\\u2066-\\u2069]/g, ' ')
+        .trim()
+        .slice(0, 256);
+    };
     let host;
     try {
       const mod = await import('./host.js');
@@ -186,7 +197,7 @@ const WORKERD_LEGACY_WRAPPER_SOURCE = `export default {
         {
           error:
             'host bundle violates the HostModule contract: default export must expose a "services" record (artifact import failed: ' +
-            ((err && err.message) || String(err)) +
+            redactErr(err) +
             ')',
         },
         { status: 500 },
@@ -256,7 +267,7 @@ const WORKERD_LEGACY_WRAPPER_SOURCE = `export default {
       return Response.json(result);
     } catch (err) {
       return Response.json(
-        { error: 'host service error: ' + ((err && err.message) || String(err)) },
+        { error: 'host service error: ' + redactErr(err) },
         { status: 500 },
       );
     } finally {
@@ -329,12 +340,24 @@ export default {
       }
     }
 
+    const redactErr = (err) => {
+      const raw = (err && err.message) || String(err);
+      return raw
+        .replace(/\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 [redacted]')
+        .replace(/\\b(?:sk-(?:ant-|proj-)?|ghp_|gho_|whsec_)[A-Za-z0-9_-]{6,}\\b/g, '[redacted]')
+        .replace(/https?:\\/\\/[^\\s/@]+:[^\\s/@]+@/gi, '[redacted-url]@')
+        .replace(/(?:\\/(?:h[o]me|Users|root|var|etc|tmp|opt|srv|private)\\/[^\\s:'")]+|[A-Za-z]:\\\\[^\\s:'")]+)/g, '[redacted-path]')
+        .replace(/[\\u0000-\\u001f\\u007f\\u202a-\\u202e\\u2066-\\u2069]/g, ' ')
+        .trim()
+        .slice(0, 256);
+    };
+
     let plugin;
     try {
       plugin = await import('./host.js');
     } catch (err) {
       return Response.json(
-        { error: 'dsh plugin import failed: ' + ((err && err.message) || String(err)) },
+        { error: 'dsh plugin import failed: ' + redactErr(err) },
         { status: 500 },
       );
     }
@@ -383,14 +406,14 @@ export default {
                 error: 'host_unsupported',
                 host: err.host || 'cloudflare-workers',
                 capability: err.capability || 'device-fs',
-                message: (err && err.message) || String(err),
+                message: redactErr(err),
                 dshKernel,
               },
               { status: 501 },
             );
           }
           return Response.json(
-            { error: 'host service error: ' + ((err && err.message) || String(err)) },
+            { error: 'host service error: ' + redactErr(err) },
             { status: 500 },
           );
         }
