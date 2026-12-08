@@ -41,7 +41,7 @@
 // line on failure. Verification never merges divergent sources: agreement is
 // the gate's canonical equality, nothing else.
 
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -201,9 +201,12 @@ function collectManifestFiles(inputPaths: readonly string[], keystorePath: strin
   const visit = (path: string): FailurePayload | undefined => {
     let stats;
     try {
-      stats = statSync(path);
+      stats = lstatSync(path);
     } catch (err) {
       return invalidInput(`cannot access input path ${path}: ${messageOf(err)}`);
+    }
+    if (stats.isSymbolicLink()) {
+      return invalidInput(`refusing symlink input path ${path}`);
     }
     if (stats.isDirectory()) {
       let names: string[];

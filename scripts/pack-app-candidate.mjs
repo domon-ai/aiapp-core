@@ -357,9 +357,17 @@ export function verifyCandidateDir(candidateDir) {
   if (!existsSync(absCandidateDir)) {
     throw new Error(`candidate directory does not exist: ${absCandidateDir}`);
   }
+  const dirStat = lstatSync(absCandidateDir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`candidate directory must be a real directory (symlinks are forbidden): ${absCandidateDir}`);
+  }
   const manifestPath = join(absCandidateDir, 'candidate.json');
   if (!existsSync(manifestPath)) {
     throw new Error(`candidate.json is missing in ${absCandidateDir}`);
+  }
+  const manifestStat = lstatSync(manifestPath);
+  if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) {
+    throw new Error(`candidate.json must be a regular file (symlinks are forbidden): ${manifestPath}`);
   }
 
   let manifest;
