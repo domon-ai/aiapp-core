@@ -57,6 +57,7 @@ import {
 } from '../src/runtime/identity.js';
 import type { SyntheticUser } from '../src/runtime/identity.js';
 import type { LoaderDispatchRequest, LoaderGateway } from '../src/runtime/loader/index.js';
+import { parseConfiguredPortBand, pickPort } from './helpers/pickPort.js';
 
 const APP_ID = 'w13-release-session';
 const ENVIRONMENT = 'local';
@@ -177,10 +178,11 @@ async function createGateFixture(): Promise<GateFixture> {
   runMigrations(dbPath);
 
   const dispatchCalls: string[] = [];
+  const gatePort = parseConfiguredPortBand() ? await pickPort() : GATE_PORT;
   const server = await startDevServer({
     dbPath,
     workDir,
-    port: GATE_PORT,
+    port: gatePort,
     gateway: makeEchoGateway(dispatchCalls),
   });
   const domains = [server.origin];

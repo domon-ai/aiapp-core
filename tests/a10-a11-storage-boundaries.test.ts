@@ -10,6 +10,7 @@ import { activateRelease, initHello, prepareActivation, rollbackRelease, runMigr
 import { resolvePageReleaseLock, verifyPageRelease } from '../src/runtime/catalog.js';
 import { startDevServer, type DevServer } from '../src/runtime/entry.js';
 import { createLoaderGateway } from '../src/runtime/loader/index.js';
+import { parseConfiguredPortBand, pickPort, releasePorts } from './helpers/pickPort.js';
 
 function sha256(content: string): { digest: Digest; bytes: Buffer } {
   const bytes = Buffer.from(content, 'utf8');
@@ -145,7 +146,7 @@ test.describe('A10 multi-version diagnostics and APP_STORAGE scoped boundaries',
       mkdirSync(join(workDir, 'artifacts'), { recursive: true });
       const hex = html.digest.slice('sha256:'.length);
       writeFileSync(join(workDir, 'artifacts', hex), html.bytes);
-      const port = 19703;
+      const port = parseConfiguredPortBand() ? await pickPort() : 19703;
       const origin = `http://127.0.0.1:${port}`;
       const lock = parseCompositionLock({
         schemaVersion: 1,
@@ -167,7 +168,11 @@ test.describe('A10 multi-version diagnostics and APP_STORAGE scoped boundaries',
       const res = await fetch(`${server.origin}/`);
       expect(res.status).toBe(500);
     } finally {
-      if (server !== undefined) await server.close().catch(() => {});
+      if (server !== undefined) {
+        const boundPort = server.port;
+        await server.close().catch(() => {});
+        releasePorts(boundPort);
+      }
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -207,7 +212,7 @@ test.describe('A10 multi-version diagnostics and APP_STORAGE scoped boundaries',
 
     try {
       runMigrations(dbPath);
-      const port = 19703;
+      const port = parseConfiguredPortBand() ? await pickPort() : 19703;
       const origin = `http://127.0.0.1:${port}`;
       const shell = sha256('<!doctype html><html><body>shell</body></html>\n');
       const guide = sha256('<!doctype html><html><body>guide</body></html>\n');
@@ -301,7 +306,7 @@ test.describe('A10 multi-version diagnostics and APP_STORAGE scoped boundaries',
 
     try {
       runMigrations(dbPath);
-      const port = 19703;
+      const port = parseConfiguredPortBand() ? await pickPort() : 19703;
       const origin = `http://127.0.0.1:${port}`;
       const shell = sha256('<!doctype html><html><body>shell</body></html>\n');
       const detail = sha256('<!doctype html><html><body>detail</body></html>\n');

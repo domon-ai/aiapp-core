@@ -19,6 +19,7 @@ import { startStorePublishServer } from '../src/control/store-publish/server.js'
 import type { StorePublishServer } from '../src/control/store-publish/server.js';
 import { loadZ19Candidates } from './store-publish-z19/harness.js';
 import type { LoadedCandidates } from './store-publish-z19/harness.js';
+import { parseConfiguredPortBand } from './helpers/pickPort.js';
 
 const APP_ID = 'hello';
 const OTHER_APP_ID = 'other-app';
@@ -95,7 +96,11 @@ async function startRollbackFixture(): Promise<RollbackFixture> {
 
     let bindError: unknown = null;
     let server: StorePublishServer | null = null;
-    for (const port of PORT_CANDIDATES) {
+    const band = parseConfiguredPortBand();
+    const candidatesPorts = band
+      ? Array.from({ length: band.max - band.min + 1 }, (_, i) => band.max - i)
+      : PORT_CANDIDATES;
+    for (const port of candidatesPorts) {
       try {
         server = await startStorePublishServer({
           port,
@@ -119,7 +124,9 @@ async function startRollbackFixture(): Promise<RollbackFixture> {
       }
     }
     if (server === null) {
-      throw new Error(`no free loopback port in 19610-19619: ${String(bindError)}`);
+      throw new Error(
+        `no free loopback port in ${String(candidatesPorts.at(-1))}-${String(candidatesPorts[0])}: ${String(bindError)}`,
+      );
     }
 
     let closed = false;

@@ -72,6 +72,7 @@ import {
   mintSyntheticSessionToken,
 } from '../src/runtime/identity.js';
 import type { SyntheticUser } from '../src/runtime/identity.js';
+import { parseConfiguredPortBand, pickPort } from './helpers/pickPort.js';
 
 const APP_ID = 'w15-advisory-runtime';
 const ENVIRONMENT = 'local';
@@ -313,7 +314,8 @@ test.describe('advisory runtime wiring', () => {
   const storeBox: { current: AdvisoryStore } = { current: createAdvisoryStore() };
 
   test.beforeAll(async () => {
-    fx = await createWiringFixture(MAIN_PORT, storeBox);
+    const mainPort = parseConfiguredPortBand() ? await pickPort() : MAIN_PORT;
+    fx = await createWiringFixture(mainPort, storeBox);
   });
 
   test.afterAll(async () => {
@@ -527,10 +529,14 @@ test.describe('advisory runtime wiring', () => {
     mkdirSync(join(workDir, 'artifacts'), { recursive: true });
     runMigrations(dbPath);
 
+    const throwingPort = parseConfiguredPortBand() ? await pickPort() : THROWING_PORT;
+    const unsafePort = parseConfiguredPortBand()
+      ? await pickPort({ exclude: new Set([throwingPort]) })
+      : UNSAFE_ID_PORT;
     const throwing = await startDevServer({
       dbPath,
       workDir,
-      port: THROWING_PORT,
+      port: throwingPort,
       gateway: makeEchoGateway([]),
       findAdvisories: () => {
         throw new Error('observer exploded');
@@ -540,7 +546,7 @@ test.describe('advisory runtime wiring', () => {
     const unsafe = await startDevServer({
       dbPath,
       workDir,
-      port: UNSAFE_ID_PORT,
+      port: unsafePort,
       gateway: makeEchoGateway([]),
       findAdvisories: advisoryObserverFromStore({ store: () => unsafeBox.current, now: () => FIXED_NOW }),
     });

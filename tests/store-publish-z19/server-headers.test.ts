@@ -5,6 +5,7 @@ import { expect, test } from '@playwright/test';
 
 import { startStorePublishServer, STORE_PUBLISH_MAX_BODY_BYTES } from '../../src/control/store-publish/server.js';
 import type { StorePublishBackend, StorePublishSuccess } from '../../src/control/store-publish/server.js';
+import { parseConfiguredPortBand } from '../helpers/pickPort.js';
 
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'x-content-type-options': 'nosniff',
@@ -50,7 +51,11 @@ test('every store-publish HTTP response carries the standard security headers', 
   let server = null;
   try {
     let bindError: unknown = null;
-    for (const port of PORT_CANDIDATES) {
+    const band = parseConfiguredPortBand();
+    const candidatesPorts = band
+      ? Array.from({ length: band.max - band.min + 1 }, (_, i) => band.max - i)
+      : PORT_CANDIDATES;
+    for (const port of candidatesPorts) {
       try {
         server = await startStorePublishServer({
           port,
@@ -71,7 +76,10 @@ test('every store-publish HTTP response carries the standard security headers', 
         bindError = err;
       }
     }
-    expect(server, `no free port in ${String(PORT_CANDIDATES[0])}-${String(PORT_CANDIDATES.at(-1))}: ${String(bindError)}`).not.toBeNull();
+    expect(
+      server,
+      `no free port in ${String(candidatesPorts[0])}-${String(candidatesPorts.at(-1))}: ${String(bindError)}`,
+    ).not.toBeNull();
     const store = server!;
     const base = store.url;
     const auth = { 'x-store-identity': 'hdr-probe', 'x-store-token': 'hdr-token' };

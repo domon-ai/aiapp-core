@@ -50,6 +50,7 @@ import {
 } from '../src/runtime/frame-policy.js';
 import { startDevServer, type DevServer } from '../src/runtime/entry.js';
 import type { LoaderDispatchRequest, LoaderGateway } from '../src/runtime/loader/index.js';
+import { parseConfiguredPortBand, pickPort } from './helpers/pickPort.js';
 
 const DENY_PORT = 19600;
 const ALLOW_PORT = 19601;
@@ -387,11 +388,15 @@ async function createFrameFixture(): Promise<FrameFixture> {
 
   const echoGateway = makeEchoGateway();
 
-  const serverDeny = await startDevServer({ dbPath, workDir, port: DENY_PORT, gateway: echoGateway });
+  const denyPort = parseConfiguredPortBand() ? await pickPort() : DENY_PORT;
+  const allowPort = parseConfiguredPortBand()
+    ? await pickPort({ exclude: new Set([denyPort]) })
+    : ALLOW_PORT;
+  const serverDeny = await startDevServer({ dbPath, workDir, port: denyPort, gateway: echoGateway });
   const serverAllow = await startDevServer({
     dbPath,
     workDir,
-    port: ALLOW_PORT,
+    port: allowPort,
     gateway: echoGateway,
     frameEmbeddingPolicy: {
       kind: 'allowlist',
@@ -399,8 +404,8 @@ async function createFrameFixture(): Promise<FrameFixture> {
       allowedPaths: [...ALLOWED_PATHS],
     },
   });
-  const originDeny = `http://127.0.0.1:${DENY_PORT}`;
-  const originAllow = `http://127.0.0.1:${ALLOW_PORT}`;
+  const originDeny = `http://127.0.0.1:${denyPort}`;
+  const originAllow = `http://127.0.0.1:${allowPort}`;
   const domains = [originDeny, originAllow];
 
   const artifacts: ArtifactRecord[] = [
@@ -468,30 +473,30 @@ test.describe('W12 frame policy integration', () => {
     const fixture = fx as FrameFixture;
     const host = hostOf(fixture.originDeny);
 
-    const home = await probe(DENY_PORT, 'GET', '/', host);
+    const home = await probe(fixture.serverDeny.port, 'GET', '/', host);
     expect(home.statusCode).toBe(200);
     expect(home.headers['x-frame-options']).toBe('DENY');
     expect(home.headers['content-security-policy']).toBe(FALLBACK_CSP);
     expect(home.rawBody.toString('utf8')).toBe(fixture.indexHtml);
     expect(home.headers['etag']).toMatch(/^"[0-9a-f]{64}"$/);
 
-    const detail = await probe(DENY_PORT, 'GET', '/detail', host);
+    const detail = await probe(fixture.serverDeny.port, 'GET', '/detail', host);
     expect(detail.headers['x-frame-options']).toBe('DENY');
     expect(detail.headers['content-security-policy']).toBe(FALLBACK_CSP);
 
-    const guide = await probe(DENY_PORT, 'GET', GUIDE_PATH, host);
+    const guide = await probe(fixture.serverDeny.port, 'GET', GUIDE_PATH, host);
     expect(guide.statusCode).toBe(200);
     expect(guide.headers['x-frame-options']).toBe('DENY');
     expect(guide.headers['content-security-policy']).toBe(FALLBACK_CSP);
 
-    const asset = await probe(DENY_PORT, 'GET', fixture.clientAssetPath, host);
+    const asset = await probe(fixture.serverDeny.port, 'GET', fixture.clientAssetPath, host);
     expect(asset.headers['x-frame-options']).toBe('DENY');
     expect(asset.headers['content-security-policy']).toBeUndefined();
 
-    const sitemap = await probe(DENY_PORT, 'GET', '/sitemap.xml', host);
+    const sitemap = await probe(fixture.serverDeny.port, 'GET', '/sitemap.xml', host);
     expect(sitemap.headers['x-frame-options']).toBe('DENY');
 
-    const dispatch = await probe(DENY_PORT, 'POST', '/host/greet', host, undefined, '{"pad":"x"}');
+    const dispatch = await probe(fixture.serverDeny.port, 'POST', '/host/greet', host, undefined, '{"pad":"x"}');
     expect(dispatch.statusCode).toBe(200);
     expect(dispatch.headers['x-frame-options']).toBe('DENY');
     expect(dispatch.headers['content-security-policy']).toBeUndefined();
@@ -502,7 +507,7 @@ test.describe('W12 frame policy integration', () => {
     const fixture = fx as FrameFixture;
     const host = hostOf(fixture.originAllow);
 
-    const home = await probe(ALLOW_PORT, 'GET', '/', host);
+    const home = await probe(fixture.serverAllow.port, 'GET', '/', host);
     expect(home.statusCode).toBe(200);
     expect(home.headers['x-frame-options']).toBeUndefined();
     expect(home.headers['content-security-policy']).toBe(RELAXED_CSP);
@@ -511,7 +516,7 @@ test.describe('W12 frame policy integration', () => {
     expect(home.headers['x-content-type-options']).toBe('nosniff');
     expect(home.headers['referrer-policy']).toBe('no-referrer');
 
-    const guide = await probe(ALLOW_PORT, 'GET', GUIDE_PATH, host);
+    const guide = await probe(fixture.serverAllow.port, 'GET', GUIDE_PATH, host);
     expect(guide.statusCode).toBe(200);
     expect(guide.headers['x-frame-options']).toBeUndefined();
     expect(guide.headers['content-security-policy']).toBe(RELAXED_CSP);
@@ -523,31 +528,31 @@ test.describe('W12 frame policy integration', () => {
     const fixture = fx as FrameFixture;
     const host = hostOf(fixture.originAllow);
 
-    const detail = await probe(ALLOW_PORT, 'GET', '/detail', host);
+    const detail = await probe(fixture.serverAllow.port, 'GET', '/detail', host);
     expect(detail.statusCode).toBe(200);
     expect(detail.headers['x-frame-options']).toBe('DENY');
     expect(detail.headers['content-security-policy']).toBe(FALLBACK_CSP);
 
-    const sitemap = await probe(ALLOW_PORT, 'GET', '/sitemap.xml', host);
+    const sitemap = await probe(fixture.serverAllow.port, 'GET', '/sitemap.xml', host);
     expect(sitemap.statusCode).toBe(200);
     expect(sitemap.headers['content-type']).toBe('application/xml; charset=utf-8');
     expect(sitemap.headers['x-frame-options']).toBe('DENY');
     expect(sitemap.headers['content-security-policy']).toBeUndefined();
 
-    const asset = await probe(ALLOW_PORT, 'GET', fixture.clientAssetPath, host);
+    const asset = await probe(fixture.serverAllow.port, 'GET', fixture.clientAssetPath, host);
     expect(asset.headers['x-frame-options']).toBe('DENY');
     expect(asset.headers['content-security-policy']).toBeUndefined();
 
-    const stats = await probe(ALLOW_PORT, 'GET', '/_aiapp/stats', host);
+    const stats = await probe(fixture.serverAllow.port, 'GET', '/_aiapp/stats', host);
     expect(stats.headers['x-frame-options']).toBe('DENY');
     expect(stats.headers['content-security-policy']).toBeUndefined();
 
-    const dispatch = await probe(ALLOW_PORT, 'POST', '/host/greet', host, undefined, '{"pad":"x"}');
+    const dispatch = await probe(fixture.serverAllow.port, 'POST', '/host/greet', host, undefined, '{"pad":"x"}');
     expect(dispatch.statusCode).toBe(200);
     expect(dispatch.headers['x-frame-options']).toBe('DENY');
     expect(dispatch.headers['content-security-policy']).toBeUndefined();
 
-    const miss = await probe(ALLOW_PORT, 'GET', '/no-such-page', host);
+    const miss = await probe(fixture.serverAllow.port, 'GET', '/no-such-page', host);
     expect(miss.statusCode).toBe(404);
     expect(miss.headers['x-frame-options']).toBe('DENY');
   });
@@ -557,11 +562,11 @@ test.describe('W12 frame policy integration', () => {
     const fixture = fx as FrameFixture;
     const host = hostOf(fixture.originAllow);
 
-    const first = await probe(ALLOW_PORT, 'GET', GUIDE_PATH, host);
+    const first = await probe(fixture.serverAllow.port, 'GET', GUIDE_PATH, host);
     expect(first.statusCode).toBe(200);
     const etag = strongEtagOf(first.headers);
 
-    const notModified = await probe(ALLOW_PORT, 'GET', GUIDE_PATH, host, { 'if-none-match': etag });
+    const notModified = await probe(fixture.serverAllow.port, 'GET', GUIDE_PATH, host, { 'if-none-match': etag });
     expect(notModified.statusCode).toBe(304);
     expect(notModified.rawBody.byteLength).toBe(0);
     expect(notModified.headers['etag']).toBe(etag);
@@ -572,13 +577,13 @@ test.describe('W12 frame policy integration', () => {
     expect(notModified.headers['x-content-type-options']).toBe('nosniff');
     expect(notModified.headers['referrer-policy']).toBe('no-referrer');
 
-    const weak = await probe(ALLOW_PORT, 'GET', GUIDE_PATH, host, {
+    const weak = await probe(fixture.serverAllow.port, 'GET', GUIDE_PATH, host, {
       'if-none-match': `W/${etag}`,
     });
     expect(weak.statusCode).toBe(304);
     expect(weak.headers['x-frame-options']).toBeUndefined();
 
-    const stale = await probe(ALLOW_PORT, 'GET', GUIDE_PATH, host, {
+    const stale = await probe(fixture.serverAllow.port, 'GET', GUIDE_PATH, host, {
       'if-none-match': '"0000000000000000000000000000000000000000000000000000000000000000"',
     });
     expect(stale.statusCode).toBe(200);
@@ -591,11 +596,11 @@ test.describe('W12 frame policy integration', () => {
     const fixture = fx as FrameFixture;
     const host = hostOf(fixture.originAllow);
 
-    const first = await probe(ALLOW_PORT, 'GET', '/detail', host);
+    const first = await probe(fixture.serverAllow.port, 'GET', '/detail', host);
     expect(first.statusCode).toBe(200);
     const etag = strongEtagOf(first.headers);
 
-    const notModified = await probe(ALLOW_PORT, 'GET', '/detail', host, { 'if-none-match': etag });
+    const notModified = await probe(fixture.serverAllow.port, 'GET', '/detail', host, { 'if-none-match': etag });
     expect(notModified.statusCode).toBe(304);
     expect(notModified.headers['etag']).toBe(etag);
     expect(notModified.headers['x-frame-options']).toBe('DENY');
@@ -607,7 +612,7 @@ test.describe('W12 frame policy integration', () => {
     const fixture = fx as FrameFixture;
     const host = hostOf(fixture.originAllow);
 
-    const head = await probe(ALLOW_PORT, 'HEAD', GUIDE_PATH, host);
+    const head = await probe(fixture.serverAllow.port, 'HEAD', GUIDE_PATH, host);
     expect(head.statusCode).toBe(200);
     expect(head.rawBody.byteLength).toBe(0);
     expect(head.headers['content-length']).toBe(String(Buffer.byteLength(fixture.guideHtml)));
@@ -621,11 +626,12 @@ test.describe('W12 frame policy integration', () => {
     const fixture = fx as FrameFixture;
     const root = fixture.root;
     const echoGateway = makeEchoGateway();
+    const invalidPolicyPort = parseConfiguredPortBand() ? await pickPort() : INVALID_POLICY_PORT;
 
     const wildcard = startDevServer({
       dbPath: join(root, 'absent.sqlite'),
       workDir: join(root, 'work'),
-      port: INVALID_POLICY_PORT,
+      port: invalidPolicyPort,
       gateway: echoGateway,
       frameEmbeddingPolicy: {
         kind: 'allowlist',
@@ -638,7 +644,7 @@ test.describe('W12 frame policy integration', () => {
     const hostPath = startDevServer({
       dbPath: join(root, 'absent.sqlite'),
       workDir: join(root, 'work'),
-      port: INVALID_POLICY_PORT,
+      port: invalidPolicyPort,
       gateway: echoGateway,
       frameEmbeddingPolicy: {
         kind: 'allowlist',

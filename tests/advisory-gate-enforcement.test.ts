@@ -38,6 +38,7 @@ import {
 import { startDevServer, type DevServer } from '../src/runtime/entry.js';
 import { DEFAULT_LOCAL_SYNTHETIC_SECRET, mintSyntheticSessionToken } from '../src/runtime/identity.js';
 import type { LoaderDispatchRequest, LoaderGateway } from '../src/runtime/loader/index.js';
+import { parseConfiguredPortBand, pickPort, releasePorts } from './helpers/pickPort.js';
 
 const APP_ID = 'ep2-advisory-gate';
 const ENVIRONMENT = 'local';
@@ -245,10 +246,11 @@ test.describe('advisory phased enforcement gate', () => {
     let server: DevServer | undefined;
 
     try {
+      const gatePort = parseConfiguredPortBand() ? await pickPort() : GATE_PORT;
       server = await startDevServer({
         dbPath,
         workDir,
-        port: GATE_PORT,
+        port: gatePort,
         gateway: makeEchoGateway(dispatchCalls),
         findAdvisories: advisoryObserverFromStore({
           store: () => storeBox.current,
@@ -386,10 +388,11 @@ test.describe('advisory phased enforcement gate', () => {
         const raw: unknown = [{ advisoryId: 'bad', kind: 'invalid-kind', impact: 'high', action: 'block' }];
         return JSON.parse(JSON.stringify(raw));
       };
+      const malformedPort = parseConfiguredPortBand() ? await pickPort() : MALFORMED_PORT;
       server = await startDevServer({
         dbPath,
         workDir,
-        port: MALFORMED_PORT,
+        port: malformedPort,
         gateway: makeEchoGateway(dispatchCalls),
         findAdvisories: corruptObserver,
       });
@@ -536,10 +539,11 @@ test.describe('advisory phased enforcement gate', () => {
     let server: DevServer | undefined;
 
     try {
+      const gatePort = parseConfiguredPortBand() ? await pickPort() : GATE_PORT;
       server = await startDevServer({
         dbPath,
         workDir,
-        port: GATE_PORT,
+        port: gatePort,
         gateway: makeEchoGateway(dispatchCalls),
         findAdvisories: advisoryObserverFromStore({
           store: () => storeBox.current,
@@ -668,10 +672,11 @@ test.describe('advisory phased enforcement gate', () => {
     let server: DevServer | undefined;
 
     try {
+      const gatePort = parseConfiguredPortBand() ? await pickPort() : GATE_PORT;
       server = await startDevServer({
         dbPath,
         workDir,
-        port: GATE_PORT,
+        port: gatePort,
         gateway: makeEchoGateway(dispatchCalls),
         findAdvisories: advisoryObserverFromStore({
           store: () => storeBox.current,
@@ -769,10 +774,11 @@ test.describe('advisory phased enforcement gate', () => {
     let server: DevServer | undefined;
 
     try {
+      const gatePort = parseConfiguredPortBand() ? await pickPort() : GATE_PORT;
       server = await startDevServer({
         dbPath,
         workDir,
-        port: GATE_PORT,
+        port: gatePort,
         gateway: makeEchoGateway(dispatchCalls),
       });
       registerRelease({ name: 'r1', domains: [server.origin], hostInterfaceVersion: 1 }, dbPath, workDir);
@@ -790,10 +796,11 @@ test.describe('advisory phased enforcement gate', () => {
       const rebound = await startDevServer({
         dbPath,
         workDir,
-        port: GATE_PORT,
+        port: gatePort,
         gateway: makeEchoGateway(dispatchCalls),
       });
       await rebound.close();
+      releasePorts(gatePort);
     } finally {
       if (server !== undefined) await server.close().catch(() => {});
       rmSync(root, { recursive: true, force: true });
@@ -809,10 +816,11 @@ test.describe('advisory phased enforcement gate', () => {
     let server: DevServer | undefined;
 
     try {
+      const gatePort = parseConfiguredPortBand() ? await pickPort() : GATE_PORT;
       server = await startDevServer({
         dbPath,
         workDir,
-        port: GATE_PORT,
+        port: gatePort,
         gateway: makeEchoGateway(dispatchCalls),
       });
       registerRelease({ name: 'r1', domains: [server.origin], hostInterfaceVersion: 1 }, dbPath, workDir);

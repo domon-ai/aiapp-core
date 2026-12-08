@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { buildApp } from '../src/build/index.js';
 import { initHello, prepareDshKernel, runMigrations } from '../src/control/index.js';
 import { startDevServer, type DevServer } from '../src/runtime/entry.js';
-import { expectPortBindable } from './helpers/pickPort.js';
+import { expectPortBindable, parseConfiguredPortBand, pickPort } from './helpers/pickPort.js';
 
 const HELLO_APP_JSON = join(process.cwd(), 'examples', 'hello', 'app.json');
 const HELLO_PLUGIN_DIR = join(process.cwd(), 'examples', 'hello', 'plugin');
@@ -19,6 +19,7 @@ const PORT_Z5 = 19612;
 
 let fixture: {
   readonly scratch: string;
+  readonly port: number;
   readonly origin: string;
   readonly server: DevServer;
   readonly etag: string;
@@ -51,7 +52,8 @@ test.beforeAll(async () => {
   const scratch = mkdtempSync(join(tmpdir(), 'ep5-w1-z5w1-'));
   const workDir = join(scratch, 'work');
   const dbPath = join(scratch, 'catalog.sqlite');
-  const origin = `http://127.0.0.1:${PORT_Z5}`;
+  const port = parseConfiguredPortBand() ? await pickPort() : PORT_Z5;
+  const origin = `http://127.0.0.1:${port}`;
 
   const appJson = join(scratch, 'hello.app.json');
   const baseApp: unknown = JSON.parse(readFileSync(HELLO_APP_JSON, 'utf8'));
@@ -72,7 +74,7 @@ test.beforeAll(async () => {
   const server = await startDevServer({
     dbPath,
     workDir,
-    port: PORT_Z5,
+    port,
     demoSessionUser: { id: 'z5w1-demo-user', scopes: ['greet'] },
   });
 
@@ -98,16 +100,19 @@ test.beforeAll(async () => {
   }
   if (assetHex === '') throw new Error('expected a text/javascript artifact in lock.json');
 
-  fixture = { scratch, origin, server, etag, assetHex };
+  fixture = { scratch, port, origin, server, etag, assetHex };
 });
 
 test.afterAll(async () => {
+  const boundPort = fixture?.port;
   if (fixture !== undefined) {
     await fixture.server.close().catch(() => {});
     rmSync(fixture.scratch, { recursive: true, force: true });
     fixture = undefined;
   }
-  await expectPortBindable(PORT_Z5);
+  if (boundPort !== undefined) {
+    await expectPortBindable(boundPort);
+  }
 });
 
 test.describe('Z-ep5 W1 negotiation residuals', () => {
@@ -152,25 +157,25 @@ test.describe('Z-ep5 W1 negotiation residuals', () => {
 
     const accepted = await httpProbe(fx.origin, '/_aiapp/demo-session', {
       method: 'POST',
-      headers: { 'content-type': 'application/json; charset=UTF-8', host: `127.0.0.1:${PORT_Z5}` },
+      headers: { 'content-type': 'application/json; charset=UTF-8', host: `127.0.0.1:${fx.port}` },
     });
     expect(accepted.status).toBe(200);
 
     const quotedAccepted = await httpProbe(fx.origin, '/_aiapp/demo-session', {
       method: 'POST',
-      headers: { 'content-type': 'application/json; charset="utf-8"', host: `127.0.0.1:${PORT_Z5}` },
+      headers: { 'content-type': 'application/json; charset="utf-8"', host: `127.0.0.1:${fx.port}` },
     });
     expect(quotedAccepted.status).toBe(200);
 
     const quotedLatin1 = await httpProbe(fx.origin, '/_aiapp/demo-session', {
       method: 'POST',
-      headers: { 'content-type': 'application/json; charset="latin1"', host: `127.0.0.1:${PORT_Z5}` },
+      headers: { 'content-type': 'application/json; charset="latin1"', host: `127.0.0.1:${fx.port}` },
     });
     expect(quotedLatin1.status).toBe(415);
 
     const isoCharset = await httpProbe(fx.origin, '/_aiapp/demo-session', {
       method: 'POST',
-      headers: { 'content-type': 'application/json; charset=iso-8859-1', host: `127.0.0.1:${PORT_Z5}` },
+      headers: { 'content-type': 'application/json; charset=iso-8859-1', host: `127.0.0.1:${fx.port}` },
     });
     expect(isoCharset.status).toBe(415);
   });
