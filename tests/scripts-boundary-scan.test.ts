@@ -31,6 +31,9 @@ const FORBIDDEN_PATTERNS: readonly ForbiddenPattern[] = [
   { re: /\bnew\s+TextDecoder\s*\((?![^)]*\bfatal\s*:\s*true\b)/, label: 'non-fatal new TextDecoder(' },
   { re: /\bJSON\.parse\s*\(/, label: 'bare JSON.parse( (use parseSafeJson)', allowedFile: SAFE_JSON_FILE },
   { re: /\.(?:text|json)\s*\(\s*\)/, label: 'unbounded .text() / .json() (use readBoundedResponseText)' },
+  { re: /\bshell\s*:\s*true\b/, label: 'shell: true (use argv array without shell)' },
+  { re: /\bexecSync\s*\(/, label: 'execSync( (use execFileSync / spawnSync with argv)' },
+  { re: /\bMath\.random\s*\(/, label: 'Math.random( (use node:crypto CSPRNG)' },
 ];
 
 function productionScripts(dir: string): string[] {
@@ -45,7 +48,10 @@ function productionScripts(dir: string): string[] {
 
 function scanViolations(root: string): { readonly fileCount: number; readonly violations: readonly string[] } {
   const violations: string[] = [];
-  const files = productionScripts(join(root, 'scripts'));
+  const files = [
+    ...productionScripts(join(root, 'scripts')),
+    ...productionScripts(join(root, 'hosts', 'tauri', 'scripts')),
+  ];
   for (const file of files) {
     const lines = readFileSync(file, 'utf8').split(/\r?\n/);
     for (const { re, label, allowedFile } of FORBIDDEN_PATTERNS) {
@@ -83,13 +89,16 @@ test.describe('scripts/ boundary: zero-allowlist structural scan and safe input 
           'export const e = async (r) => r.json();',
           'export const f = 1 as any;',
           '// @ts-ignore',
+          'export const g = { shell: true };',
+          'export const h = () => execSync("echo 1");',
+          'export const i = () => Math.random();',
         ].join('\n'),
       );
       writeFileSync(join(fixtureRoot, 'scripts', SAFE_JSON_FILE), 'export const p = (t) => JSON.parse(t);\n');
       writeFileSync(join(fixtureRoot, 'scripts', 'bad.test.mjs'), 'export const t = JSON.parse("{}");\n');
       writeFileSync(join(fixtureRoot, 'scripts', 'good.mjs'), "export const d = new TextDecoder('utf-8', { fatal: true });\n");
       const { violations } = scanViolations(fixtureRoot);
-      expect(violations).toHaveLength(7);
+      expect(violations).toHaveLength(10);
       expect(violations.every((entry) => entry.includes('bad.mjs'))).toBe(true);
     } finally {
       rmSync(fixtureRoot, { recursive: true, force: true });

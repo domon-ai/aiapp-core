@@ -506,9 +506,13 @@ async function main(): Promise<void> {
     launched = await launchDev({ dbPath, workDir, ports });
 
     // 4. Cold-open GET / on EVERY app first -> verify zero host loading across the board
+    const DEMO_FETCH_TIMEOUT_MS = 15_000;
     const coldStatuses = new Map<string, number>();
     for (const app of builtApps) {
-      const homeRes = await fetch(`${app.origin}/`, { redirect: 'manual' });
+      const homeRes = await fetch(`${app.origin}/`, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(DEMO_FETCH_TIMEOUT_MS),
+      });
       if (homeRes.type === 'opaqueredirect' || (homeRes.status >= 300 && homeRes.status < 400)) {
         await homeRes.body?.cancel().catch(() => undefined);
         throw new Error(`cold open redirected for ${app.appId} at ${app.origin}/ (HTTP ${homeRes.status})`);
@@ -538,6 +542,7 @@ async function main(): Promise<void> {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ key: probeKey, value: probeValue }),
         redirect: 'manual',
+        signal: AbortSignal.timeout(DEMO_FETCH_TIMEOUT_MS),
       });
       if (probeRes.type === 'opaqueredirect' || (probeRes.status >= 300 && probeRes.status < 400)) {
         await probeRes.body?.cancel().catch(() => undefined);
@@ -577,6 +582,7 @@ async function main(): Promise<void> {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({}),
         redirect: 'manual',
+        signal: AbortSignal.timeout(DEMO_FETCH_TIMEOUT_MS),
       });
       await unregRes.body?.cancel().catch(() => undefined);
       const statsAfter404 = launched.gatewayStats();
