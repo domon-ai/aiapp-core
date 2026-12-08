@@ -8,6 +8,7 @@ import {
   VERSION_PATTERN,
   expectArray,
   expectBoolean,
+  expectKnownFields,
   expectNonEmptyString,
   expectNonNegativeInt,
   expectObject,
@@ -284,6 +285,7 @@ function parseSharedExternalEntry(
     };
   }
   const obj = expectObject(input, where);
+  expectKnownFields(obj, where, ['specifier', 'provider', 'version', 'target']);
   const specifier = normalizeSharedExternalSpecifier(obj.specifier, `${where}.specifier`);
   if (obj.provider !== undefined && obj.provider !== 'host') {
     throw new ContractError(
@@ -464,9 +466,23 @@ function compareLockedDependencies(
 
 function parseLockedDependencyItem(input: unknown, where: string): LockedPackageDependency {
   const obj = expectObject(input, where);
+  expectKnownFields(obj, where, [
+    'packageId',
+    'version',
+    'exportName',
+    'exportKind',
+    'artifactDigest',
+    'byteSize',
+    'direct',
+  ]);
   const packageId = parseManifestPackageId(obj.packageId, `${where}.packageId`);
   const version = expectPattern(obj.version, `${where}.version`, VERSION_PATTERN, VERSION_DESCRIPTION);
   const exportName = expectNonEmptyString(obj.exportName, `${where}.exportName`);
+  if (exportName.includes('#') || exportName.includes('\0')) {
+    throw new ContractError(
+      `${where}.exportName: must not contain "#" or NUL, got ${fmt(exportName)}`,
+    );
+  }
   if (!isExportKindValue(obj.exportKind)) {
     throw new ContractError(
       `${where}.exportKind: expected valid exportKind, got ${fmt(obj.exportKind)}`,
@@ -509,6 +525,11 @@ function parseLockBodyFields(
   const packageId = parseManifestPackageId(raw.packageId, `${where}.packageId`);
   const version = expectPattern(raw.version, `${where}.version`, VERSION_PATTERN, VERSION_DESCRIPTION);
   const exportName = expectNonEmptyString(raw.exportName, `${where}.exportName`);
+  if (exportName.includes('#') || exportName.includes('\0')) {
+    throw new ContractError(
+      `${where}.exportName: must not contain "#" or NUL, got ${fmt(exportName)}`,
+    );
+  }
   if (!isExportKindValue(raw.exportKind)) {
     throw new ContractError(
       `${where}.exportKind: expected valid exportKind, got ${fmt(raw.exportKind)}`,
@@ -576,6 +597,18 @@ export function parsePackageDependencyLock(
   where = 'package-dependency-lock',
 ): PackageDependencyLock {
   const root = expectObject(input, where);
+  expectKnownFields(root, where, [
+    'schemaVersion',
+    'packageId',
+    'version',
+    'exportName',
+    'exportKind',
+    'artifactDigest',
+    'byteSize',
+    'sharedExternals',
+    'dependencies',
+    'lockDigest',
+  ]);
   const sharedExternalsRaw = expectArray(root.sharedExternals, `${where}.sharedExternals`);
   const depsRaw = expectArray(root.dependencies, `${where}.dependencies`);
   const lockDigest = expectPattern(

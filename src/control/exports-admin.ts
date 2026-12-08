@@ -29,6 +29,7 @@ import type {
   PackageDependencyLock,
   PublishedExportInput,
 } from '../contracts/index.js';
+import { parseJsonText } from '../build/repro-json.js';
 import { runMigrations } from './index.js';
 import { ReleaseLockTimeoutError } from './release-admin.js';
 
@@ -110,6 +111,47 @@ function requireNonEmptyString(value: unknown, label: string, operation: string)
   return value;
 }
 
+function assertNoPrototypeKeys(obj: object, label: string, operation: string): void {
+  for (const key of Object.getOwnPropertyNames(obj)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new ContractError(`${operation}: ${label} contains forbidden key "${key}"`);
+    }
+  }
+}
+
+function requireValidExportName(value: unknown, label: string, operation: string): string {
+  const name = requireNonEmptyString(value, label, operation);
+  if (name.includes('#') || name.includes('\0')) {
+    throw new ContractError(`${operation}: ${label} must not contain "#" or NUL`);
+  }
+  return name;
+}
+
+function requireValidVersionString(value: unknown, label: string, operation: string): string {
+  const version = requireNonEmptyString(value, label, operation);
+  if (version.includes('\0')) {
+    throw new ContractError(`${operation}: ${label} must not contain NUL`);
+  }
+  return version;
+}
+
+function parseStrictRevokedColumn(raw: unknown, operation: string, keyLabel: string): 0 | 1 {
+  if (typeof raw !== 'number' || (raw !== 0 && raw !== 1)) {
+    throw new ContractError(`${operation}: corrupt revoked flag for ${keyLabel}`);
+  }
+  return raw;
+}
+
+function pathExistsOrSymlink(filePath: string): boolean {
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch (err) {
+    if (isEnoentError(err)) return false;
+    return true;
+  }
+}
+
 function isSqliteBusyError(err: unknown): boolean {
   if (err === null || typeof err !== 'object') return false;
   const errcode = 'errcode' in err ? err.errcode : undefined;
@@ -146,6 +188,13 @@ function parseExportKind(value: unknown): ExportKind {
   throw new ContractError(`readPublishedExport: invalid exportKind ${String(value)}`);
 }
 
+const ALLOWED_DEP_JSON_KEYS: ReadonlySet<string> = new Set([
+  'packageId',
+  'version',
+  'exportName',
+  'artifactDigest',
+]);
+
 function parseDependenciesJson(raw: unknown): ExportDependencyDecl[] {
   if (!Array.isArray(raw)) {
     throw new Error('dependencies_json is not an array');
@@ -160,13 +209,25 @@ function parseDependenciesJson(raw: unknown): ExportDependencyDecl[] {
       if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
         throw new Error(`dependencies_json entry contains forbidden key "${key}"`);
       }
+      if (!ALLOWED_DEP_JSON_KEYS.has(key)) {
+        throw new Error(`dependencies_json entry contains unknown key "${key}"`);
+      }
     }
-    const packageId = Object.hasOwn(item, 'packageId') ? item['packageId'] : undefined;
+    const rawPackageId = Object.hasOwn(item, 'packageId') ? item['packageId'] : undefined;
     const version = Object.hasOwn(item, 'version') ? item['version'] : undefined;
     const exportName = Object.hasOwn(item, 'exportName') ? item['exportName'] : undefined;
     const artifactDigest = Object.hasOwn(item, 'artifactDigest') ? item['artifactDigest'] : undefined;
-    if (typeof packageId !== 'string' || typeof version !== 'string' || typeof exportName !== 'string') {
-      throw new Error('dependencies_json entry has non-string packageId/version/exportName');
+    const packageId = parseManifestPackageId(rawPackageId, 'dependencies_json.packageId');
+    if (
+      typeof version !== 'string' ||
+      version.length === 0 ||
+      version.includes('\0') ||
+      typeof exportName !== 'string' ||
+      exportName.length === 0 ||
+      exportName.includes('#') ||
+      exportName.includes('\0')
+    ) {
+      throw new Error('dependencies_json entry has invalid version/exportName');
     }
     if (artifactDigest !== undefined) {
       if (typeof artifactDigest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(artifactDigest)) {
@@ -252,15 +313,16 @@ function validateAndNormalizeInput(
   depsJson: string;
   normalizedProviderAppId: string | null;
 } {
-  if (item === null || typeof item !== 'object') {
+  if (!isRecord(item)) {
     throw new ContractError(`${operation}: item must be an object`);
   }
+  assertNoPrototypeKeys(item, 'item', operation);
   if (item.sourceKind !== 'local') {
     throw new ContractError(`${operation}: item.sourceKind must be "local", got ${String(item.sourceKind)}`);
   }
   parseManifestPackageId(item.packageId, `${operation}: item.packageId`);
-  requireNonEmptyString(item.version, 'item.version', operation);
-  requireNonEmptyString(item.exportName, 'item.exportName', operation);
+  requireValidVersionString(item.version, 'item.version', operation);
+  requireValidExportName(item.exportName, 'item.exportName', operation);
   requireNonEmptyString(item.mediaType, 'item.mediaType', operation);
 
   if (typeof item.exportKind !== 'string' || !VALID_EXPORT_KINDS.has(item.exportKind)) {
@@ -312,19 +374,20 @@ function validateAndNormalizeInput(
     throw new ContractError(`${operation}: item.dependencies must be an array`);
   }
   const normalizedDeps: ExportDependencyDecl[] = item.dependencies.map((dep, index) => {
-    if (dep === null || typeof dep !== 'object') {
+    if (!isRecord(dep)) {
       throw new ContractError(`${operation}: item.dependencies[${index}] must be an object`);
     }
+    assertNoPrototypeKeys(dep, `item.dependencies[${index}]`, operation);
     const packageId = parseManifestPackageId(
       dep.packageId,
       `${operation}: item.dependencies[${index}].packageId`,
     );
-    const version = requireNonEmptyString(
+    const version = requireValidVersionString(
       dep.version,
       `item.dependencies[${index}].version`,
       operation,
     );
-    const exportName = requireNonEmptyString(
+    const exportName = requireValidExportName(
       dep.exportName,
       `item.dependencies[${index}].exportName`,
       operation,
@@ -534,7 +597,12 @@ export function readPublishedExport(opts: ReadPublishedExportOptions): Published
       );
     }
 
-    if (Number(row['revoked']) !== 0) {
+    const revokedFlag = parseStrictRevokedColumn(
+      row['revoked'],
+      'readPublishedExport',
+      `${packageId}@${version}#${exportName}`,
+    );
+    if (revokedFlag !== 0) {
       throw new ContractError(
         `readPublishedExport: export ${packageId}@${version}#${exportName} is revoked`,
       );
@@ -546,28 +614,49 @@ export function readPublishedExport(opts: ReadPublishedExportOptions): Published
         `readPublishedExport: corrupt export_kind "${String(exportKind)}" for ${packageId}@${version}#${exportName}`,
       );
     }
-    const interfaceVersion = row['interfaceVersion'] === null ? null : Number(row['interfaceVersion']);
+    const rawInterfaceVersion = row['interfaceVersion'];
+    let interfaceVersion: number | null;
+    if (rawInterfaceVersion === null) {
+      interfaceVersion = null;
+    } else if (
+      exportKind === 'host' &&
+      typeof rawInterfaceVersion === 'number' &&
+      Number.isSafeInteger(rawInterfaceVersion) &&
+      rawInterfaceVersion >= 1
+    ) {
+      interfaceVersion = rawInterfaceVersion;
+    } else {
+      throw new ContractError(
+        `readPublishedExport: corrupt interface_version for ${packageId}@${version}#${exportName}`,
+      );
+    }
     const artifactDigest = row['artifactDigest'];
     const mediaType = row['mediaType'];
-    const byteSize = Number(row['byteSize']);
+    const rawByteSize = row['byteSize'];
     const depsRaw = row['dependenciesJson'];
 
     if (
       typeof artifactDigest !== 'string' ||
       !DIGEST_RE.test(artifactDigest) ||
       typeof mediaType !== 'string' ||
-      !Number.isSafeInteger(byteSize) ||
-      byteSize < 0 ||
+      typeof rawByteSize !== 'number' ||
+      !Number.isSafeInteger(rawByteSize) ||
+      rawByteSize < 0 ||
       typeof depsRaw !== 'string'
     ) {
       throw new ContractError(
         `readPublishedExport: corrupt catalog metadata for ${packageId}@${version}#${exportName}`,
       );
     }
+    const byteSize = rawByteSize;
 
     let dependencies: ExportDependencyDecl[];
     try {
-      const parsed: unknown = JSON.parse(depsRaw);
+      const parsed: unknown = parseJsonText(
+        depsRaw,
+        'published_exports.dependencies_json',
+        'dependencies_json',
+      );
       dependencies = parseDependenciesJson(parsed);
     } catch (err) {
       throw new ContractError(
@@ -593,12 +682,13 @@ export function readPublishedExport(opts: ReadPublishedExportOptions): Published
       const explicitDir = requireNonEmptyString(opts.artifactDir, 'artifactDir', 'readPublishedExport');
       const directPath = join(explicitDir, hex);
       const nestedPath = join(explicitDir, 'artifacts', hex);
-      artifactPath = !existsSync(directPath) && existsSync(nestedPath) ? nestedPath : directPath;
+      artifactPath =
+        !pathExistsOrSymlink(directPath) && pathExistsOrSymlink(nestedPath) ? nestedPath : directPath;
     } else {
       const fallbackPath = join(dirname(dbPath), 'artifacts', hex);
       if (workDir !== undefined && workDir.length > 0) {
         const primaryPath = join(workDir, 'artifacts', hex);
-        artifactPath = existsSync(primaryPath) ? primaryPath : fallbackPath;
+        artifactPath = pathExistsOrSymlink(primaryPath) ? primaryPath : fallbackPath;
       } else {
         artifactPath = fallbackPath;
       }
@@ -677,7 +767,12 @@ export function revokePublishedExport(opts: RevokePublishedExportOptions): { rev
           `revokePublishedExport: export ${packageId}@${version}#${exportName} is not published`,
         );
       }
-      if (Number(row['revoked']) !== 0) {
+      const existingRevoked = parseStrictRevokedColumn(
+        row['revoked'],
+        'revokePublishedExport',
+        `${packageId}@${version}#${exportName}`,
+      );
+      if (existingRevoked !== 0) {
         db.exec('COMMIT');
         return { revoked: false };
       }
@@ -781,9 +876,14 @@ export function verifyPublishedExportLock(
     exportName: verifiedLock.exportName,
     expectedDigest: verifiedLock.artifactDigest,
   });
+  if (rootExport.exportKind !== verifiedLock.exportKind) {
+    throw new ContractError(
+      `verifyPublishedExportLock: root exportKind mismatch (locked "${verifiedLock.exportKind}", catalog "${rootExport.exportKind}")`,
+    );
+  }
 
-  const resolvedDeps: PublishedExportInput[] = verifiedLock.dependencies.map((dep) =>
-    readPublishedExport({
+  const resolvedDeps: PublishedExportInput[] = verifiedLock.dependencies.map((dep) => {
+    const resolved = readPublishedExport({
       dbPath: opts.dbPath,
       ...(opts.workDir !== undefined ? { workDir: opts.workDir } : {}),
       ...(opts.artifactDir !== undefined ? { artifactDir: opts.artifactDir } : {}),
@@ -791,8 +891,15 @@ export function verifyPublishedExportLock(
       version: dep.version,
       exportName: dep.exportName,
       expectedDigest: dep.artifactDigest,
-    }),
-  );
+    });
+    if (resolved.exportKind !== dep.exportKind) {
+      throw new ContractError(
+        `verifyPublishedExportLock: dependency ${dep.packageId}@${dep.version}#${dep.exportName} ` +
+          `exportKind mismatch (locked "${dep.exportKind}", catalog "${resolved.exportKind}")`,
+      );
+    }
+    return resolved;
+  });
 
   verifyPackageDependencyLockIntegrity({
     lock: verifiedLock,

@@ -31,7 +31,7 @@
  * `src/control/app-oauth.ts`; every time and entropy source is injected
  * there, so token and code lifetimes are deterministic under test.
  */
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 
 import { ContractError } from './errors.js';
 import {
@@ -331,12 +331,17 @@ export function parseAppOAuthAuthorizeRequest(input: unknown, where = 'appOAuthA
   return { clientId, redirectUri, scopes, state, codeChallenge, codeChallengeMethod };
 }
 
+const STATE_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
 function expectBoundedState(value: unknown, where: string): string {
   const state = expectString(value, where);
   if (state.length > APP_OAUTH_STATE_MAX_LENGTH) {
     throw new ContractError(
       `${where}: state must be at most ${APP_OAUTH_STATE_MAX_LENGTH} characters (got ${state.length})`,
     );
+  }
+  if (STATE_CONTROL_CHAR_RE.test(state)) {
+    throw new ContractError(`${where}: state must not contain ASCII control characters`);
   }
   return state;
 }
@@ -440,7 +445,9 @@ export function judgePkceVerifier(input: unknown): AppOAuthAdmission {
   const codeChallenge = parseAppOAuthCodeChallenge(obj['codeChallenge'], 'judgePkceVerifier.codeChallenge');
   const codeVerifier = parseAppOAuthCodeVerifier(obj['codeVerifier'], 'judgePkceVerifier.codeVerifier');
   const recomputed = derivePkceCodeChallenge(codeVerifier);
-  if (recomputed !== codeChallenge) {
+  const recomputedBuf = Buffer.from(recomputed, 'ascii');
+  const challengeBuf = Buffer.from(codeChallenge, 'ascii');
+  if (recomputedBuf.length !== challengeBuf.length || !timingSafeEqual(recomputedBuf, challengeBuf)) {
     return refusal(
       'pkce-challenge-mismatch',
       `code_verifier does not reproduce the stored code_challenge ` +

@@ -74,6 +74,18 @@ export interface ParsedDualNamespacePackage {
   aiapp?: AiappBuildNamespace;
 }
 
+const DSH_IDENTIFIER_FORBIDDEN_RE = /[\s\x00-\x1f\x7f]/;
+
+function expectSafePackageIdentifier(value: unknown, where: string): string {
+  const s = expectNonEmptyString(value, where);
+  if (DSH_IDENTIFIER_FORBIDDEN_RE.test(s)) {
+    throw new ContractError(
+      `${where}: identifier must not contain whitespace or control characters (got ${JSON.stringify(s)})`,
+    );
+  }
+  return s;
+}
+
 function expectRelativePackagePath(value: unknown, where: string): string {
   const s = expectNonEmptyString(value, where);
   return s.startsWith('./')
@@ -97,7 +109,17 @@ function parseDshBundle(raw: unknown, where: string): DshBundleManifest {
     if (arr.length === 0) {
       throw new ContractError(`${where}.patch: must be a non-empty array of patch paths`);
     }
-    patch = arr.map((item, idx) => expectRelativePackagePath(item, `${where}.patch[${idx}]`));
+    const seen = new Set<string>();
+    patch = arr.map((item, idx) => {
+      const normalized = expectRelativePackagePath(item, `${where}.patch[${idx}]`);
+      if (seen.has(normalized)) {
+        throw new ContractError(
+          `${where}.patch[${idx}]: duplicate patch path ${JSON.stringify(normalized)}`,
+        );
+      }
+      seen.add(normalized);
+      return normalized;
+    });
   } else {
     throw new ContractError(`${where}.patch: expected string or string[], got ${fmt(obj['patch'])}`);
   }
@@ -122,7 +144,7 @@ function parseDshProfile(raw: unknown, where: string): DshProfileManifest {
     const seen = new Set<string>();
     const bundles: string[] = [];
     for (const [idx, item] of arr.entries()) {
-      const name = expectNonEmptyString(item, `${where}.bundles[${idx}]`);
+      const name = expectSafePackageIdentifier(item, `${where}.bundles[${idx}]`);
       if (seen.has(name)) {
         throw new ContractError(`${where}.bundles[${idx}]: duplicate bundle ${JSON.stringify(name)}`);
       }
@@ -277,7 +299,7 @@ export function parseDshDualNamespacePackage(
   where = 'package.json',
 ): ParsedDualNamespacePackage {
   const obj = expectObject(raw, where);
-  const name = expectNonEmptyString(obj['name'], `${where}.name`);
+  const name = expectSafePackageIdentifier(obj['name'], `${where}.name`);
   const version = expectNonEmptyString(obj['version'], `${where}.version`);
 
   const hasDsh = obj['dsh'] !== undefined;

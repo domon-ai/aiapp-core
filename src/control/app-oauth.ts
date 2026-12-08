@@ -8,8 +8,9 @@
  * - authorize: parse -> client-unknown -> redirect-uri-mismatch ->
  *   scope-unknown -> state-missing -> pkce method -> consent -> approve
  * - redeem: parse -> grant-type -> client-unknown -> code-unknown ->
- *   client-mismatch -> redirect-uri-mismatch -> code-expired ->
- *   code-replayed (+ grant revocation linkage) -> pkce verifier -> issue
+ *   client-mismatch -> redirect-uri-mismatch -> code-replayed (+ grant
+ *   revocation linkage, outranking expiry) -> code-expired -> pkce verifier ->
+ *   issue
  * - refresh: parse -> grant-type -> refresh-token-unknown -> revoked -> issue
  * - verify: token-unknown -> token-revoked (judged before expiry, P16④
  *   immediacy precedent) -> token-expired -> valid
@@ -277,6 +278,14 @@ function pruneBoundedMap<V>(
     return seconds;
   };
 
+  const addExpirySeconds = (issuedAt: number, ttlSeconds: number, where: string): number => {
+    const expiresAt = issuedAt + ttlSeconds;
+    if (!Number.isSafeInteger(expiresAt)) {
+      throw new ContractError(`${where}: TTL expiry overflows safe integer bounds`);
+    }
+    return expiresAt;
+  };
+
   const mintSecret = (prefix: string, where: string): string => {
     const bytes = deps.entropy.bytes(ENTROPY_BYTES);
     if (!(bytes instanceof Uint8Array) || bytes.length !== ENTROPY_BYTES) {
@@ -351,15 +360,21 @@ function pruneBoundedMap<V>(
       if (consent !== null) return consent;
 
       const issuedAt = now();
+      const expiresAt = addExpirySeconds(issuedAt, APP_OAUTH_CODE_TTL_SECONDS, 'authorize');
       const code = mintSecret(AUTHORIZATION_CODE_PREFIX, 'authorize');
+      const codeDigest = codeDigestOf(code);
       pruneBoundedMap(codes, MAX_OAUTH_CODES, (entry) => entry.expiresAt <= issuedAt);
-      codes.set(codeDigestOf(code), {
+      if (codes.has(codeDigest)) {
+        throw new ContractError('authorize: authorization code digest collision from entropy source');
+      }
+      const storedScopes = Object.freeze([...request.scopes]);
+      codes.set(codeDigest, {
         clientId: request.clientId,
         redirectUri: request.redirectUri,
-        scopes: [...request.scopes],
+        scopes: storedScopes,
         codeChallenge: request.codeChallenge,
         issuedAt,
-        expiresAt: issuedAt + APP_OAUTH_CODE_TTL_SECONDS,
+        expiresAt,
         consumed: false,
         grantId: null,
       });
@@ -368,10 +383,10 @@ function pruneBoundedMap<V>(
         code,
         state: request.state,
         clientId: request.clientId,
-        scopes: [...request.scopes],
+        scopes: [...storedScopes],
         codeChallenge: request.codeChallenge,
         issuedAt,
-        expiresAt: issuedAt + APP_OAUTH_CODE_TTL_SECONDS,
+        expiresAt,
       };
     },
 
@@ -429,14 +444,6 @@ function pruneBoundedMap<V>(
         judgeRedirectUriBinding({ registeredRedirectUri: record.redirectUri, requestRedirectUri: redirectUri }),
       );
       if (redirect !== null) return redirect;
-      if (now() >= record.expiresAt) {
-        return {
-          verdict: 'refuse',
-          code: 'code-expired',
-          httpStatus: APP_OAUTH_REFUSAL_HTTP_STATUS,
-          detail: `the authorization code expired at ${record.expiresAt} (TTL ${APP_OAUTH_CODE_TTL_SECONDS}s)`,
-        };
-      }
       if (record.consumed) {
         if (record.grantId !== null) {
           revokeGrantLocked(record.grantId);
@@ -450,34 +457,48 @@ function pruneBoundedMap<V>(
             'redemption has been revoked immediately — replay detection revokes, it never re-issues',
         };
       }
+      if (now() >= record.expiresAt) {
+        return {
+          verdict: 'refuse',
+          code: 'code-expired',
+          httpStatus: APP_OAUTH_REFUSAL_HTTP_STATUS,
+          detail: `the authorization code expired at ${record.expiresAt} (TTL ${APP_OAUTH_CODE_TTL_SECONDS}s)`,
+        };
+      }
       const pkce = passthrough(judgePkceVerifier({ codeChallenge: record.codeChallenge, codeVerifier }));
       if (pkce !== null) return pkce;
 
       const seconds = now();
-      record.consumed = true;
+      const accessExpiresAt = addExpirySeconds(seconds, APP_OAUTH_ACCESS_TOKEN_TTL_SECONDS, 'redeem');
       const refreshToken = mintSecret(REFRESH_TOKEN_PREFIX, 'redeem.refresh');
       const accessToken = mintSecret(ACCESS_TOKEN_PREFIX, 'redeem.access');
-      const grantId = `${GRANT_ID_PREFIX}${refreshDigestOf(refreshToken)}`;
-      record.grantId = grantId;
-      const scopes = [...record.scopes];
+      const refreshDigest = refreshDigestOf(refreshToken);
+      const accessDigest = accessDigestOf(accessToken);
       pruneBoundedMap(refreshTokens, MAX_OAUTH_TOKENS, (entry) => entry.revoked);
-      refreshTokens.set(refreshDigestOf(refreshToken), { grantId, clientId: record.clientId, scopes, revoked: false });
       pruneBoundedMap(accessTokens, MAX_OAUTH_TOKENS, (entry) => entry.revoked || entry.expiresAt <= seconds);
-      accessTokens.set(accessDigestOf(accessToken), {
+      if (refreshTokens.has(refreshDigest) || accessTokens.has(accessDigest)) {
+        throw new ContractError('redeem: token digest collision from entropy source');
+      }
+      const grantId = `${GRANT_ID_PREFIX}${refreshDigest}`;
+      record.consumed = true;
+      record.grantId = grantId;
+      const storedScopes = Object.freeze([...record.scopes]);
+      refreshTokens.set(refreshDigest, { grantId, clientId: record.clientId, scopes: storedScopes, revoked: false });
+      accessTokens.set(accessDigest, {
         grantId,
         clientId: record.clientId,
-        scopes,
-        expiresAt: seconds + APP_OAUTH_ACCESS_TOKEN_TTL_SECONDS,
+        scopes: storedScopes,
+        expiresAt: accessExpiresAt,
         revoked: false,
       });
       return {
         verdict: 'issued',
         grantId,
         clientId: record.clientId,
-        scopes,
+        scopes: [...storedScopes],
         accessToken,
         refreshToken,
-        accessExpiresAt: seconds + APP_OAUTH_ACCESS_TOKEN_TTL_SECONDS,
+        accessExpiresAt,
       };
     },
 
@@ -518,22 +539,28 @@ function pruneBoundedMap<V>(
         };
       }
       const seconds = now();
+      const accessExpiresAt = addExpirySeconds(seconds, APP_OAUTH_ACCESS_TOKEN_TTL_SECONDS, 'refresh');
       const accessToken = mintSecret(ACCESS_TOKEN_PREFIX, 'refresh');
+      const accessDigest = accessDigestOf(accessToken);
       pruneBoundedMap(accessTokens, MAX_OAUTH_TOKENS, (entry) => entry.revoked || entry.expiresAt <= seconds);
-      accessTokens.set(accessDigestOf(accessToken), {
+      if (accessTokens.has(accessDigest)) {
+        throw new ContractError('refresh: access token digest collision from entropy source');
+      }
+      const storedScopes = Object.freeze([...record.scopes]);
+      accessTokens.set(accessDigest, {
         grantId: record.grantId,
         clientId: record.clientId,
-        scopes: [...record.scopes],
-        expiresAt: seconds + APP_OAUTH_ACCESS_TOKEN_TTL_SECONDS,
+        scopes: storedScopes,
+        expiresAt: accessExpiresAt,
         revoked: false,
       });
       return {
         verdict: 'issued',
         grantId: record.grantId,
         clientId: record.clientId,
-        scopes: [...record.scopes],
+        scopes: [...storedScopes],
         accessToken,
-        accessExpiresAt: seconds + APP_OAUTH_ACCESS_TOKEN_TTL_SECONDS,
+        accessExpiresAt,
       };
     },
 

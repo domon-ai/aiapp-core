@@ -210,6 +210,11 @@ export function expectSafePluginEntry(value: unknown, where: string): string {
   if (entry.includes('\\')) {
     throw new ContractError(`${where}: entry must use "/" separators (got ${JSON.stringify(entry)})`);
   }
+  if (entry.includes('\0') || entry.includes('?') || entry.includes('#') || /[\x00-\x1f\x7f]/.test(entry)) {
+    throw new ContractError(
+      `${where}: entry must not contain NUL, "?", "#", or ASCII control characters (got ${JSON.stringify(entry)})`,
+    );
+  }
   for (const segment of entry.slice(2).split('/')) {
     if (segment.length === 0) {
       throw new ContractError(

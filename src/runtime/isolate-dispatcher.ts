@@ -93,10 +93,20 @@ export const DEFAULT_ISOLATE_DISPATCH_TIMEOUT_MS = 30_000;
 export const MAX_ISOLATE_DISPATCH_TIMEOUT_MS = 120_000;
 
 function resolveEffectiveTimeoutMs(rawTimeoutMs: number | undefined): number {
-  if (rawTimeoutMs === undefined || !Number.isFinite(rawTimeoutMs) || rawTimeoutMs <= 0) {
+  if (rawTimeoutMs === undefined || !Number.isFinite(rawTimeoutMs) || rawTimeoutMs < 1) {
     return DEFAULT_ISOLATE_DISPATCH_TIMEOUT_MS;
   }
   return Math.min(Math.trunc(rawTimeoutMs), MAX_ISOLATE_DISPATCH_TIMEOUT_MS);
+}
+
+function parseMaxResponseBytes(raw: number | undefined, where: string): number | undefined {
+  if (raw === undefined) {
+    return undefined;
+  }
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 1) {
+    throw new ContractError(`${where}: expected a positive safe integer, got ${String(raw)}`);
+  }
+  return raw;
 }
 
 export interface PluginIsolateDispatcherDeps {
@@ -150,7 +160,7 @@ async function readBoundedIsolateResponseText(
     if (!/^\d+$/.test(trimmed)) {
       await response.body?.cancel().catch(() => {});
       throw new IsolateResponseBoundaryError(
-        `aiapp-core: isolate response carries invalid content-length "${rawLength}"`,
+        'aiapp-core: isolate response carries invalid content-length',
       );
     }
     const declared = Number(trimmed);
@@ -214,11 +224,24 @@ async function readBoundedIsolateResponseText(
 export function createPluginIsolateDispatcher(
   deps: PluginIsolateDispatcherDeps,
 ): PluginIsolateDispatcher {
+  const depsMaxResponseBytes = parseMaxResponseBytes(
+    deps.maxResponseBytes,
+    'createPluginIsolateDispatcher.maxResponseBytes',
+  );
   return {
     async dispatch(
       request: unknown,
       options?: IsolateDispatchOptions,
     ): Promise<IsolateDispatchOutcome> {
+      const optionMaxResponseBytes = parseMaxResponseBytes(
+        options?.maxResponseBytes,
+        'isolateDispatch.options.maxResponseBytes',
+      );
+      const maxResponseBytes =
+        depsMaxResponseBytes !== undefined && optionMaxResponseBytes !== undefined
+          ? Math.min(depsMaxResponseBytes, optionMaxResponseBytes)
+          : (optionMaxResponseBytes ?? depsMaxResponseBytes ?? DEFAULT_MAX_ISOLATE_RESPONSE_BYTES);
+
       const parsed = parsePluginIsolateDispatchRequest(request);
 
       const consent = judgeIsolateConsent({
@@ -237,6 +260,8 @@ export function createPluginIsolateDispatcher(
       if (capabilities.verdict === 'refuse') {
         return refusalOutcome(capabilities);
       }
+
+      const requestBody = canonicalJson(parsed.input);
 
       const externalSignal = options?.signal;
       if (externalSignal?.aborted) {
@@ -306,12 +331,7 @@ export function createPluginIsolateDispatcher(
         }
 
         const target = `${ISOLATE_ORIGIN}/${parsed.service}`;
-        const requestBody = canonicalJson(parsed.input);
 
-        const maxResponseBytes =
-          options?.maxResponseBytes ??
-          deps.maxResponseBytes ??
-          DEFAULT_MAX_ISOLATE_RESPONSE_BYTES;
         const fetchTask = (async (): Promise<{ status: number; body: string }> => {
           const response = await isolate.entrypoint.getEntrypoint().fetch(
             new Request(target, {
