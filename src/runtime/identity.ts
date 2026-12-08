@@ -96,7 +96,8 @@ export function verifySyntheticSessionToken(
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+    parsed = JSON.parse(decoder.decode(Buffer.from(payloadB64, 'base64url')));
   } catch {
     return null;
   }

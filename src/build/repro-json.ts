@@ -22,22 +22,36 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const MAX_REPRO_JSON_DEPTH = 64;
+
 function assertNoPollutionKeys(value: unknown, where: string, file: string, what: string): void {
-  if (Array.isArray(value)) {
-    for (const [index, item] of value.entries()) {
-      assertNoPollutionKeys(item, `${where}[${String(index)}]`, file, what);
-    }
-    return;
-  }
-  if (!isPlainRecord(value)) return;
-  for (const key of Object.getOwnPropertyNames(value)) {
-    if (POLLUTION_KEYS.has(key)) {
+  const stack: Array<{ readonly node: unknown; readonly path: string; readonly depth: number }> = [
+    { node: value, path: where, depth: 0 },
+  ];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    const { node, path, depth } = current;
+    if (depth > MAX_REPRO_JSON_DEPTH) {
       throw new ContractError(
-        `${what} (${redactHostPaths(file)}) carries the prototype-pollution key "${key}" at ${where}; refusing to parse`,
+        `${what} (${redactHostPaths(file)}) exceeds max JSON nesting depth (${String(MAX_REPRO_JSON_DEPTH)}) at ${path}; refusing to parse`,
       );
     }
-    if (Object.hasOwn(value, key) && Object.prototype.propertyIsEnumerable.call(value, key)) {
-      assertNoPollutionKeys(value[key], `${where}.${key}`, file, what);
+    if (Array.isArray(node)) {
+      for (let index = node.length - 1; index >= 0; index -= 1) {
+        stack.push({ node: node[index], path: `${path}[${String(index)}]`, depth: depth + 1 });
+      }
+      continue;
+    }
+    if (!isPlainRecord(node)) continue;
+    for (const key of Object.getOwnPropertyNames(node)) {
+      if (POLLUTION_KEYS.has(key)) {
+        throw new ContractError(
+          `${what} (${redactHostPaths(file)}) carries the prototype-pollution key "${key}" at ${path}; refusing to parse`,
+        );
+      }
+      if (Object.hasOwn(node, key) && Object.prototype.propertyIsEnumerable.call(node, key)) {
+        stack.push({ node: node[key], path: `${path}.${key}`, depth: depth + 1 });
+      }
     }
   }
 }
@@ -46,7 +60,7 @@ function assertNoPollutionKeys(value: unknown, where: string, file: string, what
 export function parseJsonText(text: string, file: string, what: string): unknown {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text) as unknown;
+    parsed = JSON.parse(text);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new ContractError(`cannot parse ${what} (${redactHostPaths(file)}) as JSON: ${reason}`);

@@ -505,6 +505,32 @@ function bodyToText(body: unknown): string {
   }
 }
 
+const FORBIDDEN_ISOLATE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function findForbiddenIsolateKey(value: unknown): string | null {
+  const stack: Array<{ readonly node: unknown; readonly depth: number }> = [{ node: value, depth: 0 }];
+  const seen = new Set<object>();
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    const { node, depth } = current;
+    if (node === null || typeof node !== 'object') continue;
+    if (depth > 64) return '__max_depth__';
+    if (seen.has(node)) continue;
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        stack.push({ node: item, depth: depth + 1 });
+      }
+      continue;
+    }
+    for (const key of Object.getOwnPropertyNames(node)) {
+      if (FORBIDDEN_ISOLATE_KEYS.has(key)) return key;
+      stack.push({ node: Reflect.get(node, key), depth: depth + 1 });
+    }
+  }
+  return null;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -929,8 +955,9 @@ export class HostExecutor {
     }
     if (typeof result.body === 'string') {
       if (result.body.trim() === '') return undefined;
+      let parsedBody: unknown;
       try {
-        return JSON.parse(result.body) as unknown;
+        parsedBody = JSON.parse(result.body);
       } catch (err) {
         throw new HostDispatchFailed(
           service,
@@ -939,6 +966,15 @@ export class HostExecutor {
             `${err instanceof Error ? err.message : String(err)}`,
         );
       }
+      const forbidden = findForbiddenIsolateKey(parsedBody);
+      if (forbidden !== null) {
+        throw new HostDispatchFailed(
+          service,
+          200,
+          `aiapp-core: loader returned unsafe JSON 200 body for service ${service}: forbidden key "${forbidden}"`,
+        );
+      }
+      return parsedBody;
     }
     return result.body;
   }

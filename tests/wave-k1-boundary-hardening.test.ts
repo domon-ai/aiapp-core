@@ -7,7 +7,10 @@ import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 
 import { buildApp } from '../src/build/index.js';
+import { parseJsonText } from '../src/build/repro-json.js';
+import { ContractError } from '../src/contracts/errors.js';
 import { initHello, prepareDshKernel, runMigrations } from '../src/control/index.js';
+import { verifySyntheticSessionToken } from '../src/runtime/identity.js';
 import {
   HOST_NODE_FS_PROMISES_GUARD,
   createVfsAssetsModuleSource,
@@ -111,5 +114,21 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test('Wave K2: parseJsonText rejects 5000-level nesting with ContractError instead of stack overflow', () => {
+    const deepJson = `${'{"a":'.repeat(5_000)}1${'}'.repeat(5_000)}`;
+    expect(() => parseJsonText(deepJson, 'app.json', 'app manifest')).toThrow(ContractError);
+    expect(() => parseJsonText(deepJson, 'app.json', 'app manifest')).toThrow(
+      /exceeds max JSON nesting depth/,
+    );
+  });
+
+  test('Wave K2: verifySyntheticSessionToken rejects malformed UTF-8 payload', async () => {
+    const { createHmac } = await import('node:crypto');
+    const secret = 'k2-test-secret';
+    const payloadB64 = Buffer.from([0xff, 0xfe, 0x80]).toString('base64url');
+    const sigB64 = createHmac('sha256', secret).update(payloadB64).digest('base64url');
+    expect(verifySyntheticSessionToken(`${payloadB64}.${sigB64}`, secret)).toBeNull();
   });
 });
