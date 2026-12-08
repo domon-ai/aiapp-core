@@ -15,10 +15,13 @@ import {
 import { buildApp } from '../src/build/index.js';
 import { parseJsonText } from '../src/build/repro-json.js';
 import { ContractError } from '../src/contracts/errors.js';
+import { deriveIsolateConsentToken } from '../src/contracts/isolate-dispatch.js';
 import { parseExactSemverVersion, parseVersionRange } from '../src/contracts/version-range.js';
 import { initHello, prepareDshKernel, runMigrations } from '../src/control/index.js';
 import { portOfOrigin } from '../src/launcher/index.js';
 import { verifySyntheticSessionToken } from '../src/runtime/identity.js';
+import { createPluginIsolateDispatcher } from '../src/runtime/isolate-dispatcher.js';
+import { createLoaderGateway } from '../src/runtime/loader/index.js';
 import {
   HOST_NODE_FS_PROMISES_GUARD,
   createVfsAssetsModuleSource,
@@ -296,5 +299,119 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
 
     const nonZeroNoTypeRes = await sendPost({ 'content-length': '2' }, '{}');
     expect(nonZeroNoTypeRes.status).toBe(415);
+  });
+
+  test('Wave K8: parseTauriAppSwitchTarget rejects invalid schemes, port 0, dot segments, and percent-encoding', () => {
+    const badUrls = [
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      'ftp://app.example.com',
+      'http://127.0.0.1:0',
+      'https://app.example.com:0',
+      'https://app.example.com/a/../b',
+      'https://app.example.com/a%2Fb',
+      'https://app.example.com:443',
+      'http://example.com',
+    ];
+    for (const url of badUrls) {
+      expect(() => parseTauriAppSwitchTarget({ url, appProfile: 'demo' })).toThrow(ContractError);
+    }
+    expect(parseTauriAppSwitchTarget({ url: 'https://app.example.com/studio', appProfile: 'demo' })).toEqual({
+      url: 'https://app.example.com/studio',
+      appProfile: 'demo',
+    });
+  });
+
+  test('Wave K8: createPluginIsolateDispatcher enforces timeout, abort signal, and sanitized exception envelope', async () => {
+    const digest: `sha256:${string}` = `sha256:${'a'.repeat(64)}`;
+    let abortedByTimeout = false;
+    const makeDispatcher = (fetchFn: (req: Request) => Promise<Response>, timeoutMs?: number) =>
+      createPluginIsolateDispatcher({
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        loader: {
+          async get() {
+            return {
+              artifactDigest: digest,
+              entrypoint: {
+                getEntrypoint: () => ({ fetch: fetchFn }),
+              },
+            };
+          },
+        },
+        async bindWorker() {
+          return {
+            compatibilityDate: '2025-01-01',
+            compatibilityFlags: [],
+            mainModule: 'index.js',
+            modules: { 'index.js': { js: 'export default {}' } },
+            env: {},
+            limits: { cpuMs: 50, subRequests: 0 },
+            globalOutbound: null,
+          };
+        },
+      });
+
+    const baseReq = {
+      pluginId: 'demo-plugin',
+      environment: 'production',
+      handle: { key: 'aiapp-isolate:demo-key', artifactDigest: digest },
+      service: 'greet',
+      input: { name: 'world' },
+      consent: {
+        decision: 'granted',
+        pluginId: 'demo-plugin',
+        artifactDigest: digest,
+        token: deriveIsolateConsentToken({ pluginId: 'demo-plugin', artifactDigest: digest }),
+      },
+      declaredCapabilities: ['appdata'],
+      requestedCapabilities: ['appdata'],
+      limits: { cpuMs: 50, subRequests: 0 },
+    };
+
+    const hungDispatcher = makeDispatcher(
+      (req) =>
+        new Promise<Response>(() => {
+          req.signal.addEventListener('abort', () => {
+            abortedByTimeout = true;
+          });
+        }),
+      20,
+    );
+    await expect(hungDispatcher.dispatch(baseReq)).rejects.toThrow(/timed out after 20ms/);
+    expect(abortedByTimeout).toBe(true);
+
+    const ac = new AbortController();
+    const cancelDispatcher = makeDispatcher(
+      () => new Promise<Response>(() => {}),
+    );
+    const pending = cancelDispatcher.dispatch(baseReq, { signal: ac.signal });
+    ac.abort();
+    await expect(pending).rejects.toThrow(/isolate dispatch aborted/);
+
+    const leakDispatcher = makeDispatcher(async () => {
+      throw new Error('SECRET_SOURCE_SNIPPET_LEAK_12345 at /secret/plugin.js:99');
+    });
+    const err = await leakDispatcher.dispatch(baseReq).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    const errMessage = err instanceof Error ? err.message : '';
+    expect(errMessage).toBe('aiapp-core: isolate execution failed');
+    expect(errMessage).not.toContain('SECRET_SOURCE_SNIPPET_LEAK_12345');
+  });
+
+  test('Wave K8: createLoaderGateway redacts raw worker load error details on thrown entrypoint', async () => {
+    const gateway = await createLoaderGateway();
+    try {
+      const res = await gateway.dispatch({
+        hostKey: 'k8-bad-worker',
+        hostSource: 'throw new Error("SECRET_INTERNAL_STACK_MARKER"); export default { services: {} };',
+        service: 'greet',
+        input: {},
+      });
+      expect(res.status).toBe(500);
+      expect(res.body).toContain('artifact import rejected');
+      expect(res.body).not.toContain('SECRET_INTERNAL_STACK_MARKER');
+    } finally {
+      await gateway.dispose();
+    }
   });
 });

@@ -625,14 +625,17 @@ export default {
       );
       body = await res.text();
     } catch (err) {
-      const msg = (err && err.message) || String(err);
+      const rawMsg = (err && err.message) || String(err);
+      const safeMsg = rawMsg.includes('had hung and would never generate a response')
+        ? 'had hung and would never generate a response'
+        : 'worker execution rejected';
       contractViolations += 1;
       return Response.json({
         status: 500,
         body: JSON.stringify({
           error:
             'host bundle violates the HostModule contract: default export must expose a "services" record (worker load failed: ' +
-            msg +
+            safeMsg +
             ')',
         }),
         loaderGets,

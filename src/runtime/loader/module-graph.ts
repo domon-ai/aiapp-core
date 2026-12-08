@@ -129,13 +129,11 @@ export const WRAPPER_SOURCE = `export default {
     try {
       const mod = await import('./host.js');
       host = mod.default;
-    } catch (err) {
+    } catch {
       return Response.json(
         {
           error:
-            'host bundle violates the HostModule contract: default export must expose a "services" record (artifact import failed: ' +
-            ((err && err.message) || String(err)) +
-            ')',
+            'host bundle violates the HostModule contract: default export must expose a "services" record (artifact import rejected)',
         },
         { status: 500, headers: { 'x-aiapp-business-invoked': '0' } },
       );

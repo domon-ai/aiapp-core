@@ -79,6 +79,12 @@ export type IsolateWorkerBinder = (
 export interface PluginIsolateDispatcherDeps {
   readonly loader: LoaderPlugin;
   readonly bindWorker: IsolateWorkerBinder;
+  readonly timeoutMs?: number;
+}
+
+export interface IsolateDispatchOptions {
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
 }
 
 export type IsolateDispatchOutcome =
@@ -96,7 +102,7 @@ export type IsolateDispatchOutcome =
     };
 
 export interface PluginIsolateDispatcher {
-  dispatch(request: unknown): Promise<IsolateDispatchOutcome>;
+  dispatch(request: unknown, options?: IsolateDispatchOptions): Promise<IsolateDispatchOutcome>;
 }
 
 const ISOLATE_ORIGIN = 'https://isolate.invalid';
@@ -105,7 +111,10 @@ export function createPluginIsolateDispatcher(
   deps: PluginIsolateDispatcherDeps,
 ): PluginIsolateDispatcher {
   return {
-    async dispatch(request: unknown): Promise<IsolateDispatchOutcome> {
+    async dispatch(
+      request: unknown,
+      options?: IsolateDispatchOptions,
+    ): Promise<IsolateDispatchOutcome> {
       const parsed = parsePluginIsolateDispatchRequest(request);
 
       const consent = judgeIsolateConsent({
@@ -143,19 +152,73 @@ export function createPluginIsolateDispatcher(
       }
 
       const target = `${ISOLATE_ORIGIN}/${parsed.service}`;
-      const response = await isolate.entrypoint.getEntrypoint().fetch(
-        new Request(target, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: canonicalJson(parsed.input),
-        }),
-      );
-      const body = await response.text();
+      const requestBody = canonicalJson(parsed.input);
+      const effectiveTimeoutMs = options?.timeoutMs ?? deps.timeoutMs;
+      const externalSignal = options?.signal;
+      if (externalSignal?.aborted) {
+        throw new Error('aiapp-core: isolate dispatch aborted');
+      }
+
+      const controller = new AbortController();
+      const onExternalAbort = (): void => {
+        controller.abort();
+      };
+      externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+      let timedOut = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise =
+        effectiveTimeoutMs !== undefined && Number.isFinite(effectiveTimeoutMs) && effectiveTimeoutMs > 0
+          ? new Promise<never>((_, reject) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                controller.abort();
+                reject(
+                  new Error(`aiapp-core: isolate dispatch timed out after ${String(effectiveTimeoutMs)}ms`),
+                );
+              }, effectiveTimeoutMs);
+              timer.unref?.();
+            })
+          : undefined;
+
+      const fetchTask = (async (): Promise<{ status: number; body: string }> => {
+        const response = await isolate.entrypoint.getEntrypoint().fetch(
+          new Request(target, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: requestBody,
+            signal: controller.signal,
+          }),
+        );
+        const body = await response.text();
+        return { status: response.status, body };
+      })();
+      fetchTask.catch(() => {});
+
+      let result: { status: number; body: string };
+      try {
+        result =
+          timeoutPromise !== undefined
+            ? await Promise.race([fetchTask, timeoutPromise])
+            : await fetchTask;
+      } catch {
+        if (timedOut) {
+          throw new Error(`aiapp-core: isolate dispatch timed out after ${String(effectiveTimeoutMs)}ms`);
+        }
+        if (externalSignal?.aborted) {
+          throw new Error('aiapp-core: isolate dispatch aborted');
+        }
+        throw new Error('aiapp-core: isolate execution failed');
+      } finally {
+        clearTimeout(timer);
+        externalSignal?.removeEventListener('abort', onExternalAbort);
+      }
+
       return {
         outcome: 'dispatched',
         artifactDigest: isolate.artifactDigest,
-        status: response.status,
-        body,
+        status: result.status,
+        body: result.body,
       };
     },
   };

@@ -94,9 +94,15 @@ function renderStatus(statusSummary: string, details: unknown): void {
   document.title = `aiapp-core Tauri Desktop | ${statusSummary}`;
 }
 
+function toPrintableAsciiSummary(summary: string): string {
+  const sanitized = summary.replace(/[^\x20-\x7e]/g, '?').slice(0, 160);
+  return sanitized.length > 0 ? sanitized : 'status=unknown';
+}
+
 async function updateStatus(statusSummary: string, details: unknown): Promise<void> {
-  renderStatus(statusSummary, details);
-  await invoke('update_window_status_title', { statusSummary });
+  const safeSummary = toPrintableAsciiSummary(statusSummary);
+  renderStatus(safeSummary, details);
+  await invoke('update_window_status_title', { statusSummary: safeSummary });
 }
 
 function ensureServices(): DeviceFileReaderServices {
@@ -115,7 +121,15 @@ async function runExclusive(action: () => Promise<void>): Promise<void> {
     await action();
   } catch (err) {
     const code = extractErrorCode(err);
-    await updateStatus(`error=${code.slice(0, 64)}`, { ok: false, errorCode: code });
+    const summary = `error=${code.slice(0, 64)}`;
+    renderStatus(summary, { ok: false, errorCode: code });
+    try {
+      await invoke('update_window_status_title', {
+        statusSummary: toPrintableAsciiSummary(summary),
+      });
+    } catch {
+      // ignore if Tauri IPC is unavailable
+    }
   } finally {
     busy = false;
   }
