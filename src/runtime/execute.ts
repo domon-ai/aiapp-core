@@ -964,12 +964,11 @@ export class HostExecutor {
       let parsedBody: unknown;
       try {
         parsedBody = JSON.parse(result.body);
-      } catch (err) {
+      } catch {
         throw new HostDispatchFailed(
           service,
           200,
-          `aiapp-core: loader returned a non-JSON 200 body for service ${service}: ` +
-            `${err instanceof Error ? err.message : String(err)}`,
+          `aiapp-core: loader returned a non-JSON 200 body for service ${service}: invalid JSON payload`,
         );
       }
       const forbidden = findForbiddenIsolateKey(parsedBody);

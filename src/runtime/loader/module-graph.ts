@@ -716,6 +716,12 @@ export default {
         );
       } catch (err) {
         if (err && err.code === 'host_unsupported') {
+          const rawMessage = (err && err.message) || String(err);
+          const safeMessage = String(rawMessage)
+            .replace(/\\b(?:Bearer\\s+[A-Za-z0-9._-]+|sk-(?:ant-)?[A-Za-z0-9_-]{6,})\\b/gi, '[redacted]')
+            .replace(/(?:\\/[A-Za-z0-9._-]+){2,}/g, '<redacted-path>')
+            .replace(/[A-Za-z]:\\\\[^\\s'"]+/g, '<redacted-path>')
+            .slice(0, 256);
           return Response.json(
             {
               ok: false,
@@ -725,7 +731,7 @@ export default {
               error: 'host_unsupported',
               host: err.host || 'cloudflare-workers',
               capability: err.capability || 'device-file-read',
-              message: (err && err.message) || String(err),
+              message: safeMessage,
               dshKernel,
             },
             { status: 501, headers: { 'x-aiapp-business-invoked': '1' } },

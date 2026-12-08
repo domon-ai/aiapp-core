@@ -114,8 +114,16 @@ export class ConformanceCheckFailure extends Error {
   }
 }
 
+const CONFORMANCE_SECRET_RE = /\b(?:Bearer\s+[A-Za-z0-9._-]+|sk-(?:ant-)?[A-Za-z0-9_-]{6,})\b/gi;
+const CONFORMANCE_UNIX_PATH_RE = /(?:\/[A-Za-z0-9._-]+){2,}/g;
+const CONFORMANCE_WIN_PATH_RE = /[A-Za-z]:\\[^\s'"]+/g;
+
 export function describeCaught(err: unknown): string {
-  return err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  const raw = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  return raw
+    .replace(CONFORMANCE_SECRET_RE, '[redacted]')
+    .replace(CONFORMANCE_UNIX_PATH_RE, '<redacted-path>')
+    .replace(CONFORMANCE_WIN_PATH_RE, '<redacted-path>');
 }
 
 export function renderConformanceValue(value: unknown): string {
