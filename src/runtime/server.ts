@@ -2615,9 +2615,18 @@ function isValidPortNumber(raw: string): boolean {
   return Number.isSafeInteger(port) && port >= 1 && port <= 65535;
 }
 
-function isValidForwardedHost(raw: string): boolean {
+const DNS_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+
+function isValidDnsHostname(host: string): boolean {
+  if (host.length === 0 || host.length > 253) return false;
+  if (isIP(host) === 4) return true;
+  const labels = host.split('.');
+  return labels.every((label) => DNS_LABEL_RE.test(label));
+}
+
+export function isValidForwardedHost(raw: string): boolean {
   const trimmed = raw.trim();
-  if (trimmed.length === 0 || CONTROL_CHAR_RE.test(trimmed)) return false;
+  if (trimmed.length === 0 || trimmed.length > 260 || CONTROL_CHAR_RE.test(trimmed)) return false;
   if (/[\s,@/?#\\]/.test(trimmed)) return false;
   if (trimmed.startsWith('[')) {
     const closeIdx = trimmed.indexOf(']');
@@ -2633,9 +2642,9 @@ function isValidForwardedHost(raw: string): boolean {
     if (trimmed.indexOf(':', colonIdx + 1) !== -1) return false;
     const hostPart = trimmed.slice(0, colonIdx);
     const portPart = trimmed.slice(colonIdx + 1);
-    return hostPart.length > 0 && isValidPortNumber(portPart);
+    return isValidDnsHostname(hostPart) && isValidPortNumber(portPart);
   }
-  return true;
+  return isValidDnsHostname(trimmed);
 }
 
 function isValidForwardedIpToken(raw: string): boolean {
@@ -2661,10 +2670,10 @@ function isValidForwardedIpToken(raw: string): boolean {
  * Rejects empty values, control chars, non-http(s) proto, invalid ports,
  * host smuggling characters, and non-IP entries in `x-forwarded-for`.
  */
-function malformedForwardedHeaderName(req: IncomingMessage): string | null {
+export function malformedForwardedHeaderName(req: IncomingMessage): string | null {
   for (let index = 0; index < req.rawHeaders.length; index += 2) {
     const name = (req.rawHeaders[index] ?? '').toLowerCase();
-    if (!name.startsWith('x-forwarded-')) continue;
+    if (!name.startsWith('x-forwarded-') && name !== 'forwarded') continue;
     const value = req.rawHeaders[index + 1] ?? '';
     const trimmed = value.trim();
     if (trimmed.length === 0 || CONTROL_CHAR_RE.test(value)) return name;
