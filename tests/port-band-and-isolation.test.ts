@@ -33,20 +33,34 @@ test('parseConfiguredPortBand parses AIAPP_TEST_PORT_BAND and MIN/MAX, and rejec
 
 test('pickPort respects configured port band and skips 1975x unless explicitly requested', async () => {
   const prevBand = process.env.AIAPP_TEST_PORT_BAND;
+  const activeBand = parseConfiguredPortBand() ?? { min: 19700, max: 19709 };
+  const activeBandStr = `${activeBand.min}-${activeBand.max}`;
   try {
-    process.env.AIAPP_TEST_PORT_BAND = '19700-19709';
+    process.env.AIAPP_TEST_PORT_BAND = activeBandStr;
     const bandPort = await pickPort();
-    assert.ok(bandPort >= 19700 && bandPort <= 19709, `expected port in 19700..19709, got ${bandPort}`);
+    assert.ok(
+      bandPort >= activeBand.min && bandPort <= activeBand.max,
+      `expected port in ${activeBand.min}..${activeBand.max}, got ${bandPort}`,
+    );
     assert.equal(isReserved1975xPort(bandPort), false);
 
-    // Band spanning 19750..19759 via env must skip 1975x when not explicitly requested
-    process.env.AIAPP_TEST_PORT_BAND = `${RESERVED_1975X_MIN}-${RESERVED_1975X_MAX + 1}`;
-    const nonReserved = await pickPort();
-    assert.equal(nonReserved, RESERVED_1975X_MAX + 1);
+    // Band confined to 19750..19759 via env must skip all 1975x candidates without binding them
+    process.env.AIAPP_TEST_PORT_BAND = `${RESERVED_1975X_MIN}-${RESERVED_1975X_MAX}`;
+    await assert.rejects(
+      () => pickPort(),
+      new RegExp(`no free port available in configured band ${RESERVED_1975X_MIN}\\.\\.${RESERVED_1975X_MAX}`),
+    );
 
-    // Explicit options.min/max inside 1975x allows 1975x
-    const explicit = await pickPort({ min: RESERVED_1975X_MIN, max: RESERVED_1975X_MIN });
-    assert.equal(explicit, RESERVED_1975X_MIN);
+    if (prevBand === undefined) {
+      // Band spanning 19750..19759 via env must skip 1975x when not explicitly requested
+      process.env.AIAPP_TEST_PORT_BAND = `${RESERVED_1975X_MIN}-${RESERVED_1975X_MAX + 1}`;
+      const nonReserved = await pickPort();
+      assert.equal(nonReserved, RESERVED_1975X_MAX + 1);
+
+      // Explicit options.min/max inside 1975x allows 1975x
+      const explicit = await pickPort({ min: RESERVED_1975X_MIN, max: RESERVED_1975X_MIN });
+      assert.equal(explicit, RESERVED_1975X_MIN);
+    }
   } finally {
     if (prevBand === undefined) delete process.env.AIAPP_TEST_PORT_BAND;
     else process.env.AIAPP_TEST_PORT_BAND = prevBand;
@@ -55,10 +69,15 @@ test('pickPort respects configured port band and skips 1975x unless explicitly r
 
 test('runner allocateLoopbackPort respects AIAPP_TEST_PORT_BAND while preserving explicit port', async () => {
   const prevBand = process.env.AIAPP_TEST_PORT_BAND;
+  const activeBand = parseConfiguredPortBand() ?? { min: 19700, max: 19709 };
+  const activeBandStr = `${activeBand.min}-${activeBand.max}`;
   try {
-    process.env.AIAPP_TEST_PORT_BAND = '19700-19709';
+    process.env.AIAPP_TEST_PORT_BAND = activeBandStr;
     const allocated = await allocateLoopbackPort();
-    assert.ok(allocated >= 19700 && allocated <= 19709, `expected 19700..19709, got ${allocated}`);
+    assert.ok(
+      allocated >= activeBand.min && allocated <= activeBand.max,
+      `expected port in ${activeBand.min}..${activeBand.max}, got ${allocated}`,
+    );
 
     const explicit = await resolveRunnerLoopbackEndpoint({ port: 19755 });
     assert.equal(explicit.port, 19755);
@@ -90,13 +109,15 @@ test('resolveWranglerEnvironmentConfig returns structuredClone-isolated nested o
 
 test('startOfficialWebProfileAdapterServer respects AIAPP_TEST_PORT_BAND when port is 0', async () => {
   const prevBand = process.env.AIAPP_TEST_PORT_BAND;
+  const activeBand = parseConfiguredPortBand() ?? { min: 19700, max: 19709 };
+  const activeBandStr = `${activeBand.min}-${activeBand.max}`;
   let handle: Awaited<ReturnType<typeof startOfficialWebProfileAdapterServer>> | undefined;
   try {
-    process.env.AIAPP_TEST_PORT_BAND = '19700-19709';
+    process.env.AIAPP_TEST_PORT_BAND = activeBandStr;
     handle = await startOfficialWebProfileAdapterServer({ port: 0 });
     assert.ok(
-      handle.port >= 19700 && handle.port <= 19709,
-      `expected adapter port in 19700..19709, got ${handle.port}`,
+      handle.port >= activeBand.min && handle.port <= activeBand.max,
+      `expected adapter port in ${activeBand.min}..${activeBand.max}, got ${handle.port}`,
     );
   } finally {
     await handle?.close();
@@ -114,8 +135,10 @@ test('startOfficialWebProfileAdapterServer respects AIAPP_TEST_PORT_BAND when po
 
 test('concurrent allocateLoopbackPort, pickPort, and stableJsonStringify stay deterministic and avoid 1975x', async () => {
   const prevBand = process.env.AIAPP_TEST_PORT_BAND;
+  const activeBand = parseConfiguredPortBand() ?? { min: 19700, max: 19709 };
+  const activeBandStr = `${activeBand.min}-${activeBand.max}`;
   try {
-    process.env.AIAPP_TEST_PORT_BAND = '19700-19709';
+    process.env.AIAPP_TEST_PORT_BAND = activeBandStr;
     const ports = await Promise.all([
       allocateLoopbackPort(),
       allocateLoopbackPort(),
@@ -123,7 +146,10 @@ test('concurrent allocateLoopbackPort, pickPort, and stableJsonStringify stay de
       pickPort(),
     ]);
     for (const port of ports) {
-      assert.ok(port >= 19700 && port <= 19709, `expected port in 19700..19709, got ${port}`);
+      assert.ok(
+        port >= activeBand.min && port <= activeBand.max,
+        `expected port in ${activeBand.min}..${activeBand.max}, got ${port}`,
+      );
       assert.equal(isReserved1975xPort(port), false);
     }
 

@@ -12,6 +12,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseConfiguredPortBand } from './helpers/pickPort.js';
 
 const THIS_FILE = fileURLToPath(import.meta.url);
 const REPO_ROOT = path.resolve(path.dirname(THIS_FILE), '..');
@@ -43,14 +44,16 @@ const EXPECTED_ISSUER = 'https://staging-auth.aiapp.run/api/auth';
 const DISCOVERY_PATH = '/.well-known/oauth-authorization-server/api/auth';
 const STUB_ETAG = '"smoke-etag-stub-v1"';
 
-const WORKER_DOMAIN_PORTS = [
-  ['staging.aiapp.run', 19610],
-  ['staging-store.aiapp.run', 19611],
-  ['staging-dsh.aiapp.run', 19612],
-  ['staging-auth.aiapp.run', 19613],
-  ['staging-domon.aiapp.run', 19614],
-  ['staging-git.aiapp.run', 19615],
-  ['staging-comfyui.aiapp.run', 19616],
+const DEFAULT_STUB_PORT_BAND = { min: 19610, max: 19619 } as const;
+
+const WORKER_DOMAINS = [
+  'staging.aiapp.run',
+  'staging-store.aiapp.run',
+  'staging-dsh.aiapp.run',
+  'staging-auth.aiapp.run',
+  'staging-domon.aiapp.run',
+  'staging-git.aiapp.run',
+  'staging-comfyui.aiapp.run',
 ] as const;
 
 const SECURE_HEADERS = {
@@ -115,6 +118,7 @@ function withoutEtag(headers: Record<string, string>): Record<string, string> {
 function createStubServer(
   t: TestContext,
   preferredPort: number,
+  band: { readonly min: number; readonly max: number },
   revalidation: RevalidationMode,
 ): Promise<Stub> {
   const state: StubState = { revalidation, requests: [] };
@@ -145,12 +149,13 @@ function createStubServer(
     res.writeHead(404);
     res.end();
   });
+  const span = band.max - band.min + 1;
   return new Promise((resolve, reject) => {
     const tryListen = (attemptPort: number, attemptsLeft: number) => {
       server.once('error', (err) => {
         server.removeAllListeners('error');
         if ((err as NodeJS.ErrnoException).code === 'EADDRINUSE' && attemptsLeft > 0) {
-          const next = attemptPort >= 19619 ? 19610 : attemptPort + 1;
+          const next = attemptPort >= band.max ? band.min : attemptPort + 1;
           tryListen(next, attemptsLeft - 1);
           return;
         }
@@ -159,6 +164,13 @@ function createStubServer(
       server.listen(attemptPort, '127.0.0.1', () => {
         server.removeAllListeners('error');
         const boundPort = (server.address() as { port: number }).port;
+        if (boundPort < band.min || boundPort > band.max) {
+          server.closeAllConnections?.();
+          server.close(() =>
+            reject(new RangeError(`stub bound outside band ${band.min}..${band.max}: ${boundPort}`)),
+          );
+          return;
+        }
         t.after(() => new Promise<void>((done) => {
           server.closeAllConnections?.();
           server.close(() => done());
@@ -166,7 +178,7 @@ function createStubServer(
         resolve({ port: boundPort, state });
       });
     };
-    tryListen(preferredPort, 9);
+    tryListen(preferredPort, Math.max(0, span - 1));
   });
 }
 
@@ -174,9 +186,11 @@ async function startWorkerStubs(
   t: TestContext,
   revalidation: RevalidationMode = 'not-modified',
 ): Promise<Record<string, Stub>> {
+  const band = parseConfiguredPortBand() ?? DEFAULT_STUB_PORT_BAND;
   const stubs: Record<string, Stub> = {};
-  for (const [domain, port] of WORKER_DOMAIN_PORTS) {
-    stubs[domain] = await createStubServer(t, port, revalidation);
+  for (const [index, domain] of WORKER_DOMAINS.entries()) {
+    const preferred = band.min + (index % (band.max - band.min + 1));
+    stubs[domain] = await createStubServer(t, preferred, band, revalidation);
   }
   return stubs;
 }
@@ -189,8 +203,10 @@ function makeTempRoot(t: TestContext, prefix: string): string {
 
 function writeOriginMap(rootDir: string, stubs: Record<string, Stub>): string {
   const originMap: Record<string, string> = {};
-  for (const [domain, port] of WORKER_DOMAIN_PORTS) {
-    originMap[domain] = `http://127.0.0.1:${String(stubs[domain]?.port ?? port)}`;
+  for (const domain of WORKER_DOMAINS) {
+    const stub = stubs[domain];
+    assert.ok(stub !== undefined, `missing stub for domain ${domain}`);
+    originMap[domain] = `http://127.0.0.1:${String(stub.port)}`;
   }
   const mapPath = path.join(rootDir, 'origin-map.json');
   writeFileSync(mapPath, `${JSON.stringify(originMap, null, 2)}\n`);
