@@ -508,7 +508,11 @@ async function main(): Promise<void> {
     // 4. Cold-open GET / on EVERY app first -> verify zero host loading across the board
     const coldStatuses = new Map<string, number>();
     for (const app of builtApps) {
-      const homeRes = await fetch(`${app.origin}/`);
+      const homeRes = await fetch(`${app.origin}/`, { redirect: 'manual' });
+      if (homeRes.type === 'opaqueredirect' || (homeRes.status >= 300 && homeRes.status < 400)) {
+        await homeRes.body?.cancel().catch(() => undefined);
+        throw new Error(`cold open redirected for ${app.appId} at ${app.origin}/ (HTTP ${homeRes.status})`);
+      }
       const homeHtml = await readBoundedResponseText(homeRes, MAX_DEMO_BODY_BYTES);
       if (homeRes.status !== 200 || !homeHtml.includes('Official DSH Storage')) {
         throw new Error(`cold open failed for ${app.appId} at ${app.origin}/ (HTTP ${homeRes.status})`);
@@ -533,7 +537,12 @@ async function main(): Promise<void> {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ key: probeKey, value: probeValue }),
+        redirect: 'manual',
       });
+      if (probeRes.type === 'opaqueredirect' || (probeRes.status >= 300 && probeRes.status < 400)) {
+        await probeRes.body?.cancel().catch(() => undefined);
+        throw new Error(`storage-probe redirected for ${app.appId} (HTTP ${probeRes.status})`);
+      }
       const probeParsed = parseSafeJson(await readBoundedResponseText(probeRes, MAX_DEMO_BODY_BYTES));
       if (probeParsed === null || typeof probeParsed !== 'object' || Array.isArray(probeParsed)) {
         throw new Error(`storage-probe for ${app.appId} did not return a JSON object`);
@@ -567,7 +576,9 @@ async function main(): Promise<void> {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({}),
+        redirect: 'manual',
       });
+      await unregRes.body?.cancel().catch(() => undefined);
       const statsAfter404 = launched.gatewayStats();
       const unregBusinessDelta = statsAfter404.businessDispatches - statsBefore404.businessDispatches;
       if (unregRes.status !== 404 || unregBusinessDelta !== 0) {

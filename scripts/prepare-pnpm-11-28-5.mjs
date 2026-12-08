@@ -205,8 +205,9 @@ function verifyPackageDir(packageDir) {
 }
 
 async function downloadTarball(url, destTmpPath) {
-  const res = await fetch(url);
-  if (!res.ok) {
+  const res = await fetch(url, { redirect: 'manual' });
+  if (!res.ok || res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    await res.body?.cancel().catch(() => undefined);
     throw new Error(`HTTP ${res.status} downloading ${url}`);
   }
   const buf = Buffer.from(await res.arrayBuffer());

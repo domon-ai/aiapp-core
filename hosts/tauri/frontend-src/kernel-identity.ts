@@ -85,22 +85,34 @@ async function computeSha256Prefixed(bytes: ArrayBuffer): Promise<string> {
  * verifies the loaded kernel digest and byte size against executionTarget,
  * and returns separated declaredSelection and runtimeProof objects.
  */
+function isRedirectOrFailure(res: Response): boolean {
+  return !res.ok || res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400);
+}
+
 export async function resolveAndVerifyKernelIdentity(
   loaderActive: boolean,
   endpoints?: KernelIdentityEndpoints,
 ): Promise<VerifiedKernelIdentity> {
   const [manifestRes, kernelRes] = await Promise.all([
-    fetch(endpoints?.manifestUrl ?? './bundle-manifest.json', { cache: 'no-store' }),
-    fetch(endpoints?.kernelUrl ?? './dsh-kernel-base.js', { cache: 'no-store' }),
+    fetch(endpoints?.manifestUrl ?? './bundle-manifest.json', { cache: 'no-store', redirect: 'manual' }),
+    fetch(endpoints?.kernelUrl ?? './dsh-kernel-base.js', { cache: 'no-store', redirect: 'manual' }),
   ]);
 
-  if (!manifestRes.ok) {
+  if (isRedirectOrFailure(manifestRes)) {
+    await Promise.all([
+      manifestRes.body?.cancel().catch(() => undefined),
+      kernelRes.body?.cancel().catch(() => undefined),
+    ]);
     throw new KernelIdentityError(
       'kernel_manifest_fetch_failed',
       `Failed to fetch bundle-manifest.json: HTTP ${manifestRes.status}`,
     );
   }
-  if (!kernelRes.ok) {
+  if (isRedirectOrFailure(kernelRes)) {
+    await Promise.all([
+      manifestRes.body?.cancel().catch(() => undefined),
+      kernelRes.body?.cancel().catch(() => undefined),
+    ]);
     throw new KernelIdentityError(
       'kernel_artifact_fetch_failed',
       `Failed to fetch dsh-kernel-base.js: HTTP ${kernelRes.status}`,

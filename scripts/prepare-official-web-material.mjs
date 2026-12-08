@@ -281,8 +281,9 @@ function encodePackagePath(pkgName) {
 
 async function fetchPackageVersionMeta(registry, pkgName, version) {
   const url = `${registry}/${encodePackagePath(pkgName)}/${encodeURIComponent(version)}`;
-  const res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
-  if (!res.ok) {
+  const res = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(20_000) });
+  if (!res.ok || res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    await res.body?.cancel().catch(() => undefined);
     throw new Error(`HTTP ${res.status} fetching npm metadata ${url}`);
   }
   const data = parseSafeJson(await readBoundedResponseText(res, MAX_REGISTRY_METADATA_BYTES));
@@ -425,8 +426,9 @@ function verifyTarballAgainstSpec(tarballPath, spec) {
 }
 
 async function downloadFile(url, destPath) {
-  const res = await fetch(url, { signal: AbortSignal.timeout(120_000) });
-  if (!res.ok) {
+  const res = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(120_000) });
+  if (!res.ok || res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    await res.body?.cancel().catch(() => undefined);
     throw new Error(`HTTP ${res.status} downloading ${url}`);
   }
   const buf = Buffer.from(await res.arrayBuffer());
