@@ -378,7 +378,7 @@ export function validateServerConfig(raw: unknown, baseDir?: string): ResolvedSe
   if (!isPlainObject(raw)) {
     throw new Error('server-config: root must be a JSON object');
   }
-  for (const key of Object.keys(raw)) {
+  for (const key of Object.getOwnPropertyNames(raw)) {
     if (!CONFIG_ALLOWED_KEYS.has(key)) {
       throw new Error(`server-config: unknown property "${key}"`);
     }
@@ -427,7 +427,7 @@ export function validateServerConfig(raw: unknown, baseDir?: string): ResolvedSe
     if (!isPlainObject(entry)) {
       throw new Error(`server-config: candidates[${i}] must be an object`);
     }
-    for (const key of Object.keys(entry)) {
+    for (const key of Object.getOwnPropertyNames(entry)) {
       if (!CANDIDATE_ALLOWED_KEYS.has(key)) {
         throw new Error(`server-config: candidates[${i}] has unknown property "${key}"`);
       }

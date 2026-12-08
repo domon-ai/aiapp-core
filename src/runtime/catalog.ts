@@ -114,7 +114,7 @@ function readInt(row: Row, column: string): number {
     throw new CatalogUnavailableError(`catalog read failed: column ${column} is not an integer`);
   }
   const converted = Number(value);
-  if (!Number.isInteger(converted)) {
+  if (!Number.isSafeInteger(converted)) {
     throw new CatalogUnavailableError(`catalog read failed: column ${column} is not an integer`);
   }
   return converted;
