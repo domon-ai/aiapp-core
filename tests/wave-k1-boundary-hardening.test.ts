@@ -20,7 +20,6 @@ import { startDevServer } from '../src/runtime/server.js';
 import type { DevServer } from '../src/runtime/entry.js';
 import { exampleFullAppJson, helloPluginDir } from './helpers/modules.js';
 import { makeScenario, type Scenario } from './helpers/makeScenario.js';
-import { pickPort } from './helpers/pickPort.js';
 
 const RUNTIME_PORT_BAND = { min: 19910, max: 19919 } as const;
 
@@ -62,21 +61,47 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
   let port = 0;
 
   test.beforeAll(async () => {
-    port = await pickPort(RUNTIME_PORT_BAND);
-    scenario = makeScenario({ name: 'wave-k1-server', fixturePath: exampleFullAppJson(), ports: [port] });
-    await buildApp({
-      appJsonPath: scenario.appJsonPath,
-      workDir: scenario.workDir,
-      pluginDirs: { 'hello-plugin': helloPluginDir() },
-    });
-    runMigrations(scenario.dbPath);
-    prepareDshKernel({ dbPath: scenario.dbPath, workDir: scenario.workDir, version: '0.2.2-rc.4' });
-    initHello({ dbPath: scenario.dbPath, workDir: scenario.workDir, allowedOrigins: scenario.origins });
-    server = await startDevServer({
-      dbPath: scenario.dbPath,
-      workDir: scenario.workDir,
-      port,
-    });
+    let lastErr: unknown;
+    for (let candidate = RUNTIME_PORT_BAND.max; candidate >= RUNTIME_PORT_BAND.min; candidate -= 1) {
+      const nextScenario = makeScenario({
+        name: `wave-k1-server-${String(candidate)}`,
+        fixturePath: exampleFullAppJson(),
+        ports: [candidate],
+      });
+      await buildApp({
+        appJsonPath: nextScenario.appJsonPath,
+        workDir: nextScenario.workDir,
+        pluginDirs: { 'hello-plugin': helloPluginDir() },
+      });
+      runMigrations(nextScenario.dbPath);
+      prepareDshKernel({
+        dbPath: nextScenario.dbPath,
+        workDir: nextScenario.workDir,
+        version: '0.2.2-rc.4',
+      });
+      initHello({
+        dbPath: nextScenario.dbPath,
+        workDir: nextScenario.workDir,
+        allowedOrigins: nextScenario.origins,
+      });
+      try {
+        server = await startDevServer({
+          dbPath: nextScenario.dbPath,
+          workDir: nextScenario.workDir,
+          port: candidate,
+        });
+        scenario = nextScenario;
+        port = candidate;
+        return;
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes('EADDRINUSE')) {
+          throw err;
+        }
+      }
+    }
+    throw lastErr;
   });
 
   test.afterAll(async () => {
