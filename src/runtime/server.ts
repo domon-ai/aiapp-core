@@ -2237,11 +2237,18 @@ export function parseContentLengthHeader(raw: string | string[] | undefined): nu
 
 export function readBody(req: IncomingMessage, maxBytes?: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    const hasTransferEncoding =
+      Object.hasOwn(req.headers, 'transfer-encoding') && req.headers['transfer-encoding'] !== undefined;
+    const rawContentLength = Object.hasOwn(req.headers, 'content-length')
+      ? req.headers['content-length']
+      : undefined;
+    if (hasTransferEncoding && rawContentLength !== undefined) {
+      reject(new InvalidContentLengthError('transfer-encoding with content-length'));
+      return;
+    }
     let declared: number | null;
     try {
-      declared = parseContentLengthHeader(
-        Object.hasOwn(req.headers, 'content-length') ? req.headers['content-length'] : undefined,
-      );
+      declared = parseContentLengthHeader(rawContentLength);
     } catch (err) {
       reject(err);
       return;
@@ -2266,10 +2273,23 @@ export function readBody(req: IncomingMessage, maxBytes?: number): Promise<Buffe
         fail(new RequestBodyTooLargeError(maxBytes));
         return;
       }
+      if (declared !== null && total > declared) {
+        req.pause();
+        fail(new InvalidContentLengthError(`body exceeds declared ${String(declared)} bytes`));
+        return;
+      }
       chunks.push(chunk);
     });
     req.on('end', () => {
       if (settled) return;
+      if (declared !== null && total !== declared) {
+        fail(
+          new InvalidContentLengthError(
+            `expected ${String(declared)} bytes, received ${String(total)}`,
+          ),
+        );
+        return;
+      }
       settled = true;
       resolve(Buffer.concat(chunks));
     });
@@ -2826,6 +2846,10 @@ async function readJsonRequestBody(
   } catch (err) {
     if (err instanceof RequestBodyTooLargeError) {
       sendJson(res, 413, { error: 'payload_too_large', message: err.message }, undefined, {
+        connection: 'close',
+      });
+    } else if (err instanceof InvalidContentLengthError) {
+      sendJson(res, 400, { error: 'invalid-content-length', message: err.message }, undefined, {
         connection: 'close',
       });
     } else {

@@ -852,6 +852,35 @@ export const DEFAULT_DSH_ADAPTER_GRAPH_DIGEST: Digest = computeAdapterGraphDiges
  * zero further text transformation.
  */
 const FORBIDDEN_MODULE_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
+const LOCKED_RUNTIME_MODULES = new Set([
+  'dsh-kernel-base.js',
+  'host.js',
+  'main.js',
+  'cordis.js',
+  'aiapp-device-fs.js',
+  'host-node-fs-promises.js',
+]);
+const MODULE_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function assertSafeWorkerdModuleName(name: string, field: string): void {
+  if (FORBIDDEN_MODULE_NAMES.has(name)) {
+    throw new Error(`aiapp-core: ${field} carries forbidden module name "${name}"`);
+  }
+  if (
+    name.length === 0 ||
+    name.trim() !== name ||
+    MODULE_CONTROL_CHAR_RE.test(name) ||
+    name.startsWith('/') ||
+    name.endsWith('/') ||
+    name.includes('\\')
+  ) {
+    throw new Error(`aiapp-core: ${field} carries invalid module specifier "${name}"`);
+  }
+  const segments = name.split('/');
+  if (segments.some((seg) => seg.length === 0 || seg === '.' || seg === '..')) {
+    throw new Error(`aiapp-core: ${field} carries non-canonical or traversal module specifier "${name}"`);
+  }
+}
 
 export function materializeWorkerdModuleGraph(
   input: MaterializeWorkerdGraphInput,
@@ -862,10 +891,9 @@ export function materializeWorkerdModuleGraph(
   let isDsh: boolean;
 
   if (input.preBuiltModules !== undefined) {
-    for (const [name, source] of Object.entries(input.preBuiltModules)) {
-      if (FORBIDDEN_MODULE_NAMES.has(name)) {
-        throw new Error(`aiapp-core: preBuiltModules carries forbidden module name "${name}"`);
-      }
+    for (const name of Object.getOwnPropertyNames(input.preBuiltModules)) {
+      assertSafeWorkerdModuleName(name, 'preBuiltModules');
+      const source = input.preBuiltModules[name]!;
       modules[name] = source;
       moduleRoles[name] =
         (input.moduleRoles !== undefined && Object.hasOwn(input.moduleRoles, name)
@@ -922,16 +950,14 @@ export function materializeWorkerdModuleGraph(
   }
 
   if (input.extraModules !== undefined) {
-    for (const [name, source] of Object.entries(input.extraModules)) {
-      if (FORBIDDEN_MODULE_NAMES.has(name)) {
-        throw new Error(`aiapp-core: extraModules carries forbidden module name "${name}"`);
-      }
-      if (name === 'dsh-kernel-base.js' || name === 'host.js' || name === 'main.js') {
+    for (const name of Object.getOwnPropertyNames(input.extraModules)) {
+      assertSafeWorkerdModuleName(name, 'extraModules');
+      if (LOCKED_RUNTIME_MODULES.has(name)) {
         throw new Error(
           `aiapp-core: extraModules must not override locked "${name}" module`,
         );
       }
-      modules[name] = source;
+      modules[name] = input.extraModules[name]!;
       moduleRoles[name] =
         (input.moduleRoles !== undefined && Object.hasOwn(input.moduleRoles, name)
           ? input.moduleRoles[name]
