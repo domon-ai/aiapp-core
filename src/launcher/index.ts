@@ -172,18 +172,25 @@ export interface FormatLaunchSummaryOptions {
   header?: string;
 }
 
-const LOCAL_ORIGIN_PATTERN = /^http:\/\/127\.0\.0\.1:(\d+)$/;
+const LOCAL_ORIGIN_PATTERN = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})$/;
 
 function tupleKey(appId: string, environment: string): string {
   return `${appId}\0${environment}`;
 }
 
-/** Extract the port of a supported local origin, or null for other forms. */
+/** Extract the port of a canonical bare local origin, or null for non-canonical/invalid forms. */
 export function portOfOrigin(origin: string): number | null {
   const match = LOCAL_ORIGIN_PATTERN.exec(origin);
   if (match === null) return null;
   const port = Number(match[1]);
-  return Number.isSafeInteger(port) && port > 0 && port <= 65535 ? port : null;
+  if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) {
+    return null;
+  }
+  try {
+    return new URL(origin).origin === origin ? port : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

@@ -208,7 +208,26 @@ function lockHostInterfaceVersionFromLock(lock: CompositionLock): number | null 
  * Compatible with pre-0003 databases that lack `releases.revoked` (treated as 0).
  * Opens and closes its own read-only connection on every call.
  */
+const ORIGIN_CONTROL_OR_WS_RE = /[\x00-\x20\x7f]/;
+
+function isCanonicalBareHttpOrigin(origin: string): boolean {
+  if (typeof origin !== 'string' || origin.length === 0 || ORIGIN_CONTROL_OR_WS_RE.test(origin)) {
+    return false;
+  }
+  try {
+    const url = new URL(origin);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+    if (url.username !== '' || url.password !== '') return false;
+    return url.origin === origin;
+  } catch {
+    return false;
+  }
+}
+
 export function resolveActiveEntry(dbPath: string, origin: string): EntryResolution {
+  if (!isCanonicalBareHttpOrigin(origin)) {
+    return { status: 'not-found' };
+  }
   const db = openRuntimeReadOnly(dbPath);
   try {
     const row = db
