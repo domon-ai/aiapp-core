@@ -63,6 +63,11 @@ export function validateAssemblyDualNamespaces(
         entry.cordisPatchYamls ??
         (entry.cordisPatchYaml !== undefined ? [entry.cordisPatchYaml] : []);
       for (const yamlText of yamlTexts) {
+        if (Buffer.byteLength(yamlText, 'utf8') > MAX_CORDIS_PATCH_BYTES) {
+          throw new ContractError(
+            `${entryWhere}.dsh.bundle.patch: cordis.patch.yml exceeds ${MAX_CORDIS_PATCH_BYTES} bytes limit`,
+          );
+        }
         if (!isInsertOnlyCordisPatch(yamlText)) {
           throw new ContractError(
             `${entryWhere}.dsh.bundle.patch: cordis.patch.yml must contain only top-level "- insert:" entries`,

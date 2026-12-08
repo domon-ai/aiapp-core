@@ -89,6 +89,15 @@ export type IsolateWorkerBinder = (
 ) => Promise<IsolateWorkerConfig>;
 
 export const DEFAULT_MAX_ISOLATE_RESPONSE_BYTES = 1024 * 1024;
+export const DEFAULT_ISOLATE_DISPATCH_TIMEOUT_MS = 30_000;
+export const MAX_ISOLATE_DISPATCH_TIMEOUT_MS = 120_000;
+
+function resolveEffectiveTimeoutMs(rawTimeoutMs: number | undefined): number {
+  if (rawTimeoutMs === undefined || !Number.isFinite(rawTimeoutMs) || rawTimeoutMs <= 0) {
+    return DEFAULT_ISOLATE_DISPATCH_TIMEOUT_MS;
+  }
+  return Math.min(Math.trunc(rawTimeoutMs), MAX_ISOLATE_DISPATCH_TIMEOUT_MS);
+}
 
 export interface PluginIsolateDispatcherDeps {
   readonly loader: LoaderPlugin;
@@ -231,7 +240,7 @@ export function createPluginIsolateDispatcher(
       if (externalSignal?.aborted) {
         throw new Error('aiapp-core: isolate dispatch aborted');
       }
-      const effectiveTimeoutMs = options?.timeoutMs ?? deps.timeoutMs;
+      const effectiveTimeoutMs = resolveEffectiveTimeoutMs(options?.timeoutMs ?? deps.timeoutMs);
       const controller = new AbortController();
       let timedOut = false;
       let abortedBySignal = false;
@@ -250,16 +259,14 @@ export function createPluginIsolateDispatcher(
       };
       externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
 
-      if (effectiveTimeoutMs !== undefined && Number.isFinite(effectiveTimeoutMs) && effectiveTimeoutMs > 0) {
-        timer = setTimeout(() => {
-          timedOut = true;
-          controller.abort();
-          rejectAbort?.(
-            new Error(`aiapp-core: isolate dispatch timed out after ${String(effectiveTimeoutMs)}ms`),
-          );
-        }, effectiveTimeoutMs);
-        timer.unref?.();
-      }
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        rejectAbort?.(
+          new Error(`aiapp-core: isolate dispatch timed out after ${String(effectiveTimeoutMs)}ms`),
+        );
+      }, effectiveTimeoutMs);
+      timer.unref?.();
 
       const policy: IsolateExecutionPolicy = {
         environment: parsed.environment,
