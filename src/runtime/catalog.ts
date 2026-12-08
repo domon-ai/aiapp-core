@@ -186,7 +186,7 @@ function hasTable(db: DatabaseSync, tableName: string): boolean {
 
 function lockHostInterfaceVersionFromLock(lock: CompositionLock): number | null {
   const raw: unknown = lock.hostInterfaceVersion;
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1) return raw;
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 1) return raw;
   const hasHostExport = lock.artifacts.some((artifact) => artifact.role === 'host-module');
   return hasHostExport ? 1 : null;
 }

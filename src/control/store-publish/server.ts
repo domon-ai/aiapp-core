@@ -761,7 +761,11 @@ async function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<
     req.on('end', () => {
       if (settled) return;
       settled = true;
-      resolveBody(Buffer.concat(chunks, total).toString('utf8'));
+      try {
+        resolveBody(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, total)));
+      } catch (err) {
+        rejectBody(err instanceof Error ? err : new Error('invalid UTF-8 body'));
+      }
     });
 
     req.on('error', (err) => fail(err));
