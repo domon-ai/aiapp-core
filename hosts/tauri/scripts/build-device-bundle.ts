@@ -379,7 +379,7 @@ async function loadTrustedKernelManifest(
   const executionSha256 = normalizeSha256(targetEntry.executionSha256);
   if (
     typeof targetEntry.byteSize !== 'number' ||
-    !Number.isInteger(targetEntry.byteSize) ||
+    !Number.isSafeInteger(targetEntry.byteSize) ||
     targetEntry.byteSize <= 0
   ) {
     throw new Error(`Kernel manifest target "${target}" has invalid byteSize`);

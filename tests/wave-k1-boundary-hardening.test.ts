@@ -6,6 +6,7 @@ import { join } from 'node:path';
 
 import { expect, test } from '@playwright/test';
 
+import { parseTauriAppSwitchTarget } from '../hosts/tauri/contracts/app-switch.js';
 import { buildApp } from '../src/build/index.js';
 import { parseJsonText } from '../src/build/repro-json.js';
 import { ContractError } from '../src/contracts/errors.js';
@@ -130,5 +131,20 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     const payloadB64 = Buffer.from([0xff, 0xfe, 0x80]).toString('base64url');
     const sigB64 = createHmac('sha256', secret).update(payloadB64).digest('base64url');
     expect(verifySyntheticSessionToken(`${payloadB64}.${sigB64}`, secret)).toBeNull();
+  });
+
+  test('Wave K3: parseTauriAppSwitchTarget rejects port 0 and oversized URLs fail-closed', () => {
+    expect(() =>
+      parseTauriAppSwitchTarget({ url: 'http://127.0.0.1:0', appProfile: 'alpha-app' }),
+    ).toThrow(/url-port/);
+    expect(() =>
+      parseTauriAppSwitchTarget({ url: 'https://apps.example.com:0', appProfile: 'alpha-app' }),
+    ).toThrow(/url-port/);
+    expect(() =>
+      parseTauriAppSwitchTarget({
+        url: `https://apps.example.com/${'a'.repeat(2040)}`,
+        appProfile: 'alpha-app',
+      }),
+    ).toThrow(/malformed-url/);
   });
 });

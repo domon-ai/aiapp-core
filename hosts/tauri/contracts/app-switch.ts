@@ -41,8 +41,8 @@ function parseSwitchUrl(value: unknown, where: string): string {
   if (typeof value !== 'string') {
     refuse('malformed-url', `${where}: expected a string URL, got ${fmt(value)}`);
   }
-  if (value.length === 0) {
-    refuse('malformed-url', `${where}: expected a non-empty URL, got ""`);
+  if (value.length === 0 || value.length > 2048) {
+    refuse('malformed-url', `${where}: expected a non-empty URL (<= 2048 chars), got length ${String(value.length)}`);
   }
   let parsed: URL;
   try {
@@ -74,6 +74,9 @@ function parseSwitchUrl(value: unknown, where: string): string {
   }
   if (parsed.username !== '' || parsed.password !== '') {
     refuse('url-credentials', `${where}: URL must not carry credentials`);
+  }
+  if (parsed.port === '0') {
+    refuse('url-port', `${where}: URL must not specify port 0`);
   }
   if (parsed.search !== '') {
     refuse('url-query', `${where}: URL must not carry a query string (got ${JSON.stringify(parsed.search)})`);

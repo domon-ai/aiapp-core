@@ -177,7 +177,7 @@ function isLocalOrigin(input: unknown): input is LocalOrigin {
     return false;
   }
   const port = Number(input.slice(input.lastIndexOf(':') + 1));
-  return Number.isInteger(port) && port >= 1 && port <= 65535;
+  return Number.isSafeInteger(port) && port >= 1 && port <= 65535;
 }
 
 export function parseLocalOrigin(input: unknown, where = 'origin'): LocalOrigin {

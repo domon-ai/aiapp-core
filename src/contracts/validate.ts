@@ -250,7 +250,7 @@ export function expectLocalOrigin(value: unknown, where: string): string {
   );
   const portText = s.slice(s.lastIndexOf(':') + 1);
   const port = Number(portText);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
     throw new ContractError(`${where}: port must be in 1..65535, got ${portText} (in ${JSON.stringify(s)})`);
   }
   return s;
