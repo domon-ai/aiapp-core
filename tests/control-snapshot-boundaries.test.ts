@@ -251,6 +251,50 @@ test.describe('prototype-pollution parse gates', () => {
       '{"activeSessions":0,"blockedRequests":{"total":0,"forcedExit":0,"stopNewReferences":0,"stopRunning":0,"invalidPayload":0},"activeEnforcement":[],"canaryAveragePercent":0,"blockedByReleaseId":{"__proto__":1}}',
     );
     expect(() => parseAdvisoryDrainTelemetry(telemetry)).toThrow(/forbidden or empty key/);
+
+    const base = {
+      activeSessions: 1,
+      blockedRequests: { total: 0, forcedExit: 0, stopNewReferences: 0, stopRunning: 0, invalidPayload: 0 },
+      activeEnforcement: [],
+      canaryAveragePercent: 0,
+    };
+    const nonEnumBlocked: Record<string, unknown> = {};
+    Object.defineProperty(nonEnumBlocked, 'constructor', {
+      value: 1,
+      enumerable: false,
+      configurable: true,
+    });
+    expect(() => parseAdvisoryDrainTelemetry({ ...base, blockedByReleaseId: nonEnumBlocked })).toThrow(
+      /forbidden or empty key/,
+    );
+
+    const nonEnumSessions: Record<string, unknown> = {};
+    Object.defineProperty(nonEnumSessions, 'prototype', {
+      value: 1,
+      enumerable: false,
+      configurable: true,
+    });
+    expect(() =>
+      parseAdvisoryDrainTelemetry({ ...base, activeSessionsByReleaseId: nonEnumSessions }),
+    ).toThrow(/forbidden or empty key/);
+
+    expect(() => parseAdvisoryDrainTelemetry({ ...base, blockedByReleaseId: { '   ': 1 } })).toThrow(
+      /forbidden or empty key/,
+    );
+    expect(() => parseAdvisoryDrainTelemetry({ ...base, blockedByReleaseId: [] })).toThrow(
+      /must be an object/,
+    );
+    expect(() => parseAdvisoryDrainTelemetry({ ...base, blockedByReleaseId: null })).toThrow(
+      /must be an object/,
+    );
+
+    const valid = parseAdvisoryDrainTelemetry({
+      ...base,
+      blockedByReleaseId: { 'rel-1': 3 },
+      activeSessionsByReleaseId: { 'rel-1': 2 },
+    });
+    expect(valid.blockedByReleaseId).toEqual({ 'rel-1': 3 });
+    expect(valid.activeSessionsByReleaseId).toEqual({ 'rel-1': 2 });
   });
 
   test('parseAdvisory keeps the deliberate strict in: an inherited withdrawal is rejected too', () => {

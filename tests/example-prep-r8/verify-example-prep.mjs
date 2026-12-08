@@ -41,6 +41,7 @@ const REGISTRY_PROBE_TIMEOUT_MS = 5000;
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, '..', '..');
 const prepScriptSrc = join(repoRoot, 'scripts', 'prepare-first-screen-examples.mjs');
+const safeJsonSrc = join(repoRoot, 'scripts', 'safe-json.mjs');
 const reactExampleSrc = join(repoRoot, 'examples', 'react-first-screen');
 const jsonOutput = process.argv.includes('--json');
 
@@ -150,6 +151,10 @@ async function main() {
     join(sandboxRepo, 'scripts', 'prepare-first-screen-examples.mjs'),
   );
   copyFileSync(
+    safeJsonSrc,
+    join(sandboxRepo, 'scripts', 'safe-json.mjs'),
+  );
+  copyFileSync(
     join(reactExampleSrc, 'package.json'),
     join(sandboxRepo, 'examples', 'react-first-screen', 'package.json'),
   );
@@ -198,6 +203,10 @@ async function main() {
     );
     assert.equal(rejectConflict.exitCode, 1);
     assert.equal(rejectConflict.json?.ok, false);
+    assert.match(
+      typeof rejectConflict.json?.error === 'string' ? rejectConflict.json.error : '',
+      /--verify cannot be combined with --offline/,
+    );
 
     const rejectExplicitAbsent = runPrepScript(
       sandboxRepo,

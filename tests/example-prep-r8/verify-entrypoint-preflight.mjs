@@ -20,10 +20,12 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseSafeJson } from '../../scripts/safe-json.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, '..', '..');
 const prepScriptSrc = join(repoRoot, 'scripts', 'prepare-first-screen-examples.mjs');
+const safeJsonSrc = join(repoRoot, 'scripts', 'safe-json.mjs');
 const jsonOutput = process.argv.includes('--json');
 
 function writePkg(pkgDir, manifest, files = {}) {
@@ -46,6 +48,7 @@ function runVerifyScenario(sandboxBase, name, exampleRel, examplePkg, setupFn) {
   mkdirSync(home, { recursive: true });
 
   copyFileSync(prepScriptSrc, join(repo, 'scripts', 'prepare-first-screen-examples.mjs'));
+  copyFileSync(safeJsonSrc, join(repo, 'scripts', 'safe-json.mjs'));
   writeFileSync(join(exDir, 'package.json'), JSON.stringify(examplePkg, null, 2), 'utf8');
   writeFileSync(join(exDir, 'pnpm-lock.yaml'), "lockfileVersion: '9.0'\n", 'utf8');
 
@@ -265,6 +268,7 @@ function main() {
     mkdirSync(join(guardRepo, 'scripts'), { recursive: true });
     mkdirSync(guardHome, { recursive: true });
     copyFileSync(prepScriptSrc, join(guardRepo, 'scripts', 'prepare-first-screen-examples.mjs'));
+    copyFileSync(safeJsonSrc, join(guardRepo, 'scripts', 'safe-json.mjs'));
     const guardEnv = { PATH: process.env.PATH ?? '', HOME: guardHome, npm_config_registry: 'http://127.0.0.1:1' };
 
     const rejectArbitrary = spawnSync(
@@ -281,7 +285,12 @@ function main() {
       { cwd: guardRepo, env: guardEnv, encoding: 'utf8' },
     );
     assert.equal(rejectConflict.status, 1);
-    assert.equal(JSON.parse(rejectConflict.stdout).ok, false);
+    const rejectConflictJson = parseSafeJson(rejectConflict.stdout);
+    assert.equal(rejectConflictJson.ok, false);
+    assert.match(
+      typeof rejectConflictJson.error === 'string' ? rejectConflictJson.error : '',
+      /--verify cannot be combined with --offline/,
+    );
 
     const versionMismatch = runVerifyScenario(sandboxBase, 'version_mismatch', 'examples/react-first-screen', reactExamplePkg, (ex) => {
       writePkg(

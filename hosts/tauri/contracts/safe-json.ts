@@ -92,7 +92,6 @@ export async function readBoundedResponseText(
   source: { readonly body: ReadableStream<Uint8Array> | null },
   limitBytes: number,
 ): Promise<string> {
-  if (source.body === null) return '';
   const merged = await readBoundedResponseBytes(source, limitBytes);
   return new TextDecoder('utf-8', { fatal: true }).decode(merged);
 }

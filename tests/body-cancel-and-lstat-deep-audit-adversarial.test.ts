@@ -6,7 +6,11 @@ import { join } from 'node:path';
 import { deriveIsolateConsentToken } from '../src/contracts/isolate-dispatch.js';
 import type { Digest } from '../src/contracts/types.js';
 import { createPluginIsolateDispatcher } from '../src/runtime/isolate-dispatcher.js';
-import { readBoundedResponseBytes, ResponseTooLargeError } from '../scripts/safe-json.mjs';
+import {
+  readBoundedResponseBytes,
+  readBoundedResponseText,
+  ResponseTooLargeError,
+} from '../scripts/safe-json.mjs';
 
 const DIGEST: Digest = 'sha256:' + 'a'.repeat(64);
 
@@ -95,6 +99,16 @@ test.describe('body-cancel on bad Content-Length and lstatSync symlink rejection
     );
     await expect(readBoundedResponseBytes(oversizedRes, 1024)).rejects.toThrow(ResponseTooLargeError);
     expect(oversizedCancelled).toBe(true);
+
+    await expect(readBoundedResponseText({ body: null }, -1)).rejects.toThrow(RangeError);
+    await expect(readBoundedResponseText({ body: null }, 1.5)).rejects.toThrow(RangeError);
+    await expect(
+      readBoundedResponseText(
+        new Response(null, { status: 200, headers: { 'content-length': '2048' } }),
+        1024,
+      ),
+    ).rejects.toThrow(ResponseTooLargeError);
+    await expect(readBoundedResponseText({ body: null }, 0)).resolves.toBe('');
   });
 
   test('packAppCandidate rejects symlinked app.json via lstatSync', async () => {

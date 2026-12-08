@@ -81,7 +81,6 @@ export const readBoundedResponseBytes = async (source, limitBytes) => {
 };
 
 export const readBoundedResponseText = async (source, limitBytes) => {
-  if (source.body === null) return '';
   const merged = await readBoundedResponseBytes(source, limitBytes);
   return new TextDecoder('utf-8', { fatal: true }).decode(merged);
 };

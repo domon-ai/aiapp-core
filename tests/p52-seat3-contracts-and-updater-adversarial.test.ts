@@ -70,6 +70,11 @@ test.describe('P52 Seat3: hosts/tauri/contracts & src/contracts adversarial', ()
   test('safe-json rejects invalid limitBytes, oversized streams, malformed UTF-8, and prototype pollution', async () => {
     await expect(readBoundedResponseText({ body: null }, -1)).rejects.toThrow(RangeError);
     await expect(readBoundedResponseText({ body: null }, 1.5)).rejects.toThrow(RangeError);
+    await expect(readBoundedResponseText({ body: null }, Number.NaN)).rejects.toThrow(RangeError);
+    await expect(
+      readBoundedResponseText({ body: null }, Number.MAX_SAFE_INTEGER + 1),
+    ).rejects.toThrow(RangeError);
+    await expect(readBoundedResponseText({ body: null }, 0)).resolves.toBe('');
 
     const stream = new ReadableStream<Uint8Array>({
       start(c) {
