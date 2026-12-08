@@ -244,6 +244,25 @@ export function createAppOAuthAuthorizer(deps: AppOAuthAuthorizerDeps): AppOAuth
     );
   }
 
+const MAX_OAUTH_CODES = 10_000;
+const MAX_OAUTH_TOKENS = 20_000;
+
+function pruneBoundedMap<V>(
+  map: Map<string, V>,
+  maxEntries: number,
+  isEvictable: (value: V) => boolean,
+): void {
+  if (map.size < maxEntries) return;
+  for (const [key, value] of map) {
+    if (isEvictable(value)) map.delete(key);
+  }
+  while (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
   const codes = new Map<string, AuthorizationCodeRecord>();
   const accessTokens = new Map<string, AccessTokenRecord>();
   const refreshTokens = new Map<string, RefreshTokenRecord>();
@@ -333,6 +352,7 @@ export function createAppOAuthAuthorizer(deps: AppOAuthAuthorizerDeps): AppOAuth
 
       const issuedAt = now();
       const code = mintSecret(AUTHORIZATION_CODE_PREFIX, 'authorize');
+      pruneBoundedMap(codes, MAX_OAUTH_CODES, (entry) => entry.expiresAt <= issuedAt);
       codes.set(codeDigestOf(code), {
         clientId: request.clientId,
         redirectUri: request.redirectUri,
@@ -440,7 +460,9 @@ export function createAppOAuthAuthorizer(deps: AppOAuthAuthorizerDeps): AppOAuth
       const grantId = `${GRANT_ID_PREFIX}${refreshDigestOf(refreshToken)}`;
       record.grantId = grantId;
       const scopes = [...record.scopes];
+      pruneBoundedMap(refreshTokens, MAX_OAUTH_TOKENS, (entry) => entry.revoked);
       refreshTokens.set(refreshDigestOf(refreshToken), { grantId, clientId: record.clientId, scopes, revoked: false });
+      pruneBoundedMap(accessTokens, MAX_OAUTH_TOKENS, (entry) => entry.revoked || entry.expiresAt <= seconds);
       accessTokens.set(accessDigestOf(accessToken), {
         grantId,
         clientId: record.clientId,
@@ -497,6 +519,7 @@ export function createAppOAuthAuthorizer(deps: AppOAuthAuthorizerDeps): AppOAuth
       }
       const seconds = now();
       const accessToken = mintSecret(ACCESS_TOKEN_PREFIX, 'refresh');
+      pruneBoundedMap(accessTokens, MAX_OAUTH_TOKENS, (entry) => entry.revoked || entry.expiresAt <= seconds);
       accessTokens.set(accessDigestOf(accessToken), {
         grantId: record.grantId,
         clientId: record.clientId,
