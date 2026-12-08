@@ -22,7 +22,9 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseSafeJson } from './safe-json.mjs';
+import { parseSafeJson, readBoundedResponseBytes } from './safe-json.mjs';
+
+const MAX_TARBALL_BYTES = 64 * 1024 * 1024;
 
 export const PNPM_VERSION = '11.28.5';
 export const PINNED_TARBALL_SHA256 =
@@ -210,7 +212,7 @@ async function downloadTarball(url, destTmpPath) {
     await res.body?.cancel().catch(() => undefined);
     throw new Error(`HTTP ${res.status} downloading ${url}`);
   }
-  const buf = Buffer.from(await res.arrayBuffer());
+  const buf = Buffer.from(await readBoundedResponseBytes(res, MAX_TARBALL_BYTES));
   writeFileSync(destTmpPath, buf);
 }
 

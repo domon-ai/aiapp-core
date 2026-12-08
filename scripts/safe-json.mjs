@@ -36,8 +36,11 @@ export const parseSafeJson = (text) => {
   }
 };
 
-export const readBoundedResponseText = async (source, limitBytes) => {
-  if (source.body === null) return '';
+export const readBoundedResponseBytes = async (source, limitBytes) => {
+  if (!Number.isSafeInteger(limitBytes) || limitBytes < 0) {
+    throw new RangeError(`readBoundedResponseBytes: limitBytes must be a non-negative safe integer, got ${String(limitBytes)}`);
+  }
+  if (source.body === null) return new Uint8Array(0);
   const reader = source.body.getReader();
   const chunks = [];
   let total = 0;
@@ -61,6 +64,12 @@ export const readBoundedResponseText = async (source, limitBytes) => {
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
+  return merged;
+};
+
+export const readBoundedResponseText = async (source, limitBytes) => {
+  if (source.body === null) return '';
+  const merged = await readBoundedResponseBytes(source, limitBytes);
   return new TextDecoder('utf-8', { fatal: true }).decode(merged);
 };
 

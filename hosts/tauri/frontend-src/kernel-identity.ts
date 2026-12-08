@@ -1,6 +1,7 @@
-import { parseSafeJson, readBoundedResponseText } from '../contracts/safe-json.js';
+import { parseSafeJson, readBoundedResponseBytes, readBoundedResponseText, ResponseTooLargeError } from '../contracts/safe-json.js';
 
 const MAX_MANIFEST_BYTES = 1024 * 1024;
+const MAX_KERNEL_ARTIFACT_BYTES = 16 * 1024 * 1024;
 
 export interface DeclaredKernelSelection {
   kernelVersion: string;
@@ -66,8 +67,10 @@ function parseManifestDocument(raw: unknown): Record<string, unknown> {
   return raw;
 }
 
-async function computeSha256Prefixed(bytes: ArrayBuffer): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
+async function computeSha256Prefixed(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await crypto.subtle.digest('SHA-256', copy);
   const view = new Uint8Array(digest);
   let hex = '';
   for (let i = 0; i < view.length; i += 1) {
@@ -129,7 +132,18 @@ export async function resolveAndVerifyKernelIdentity(
     );
   }
   const manifest = parseManifestDocument(manifestDocument);
-  const kernelBytes = await kernelRes.arrayBuffer();
+  let kernelBytes: Uint8Array;
+  try {
+    kernelBytes = await readBoundedResponseBytes(kernelRes, MAX_KERNEL_ARTIFACT_BYTES);
+  } catch (err) {
+    if (err instanceof ResponseTooLargeError) {
+      throw new KernelIdentityError(
+        'kernel_artifact_fetch_failed',
+        `dsh-kernel-base.js exceeded the ${MAX_KERNEL_ARTIFACT_BYTES}-byte read budget`,
+      );
+    }
+    throw err;
+  }
   const loadedKernelByteSize = kernelBytes.byteLength;
   const loadedKernelSha256 = await computeSha256Prefixed(kernelBytes);
 

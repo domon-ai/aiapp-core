@@ -7,6 +7,10 @@ export class ResponseTooLargeError extends Error {
   constructor(limitBytes: number);
 }
 export const parseSafeJson: (text: string) => unknown;
+export const readBoundedResponseBytes: (
+  source: { readonly body: ReadableStream<Uint8Array> | null },
+  limitBytes: number,
+) => Promise<Uint8Array>;
 export const readBoundedResponseText: (
   source: { readonly body: ReadableStream<Uint8Array> | null },
   limitBytes: number,

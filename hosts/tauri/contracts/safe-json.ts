@@ -54,14 +54,14 @@ export function parseSafeJsonRecord<T extends object>(text: string): Partial<T> 
   return parsed as Partial<T>;
 }
 
-export async function readBoundedResponseText(
+export async function readBoundedResponseBytes(
   source: { readonly body: ReadableStream<Uint8Array> | null },
   limitBytes: number,
-): Promise<string> {
+): Promise<Uint8Array> {
   if (!Number.isSafeInteger(limitBytes) || limitBytes < 0) {
-    throw new RangeError(`readBoundedResponseText: limitBytes must be a non-negative safe integer, got ${String(limitBytes)}`);
+    throw new RangeError(`readBoundedResponseBytes: limitBytes must be a non-negative safe integer, got ${String(limitBytes)}`);
   }
-  if (source.body === null) return '';
+  if (source.body === null) return new Uint8Array(0);
   const reader = source.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -85,5 +85,14 @@ export async function readBoundedResponseText(
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
+  return merged;
+}
+
+export async function readBoundedResponseText(
+  source: { readonly body: ReadableStream<Uint8Array> | null },
+  limitBytes: number,
+): Promise<string> {
+  if (source.body === null) return '';
+  const merged = await readBoundedResponseBytes(source, limitBytes);
   return new TextDecoder('utf-8', { fatal: true }).decode(merged);
 }

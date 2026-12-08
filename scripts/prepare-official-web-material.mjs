@@ -44,9 +44,10 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseSafeJson, readBoundedResponseText } from './safe-json.mjs';
+import { parseSafeJson, readBoundedResponseBytes, readBoundedResponseText } from './safe-json.mjs';
 
 const MAX_REGISTRY_METADATA_BYTES = 8 * 1024 * 1024;
+const MAX_TARBALL_BYTES = 64 * 1024 * 1024;
 
 export const PINNED_DSH_VERSION = '0.2.2-rc.4';
 export const PINNED_DSH_TAG = 'dsh-v0.2.2-rc.4';
@@ -431,7 +432,7 @@ async function downloadFile(url, destPath) {
     await res.body?.cancel().catch(() => undefined);
     throw new Error(`HTTP ${res.status} downloading ${url}`);
   }
-  const buf = Buffer.from(await res.arrayBuffer());
+  const buf = Buffer.from(await readBoundedResponseBytes(res, MAX_TARBALL_BYTES));
   writeFileSync(destPath, buf);
 }
 
