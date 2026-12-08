@@ -6,6 +6,7 @@ import { canonicalJson, digestOf, digestOfJson, parseCompositionLock } from '../
 import type { CompositionLock, Digest } from '../contracts/types.js';
 import { fmt } from '../contracts/validate.js';
 import { redactHostPaths } from './artifact-hygiene.js';
+import { parseJsonText } from './repro-json.js';
 import {
   integrityForBytes,
   isServedHtmlArtifactRole,
@@ -114,12 +115,7 @@ function readLock(workDir: string): CompositionLock {
       ),
     );
   }
-  let lockJson: unknown;
-  try {
-    lockJson = JSON.parse(lockText);
-  } catch (err) {
-    throw new ContractError(`auditAssembledRelease: lock.json is not valid JSON: ${errText(err)}`);
-  }
+  const lockJson = parseJsonText(lockText, lockPath, 'lock.json');
   return parseCompositionLock(lockJson);
 }
 
@@ -311,13 +307,7 @@ function parseAuditReport(raw: unknown): {
 } {
   let candidate: unknown = raw;
   if (typeof raw === 'string') {
-    try {
-      candidate = JSON.parse(raw);
-    } catch (err) {
-      throw new ContractError(
-        `audit report verification: the serialized report is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
+    candidate = parseJsonText(raw, 'audit-report', 'audit report');
   }
   const parsed = expectRecord(candidate, 'audit report verification: the report');
   const auditedRaw = expectRecord(parsed['audited'], 'audit report verification: the report.audited');

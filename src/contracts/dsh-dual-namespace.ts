@@ -56,6 +56,7 @@ const AIAPP_BUILD_CAPABILITY_SET: ReadonlySet<string> = new Set(AIAPP_BUILD_CAPA
 
 export interface AiappBuildNamespace {
   phase: 'build';
+  kind?: string;
   staticHtml?: boolean;
   publicPages?: boolean;
   devProfile?: boolean;
@@ -185,6 +186,7 @@ export function parseAiappBuildNamespace(raw: unknown, where = 'package.json.aia
   const obj = expectObject(raw, where);
   expectKnownFields(obj, where, [
     'phase',
+    'kind',
     'staticHtml',
     'publicPages',
     'devProfile',
@@ -197,6 +199,9 @@ export function parseAiappBuildNamespace(raw: unknown, where = 'package.json.aia
   }
 
   const out: AiappBuildNamespace = { phase: 'build' };
+  if (obj['kind'] !== undefined) {
+    out.kind = expectNonEmptyString(obj['kind'], `${where}.kind`);
+  }
   if (obj['staticHtml'] !== undefined) {
     out.staticHtml = expectBoolean(obj['staticHtml'], `${where}.staticHtml`);
   }

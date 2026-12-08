@@ -729,4 +729,43 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
       }),
     ).toThrow(/revoked/);
   });
+
+  test('Wave K11: src/build non-template production files have zero bare JSON.parse( and zero unbounded .text()/.json()', () => {
+    const BARE_JSON_PARSE_RE = /\bJSON\.parse\s*\(/;
+    const UNBOUNDED_READ_RE = /\.(?:text|json)\(\s*\)/;
+    const scanBuildFile = (filePath: string, text: string): readonly string[] => {
+      const base = filePath.split('/').pop() ?? '';
+      if (base === 'repro-json.ts' || base === 'module-map.ts') {
+        return [];
+      }
+      const hits: string[] = [];
+      if (BARE_JSON_PARSE_RE.test(text)) hits.push('bare-json-parse');
+      if (UNBOUNDED_READ_RE.test(text)) hits.push('unbounded-response-read');
+      return hits;
+    };
+
+    const tmpFixtureDir = mkdtempSync(join(tmpdir(), 'aiapp-core-k11-scan-'));
+    try {
+      const badPath = join(tmpFixtureDir, 'bad-build.ts');
+      writeFileSync(badPath, 'export async function bad(r: Response) { JSON.parse(await r.text()); }\n', 'utf8');
+      expect(scanBuildFile(badPath, readFileSync(badPath, 'utf8'))).toEqual([
+        'bare-json-parse',
+        'unbounded-response-read',
+      ]);
+    } finally {
+      rmSync(tmpFixtureDir, { recursive: true, force: true });
+    }
+
+    const buildDir = resolve(dirname(fileURLToPath(import.meta.url)), '../src/build');
+    const violations: string[] = [];
+    for (const entry of readdirSync(buildDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.ts') || entry.name.includes('.test.')) continue;
+      const full = join(buildDir, entry.name);
+      const hits = scanBuildFile(full, readFileSync(full, 'utf8'));
+      if (hits.length > 0) {
+        violations.push(`${entry.name}: ${hits.join(',')}`);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
 });

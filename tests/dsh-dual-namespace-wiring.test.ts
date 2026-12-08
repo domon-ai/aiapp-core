@@ -154,6 +154,44 @@ test.describe('Seat L4 — src/build dual-namespace wiring (package.json#dsh + p
           pluginDirs: { 'hello-plugin': badPluginDir },
         }),
       ).rejects.toThrow(ContractError);
+
+      const compilerBuildDir = join(tmpRoot, 'hello-compiler-build');
+      cpSync(helloPluginDir(), compilerBuildDir, { recursive: true });
+      writeFileSync(
+        join(compilerBuildDir, 'package.json'),
+        JSON.stringify({
+          name: '@aiapp/static-skeleton-compiler',
+          version: '1.0.0',
+          aiapp: { phase: 'build', kind: 'static-html-compiler' },
+        }),
+        'utf8',
+      );
+      const compilerResult = await buildApp({
+        appJsonPath: exampleFullAppJson(),
+        workDir: join(tmpRoot, 'work-compiler-ok'),
+        pluginDirs: { 'hello-plugin': compilerBuildDir },
+      });
+      expect(compilerResult.releaseId).toMatch(/^sha256:[0-9a-f]{64}$/);
+
+      const compilerLeakDir = join(tmpRoot, 'hello-compiler-leak');
+      cpSync(okPluginDir, compilerLeakDir, { recursive: true });
+      writeFileSync(
+        join(compilerLeakDir, 'package.json'),
+        JSON.stringify({
+          name: '@aiapp/static-skeleton-compiler',
+          version: '1.0.0',
+          dsh: { manifestVersion: 1, bundle: { patch: './cordis.patch.yml' } },
+          aiapp: { phase: 'build', kind: 'static-html-compiler' },
+        }),
+        'utf8',
+      );
+      await expect(
+        buildApp({
+          appJsonPath: exampleFullAppJson(),
+          workDir: join(tmpRoot, 'work-compiler-leak'),
+          pluginDirs: { 'hello-plugin': compilerLeakDir },
+        }),
+      ).rejects.toThrow(/aiapp\.phase="build" must not declare dsh\.bundle/);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

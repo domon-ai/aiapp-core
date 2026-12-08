@@ -2523,7 +2523,8 @@ function answerStaticRevocationRefusal(
 
 function parseJsonSafe(text: string, fallback: unknown): unknown {
   try {
-    return JSON.parse(text) as unknown;
+    const parsed: unknown = JSON.parse(text);
+    return parsed;
   } catch {
     return fallback;
   }
