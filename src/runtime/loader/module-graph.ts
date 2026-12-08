@@ -209,9 +209,9 @@ export const WRAPPER_SOURCE = `export default {
         status: 200,
         headers: { 'x-aiapp-business-invoked': '1' },
       });
-    } catch (err) {
+    } catch {
       return Response.json(
-        { error: 'host service error: ' + ((err && err.message) || String(err)) },
+        { error: 'host service error' },
         { status: 500, headers: { 'x-aiapp-business-invoked': '1' } },
       );
     } finally {
@@ -348,6 +348,8 @@ export function createVfsAssetsModuleSource(vfsAssets?: Record<string, Buffer>):
  */
 export const HOST_NODE_FS_PROMISES_GUARD = `import { VFS_ASSETS } from './host-vfs-assets.js';
 
+const MAX_TMP_FILES = 64;
+const MAX_TMP_TOTAL_BYTES = 4 * 1024 * 1024;
 let tmpFiles = new Map();
 globalThis.__aiappResetRequestTmpVfs = () => {
   tmpFiles = new Map();
@@ -471,7 +473,22 @@ export async function writeFile(target, data) {
     erofs('open', norm);
   }
   if (isTmpFile(norm)) {
-    tmpFiles.set(norm, toBytes(data));
+    const nextBytes = toBytes(data);
+    if (!tmpFiles.has(norm) && tmpFiles.size >= MAX_TMP_FILES) {
+      const err = new Error('ENOSPC: no space left on /tmp');
+      err.code = 'ENOSPC';
+      throw err;
+    }
+    let totalBytes = nextBytes.byteLength;
+    for (const [k, v] of tmpFiles.entries()) {
+      if (k !== norm) totalBytes += v.byteLength;
+    }
+    if (totalBytes > MAX_TMP_TOTAL_BYTES) {
+      const err = new Error('ENOSPC: /tmp byte budget exceeded');
+      err.code = 'ENOSPC';
+      throw err;
+    }
+    tmpFiles.set(norm, nextBytes);
     return;
   }
   unsupported('writeFile', target);
@@ -614,9 +631,9 @@ export default {
     let plugin;
     try {
       plugin = await import('./host.js');
-    } catch (err) {
+    } catch {
       return Response.json(
-        { error: 'dsh plugin import failed: ' + ((err && err.message) || String(err)) },
+        { error: 'dsh plugin import failed' },
         { status: 500, headers: { 'x-aiapp-business-invoked': '0' } },
       );
     }
@@ -715,7 +732,7 @@ export default {
           );
         }
         return Response.json(
-          { error: 'host service error: ' + ((err && err.message) || String(err)) },
+          { error: 'host service error' },
           { status: 500, headers: { 'x-aiapp-business-invoked': '1' } },
         );
       }

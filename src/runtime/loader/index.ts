@@ -338,6 +338,7 @@ let businessDispatches = 0;
 let unregisteredRejects = 0;
 let contractViolations = 0;
 let digestFailures = 0;
+const MAX_BOUND_AUDITS = 256;
 const boundAudits = new Map();
 const CONTRACT_VIOLATION_PREFIX = ${JSON.stringify(CONTRACT_VIOLATION_PREFIX)};
 const encoder = new TextEncoder();
@@ -620,6 +621,10 @@ export default {
     const stub = env.LOADER.get(hostKey, async () => {
       codeFetches += 1;
       didLoad = true;
+      if (!boundAudits.has(hostKey) && boundAudits.size >= MAX_BOUND_AUDITS) {
+        const oldestKey = boundAudits.keys().next().value;
+        if (oldestKey !== undefined) boundAudits.delete(oldestKey);
+      }
       boundAudits.set(hostKey, verifiedModuleSummary);
       return workerCode;
     });
