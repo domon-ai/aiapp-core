@@ -92,13 +92,23 @@ function isRedirectOrFailure(res: Response): boolean {
   return !res.ok || res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400);
 }
 
+const KERNEL_FETCH_TIMEOUT_MS = 15_000;
+
 export async function resolveAndVerifyKernelIdentity(
   loaderActive: boolean,
   endpoints?: KernelIdentityEndpoints,
 ): Promise<VerifiedKernelIdentity> {
   const [manifestRes, kernelRes] = await Promise.all([
-    fetch(endpoints?.manifestUrl ?? './bundle-manifest.json', { cache: 'no-store', redirect: 'manual' }),
-    fetch(endpoints?.kernelUrl ?? './dsh-kernel-base.js', { cache: 'no-store', redirect: 'manual' }),
+    fetch(endpoints?.manifestUrl ?? './bundle-manifest.json', {
+      cache: 'no-store',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(KERNEL_FETCH_TIMEOUT_MS),
+    }),
+    fetch(endpoints?.kernelUrl ?? './dsh-kernel-base.js', {
+      cache: 'no-store',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(KERNEL_FETCH_TIMEOUT_MS),
+    }),
   ]);
 
   if (isRedirectOrFailure(manifestRes)) {
