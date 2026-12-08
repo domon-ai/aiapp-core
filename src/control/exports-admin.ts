@@ -170,8 +170,14 @@ function isSqliteBusyError(err: unknown): boolean {
   return false;
 }
 
+const FORBIDDEN_OWN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
 function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_OWN_KEYS.has(key)) return false;
+  }
+  return true;
 }
 
 function parseExportKind(value: unknown): ExportKind {

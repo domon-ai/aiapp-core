@@ -377,8 +377,14 @@ function toNullableBool(value: boolean | number | null | undefined): boolean | n
   return toBool(value);
 }
 
+const FORBIDDEN_OWN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_OWN_KEYS.has(key)) return false;
+  }
+  return true;
 }
 
 function toMap<T>(

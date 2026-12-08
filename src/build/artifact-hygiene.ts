@@ -135,7 +135,11 @@ export function auditArtifactTree(args: AuditArtifactTreeArgs): ArtifactHygieneR
     throw new ContractError(redactHostPaths(`auditArtifactTree: artifact tree root is missing or unreadable at ${rootDir}: ${errText(err)}`));
   }
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    throw new ContractError(redactHostPaths(`auditArtifactTree: artifact tree root must be a non-symlink directory at ${rootDir}`));
+    throw new ContractError(
+      redactHostPaths(
+        `auditArtifactTree: refusing symlinked or non-directory artifact tree root (must be a non-symlink directory) at ${rootDir}`,
+      ),
+    );
   }
   visit(rootDir, '');
   violations.sort(compareViolations);
