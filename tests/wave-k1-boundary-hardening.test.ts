@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { expect, test } from '@playwright/test';
 
 import { parseTauriAppSwitchTarget } from '../hosts/tauri/contracts/app-switch.js';
+import { resolveAndVerifyKernelIdentity } from '../hosts/tauri/frontend-src/kernel-identity.js';
 import {
   DevArtifactProductionLeakError,
   gateProductionAssemblyArtifacts,
@@ -17,7 +18,16 @@ import { parseJsonText } from '../src/build/repro-json.js';
 import { ContractError } from '../src/contracts/errors.js';
 import { deriveIsolateConsentToken } from '../src/contracts/isolate-dispatch.js';
 import { parseExactSemverVersion, parseVersionRange } from '../src/contracts/version-range.js';
-import { initHello, prepareDshKernel, runMigrations } from '../src/control/index.js';
+import {
+  ReleaseGenerationConflict,
+  activateRelease,
+  getReleaseStatus,
+  initHello,
+  prepareDshKernel,
+  revokeRelease,
+  rollbackRelease,
+  runMigrations,
+} from '../src/control/index.js';
 import { portOfOrigin } from '../src/launcher/index.js';
 import { verifySyntheticSessionToken } from '../src/runtime/identity.js';
 import { createPluginIsolateDispatcher } from '../src/runtime/isolate-dispatcher.js';
@@ -582,5 +592,141 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
 
     const healthyRes = await postJsonRaw(port, '/host/greet', '{"name":"k9-after-truncated"}');
     expect(healthyRes.status).toBe(200);
+  });
+
+  test('Wave K10: DevArtifactProductionLeakError exposes machine-readable code and sorted offendingExports', () => {
+    const devPlan = (exportName: string) => ({
+      exportName,
+      artifactRole: 'client',
+      devProfile: {
+        runtimeMode: 'dev-only',
+        devEntry: `./${exportName}.js`,
+        devFixtures: [],
+      },
+    });
+    let caught: unknown;
+    try {
+      gateProductionAssemblyArtifacts({
+        environment: 'production',
+        artifacts: [devPlan('zetaDev'), { exportName: 'prodPanel', artifactRole: 'client' }, devPlan('alphaDev')],
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(DevArtifactProductionLeakError);
+    if (caught instanceof DevArtifactProductionLeakError) {
+      expect(caught.code).toBe('dev-only-artifact-outside-dev');
+      expect(caught.offendingExports).toEqual(['alphaDev', 'zetaDev']);
+    }
+  });
+
+  test('Wave K10: resolveAndVerifyKernelIdentity rejects negative or fractional kernelByteSize fail-closed', async () => {
+    const origFetch = globalThis.fetch;
+    const kernelBody = 'export const kernel = 1;\n';
+    const stubFetch = (byteSize: number): typeof fetch =>
+      async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith('bundle-manifest.json')) {
+          return new Response(
+            JSON.stringify({
+              executionTarget: {
+                kernelArtifactSha256: `sha256:${'0'.repeat(64)}`,
+                kernelByteSize: byteSize,
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(kernelBody, { status: 200 });
+      };
+
+    try {
+      globalThis.fetch = stubFetch(-1);
+      await expect(resolveAndVerifyKernelIdentity(true)).rejects.toThrow(/kernel_digest_mismatch/);
+
+      globalThis.fetch = stubFetch(1.5);
+      await expect(resolveAndVerifyKernelIdentity(true)).rejects.toThrow(/kernel_digest_mismatch/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test('Wave K10: revokeRelease blocks subsequent activateRelease/rollbackRelease and CAS rejects stale generation', async () => {
+    const k10Scenario = makeScenario({
+      name: 'wave-k10-release-admin',
+      fixturePath: exampleFullAppJson(),
+      ports: [19918],
+    });
+    await buildApp({
+      appJsonPath: k10Scenario.appJsonPath,
+      workDir: k10Scenario.workDir,
+      pluginDirs: { 'hello-plugin': helloPluginDir() },
+    });
+    runMigrations(k10Scenario.dbPath);
+    prepareDshKernel({
+      dbPath: k10Scenario.dbPath,
+      workDir: k10Scenario.workDir,
+      version: '0.2.2-rc.4',
+    });
+    const init = initHello({
+      dbPath: k10Scenario.dbPath,
+      workDir: k10Scenario.workDir,
+      allowedOrigins: k10Scenario.origins,
+    });
+    const appJsonRaw: unknown = JSON.parse(readFileSync(k10Scenario.appJsonPath, 'utf8'));
+    const appJson =
+      typeof appJsonRaw === 'object' &&
+      appJsonRaw !== null &&
+      'id' in appJsonRaw &&
+      typeof appJsonRaw.id === 'string' &&
+      'environment' in appJsonRaw &&
+      typeof appJsonRaw.environment === 'string'
+        ? { id: appJsonRaw.id, environment: appJsonRaw.environment }
+        : { id: 'hello-app', environment: 'dev' };
+    const status = getReleaseStatus({
+      dbPath: k10Scenario.dbPath,
+      appId: appJson.id,
+      environment: appJson.environment,
+    });
+
+    expect(() =>
+      activateRelease({
+        dbPath: k10Scenario.dbPath,
+        workDir: k10Scenario.workDir,
+        appId: appJson.id,
+        environment: appJson.environment,
+        targetReleaseId: init.releaseId,
+        expectedReleaseGeneration: status.releaseGeneration + 99,
+      }),
+    ).toThrow(ReleaseGenerationConflict);
+
+    const revoked = revokeRelease({
+      dbPath: k10Scenario.dbPath,
+      appId: appJson.id,
+      environment: appJson.environment,
+      releaseId: init.releaseId,
+    });
+    expect(revoked.revoked).toBe(true);
+
+    expect(() =>
+      activateRelease({
+        dbPath: k10Scenario.dbPath,
+        workDir: k10Scenario.workDir,
+        appId: appJson.id,
+        environment: appJson.environment,
+        targetReleaseId: init.releaseId,
+        expectedReleaseGeneration: status.releaseGeneration,
+      }),
+    ).toThrow(/revoked/);
+
+    expect(() =>
+      rollbackRelease({
+        dbPath: k10Scenario.dbPath,
+        appId: appJson.id,
+        environment: appJson.environment,
+        targetReleaseId: init.releaseId,
+        expectedGeneration: status.releaseGeneration,
+      }),
+    ).toThrow(/revoked/);
   });
 });

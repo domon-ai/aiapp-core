@@ -126,7 +126,12 @@ export async function resolveAndVerifyKernelIdentity(
   }
   const expectedSha256 = executionTarget['kernelArtifactSha256'];
   const expectedByteSize = executionTarget['kernelByteSize'];
-  if (typeof expectedSha256 !== 'string' || typeof expectedByteSize !== 'number') {
+  if (
+    typeof expectedSha256 !== 'string' ||
+    typeof expectedByteSize !== 'number' ||
+    !Number.isSafeInteger(expectedByteSize) ||
+    expectedByteSize < 0
+  ) {
     throw new KernelIdentityError(
       'kernel_digest_mismatch',
       'kernel_digest_mismatch: missing executionTarget.kernelArtifactSha256 or kernelByteSize',

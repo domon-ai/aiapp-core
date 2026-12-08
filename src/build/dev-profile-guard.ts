@@ -35,9 +35,13 @@ const ASSEMBLY_PLAN_FIELDS = ['exportName', 'artifactRole', 'devProfile'] as con
 
 /** Named fail-closed refusal for a dev-only artifact proposed to a production release assembly. */
 export class DevArtifactProductionLeakError extends ContractError {
-  constructor(message: string) {
+  readonly code = DEV_ONLY_REFUSAL_CODE;
+  readonly offendingExports: readonly string[];
+
+  constructor(message: string, offendingExports: readonly string[] = []) {
     super(message);
     this.name = 'DevArtifactProductionLeakError';
+    this.offendingExports = offendingExports;
   }
 }
 
@@ -100,6 +104,7 @@ export function gateProductionAssemblyArtifacts(args: unknown): readonly Assembl
       `${DEV_ONLY_REFUSAL_CODE}: production release assembly refuses dev-only artifacts ` +
         `(offending exports: ${offenders.map((name) => JSON.stringify(name)).join(', ')}); ` +
         `all-or-nothing, nothing was admitted; ${firstRefusal}`,
+      offenders,
     );
   }
   return plans;
