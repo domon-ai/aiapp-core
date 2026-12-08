@@ -3,11 +3,11 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   existsSync,
+  lstatSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
-  statSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -182,7 +182,13 @@ function checkDistAndExportsParity(rebuildDist) {
     throw new Error('package.json is missing an "exports" map.');
   }
 
-  if (!existsSync(DIST_DIR) || !statSync(DIST_DIR).isDirectory()) {
+  let distStat = null;
+  try {
+    distStat = lstatSync(DIST_DIR);
+  } catch {
+    distStat = null;
+  }
+  if (distStat === null || distStat.isSymbolicLink() || !distStat.isDirectory()) {
     throw new Error(
       'dist/ directory is missing. Run "pnpm run build" (node scripts/build-package.mjs) before running check-all.',
     );

@@ -20,7 +20,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseSafeJson } from './safe-json.mjs';
@@ -138,7 +138,8 @@ function readJsonFile(filePath) {
 
 function isExistingFile(filePath) {
   try {
-    return statSync(filePath).isFile();
+    const st = lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile();
   } catch {
     return false;
   }

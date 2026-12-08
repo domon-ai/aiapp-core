@@ -19,11 +19,11 @@
 //   and `formatLaunchSummary` path (`src/launcher/index.ts`).
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
@@ -509,12 +509,12 @@ function verifyPreflightPlan(
   for (const entry of config.apps) {
     let dirStat;
     try {
-      dirStat = statSync(entry.candidateDir);
+      dirStat = lstatSync(entry.candidateDir);
     } catch {
       throw new Error(`[${entry.name}] candidate directory not found: ${entry.candidateDir}`);
     }
-    if (!dirStat.isDirectory()) {
-      throw new Error(`[${entry.name}] candidate path is not a directory: ${entry.candidateDir}`);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error(`[${entry.name}] candidate path must be a non-symlink directory: ${entry.candidateDir}`);
     }
 
     const { workDir, hasCandidateManifest } = verifyCandidateManifestIfPresent(entry.candidateDir, entry.name);

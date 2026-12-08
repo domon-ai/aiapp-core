@@ -197,6 +197,9 @@ async function probeWorkerHealth(origin, timeoutMs) {
   const attempts = [];
   for (const endpoint of HEALTH_ENDPOINTS) {
     const probe = await probeRequest(`${origin}${endpoint}`, { method: 'HEAD', timeoutMs });
+    if (probe.response !== null) {
+      await discardResponseBody(probe.response);
+    }
     attempts.push({ path: endpoint, ok: probe.ok, httpStatus: probe.status, error: probe.error });
     if (probe.ok) {
       return { ok: true, endpoint, httpStatus: probe.status, attempts };
