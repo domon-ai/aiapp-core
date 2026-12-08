@@ -320,10 +320,14 @@ export interface StorePublishServer {
 
 const FORBIDDEN_OWN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+function isPlainObjectShape(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value) as unknown;
-  if (proto !== Object.prototype && proto !== null) return false;
+  return proto === Object.prototype || proto === null;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!isPlainObjectShape(value)) return false;
   for (const key of Object.getOwnPropertyNames(value)) {
     if (FORBIDDEN_OWN_KEYS.has(key)) return false;
   }
@@ -381,7 +385,7 @@ function isResolvedServerConfig(cfg: ServerConfig | ResolvedServerConfig): cfg i
 }
 
 export function validateServerConfig(raw: unknown, baseDir?: string): ResolvedServerConfig {
-  if (!isPlainObject(raw)) {
+  if (!isPlainObjectShape(raw)) {
     throw new Error('server-config: root must be a JSON object');
   }
   for (const key of Object.getOwnPropertyNames(raw)) {
@@ -430,7 +434,7 @@ export function validateServerConfig(raw: unknown, baseDir?: string): ResolvedSe
   const candidateById = new Map<string, ResolvedServerCandidate>();
   for (let i = 0; i < rawCandidates.length; i++) {
     const entry = rawCandidates[i];
-    if (!isPlainObject(entry)) {
+    if (!isPlainObjectShape(entry)) {
       throw new Error(`server-config: candidates[${i}] must be an object`);
     }
     for (const key of Object.getOwnPropertyNames(entry)) {
@@ -1216,7 +1220,7 @@ interface ValidatedPublishRequest {
 function validatePublishBody(
   parsed: unknown,
 ): { ok: true; value: ValidatedPublishRequest } | { ok: false; message: string } {
-  if (!isPlainObject(parsed)) {
+  if (!isPlainObjectShape(parsed)) {
     return { ok: false, message: 'request body must be a JSON object' };
   }
   for (const key of Object.getOwnPropertyNames(parsed)) {
@@ -1284,7 +1288,7 @@ interface ValidatedRollbackRequest {
 function validateRollbackBody(
   parsed: unknown,
 ): { ok: true; value: ValidatedRollbackRequest } | { ok: false; message: string } {
-  if (!isPlainObject(parsed)) {
+  if (!isPlainObjectShape(parsed)) {
     return { ok: false, message: 'request body must be a JSON object' };
   }
   for (const key of Object.getOwnPropertyNames(parsed)) {

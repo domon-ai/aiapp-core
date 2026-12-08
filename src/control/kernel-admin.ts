@@ -339,8 +339,12 @@ export interface VerifiedExecutionTargetBundle {
 
 const FORBIDDEN_OWN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  if (!isPlainObject(value)) return false;
   for (const key of Object.getOwnPropertyNames(value)) {
     if (FORBIDDEN_OWN_KEYS.has(key)) return false;
   }
@@ -1422,7 +1426,7 @@ function verifyTargetRowWithDb(
   let params: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(paramsJson);
-    if (!isPlainRecord(parsed)) {
+    if (!isPlainObject(parsed)) {
       throw new Error('params_json is not an object');
     }
     for (const key of Object.getOwnPropertyNames(parsed)) {
@@ -1900,7 +1904,7 @@ export function getKernelStatus(opts: {
               try {
                 const rawParams: unknown = JSON.parse(String(row['paramsJson']));
                 if (
-                  isPlainRecord(rawParams) &&
+                  isPlainObject(rawParams) &&
                   !Object.getOwnPropertyNames(rawParams).some(
                     (key) => key === '__proto__' || key === 'constructor' || key === 'prototype',
                   )
