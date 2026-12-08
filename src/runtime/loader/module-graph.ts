@@ -853,6 +853,8 @@ export const DEFAULT_DSH_ADAPTER_GRAPH_DIGEST: Digest = computeAdapterGraphDiges
  * The resulting `modules` record is passed verbatim to `env.LOADER.get` with
  * zero further text transformation.
  */
+const FORBIDDEN_MODULE_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
+
 export function materializeWorkerdModuleGraph(
   input: MaterializeWorkerdGraphInput,
 ): MaterializedWorkerdGraph {
@@ -863,6 +865,9 @@ export function materializeWorkerdModuleGraph(
 
   if (input.preBuiltModules !== undefined) {
     for (const [name, source] of Object.entries(input.preBuiltModules)) {
+      if (FORBIDDEN_MODULE_NAMES.has(name)) {
+        throw new Error(`aiapp-core: preBuiltModules carries forbidden module name "${name}"`);
+      }
       modules[name] = source;
       moduleRoles[name] =
         (input.moduleRoles !== undefined && Object.hasOwn(input.moduleRoles, name)
@@ -920,7 +925,10 @@ export function materializeWorkerdModuleGraph(
 
   if (input.extraModules !== undefined) {
     for (const [name, source] of Object.entries(input.extraModules)) {
-      if (name === 'dsh-kernel-base.js' || name === 'host.js') {
+      if (FORBIDDEN_MODULE_NAMES.has(name)) {
+        throw new Error(`aiapp-core: extraModules carries forbidden module name "${name}"`);
+      }
+      if (name === 'dsh-kernel-base.js' || name === 'host.js' || name === 'main.js') {
         throw new Error(
           `aiapp-core: extraModules must not override locked "${name}" module`,
         );

@@ -8,6 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { expect, test } from '@playwright/test';
 
 import { parseTauriAppSwitchTarget } from '../hosts/tauri/contracts/app-switch.js';
+import {
+  DevArtifactProductionLeakError,
+  gateProductionAssemblyArtifacts,
+} from '../src/build/dev-profile-guard.js';
 import { buildApp } from '../src/build/index.js';
 import { parseJsonText } from '../src/build/repro-json.js';
 import { ContractError } from '../src/contracts/errors.js';
@@ -16,6 +20,7 @@ import { verifySyntheticSessionToken } from '../src/runtime/identity.js';
 import {
   HOST_NODE_FS_PROMISES_GUARD,
   createVfsAssetsModuleSource,
+  materializeWorkerdModuleGraph,
 } from '../src/runtime/loader/module-graph.js';
 import { startDevServer } from '../src/runtime/server.js';
 import type { DevServer } from '../src/runtime/entry.js';
@@ -211,5 +216,40 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     walk(join(repoRoot, 'src'));
     walk(join(repoRoot, 'hosts', 'tauri'));
     expect(violations).toEqual([]);
+  });
+
+  test('Wave K5: materializeWorkerdModuleGraph blocks locked module overrides and prototype-key names', () => {
+    for (const locked of ['main.js', 'host.js', 'dsh-kernel-base.js']) {
+      expect(() =>
+        materializeWorkerdModuleGraph({
+          hostSource: 'export default {};',
+          extraModules: { [locked]: 'export default {};' },
+        }),
+      ).toThrow(/must not override locked/);
+    }
+    expect(() =>
+      materializeWorkerdModuleGraph({
+        hostSource: 'export default {};',
+        extraModules: JSON.parse('{"__proto__":"bad"}') as Record<string, string>,
+      }),
+    ).toThrow(/forbidden module name/);
+  });
+
+  test('Wave K5: gateProductionAssemblyArtifacts refuses devProfile in production and allows dev', () => {
+    const devPlan = {
+      exportName: 'devPanel',
+      artifactRole: 'client',
+      devProfile: {
+        runtimeMode: 'dev-only',
+        devEntry: './dev.js',
+        devFixtures: [],
+      },
+    };
+    expect(() =>
+      gateProductionAssemblyArtifacts({ environment: 'production', artifacts: [devPlan] }),
+    ).toThrow(DevArtifactProductionLeakError);
+    expect(
+      gateProductionAssemblyArtifacts({ environment: 'dev', artifacts: [devPlan] }),
+    ).toHaveLength(1);
   });
 });
