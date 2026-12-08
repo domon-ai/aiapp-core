@@ -33,6 +33,12 @@ export function canonicalJson(value: unknown): string {
   return canonicalize(value, 'root', 0);
 }
 
+const FORBIDDEN_CANONICAL_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
 function canonicalize(value: unknown, where: string, depth: number): string {
   if (value === null) return 'null';
   switch (typeof value) {
@@ -75,8 +81,15 @@ function canonicalize(value: unknown, where: string, depth: number): string {
       `canonicalJson: only plain objects are serializable, got ${fmtInline(value)} at ${where}`,
     );
   }
+  for (const ownKey of Object.getOwnPropertyNames(value)) {
+    if (FORBIDDEN_CANONICAL_KEYS.has(ownKey)) {
+      throw new ContractError(
+        `canonicalJson: forbidden prototype-pollution key "${ownKey}" at ${where}`,
+      );
+    }
+  }
   const keys = Object.keys(value).sort();
-  const parts = keys.map((key) => `${JSON.stringify(key)}:${canonicalize(value[key], `${where}.${key}`, depth + 1)}`);
+  const parts = keys.map((key) => `${JSON.stringify(key)}:${canonicalize(Reflect.get(value, key), `${where}.${key}`, depth + 1)}`);
   return `{${parts.join(',')}}`;
 }
 
