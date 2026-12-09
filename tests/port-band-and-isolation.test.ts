@@ -23,11 +23,16 @@ test('parseConfiguredPortBand parses AIAPP_TEST_PORT_BAND and MIN/MAX, and rejec
     { min: 19700, max: 19709 },
   );
   assert.deepEqual(
+    parseConfiguredPortBand({ AIAPP_TEST_PORT_BAND: '19620:19639' }),
+    { min: 19620, max: 19639 },
+  );
+  assert.deepEqual(
     parseConfiguredPortBand({ AIAPP_TEST_PORT_MIN: '19720', AIAPP_TEST_PORT_MAX: '19729' }),
     { min: 19720, max: 19729 },
   );
   assert.throws(() => parseConfiguredPortBand({ AIAPP_TEST_PORT_BAND: 'bad' }), RangeError);
   assert.throws(() => parseConfiguredPortBand({ AIAPP_TEST_PORT_BAND: '19709-19700' }), RangeError);
+  assert.throws(() => parseConfiguredPortBand({ AIAPP_TEST_PORT_BAND: '19620;19639' }), RangeError);
   assert.throws(() => parseConfiguredPortBand({ AIAPP_TEST_PORT_MIN: '19700' }), RangeError);
 });
 
