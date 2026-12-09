@@ -1,7 +1,14 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import * as http from 'node:http';
+import * as net from 'node:net';
 import { expect, test } from '@playwright/test';
 
+import { createHostedRequestHandler, resolveFramePolicy } from '../scripts/hosted-serve.js';
+import {
+  FRAME_EMBEDDING_DENY_POLICY,
+  type FrameEmbeddingPolicy,
+} from '../src/runtime/frame-policy.js';
 import {
   HostedCatalogUnavailableError,
   handleHostedRequest,
@@ -10,6 +17,7 @@ import {
   type HostedCatalogFace,
   type HostedEntryResolution,
 } from '../src/runtime/hosted-entry.js';
+import { parseConfiguredPortBand, pickPort, releasePorts } from './helpers/pickPort.js';
 
 function sha256Hex(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -346,14 +354,203 @@ test.describe('hosted-entry fail-closed face', () => {
     expect([...nodeSpecifiers].sort()).toEqual([]);
   });
 
-  test('hosted-serve adapter derives the origin only from the Host header', async () => {
-    const source = readFileSync(
-      new URL('../scripts/hosted-serve.ts', import.meta.url).pathname,
-      'utf8',
+  test('frame-embedding allowlist: listed HTML route gets frame-ancestors <origins> and drops x-frame-options', async () => {
+    const { catalog, artifacts } = makeFaces(Buffer.from(INDEX_HTML, 'utf8'), Buffer.from(CLIENT_JS, 'utf8'));
+    const policy: FrameEmbeddingPolicy = {
+      kind: 'allowlist',
+      allowedOrigins: ['https://domon.ai', 'http://127.0.0.1:19930'],
+      allowedPaths: ['/'],
+    };
+    const response = await handleHostedRequest({
+      ...request('http://demo.localhost:19940/'),
+      catalog,
+      artifacts,
+      framePolicy: policy,
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers['content-security-policy']).toBe(
+      "frame-ancestors https://domon.ai http://127.0.0.1:19930; base-uri 'self'; object-src 'none'; script-src 'self'",
     );
-    expect(/forwarded/i.test(source)).toBe(false);
-    const hostReads = source.match(/req\.headers\.host/g);
-    expect(hostReads).not.toBeNull();
-    expect(hostReads?.length).toBe(1);
+    expect(Object.hasOwn(response.headers, 'x-frame-options')).toBe(false);
+    expect(response.headers['x-content-type-options']).toBe('nosniff');
+  });
+
+  test('frame-embedding allowlist: listing is per-path — an HTML route outside allowedPaths keeps the deny posture', async () => {
+    const jsBytes = Buffer.from(CLIENT_JS, 'utf8');
+    const { catalog, artifacts } = makeFaces(Buffer.from(INDEX_HTML, 'utf8'), jsBytes);
+    const policy: FrameEmbeddingPolicy = {
+      kind: 'allowlist',
+      allowedOrigins: ['https://domon.ai'],
+      allowedPaths: ['/detail'],
+    };
+    const htmlDenied = await handleHostedRequest({
+      ...request('http://demo.localhost:19940/'),
+      catalog: {
+        resolveEntry: (origin: string) => ({
+          status: 'ok' as const,
+          appId: 'demo',
+          environment: 'local',
+          releaseId: RELEASE_ID,
+          canonicalOrigin: origin,
+          publicOrigins: [origin],
+          hostDepsRevoked: false,
+          artifacts: [artifact('index-html', Buffer.from(INDEX_HTML, 'utf8'), 'text/html')],
+        }),
+      },
+      artifacts,
+      framePolicy: policy,
+    });
+    expect(htmlDenied.status).toBe(200);
+    expect(htmlDenied.headers['content-security-policy']).toBe(
+      "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; script-src 'self'",
+    );
+    expect(htmlDenied.headers['x-frame-options']).toBe('DENY');
+
+    const jsAsset = await handleHostedRequest({
+      ...request(`http://demo.localhost:19940/assets/${sha256Hex(jsBytes)}.js`),
+      catalog,
+      artifacts,
+      framePolicy: policy,
+    });
+    expect(jsAsset.status).toBe(200);
+    expect(Object.hasOwn(jsAsset.headers, 'content-security-policy')).toBe(false);
+    expect(jsAsset.headers['x-frame-options']).toBe('DENY');
+  });
+
+  test('resolveFramePolicy: deny by default, validated allowlist accepted, invalid input throws', () => {
+    expect(resolveFramePolicy(undefined)).toEqual(FRAME_EMBEDDING_DENY_POLICY);
+    const allowlist = resolveFramePolicy(
+      '{"kind":"allowlist","allowedOrigins":["https://domon.ai"],"allowedPaths":["/"]}',
+    );
+    expect(allowlist.kind).toBe('allowlist');
+    expect(() => resolveFramePolicy('not json')).toThrow();
+    expect(() => resolveFramePolicy('{"kind":"allowlist","allowedOrigins":["https://x/"],"allowedPaths":["/"]}')).toThrow();
+    expect(() => resolveFramePolicy('{"kind":"allowlist","allowedOrigins":["https://domon.ai"],"allowedPaths":["host"]}')).toThrow();
+    expect(() => resolveFramePolicy('{"kind":"allowlist","allowedOrigins":["https://domon.ai"],"allowedPaths":["/host"]}')).toThrow();
+  });
+});
+
+test.describe('hosted-serve adapter behavior', () => {
+  function makeTwoAppFaces(): { catalog: HostedCatalogFace; artifacts: HostedArtifactFace } {
+    const htmlA = Buffer.from('<!doctype html><html><body><p id="m">app-a-body</p></body></html>', 'utf8');
+    const htmlB = Buffer.from('<!doctype html><html><body><p id="m">app-b-body</p></body></html>', 'utf8');
+    const catalog: HostedCatalogFace = {
+      resolveEntry(origin: string): HostedEntryResolution {
+        const html = origin === 'http://appa.local' ? htmlA : origin === 'http://appb.local' ? htmlB : null;
+        if (html === null) return { status: 'not-found' };
+        return {
+          status: 'ok',
+          appId: origin === 'http://appa.local' ? 'app-a' : 'app-b',
+          environment: 'local',
+          releaseId: RELEASE_ID,
+          canonicalOrigin: origin,
+          publicOrigins: [origin],
+          hostDepsRevoked: false,
+          artifacts: [artifact('index-html', html, 'text/html')],
+        };
+      },
+    };
+    const artifacts: HostedArtifactFace = {
+      async loadArtifact(digest: string): Promise<Uint8Array | null> {
+        if (digest === `sha256:${sha256Hex(htmlA)}`) return htmlA;
+        if (digest === `sha256:${sha256Hex(htmlB)}`) return htmlB;
+        return null;
+      },
+    };
+    return { catalog, artifacts };
+  }
+
+  function listen(port: number): Promise<http.Server> {
+    const { catalog, artifacts } = makeTwoAppFaces();
+    const server = http.createServer(createHostedRequestHandler({ catalog, artifacts }));
+    return new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', () => resolve(server));
+    });
+  }
+
+  function fetchWithHeaders(port: number, headers: Record<string, string>): Promise<{ status: number | undefined; body: string }> {
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        { host: '127.0.0.1', port, path: '/', headers },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+        },
+      );
+      req.on('error', reject);
+      req.end();
+    });
+  }
+
+  function rawRequest(port: number, requestLine: string): Promise<{ status: number | undefined; body: string }> {
+    return new Promise((resolve, reject) => {
+      const socket = net.connect(port, '127.0.0.1');
+      let data = '';
+      socket.setEncoding('utf8');
+      socket.on('connect', () => {
+        socket.write(`${requestLine}\r\nHost: appa.local\r\nConnection: close\r\n\r\n`);
+      });
+      socket.on('data', (c) => { data += String(c); });
+      socket.on('close', () => {
+        const match = /^HTTP\/1\.1 (\d{3})/.exec(data);
+        resolve({ status: match === null ? undefined : Number(match[1]), body: data });
+      });
+      socket.on('error', reject);
+    });
+  }
+
+  test('handler routes by Host only: different Hosts serve different apps; forwarding headers never change routing', async () => {
+    const port = parseConfiguredPortBand() ? await pickPort({ min: 19930, max: 19939 }) : 19930;
+    const server = await listen(port);
+    try {
+      const a = await fetchWithHeaders(port, { host: 'appa.local' });
+      expect(a.status).toBe(200);
+      expect(a.body).toContain('app-a-body');
+
+      const b = await fetchWithHeaders(port, { host: 'appb.local' });
+      expect(b.status).toBe(200);
+      expect(b.body).toContain('app-b-body');
+
+      const forwarded = await fetchWithHeaders(port, {
+        host: 'appa.local',
+        'x-forwarded-host': 'appb.local',
+        forwarded: 'host=appb.local',
+        'x-forwarded-proto': 'https',
+      });
+      expect(forwarded.status).toBe(200);
+      expect(forwarded.body).toContain('app-a-body');
+
+      const unknown = await fetchWithHeaders(port, { host: 'nope.local' });
+      expect(unknown.status).toBe(404);
+    } finally {
+      await new Promise((resolve) => server.close(() => resolve(undefined)));
+      releasePorts(port);
+    }
+  });
+
+  test('handler answers 404 for absolute-form and asterisk-form targets; protocol-invalid targets never reach the handler', async () => {
+    const port = parseConfiguredPortBand() ? await pickPort({ min: 19930, max: 19939 }) : 19931;
+    const server = await listen(port);
+    try {
+      const inProcess = await fetchWithHeaders(port, { host: 'appa.local' });
+      expect(inProcess.status).toBe(200);
+      expect(inProcess.body).toContain('app-a-body');
+
+      const viaRawAbsolute = await rawRequest(port, 'GET http://evil.example/ HTTP/1.1');
+      expect(viaRawAbsolute.status).toBe(404);
+      expect(viaRawAbsolute.body).not.toContain('app-a-body');
+
+      const viaRawAsterisk = await rawRequest(port, 'GET * HTTP/1.1');
+      expect(viaRawAsterisk.status).toBe(404);
+      expect(viaRawAsterisk.body).not.toContain('app-a-body');
+
+      const viaRawMalformed = await rawRequest(port, 'GET bad-target HTTP/1.1');
+      expect(viaRawMalformed.status).toBe(400);
+    } finally {
+      await new Promise((resolve) => server.close(() => resolve(undefined)));
+      releasePorts(port);
+    }
   });
 });

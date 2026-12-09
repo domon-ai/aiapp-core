@@ -24,6 +24,8 @@
 import { createHash } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 
+import { BASELINE_SECURITY_HEADERS, FALLBACK_HTML_CONTENT_SECURITY_POLICY } from './security-headers.js';
+
 const SAFE_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const FORBIDDEN_HEADER_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
 const UNSAFE_HEADER_VALUE_RE = /[\r\n\x00]/;
@@ -40,12 +42,6 @@ export function setSafeExtraHeaders(res: ServerResponse, extra: Record<string, s
     res.setHeader(name, value);
   }
 }
-
-const BASELINE_SECURITY_HEADERS: Record<string, string> = {
-  'x-content-type-options': 'nosniff',
-  'x-frame-options': 'DENY',
-  'referrer-policy': 'no-referrer',
-};
 
 /** Pin the baseline security headers on a response before any body is sent. */
 export function applyBaselineSecurityHeaders(res: ServerResponse): void {
@@ -67,9 +63,6 @@ export function applyFrameEmbeddingHeaders(res: ServerResponse, frameCsp: string
   res.removeHeader('x-frame-options');
   res.setHeader('content-security-policy', frameCsp);
 }
-
-const FALLBACK_HTML_CONTENT_SECURITY_POLICY =
-  "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; script-src 'self'";
 
 /** True strictly for HTTP `HEAD`. */
 export function isHeadMethod(method: string): boolean {

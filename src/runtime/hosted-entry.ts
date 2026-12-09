@@ -17,6 +17,13 @@
 //   mismatch with the lock digest answers 503 and never the stored bytes.
 // - Only GET/HEAD are accepted (405 otherwise); HEAD mirrors headers with a null
 //   body and an explicit content-length.
+// - HTML responses carry the same frame-embedding semantics as the dev runtime:
+//   the optional `framePolicy` (absent = deny) relaxes a LISTED path to
+//   `frame-ancestors <origins>` and drops `x-frame-options`; everything else
+//   keeps the baseline deny posture with the fallback CSP.
+import { FRAME_EMBEDDING_DENY_POLICY, frameAncestorsCsp, type FrameEmbeddingPolicy } from './frame-policy.js';
+import { BASELINE_SECURITY_HEADERS, FALLBACK_HTML_CONTENT_SECURITY_POLICY } from './security-headers.js';
+
 export class HostedCatalogUnavailableError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options);
@@ -63,17 +70,15 @@ export interface HostedRequestInput {
   readonly url: string;
   readonly catalog: HostedCatalogFace;
   readonly artifacts: HostedArtifactFace;
+  /**
+   * Frame-embedding policy for HTML responses. Absent = deny (the same
+   * fallback posture as the dev runtime): `x-frame-options: DENY` stays and
+   * HTML answers carry the fallback CSP. An allowlist policy relaxes exactly
+   * the LISTED paths (per `frameAncestorsCsp`): `frame-ancestors <origins>`
+   * replaces the fallback CSP and `x-frame-options` is dropped.
+   */
+  readonly framePolicy?: FrameEmbeddingPolicy;
 }
-
-const BASELINE_SECURITY_HEADERS: Readonly<Record<string, string>> = Object.freeze({
-  'x-content-type-options': 'nosniff',
-  'x-frame-options': 'DENY',
-  'referrer-policy': 'no-referrer',
-  'cache-control': 'no-store',
-});
-
-const FALLBACK_HTML_CONTENT_SECURITY_POLICY =
-  "frame-ancestors 'none'; base-uri 'self'; object-src 'none'; script-src 'self'";
 
 const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 const ASSET_PATH_RE = /^\/assets\/([0-9a-f]+)\.js$/;
@@ -83,7 +88,7 @@ function textBody(text: string): Uint8Array {
 }
 
 function baseHeaders(extra: Record<string, string> = {}): Record<string, string> {
-  return { ...BASELINE_SECURITY_HEADERS, ...extra };
+  return { ...BASELINE_SECURITY_HEADERS, 'cache-control': 'no-store', ...extra };
 }
 
 function emptyResponse(status: number): HostedResponse {
@@ -250,7 +255,13 @@ export async function handleHostedRequest(input: HostedRequestInput): Promise<Ho
     'x-aiapp-release': resolution.releaseId,
   });
   if (artifact.mediaType === 'text/html') {
-    headers['content-security-policy'] = FALLBACK_HTML_CONTENT_SECURITY_POLICY;
+    const frameCsp = frameAncestorsCsp(input.framePolicy ?? FRAME_EMBEDDING_DENY_POLICY, pathname);
+    if (frameCsp === null) {
+      headers['content-security-policy'] = FALLBACK_HTML_CONTENT_SECURITY_POLICY;
+    } else {
+      delete headers['x-frame-options'];
+      headers['content-security-policy'] = frameCsp;
+    }
   }
   const link = canonicalLinkHeader(resolution.canonicalOrigin, pathname);
   if (link !== null) {

@@ -2,16 +2,29 @@
 //
 // Usage:
 //   tsx scripts/hosted-serve.ts --db <catalog.sqlite> --work-dir <dir> --port <n>
+//       [--frame-policy <policy.json>]
 //
 // Binds 127.0.0.1 only. The catalog read face wraps the runtime's read-only
 // sqlite view (src/runtime/catalog.js); the artifact face reads the
 // content-addressed workDir store. Digest pinning and all fail-closed
 // judgments live in src/runtime/hosted-entry.js — this adapter only maps
 // node:http onto that face, so a D1/R2 Worker adapter can reuse it verbatim.
+// `--frame-policy` takes a JSON file parsed by the runtime's
+// `parseFrameEmbeddingPolicy` (origin/path validation fail-closed): an invalid
+// policy aborts startup before the server binds.
+//
+// Origin sourcing: the request URL is built from the `Host` header ONLY.
+// `X-Forwarded-Host` / `Forwarded` and every other forwarding header are never
+// read — routing is decided by what the client actually addressed, pinned by
+// behavior tests.
 import * as http from 'node:http';
+import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { pathToFileURL } from 'node:url';
 
+import { parseSafeJson } from './safe-json.mjs';
 import { CatalogUnavailableError, resolveActiveEntry } from '../src/runtime/catalog.js';
+import { parseFrameEmbeddingPolicy, type FrameEmbeddingPolicy } from '../src/runtime/frame-policy.js';
 import {
   handleHostedRequest,
   HostedCatalogUnavailableError,
@@ -24,10 +37,11 @@ interface ParsedCliArgs {
   dbPath?: string;
   workDir?: string;
   port?: number;
+  framePolicyPath?: string;
 }
 
 const USAGE =
-  'usage: tsx scripts/hosted-serve.ts --db <catalog.sqlite> --work-dir <dir> --port <n>';
+  'usage: tsx scripts/hosted-serve.ts --db <catalog.sqlite> --work-dir <dir> --port <n> [--frame-policy <policy.json>]';
 
 function failUsage(message: string): never {
   console.error(`hosted-serve: ${message}`);
@@ -53,6 +67,10 @@ function parseArgs(argv: string[]): ParsedCliArgs {
       const n = Number(value);
       if (!Number.isSafeInteger(n) || n < 1 || n > 65535) failUsage('--port expects an integer in 1..65535');
       parsed.port = n;
+    } else if (arg === '--frame-policy') {
+      const value = argv[++i];
+      if (!value || value.trim().length === 0) failUsage('--frame-policy requires a policy JSON path');
+      parsed.framePolicyPath = value.trim();
     } else if (arg === '--help' || arg === '-h') {
       console.error(USAGE);
       process.exit(0);
@@ -64,6 +82,16 @@ function parseArgs(argv: string[]): ParsedCliArgs {
   if (parsed.workDir === undefined) failUsage('--work-dir is required');
   if (parsed.port === undefined) failUsage('--port is required');
   return parsed;
+}
+
+/**
+ * Resolve the `--frame-policy` startup option: absent = deny; a JSON file is
+ * parsed safely and handed to the runtime's fail-closed validator. Any invalid
+ * shape, origin, or path throws BEFORE the server binds (startup failure).
+ */
+export function resolveFramePolicy(policyFileText: string | undefined): FrameEmbeddingPolicy {
+  if (policyFileText === undefined) return parseFrameEmbeddingPolicy(undefined);
+  return parseFrameEmbeddingPolicy(parseSafeJson(policyFileText));
 }
 
 function makeCatalogFace(dbPath: string): HostedCatalogFace {
@@ -132,19 +160,23 @@ async function writeResponse(res: ServerResponse, outcome: HostedResponse): Prom
   res.end(Buffer.from(outcome.body));
 }
 
-async function main(): Promise<void> {
-  const args = parseArgs(process.argv.slice(2));
-  const catalog = makeCatalogFace(args.dbPath as string);
-  const artifacts = makeArtifactFace(args.workDir as string);
-  const port = args.port as number;
-
-  const server = http.createServer((req, res) => {
+/**
+ * Injectable request handler factory: the node:http mapping over the hosted
+ * entry face, exported so behavior tests drive the exact production handler.
+ */
+export function createHostedRequestHandler(deps: {
+  catalog: HostedCatalogFace;
+  artifacts: HostedArtifactFace;
+  framePolicy?: FrameEmbeddingPolicy;
+}): (req: IncomingMessage, res: ServerResponse) => void {
+  return (req, res) => {
     const requestUrl = requestUrlFromHost(req);
     void handleHostedRequest({
       method: req.method ?? 'GET',
       url: requestUrl,
-      catalog,
-      artifacts,
+      catalog: deps.catalog,
+      artifacts: deps.artifacts,
+      ...(deps.framePolicy === undefined ? {} : { framePolicy: deps.framePolicy }),
     })
       .then(async (outcome) => {
         console.log(`${new Date().toISOString()} ${req.method} ${requestUrl === '' ? '(no host)' : requestUrl} -> ${outcome.status}`);
@@ -158,13 +190,36 @@ async function main(): Promise<void> {
         }
         res.end('aiapp-core: internal error\n');
       });
+  };
+}
+
+async function main(): Promise<void> {
+  const args = parseArgs(process.argv.slice(2));
+  let framePolicyText: string | undefined;
+  if (args.framePolicyPath !== undefined) {
+    try {
+      framePolicyText = readFileSync(args.framePolicyPath, 'utf8');
+    } catch (err) {
+      failUsage(`--frame-policy unreadable: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  const framePolicy = resolveFramePolicy(framePolicyText);
+  const catalog = makeCatalogFace(args.dbPath as string);
+  const artifacts = makeArtifactFace(args.workDir as string);
+  const port = args.port as number;
+  const handler = createHostedRequestHandler({
+    catalog,
+    artifacts,
+    ...(framePolicy.kind === 'allowlist' ? { framePolicy } : {}),
   });
+
+  const server = http.createServer(handler);
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => resolve());
   });
-  console.log(`hosted-serve: listening on http://127.0.0.1:${port} (db=${args.dbPath}, workDir=${args.workDir})`);
+  console.log(`hosted-serve: listening on http://127.0.0.1:${port} (db=${args.dbPath}, workDir=${args.workDir}, framePolicy=${framePolicy.kind})`);
 
   const shutdown = (): void => {
     server.close(() => process.exit(0));
@@ -174,7 +229,9 @@ async function main(): Promise<void> {
   process.on('SIGTERM', shutdown);
 }
 
-void main().catch((err: unknown) => {
-  console.error(`hosted-serve: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-});
+if (process.argv[1] !== undefined && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  void main().catch((err: unknown) => {
+    console.error(`hosted-serve: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}
