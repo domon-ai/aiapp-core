@@ -65,6 +65,11 @@ test('pickPort respects configured port band and skips 1975x unless explicitly r
       // Explicit options.min/max inside 1975x allows 1975x
       const explicit = await pickPort({ min: RESERVED_1975X_MIN, max: RESERVED_1975X_MIN });
       assert.equal(explicit, RESERVED_1975X_MIN);
+    } else if (!isReserved1975xPort(activeBand.min)) {
+      // With an explicitly configured band, explicit options.min/max are honored
+      // against the configured band instead of the reserved-1975x probe.
+      const explicitConfigured = await pickPort({ min: activeBand.min, max: activeBand.min });
+      assert.equal(explicitConfigured, activeBand.min);
     }
   } finally {
     if (prevBand === undefined) delete process.env.AIAPP_TEST_PORT_BAND;
