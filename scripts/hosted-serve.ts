@@ -125,14 +125,23 @@ function makeCatalogFace(dbPath: string): HostedCatalogFace {
   };
 }
 
-function makeArtifactFace(workDir: string): HostedArtifactFace {
+const ARTIFACT_HEX_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * Disk-backed artifact face. Defense in depth: the digest is validated against
+ * the exact hex contract BEFORE any path is built, so a caller that skipped the
+ * runtime's digest gate can never turn a crafted digest into a store path
+ * escape. Exported for the contract test.
+ */
+export function makeArtifactFace(workDir: string): HostedArtifactFace {
   return {
     async loadArtifact(digest: string): Promise<Uint8Array | null> {
       const prefix = 'sha256:';
       if (!digest.startsWith(prefix)) return null;
+      const hex = digest.slice(prefix.length);
+      if (!ARTIFACT_HEX_RE.test(hex)) return null;
       const { readFile } = await import('node:fs/promises');
       const path = await import('node:path');
-      const hex = digest.slice(prefix.length);
       try {
         return new Uint8Array(await readFile(path.join(workDir, 'artifacts', hex)));
       } catch {
@@ -187,6 +196,10 @@ export function createHostedRequestHandler(deps: {
         if (!res.headersSent) {
           res.statusCode = 500;
           res.setHeader('content-type', 'text/plain; charset=utf-8');
+          res.setHeader('x-content-type-options', 'nosniff');
+          res.setHeader('x-frame-options', 'DENY');
+          res.setHeader('referrer-policy', 'no-referrer');
+          res.setHeader('cache-control', 'no-store');
         }
         res.end('aiapp-core: internal error\n');
       });

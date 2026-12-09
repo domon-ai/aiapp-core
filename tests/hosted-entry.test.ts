@@ -4,7 +4,7 @@ import * as http from 'node:http';
 import * as net from 'node:net';
 import { expect, test } from '@playwright/test';
 
-import { createHostedRequestHandler, resolveFramePolicy } from '../scripts/hosted-serve.js';
+import { createHostedRequestHandler, makeArtifactFace, resolveFramePolicy } from '../scripts/hosted-serve.js';
 import {
   FRAME_EMBEDDING_DENY_POLICY,
   type FrameEmbeddingPolicy,
@@ -151,6 +151,8 @@ test.describe('hosted-entry fail-closed face', () => {
     });
     expect(post.status).toBe(405);
     expect(post.headers['allow']).toBe('GET, HEAD');
+    expect(post.headers['x-frame-options']).toBe('DENY');
+    expect(post.headers['x-content-type-options']).toBe('nosniff');
     expect(post.body === null ? '' : Buffer.from(post.body).toString('utf8')).toContain('method-not-allowed');
   });
 
@@ -165,6 +167,9 @@ test.describe('hosted-entry fail-closed face', () => {
     });
     expect(unknown.status).toBe(404);
     expect(unknown.body).toBeNull();
+    expect(unknown.headers['x-frame-options']).toBe('DENY');
+    expect(unknown.headers['x-content-type-options']).toBe('nosniff');
+    expect(unknown.headers['cache-control']).toBe('no-store');
 
     const revoked = await handleHostedRequest({
       ...request('http://demo.localhost:19940/'),
@@ -173,6 +178,7 @@ test.describe('hosted-entry fail-closed face', () => {
     });
     expect(revoked.status).toBe(404);
     expect(revoked.body).toBeNull();
+    expect(revoked.headers['x-frame-options']).toBe('DENY');
 
     for (const badUrl of [
       'ftp://demo.localhost:19940/',
@@ -182,6 +188,7 @@ test.describe('hosted-entry fail-closed face', () => {
     ]) {
       const bad = await handleHostedRequest({ method: 'GET', url: badUrl, catalog, artifacts });
       expect(bad.status).toBe(404);
+      expect(bad.headers['x-frame-options']).toBe('DENY');
     }
   });
 
@@ -204,6 +211,8 @@ test.describe('hosted-entry fail-closed face', () => {
       artifacts: { loadArtifact: async () => null },
     });
     expect(missing.status).toBe(503);
+    expect(missing.headers['x-frame-options']).toBe('DENY');
+    expect(missing.headers['x-content-type-options']).toBe('nosniff');
   });
 
   test('catalog unavailability maps to 503; release without index-html role answers 404', async () => {
@@ -219,6 +228,7 @@ test.describe('hosted-entry fail-closed face', () => {
     });
     expect(unavailable.status).toBe(503);
     expect(unavailable.headers['cache-control']).toBe('no-store');
+    expect(unavailable.headers['x-frame-options']).toBe('DENY');
 
     const shellless = await handleHostedRequest({
       ...request('http://demo.localhost:19940/'),
@@ -237,6 +247,29 @@ test.describe('hosted-entry fail-closed face', () => {
       artifacts,
     });
     expect(shellless.status).toBe(404);
+    expect(shellless.body).toBeNull();
+    expect(shellless.headers['content-length']).toBe('0');
+    expect(shellless.headers['x-frame-options']).toBe('DENY');
+
+    const roleless = await handleHostedRequest({
+      ...request('http://demo.localhost:19940/'),
+      catalog: {
+        resolveEntry: () => ({
+          status: 'ok',
+          appId: 'demo',
+          environment: 'local',
+          releaseId: RELEASE_ID,
+          canonicalOrigin: null,
+          publicOrigins: [],
+          hostDepsRevoked: false,
+          artifacts: [artifact('client-script', Buffer.from(CLIENT_JS, 'utf8'), 'text/javascript')],
+        }),
+      } satisfies HostedCatalogFace,
+      artifacts,
+    });
+    expect(roleless.status).toBe(404);
+    expect(roleless.body).toBeNull();
+    expect(roleless.headers['content-length']).toBe('0');
   });
 
   test('catalog face entries lacking digest format or artifact roles are refused without serving', async () => {
@@ -339,7 +372,9 @@ test.describe('hosted-entry fail-closed face', () => {
         }
         if (!specifier.startsWith('.') && !specifier.startsWith('/')) continue;
         const resolved = new URL(specifier, `file://${current}`).pathname;
-        const candidates = resolved.endsWith('.ts') ? [resolved] : [`${resolved}.ts`, `${resolved}/index.ts`];
+        const candidates = resolved.endsWith('.ts')
+          ? [resolved]
+          : [resolved.replace(/\.js$/, '.ts'), `${resolved}.ts`, `${resolved}/index.ts`];
         for (const candidate of candidates) {
           try {
             readFileSync(candidate);
@@ -415,6 +450,16 @@ test.describe('hosted-entry fail-closed face', () => {
     expect(jsAsset.status).toBe(200);
     expect(Object.hasOwn(jsAsset.headers, 'content-security-policy')).toBe(false);
     expect(jsAsset.headers['x-frame-options']).toBe('DENY');
+
+    const errorUnderAllowlist = await handleHostedRequest({
+      ...request('http://demo.localhost:19940/'),
+      catalog: { resolveEntry: () => ({ status: 'not-found' }) } satisfies HostedCatalogFace,
+      artifacts,
+      framePolicy: policy,
+    });
+    expect(errorUnderAllowlist.status).toBe(404);
+    expect(errorUnderAllowlist.headers['x-frame-options']).toBe('DENY');
+    expect(Object.hasOwn(errorUnderAllowlist.headers, 'content-security-policy')).toBe(false);
   });
 
   test('resolveFramePolicy: deny by default, validated allowlist accepted, invalid input throws', () => {
@@ -469,14 +514,14 @@ test.describe('hosted-serve adapter behavior', () => {
     });
   }
 
-  function fetchWithHeaders(port: number, headers: Record<string, string>): Promise<{ status: number | undefined; body: string }> {
+  function fetchWithHeaders(port: number, headers: Record<string, string>): Promise<{ status: number | undefined; body: string; headers: http.IncomingHttpHeaders }> {
     return new Promise((resolve, reject) => {
       const req = http.request(
         { host: '127.0.0.1', port, path: '/', headers },
         (res) => {
           const chunks: Buffer[] = [];
           res.on('data', (c) => chunks.push(c));
-          res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+          res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8'), headers: res.headers }));
         },
       );
       req.on('error', reject);
@@ -552,5 +597,50 @@ test.describe('hosted-serve adapter behavior', () => {
       await new Promise((resolve) => server.close(() => resolve(undefined)));
       releasePorts(port);
     }
+  });
+
+  test('handler 500 fallback carries the baseline security posture', async () => {
+    const port = parseConfiguredPortBand() ? await pickPort({ min: 19930, max: 19939 }) : 19933;
+    const brokenCatalog: HostedCatalogFace = {
+      resolveEntry(): HostedEntryResolution {
+        throw new TypeError('face bug surfacing as 500');
+      },
+    };
+    const { artifacts } = makeTwoAppFaces();
+    const server = http.createServer(createHostedRequestHandler({ catalog: brokenCatalog, artifacts }));
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, '127.0.0.1', () => resolve());
+      });
+      const res = await fetchWithHeaders(port, { host: 'appa.local' });
+      expect(res.status).toBe(500);
+      expect(res.body).not.toContain('app-a-body');
+      expect(res.body).not.toContain('face bug');
+      expect(res.headers['x-content-type-options']).toBe('nosniff');
+      expect(res.headers['x-frame-options']).toBe('DENY');
+      expect(res.headers['referrer-policy']).toBe('no-referrer');
+      expect(res.headers['cache-control']).toBe('no-store');
+    } finally {
+      await new Promise((resolve) => server.close(() => resolve(undefined)));
+      releasePorts(port);
+    }
+  });
+
+  test('artifact face refuses digests outside the sha256 hex contract before touching the store', async () => {
+    const face = makeArtifactFace('/nonexistent-workdir');
+    for (const digest of [
+      'sha256:../../escape',
+      'md5:0123abcd',
+      `sha256:${'g'.repeat(64)}`,
+      `sha256:${'a'.repeat(63)}`,
+      'sha256:',
+      'plain-name',
+    ]) {
+      const bytes = await face.loadArtifact(digest);
+      expect(bytes, digest).toBeNull();
+    }
+    const empty = await face.loadArtifact(`sha256:${'a'.repeat(64)}`);
+    expect(empty).toBeNull();
   });
 });
