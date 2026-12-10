@@ -71,23 +71,11 @@ import { requireVerifiedDshKernelBaseForLock, requireVerifiedRegisteredDshKernel
 // both modules have finished evaluating (same pattern as entry-admin.ts).
 import { runMigrations, verifyLockArtifacts, verifyWorkDirArtifacts } from './index.js';
 
-/** Thrown when the compare-and-swap on release_generation misses. */
-export class ReleaseGenerationConflict extends Error {
-  constructor(
-    /** The generation the catalog actually has right now. */
-    readonly currentGeneration: number,
-    /** The pointer the catalog actually has right now (null when unset). */
-    readonly activeReleaseId: string | null,
-  ) {
-    super(
-      `release generation conflict: the catalog holds release_generation ${currentGeneration} ` +
-        `with active_release_id ${activeReleaseId === null ? 'NULL' : activeReleaseId}; ` +
-        'the caller expected an older generation, so the switch was refused and the current ' +
-        'state kept (no automatic retry against the new generation — re-prepare and re-decide)',
-    );
-    this.name = 'ReleaseGenerationConflict';
-  }
-}
+// Thrown when the compare-and-swap on release_generation misses; defined in
+// ./store-publish/types.js (pure surface, shared with the D1 CAS write face)
+// and re-exported here for the existing control-plane import paths.
+import { ReleaseGenerationConflict } from './store-publish/types.js';
+export { ReleaseGenerationConflict };
 
 /** Thrown when acquiring or holding the SQLite write lock exceeds `busyTimeoutMs`. */
 export class ReleaseLockTimeoutError extends Error {

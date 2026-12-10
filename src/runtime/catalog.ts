@@ -8,8 +8,17 @@
 // id) so corrupted storage always fails closed with the same named error —
 // it is never answered as data.
 import { DatabaseSync } from 'node:sqlite';
-import { digestOfJson, parseCompositionLock } from '../contracts/index.js';
 import type { CompositionLock, Digest } from '../contracts/index.js';
+import {
+  CatalogUnavailableError,
+  isCanonicalBareHttpOrigin,
+  parseLockContractJson as parseLockJson,
+  readInt,
+  readString,
+  readStringOrNull,
+} from './catalog-contract.js';
+
+export { CatalogUnavailableError };
 
 export type EntryResolution =
   | {
@@ -62,14 +71,6 @@ export type ManagedServiceResolution =
   | { status: 'not-found' }
   | { status: 'incompatible' };
 
-/** Thrown when the catalog database cannot be opened or read (runtime answers 503). */
-export class CatalogUnavailableError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.name = 'CatalogUnavailableError';
-  }
-}
-
 /** Shape of values returned by node:sqlite for a result row. */
 type Row = Record<string, null | number | bigint | string | Uint8Array>;
 
@@ -89,35 +90,6 @@ interface ActiveReleaseRow {
   environment: string;
   releaseId: string;
   lockJson: string;
-}
-
-function readString(row: Row, column: string): string {
-  const value = row[column];
-  if (typeof value !== 'string') {
-    throw new CatalogUnavailableError(`catalog read failed: column ${column} is not a string`);
-  }
-  return value;
-}
-
-function readStringOrNull(row: Row, column: string): string | null {
-  const value = row[column];
-  if (value === null) return null;
-  if (typeof value !== 'string') {
-    throw new CatalogUnavailableError(`catalog read failed: column ${column} is neither string nor null`);
-  }
-  return value;
-}
-
-function readInt(row: Row, column: string): number {
-  const value = row[column];
-  if (typeof value !== 'number' && typeof value !== 'bigint') {
-    throw new CatalogUnavailableError(`catalog read failed: column ${column} is not an integer`);
-  }
-  const converted = Number(value);
-  if (!Number.isSafeInteger(converted)) {
-    throw new CatalogUnavailableError(`catalog read failed: column ${column} is not an integer`);
-  }
-  return converted;
 }
 
 function readEntryRow(row: Row): EntryRow {
@@ -163,32 +135,6 @@ function closeQuietly(db: DatabaseSync): void {
   }
 }
 
-function parseLockJson(lockJson: string, releaseId: string): CompositionLock {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(lockJson);
-  } catch (err) {
-    throw new CatalogUnavailableError(`catalog inconsistent: lock_json of release ${releaseId} is not valid JSON`, { cause: err });
-  }
-  let lock: CompositionLock;
-  try {
-    // Published read face: rows are written only by the bearer-authed CAS
-    // publish control plane after it admitted lock.app.domains against
-    // scope.allowedOrigins; canonical hosted origins re-validate structurally
-    // here (admission is a write-face duty).
-    lock = parseCompositionLock(parsed, { admitPublishedHostedOrigins: true });
-  } catch (err) {
-    throw new CatalogUnavailableError(`catalog inconsistent: lock_json of release ${releaseId} violates the composition lock contract`, { cause: err });
-  }
-  const storedDigest = digestOfJson(lock);
-  if (storedDigest !== releaseId) {
-    throw new CatalogUnavailableError(
-      `catalog inconsistent: lock_json of release ${releaseId} hashes to ${storedDigest}`,
-    );
-  }
-  return lock;
-}
-
 function hasReleaseRevokedColumn(db: DatabaseSync): boolean {
   const row = db
     .prepare("SELECT 1 FROM pragma_table_info('releases') WHERE name = 'revoked'")
@@ -229,22 +175,6 @@ function lockHostInterfaceVersionFromLock(lock: CompositionLock): number | null 
  * Compatible with pre-0003 databases that lack `releases.revoked` (treated as 0).
  * Opens and closes its own read-only connection on every call.
  */
-const ORIGIN_CONTROL_OR_WS_RE = /[\x00-\x20\x7f]/;
-
-function isCanonicalBareHttpOrigin(origin: string): boolean {
-  if (typeof origin !== 'string' || origin.length === 0 || ORIGIN_CONTROL_OR_WS_RE.test(origin)) {
-    return false;
-  }
-  try {
-    const url = new URL(origin);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
-    if (url.username !== '' || url.password !== '') return false;
-    return url.origin === origin;
-  } catch {
-    return false;
-  }
-}
-
 export function resolveActiveEntry(dbPath: string, origin: string): EntryResolution {
   if (!isCanonicalBareHttpOrigin(origin)) {
     return { status: 'not-found' };

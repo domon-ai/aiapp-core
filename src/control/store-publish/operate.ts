@@ -9,7 +9,7 @@ import {
   digestOfJson,
   parseCompositionLock,
 } from '../../contracts/index.js';
-import type { CompositionLock, Digest } from '../../contracts/index.js';
+import type { CompositionLock } from '../../contracts/index.js';
 import { runMigrations, verifyLockArtifacts, verifyWorkDirArtifacts } from '../index.js';
 import { isSqliteBusyError, requireVerifiedDshKernelBaseForLock } from '../kernel-admin.js';
 import {
@@ -18,6 +18,7 @@ import {
   ReleaseLockTimeoutError,
   rollbackRelease,
 } from '../release-admin.js';
+import { computeStorePublishRequestHash, parseStoredPublishResult, type LedgerRow } from './ledger.js';
 import {
   CandidateNotFound,
   CandidateRevoked,
@@ -73,36 +74,6 @@ function expectRowArray(raw: unknown, label: string): Row[] {
       throw new ContractError(`${label}[${idx}] row must be an object`);
     }
     return row;
-  });
-}
-
-interface LedgerRow {
-  publisher: string;
-  operationId: string;
-  requestHash: string;
-  status: string;
-  releaseId: string;
-  generation: number;
-  responseJson: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-/**
- * Deterministic request hash over `{ appId, environment, candidateReleaseId, expectedGeneration }`
- * using `digestOfJson` (`"sha256:" + sha256Hex(canonicalJson(...))`).
- */
-export function computeStorePublishRequestHash(input: {
-  appId: string;
-  environment: string;
-  candidateReleaseId: string;
-  expectedGeneration: number;
-}): Digest {
-  return digestOfJson({
-    appId: input.appId,
-    environment: input.environment,
-    candidateReleaseId: input.candidateReleaseId,
-    expectedGeneration: input.expectedGeneration,
   });
 }
 
@@ -836,51 +807,6 @@ function readLedgerRowInDb(db: DatabaseSync, publisher: string, operationId: str
   };
 }
 
-function parseStoredPublishResult(row: LedgerRow): StorePublishResult {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(row.responseJson);
-  } catch (err) {
-    throw new ContractError(
-      `${OPERATION_NAME}: store_publish_operations.response_json for (${row.publisher}, ${row.operationId}) is invalid JSON: ${errText(err)}`,
-    );
-  }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new ContractError(
-      `${OPERATION_NAME}: store_publish_operations.response_json for (${row.publisher}, ${row.operationId}) is not an object`,
-    );
-  }
-  for (const key of Object.getOwnPropertyNames(parsed)) {
-    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
-      throw new ContractError(
-        `${OPERATION_NAME}: store_publish_operations.response_json for (${row.publisher}, ${row.operationId}) contains forbidden key "${key}"`,
-      );
-    }
-  }
-  const rec: Record<string, unknown> = Object.fromEntries(Object.entries(parsed));
-  if (
-    rec['status'] !== 'published' ||
-    typeof rec['releaseId'] !== 'string' ||
-    typeof rec['generation'] !== 'number' ||
-    !Number.isSafeInteger(rec['generation']) ||
-    rec['generation'] < 0 ||
-    typeof rec['origin'] !== 'string' ||
-    typeof rec['activatedAt'] !== 'string'
-  ) {
-    throw new ContractError(
-      `${OPERATION_NAME}: store_publish_operations.response_json for (${row.publisher}, ${row.operationId}) has unexpected shape`,
-    );
-  }
-  return {
-    status: 'published',
-    duplicate: typeof rec['duplicate'] === 'boolean' ? rec['duplicate'] : false,
-    releaseId: rec['releaseId'],
-    generation: rec['generation'],
-    origin: rec['origin'],
-    activatedAt: rec['activatedAt'],
-  };
-}
-
 function buildLedgerSummary(row: LedgerRow): OperationLedgerSummary {
   let origin: string | null = null;
   let activatedAt: string | null = null;
@@ -1389,6 +1315,7 @@ function errText(err: unknown): string {
 }
 
 // Re-export all store-publish error classes and types alongside existing control conflicts.
+export { computeStorePublishRequestHash } from './ledger.js';
 export {
   CandidateNotFound,
   CandidateRevoked,

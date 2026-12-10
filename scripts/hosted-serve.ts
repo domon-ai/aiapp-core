@@ -110,7 +110,12 @@ export function resolveFramePolicy(policyFileText: string | undefined): FrameEmb
   return parseFrameEmbeddingPolicy(parseSafeJson(policyFileText));
 }
 
-function makeCatalogFace(dbPath: string): HostedCatalogFace {
+/**
+ * Node sqlite catalog read face over resolveActiveEntry, mapped onto the
+ * hosted face contract. Exported so the dual-face contract test
+ * (tests/hosted-catalog-d1.test.ts) drives the exact production adapter.
+ */
+export function makeCatalogFace(dbPath: string): HostedCatalogFace {
   return {
     resolveEntry(origin: string) {
       let resolution;
