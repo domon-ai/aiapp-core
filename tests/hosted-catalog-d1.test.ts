@@ -253,6 +253,17 @@ function buildMatrix(): MatrixRow[] {
       expected: 'not-found',
     },
     {
+      label: 'uppercase-spelled entry row stays unresolvable (exact origin match, never normalized)',
+      seed: async (fx) => {
+        await baseSeed(fx);
+        await applySeedBoth(fx, [
+          { sql: 'INSERT INTO entries(origin, app_id, environment, revoked, binding_generation, is_canonical, created_at) VALUES (?, ?, ?, 0, 0, 0, ?)', params: ['https://DEMO.aiapp.run', 'demo', ENVIRONMENT, '2026-12-10T00:00:00.000Z'] },
+        ]);
+      },
+      origin: 'https://DEMO.aiapp.run',
+      expected: 'not-found',
+    },
+    {
       label: 'empty database (never seeded)',
       seed: async () => undefined,
       origin: ORIGIN,
