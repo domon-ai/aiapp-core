@@ -3,9 +3,9 @@
 // sqlite control plane (store-publish/operate.ts) and the D1 CAS write face
 // (store-publish/d1-operations.ts) so both faces answer replay idempotency and
 // conflict detection with one implementation.
-import { digestOfJson } from '../../contracts/index.js';
-import { ContractError } from '../../contracts/index.js';
-import type { Digest } from '../../contracts/index.js';
+import { ContractError } from '../../contracts/errors.js';
+import { digestOfJson } from '../../contracts/hash.js';
+import type { Digest } from '../../contracts/types.js';
 import type { StorePublishResult } from './types.js';
 
 export interface LedgerRow {

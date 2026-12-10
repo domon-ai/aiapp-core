@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseSafeJson } from './safe-json.mjs';
@@ -13,13 +13,6 @@ const TSC_BIN = path.join(
   '.bin',
   process.platform === 'win32' ? 'tsc.cmd' : 'tsc',
 );
-
-const STORE_PUBLISH_BARREL = [
-  "export * from './operate.js';",
-  "export * from './server.js';",
-  "export * from './types.js';",
-  '',
-].join('\n');
 
 const ROOT_BARREL = [
   "export * as contracts from './contracts/index.js';",
@@ -66,11 +59,6 @@ execFileSync(TSC_BIN, ['-p', path.join(REPO_ROOT, 'tsconfig.build.json')], {
   cwd: REPO_ROOT,
   stdio: 'inherit',
 });
-
-const storePublishDir = path.join(DIST_DIR, 'control', 'store-publish');
-mkdirSync(storePublishDir, { recursive: true });
-writeFileSync(path.join(storePublishDir, 'index.js'), STORE_PUBLISH_BARREL, 'utf8');
-writeFileSync(path.join(storePublishDir, 'index.d.ts'), STORE_PUBLISH_BARREL, 'utf8');
 
 writeFileSync(path.join(DIST_DIR, 'index.js'), ROOT_BARREL, 'utf8');
 writeFileSync(path.join(DIST_DIR, 'index.d.ts'), ROOT_BARREL, 'utf8');

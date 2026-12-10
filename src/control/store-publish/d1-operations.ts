@@ -9,9 +9,9 @@
 // gate stay admission/build-pipeline duties (L3): this face gates on the
 // registered catalog rows only. Single-writer discipline (one bearer-authed
 // admission Worker) is assumed, mirroring the loopback publish control plane.
-import { ContractError } from '../../contracts/index.js';
+import { ContractError } from '../../contracts/errors.js';
 import { CatalogUnavailableError, parseLockContractJson } from '../../runtime/catalog-contract.js';
-import type { CompositionLock } from '../../contracts/index.js';
+import type { CompositionLock } from '../../contracts/types.js';
 import type { D1DatabaseLike } from '../../runtime/d1-catalog.js';
 import type { RollbackResult } from '../release-admin.js';
 import { computeStorePublishRequestHash, parseStoredPublishResult, type LedgerRow } from './ledger.js';
@@ -224,6 +224,51 @@ function readLedgerRow(row: Record<string, unknown>, publisher: string, operatio
   };
 }
 
+async function readPublishReplay(
+  db: D1DatabaseLike,
+  input: D1StorePublishActivateInput,
+  requestHash: string,
+): Promise<StorePublishResult | null> {
+  const ledgerRow = await db.prepare(LEDGER_SELECT_SQL).bind(input.publisher, input.operationId).first();
+  if (ledgerRow === null) return null;
+
+  const stored = readLedgerRow(ledgerRow, input.publisher, input.operationId);
+  if (stored.requestHash !== requestHash) {
+    throw new OperationConflict(
+      input.publisher,
+      input.operationId,
+      stored.requestHash,
+      requestHash,
+      ledgerSummary(stored),
+    );
+  }
+  if (stored.status !== 'published') {
+    throw new OperationConflict(
+      input.publisher,
+      input.operationId,
+      stored.requestHash,
+      requestHash,
+      ledgerSummary(stored),
+      `${OPERATION_NAME}: ledger row for (${input.publisher}, ${input.operationId}) has non-published status "${stored.status}"`,
+    );
+  }
+  return { ...parseStoredPublishResult(stored), duplicate: true };
+}
+
+export async function d1FindPublishReplay(
+  db: D1DatabaseLike,
+  input: D1StorePublishActivateInput,
+): Promise<StorePublishResult | null> {
+  validateActivateInput(input);
+  const requestHash = computeStorePublishRequestHash({
+    appId: input.appId,
+    environment: input.environment,
+    candidateReleaseId: input.candidateReleaseId,
+    expectedGeneration: input.expectedGeneration,
+  });
+  return readPublishReplay(db, input, requestHash);
+}
+
 function readNullableString(row: Record<string, unknown> | null, column: string): string | null {
   if (row === null) return null;
   const value = row[column];
@@ -311,31 +356,8 @@ export async function d1StorePublishActivate(
     candidateReleaseId: input.candidateReleaseId,
     expectedGeneration: input.expectedGeneration,
   });
-
-  const ledgerRow = await db.prepare(LEDGER_SELECT_SQL).bind(input.publisher, input.operationId).first();
-  if (ledgerRow !== null) {
-    const stored = readLedgerRow(ledgerRow, input.publisher, input.operationId);
-    if (stored.requestHash !== requestHash) {
-      throw new OperationConflict(
-        input.publisher,
-        input.operationId,
-        stored.requestHash,
-        requestHash,
-        ledgerSummary(stored),
-      );
-    }
-    if (stored.status !== 'published') {
-      throw new OperationConflict(
-        input.publisher,
-        input.operationId,
-        stored.requestHash,
-        requestHash,
-        ledgerSummary(stored),
-        `${OPERATION_NAME}: ledger row for (${input.publisher}, ${input.operationId}) has non-published status "${stored.status}"`,
-      );
-    }
-    return { ...parseStoredPublishResult(stored), duplicate: true };
-  }
+  const replay = await readPublishReplay(db, input, requestHash);
+  if (replay !== null) return replay;
 
   const releaseRow = await db.prepare(REGISTERED_RELEASE_SQL).bind(input.candidateReleaseId).first();
   if (releaseRow === null) {
