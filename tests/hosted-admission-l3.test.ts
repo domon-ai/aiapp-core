@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -7,14 +7,16 @@ import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
 
-import { digestOfJson, parseCompositionLock, type Digest } from '../src/contracts/index.js';
+import { digestOf, digestOfJson, parseCompositionLock, type Digest } from '../src/contracts/index.js';
 import type { CompositionLock } from '../src/contracts/types.js';
+import { buildApp } from '../src/build/index.js';
 import {
   admitHostedCandidateToD1AndR2,
   revokeHostedEntryInD1,
   revokeHostedReleaseInD1,
   rollbackHostedReleaseInD1,
 } from '../src/control/store-publish/hosted-admission.js';
+import { loadHostedCandidateWorkDir } from '../src/control/store-publish/hosted-workdir-loader.js';
 import { ReleaseGenerationConflict } from '../src/control/store-publish/types.js';
 import {
   type D1DatabaseLike,
@@ -57,6 +59,12 @@ interface TestR2State {
 interface MiniflareSetup {
   readonly d1Persist: string;
   readonly r2Persist: string;
+}
+
+interface BuiltCandidateDirectory {
+  readonly candidate: HostedCandidate;
+  readonly workRoot: string;
+  readonly candidateDir: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -231,6 +239,115 @@ function makeCandidate(version: 'one' | 'two'): HostedCandidate {
   return { lock, releaseId: digestOfJson(lock), artifacts, artifactMap };
 }
 
+async function makeBuiltCandidateDirectory(root: string): Promise<BuiltCandidateDirectory> {
+  const sourceRoot = join(root, 'candidate-source');
+  const pluginDir = join(sourceRoot, 'plugin');
+  mkdirSync(pluginDir, { recursive: true });
+  const appJsonPath = join(sourceRoot, 'app.json');
+  const shellPath = join(pluginDir, 'shell.html');
+  const clientPath = join(pluginDir, 'client.ts');
+  writeFileSync(
+    appJsonPath,
+    JSON.stringify({
+      schemaVersion: 1,
+      id: APP_ID,
+      name: 'Hosted candidate test',
+      environment: ENVIRONMENT,
+      domains: [ORIGIN],
+      plugins: [{ id: 'demo-shell', version: '1.0.0', exports: ['shell', 'client'] }],
+    }),
+  );
+  writeFileSync(
+    join(pluginDir, 'plugin.json'),
+    JSON.stringify({
+      schemaVersion: 1,
+      id: 'demo-shell',
+      version: '1.0.0',
+      exports: {
+        shell: { kind: 'shell', entry: './shell.html' },
+        client: { kind: 'client', entry: './client.ts' },
+      },
+    }),
+  );
+  writeFileSync(
+    shellPath,
+    '<!doctype html><html lang="en"><head><title>Built candidate</title></head><body><main><h1>Built candidate</h1></main></body></html>\n',
+  );
+  writeFileSync(clientPath, 'export const hostedCandidate = true;\n');
+
+  const built = await buildApp({
+    appJsonPath,
+    workDir: join(sourceRoot, 'build'),
+    pluginDirs: { 'demo-shell': pluginDir },
+    hostedOriginAllowlist: [ORIGIN],
+  });
+  const workRoot = join(root, 'candidate-root');
+  const candidateDir = join(workRoot, 'built-candidate');
+  const artifactsDir = join(candidateDir, 'artifacts');
+  mkdirSync(artifactsDir, { recursive: true });
+  const lockBytes = readFileSync(join(built.workDir, 'lock.json'));
+  copyFileSync(join(built.workDir, 'lock.json'), join(candidateDir, 'lock.json'));
+  const artifactMap = new Map<Digest, Uint8Array>();
+  const artifacts: CandidateArtifact[] = [];
+  for (const artifact of built.lock.artifacts) {
+    const hex = artifact.digest.slice('sha256:'.length);
+    const bytes = new Uint8Array(readFileSync(join(built.workDir, 'artifacts', hex)));
+    const artifactPath = join(artifactsDir, hex);
+    if (!artifactMap.has(artifact.digest)) copyFileSync(join(built.workDir, 'artifacts', hex), artifactPath);
+    artifactMap.set(artifact.digest, bytes);
+    artifacts.push({
+      role: artifact.role,
+      digest: artifact.digest,
+      mediaType: artifact.mediaType,
+      bytes,
+    });
+  }
+  const manifestArtifacts = built.lock.artifacts.map((artifact) => ({
+    role: artifact.role,
+    path: `artifacts/${artifact.digest.slice('sha256:'.length)}`,
+    sha256: artifact.digest,
+    mediaType: artifact.mediaType,
+    byteSize: artifact.byteSize,
+  }));
+  writeFileSync(
+    join(candidateDir, 'candidate.json'),
+    JSON.stringify({
+      schema: 'app-candidate.v1',
+      appId: built.lock.app.id,
+      appVersion: '1.0.0',
+      environment: built.lock.app.environment,
+      releaseId: built.releaseId,
+      lockDigest: built.releaseId,
+      lockFileSha256: digestOf(lockBytes),
+      workDir: '.',
+      lockPath: 'lock.json',
+      kernelVersion: built.lock.kernel.version,
+      allowedOrigins: [ORIGIN],
+      sourceMode: 'core-build',
+      artifacts: manifestArtifacts,
+    }),
+  );
+  return {
+    candidate: { lock: built.lock, releaseId: built.releaseId, artifacts, artifactMap },
+    workRoot,
+    candidateDir,
+  };
+}
+
+function loadBuiltCandidate(candidateDir: string, workRoot: string, releaseId: Digest) {
+  return loadHostedCandidateWorkDir(candidateDir, {
+    appId: APP_ID,
+    environment: ENVIRONMENT,
+    allowedOrigins: [ORIGIN],
+    candidateReleaseId: releaseId,
+    workRoot,
+  });
+}
+
+function copyCandidateDirectory(source: string, destination: string): void {
+  cpSync(source, destination, { recursive: true });
+}
+
 async function bundleWorker(outDir: string): Promise<{ workerPath: string; nodeSpecifiers: string[] }> {
   const repoRoot = process.cwd();
   const result = await build({
@@ -369,7 +486,95 @@ test('hosted admission coordinates D1 and R2 through live Worker publish, rollba
       .bind(APP_ID, 'Hosted admission test', '2026-12-10T00:00:00.000Z')
       .run();
 
-    const gen1 = makeCandidate('one');
+    const builtCandidateDirectory = await makeBuiltCandidateDirectory(root);
+    const loadedBuiltCandidate = loadBuiltCandidate(
+      builtCandidateDirectory.candidateDir,
+      builtCandidateDirectory.workRoot,
+      builtCandidateDirectory.candidate.releaseId,
+    );
+    expect(loadedBuiltCandidate.lock).toEqual(builtCandidateDirectory.candidate.lock);
+    expect([...loadedBuiltCandidate.artifacts.keys()].sort()).toEqual(
+      [...builtCandidateDirectory.candidate.artifactMap.keys()].sort(),
+    );
+    expect(() =>
+      loadBuiltCandidate(
+        '../candidate-source',
+        builtCandidateDirectory.workRoot,
+        builtCandidateDirectory.candidate.releaseId,
+      ),
+    ).toThrow();
+
+    const outsideRoot = join(root, 'candidate-escape-targets');
+    mkdirSync(outsideRoot, { recursive: true });
+    const candidateSymlinkTarget = join(outsideRoot, 'candidate.json');
+    const lockSymlinkTarget = join(outsideRoot, 'lock.json');
+    const firstBuiltArtifact = builtCandidateDirectory.candidate.artifacts[0];
+    if (firstBuiltArtifact === undefined) throw new Error('Built candidate has no artifacts');
+    const artifactHex = firstBuiltArtifact.digest.slice('sha256:'.length);
+    const artifactSymlinkTarget = join(outsideRoot, artifactHex);
+    copyFileSync(join(builtCandidateDirectory.candidateDir, 'candidate.json'), candidateSymlinkTarget);
+    copyFileSync(join(builtCandidateDirectory.candidateDir, 'lock.json'), lockSymlinkTarget);
+    copyFileSync(join(builtCandidateDirectory.candidateDir, 'artifacts', artifactHex), artifactSymlinkTarget);
+
+    const candidateSymlinkDir = join(builtCandidateDirectory.workRoot, 'candidate-json-symlink');
+    copyCandidateDirectory(builtCandidateDirectory.candidateDir, candidateSymlinkDir);
+    rmSync(join(candidateSymlinkDir, 'candidate.json'));
+    symlinkSync(candidateSymlinkTarget, join(candidateSymlinkDir, 'candidate.json'));
+    expect(() =>
+      loadBuiltCandidate(candidateSymlinkDir, builtCandidateDirectory.workRoot, builtCandidateDirectory.candidate.releaseId),
+    ).toThrow();
+
+    const lockSymlinkDir = join(builtCandidateDirectory.workRoot, 'lock-json-symlink');
+    copyCandidateDirectory(builtCandidateDirectory.candidateDir, lockSymlinkDir);
+    rmSync(join(lockSymlinkDir, 'lock.json'));
+    symlinkSync(lockSymlinkTarget, join(lockSymlinkDir, 'lock.json'));
+    expect(() =>
+      loadBuiltCandidate(lockSymlinkDir, builtCandidateDirectory.workRoot, builtCandidateDirectory.candidate.releaseId),
+    ).toThrow();
+
+    const artifactSymlinkDir = join(builtCandidateDirectory.workRoot, 'artifact-symlink');
+    copyCandidateDirectory(builtCandidateDirectory.candidateDir, artifactSymlinkDir);
+    rmSync(join(artifactSymlinkDir, 'artifacts', artifactHex));
+    symlinkSync(artifactSymlinkTarget, join(artifactSymlinkDir, 'artifacts', artifactHex));
+    expect(() =>
+      loadBuiltCandidate(artifactSymlinkDir, builtCandidateDirectory.workRoot, builtCandidateDirectory.candidate.releaseId),
+    ).toThrow();
+
+    const tamperedDir = join(builtCandidateDirectory.workRoot, 'tampered-artifact');
+    copyCandidateDirectory(builtCandidateDirectory.candidateDir, tamperedDir);
+    writeFileSync(join(tamperedDir, 'artifacts', artifactHex), 'tampered candidate artifact');
+    expect(() =>
+      loadBuiltCandidate(tamperedDir, builtCandidateDirectory.workRoot, builtCandidateDirectory.candidate.releaseId),
+    ).toThrow();
+
+    const mismatchedLockDigestDir = join(builtCandidateDirectory.workRoot, 'mismatched-lock-digest');
+    copyCandidateDirectory(builtCandidateDirectory.candidateDir, mismatchedLockDigestDir);
+    const rawManifest: unknown = JSON.parse(readFileSync(join(mismatchedLockDigestDir, 'candidate.json'), 'utf8'));
+    if (!isRecord(rawManifest)) throw new Error('Built candidate manifest is not an object');
+    writeFileSync(
+      join(mismatchedLockDigestDir, 'candidate.json'),
+      JSON.stringify({ ...rawManifest, lockDigest: digestOf('wrong-lock-digest') }),
+    );
+    expect(() =>
+      loadBuiltCandidate(
+        mismatchedLockDigestDir,
+        builtCandidateDirectory.workRoot,
+        builtCandidateDirectory.candidate.releaseId,
+      ),
+    ).toThrow();
+
+    const extraArtifactDir = join(builtCandidateDirectory.workRoot, 'extra-artifact');
+    copyCandidateDirectory(builtCandidateDirectory.candidateDir, extraArtifactDir);
+    writeFileSync(join(extraArtifactDir, 'artifacts', 'unapproved'), 'unapproved');
+    expect(() =>
+      loadBuiltCandidate(extraArtifactDir, builtCandidateDirectory.workRoot, builtCandidateDirectory.candidate.releaseId),
+    ).toThrow();
+
+    const gen1: HostedCandidate = {
+      ...builtCandidateDirectory.candidate,
+      lock: loadedBuiltCandidate.lock,
+      artifactMap: loadedBuiltCandidate.artifacts,
+    };
     const gen2 = makeCandidate('two');
     const firstPublish = await admitHostedCandidateToD1AndR2(
       admissionInput(gen1, db, bucket, 'publish-gen-1', 0),
