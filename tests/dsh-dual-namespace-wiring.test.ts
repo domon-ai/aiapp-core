@@ -1,4 +1,4 @@
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -6,10 +6,14 @@ import { expect, test } from '@playwright/test';
 
 import {
   buildApp,
+  buildPackageExport,
+  buildLockedPackageExport,
+  derivePluginManifestFromDualNamespacePackage,
   validateAssemblyDualNamespaces,
   validatePluginDirDualNamespaces,
 } from '../src/build/index.js';
 import { ContractError } from '../src/contracts/errors.js';
+import { computePluginLayerDigest, parsePluginLayerContract } from '../src/contracts/plugin-layers.js';
 import { exampleFullAppJson, helloPluginDir } from './helpers/modules.js';
 
 test.describe('Seat L4 — src/build dual-namespace wiring (package.json#dsh + package.json#aiapp)', () => {
@@ -53,6 +57,216 @@ test.describe('Seat L4 — src/build dual-namespace wiring (package.json#dsh + p
 
     expect(res.packages.get('runtime-bundle')?.kind).toBe('dsh-runtime');
     expect(res.packages.get('static-skeleton-compiler')?.kind).toBe('aiapp-build');
+  });
+
+  test('derives one canonical manifest from explicit runtime and build namespace exports', () => {
+    const packageJson: unknown = {
+      name: '@aiapp/dual-plugin',
+      version: '1.2.3',
+      dsh: {
+        manifestVersion: 1,
+        client: { platform: 'web', external: ['react'] },
+        exports: {
+          client: { kind: 'client', entry: './client.ts', sharedExternals: ['react-dom'] },
+          widget: { kind: 'view', entry: './widget.tsx' },
+        },
+        sharedExternals: ['@deepseek-ai/dsh-client-*'],
+      },
+      aiapp: {
+        phase: 'build',
+        staticHtml: true,
+        publicPages: true,
+        exports: {
+          shell: { kind: 'shell', entry: './shell.html' },
+          guide: { kind: 'public-detail', entry: './guide.html' },
+        },
+      },
+    };
+    const manifest = derivePluginManifestFromDualNamespacePackage(packageJson);
+
+    expect(manifest).toEqual({
+      schemaVersion: 1,
+      id: '@aiapp/dual-plugin',
+      version: '1.2.3',
+      exports: {
+        client: {
+          kind: 'client',
+          entry: './client.ts',
+          sharedExternals: ['react-dom', 'react'],
+        },
+        widget: { kind: 'view', entry: './widget.tsx' },
+        shell: { kind: 'shell', entry: './shell.html' },
+        guide: { kind: 'public-detail', entry: './guide.html' },
+      },
+      sharedExternals: ['@deepseek-ai/dsh-client-*'],
+    });
+  });
+
+  test('buildApp and buildPackageExport consume an opt-in package manifest without plugin.json', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'aiapp-core-dual-namespace-adapter-'));
+    try {
+      const pluginDir = join(tmpRoot, 'plugin');
+      mkdirSync(pluginDir, { recursive: true });
+      writeFileSync(
+        join(pluginDir, 'package.json'),
+        JSON.stringify({
+          name: 'dual-plugin',
+          version: '1.0.0',
+          dsh: {
+            manifestVersion: 1,
+            client: { platform: 'web', external: ['react'] },
+            exports: {
+              client: { kind: 'client', entry: './client.ts' },
+            },
+          },
+          aiapp: {
+            phase: 'build',
+            staticHtml: true,
+            exports: { shell: { kind: 'shell', entry: './shell.html' } },
+          },
+        }),
+      );
+      writeFileSync(join(pluginDir, 'shell.html'), '<!doctype html><html><body><h1>Dual namespace</h1></body></html>\n');
+      writeFileSync(
+        join(pluginDir, 'client.ts'),
+        "import React from 'react';\nexport const dualNamespaceClient = Boolean(React);\n",
+      );
+      const appJsonPath = join(tmpRoot, 'app.json');
+      writeFileSync(
+        appJsonPath,
+        JSON.stringify({
+          schemaVersion: 1,
+          id: 'dual-adapter-app',
+          name: 'Dual adapter app',
+          environment: 'local',
+          domains: ['http://127.0.0.1:8787'],
+          plugins: [{ id: 'dual-plugin', version: '1.0.0', exports: ['shell', 'client'] }],
+        }),
+      );
+
+      const result = await buildApp({
+        appJsonPath,
+        workDir: join(tmpRoot, 'build'),
+        pluginDirs: { 'dual-plugin': pluginDir },
+      });
+      expect(result.releaseId).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(result.lock.artifacts.map((artifact) => artifact.role)).toContain('index-html');
+      expect(result.lock.artifacts.map((artifact) => artifact.role)).toContain('client-script');
+
+      const packaged = await buildPackageExport({ pluginDir, exportName: 'client' });
+      expect(packaged.packageId).toBe('dual-plugin');
+      expect(packaged.exportName).toBe('client');
+      const lockedPackage = await buildLockedPackageExport({ pluginDir, exportName: 'client' });
+      expect(lockedPackage.externalizedSpecifiers).toContain('react');
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('adapter fails closed on runtime/static namespace crossover and declaration ambiguity', () => {
+    expect(() =>
+      derivePluginManifestFromDualNamespacePackage({
+        name: 'dsh-static-leak',
+        version: '1.0.0',
+        dsh: { exports: { shell: { kind: 'shell', entry: './shell.html' } } },
+      }),
+    ).toThrow(/DSH exports must be runtime exports/);
+
+    expect(() =>
+      derivePluginManifestFromDualNamespacePackage({
+        name: 'aiapp-runtime-leak',
+        version: '1.0.0',
+        aiapp: {
+          phase: 'build',
+          staticHtml: true,
+          exports: { client: { kind: 'client', entry: './client.ts' } },
+        },
+      }),
+    ).toThrow(/aiapp build exports must be static HTML/);
+
+    expect(() =>
+      derivePluginManifestFromDualNamespacePackage({
+        name: 'missing-static-capability',
+        version: '1.0.0',
+        aiapp: {
+          phase: 'build',
+          exports: { shell: { kind: 'shell', entry: './shell.html' } },
+        },
+      }),
+    ).toThrow(/shell export requires staticHtml: true/);
+
+    expect(() =>
+      derivePluginManifestFromDualNamespacePackage({
+        name: 'duplicate-namespace-export',
+        version: '1.0.0',
+        dsh: { exports: { shared: { kind: 'client', entry: './client.ts' } } },
+        aiapp: {
+          phase: 'build',
+          staticHtml: true,
+          exports: { shared: { kind: 'shell', entry: './shell.html' } },
+        },
+      }),
+    ).toThrow(/duplicate export name/);
+
+    expect(() =>
+      derivePluginManifestFromDualNamespacePackage({
+        name: 'no-export-declarations',
+        version: '1.0.0',
+        aiapp: { phase: 'build', staticHtml: true },
+      }),
+    ).toThrow(/dsh.exports or aiapp.exports is required/);
+  });
+
+  test('adapter preserves phase-build exclusion and PluginLayerContract parsing', () => {
+    const res = validateAssemblyDualNamespaces([
+      {
+        pluginId: 'static-adapter',
+        packageJson: {
+          name: 'static-adapter',
+          version: '1.0.0',
+          aiapp: {
+            phase: 'build',
+            staticHtml: true,
+            exports: { shell: { kind: 'shell', entry: './shell.html' } },
+          },
+        },
+      },
+    ]);
+    const parsedPackage = res.packages.get('static-adapter');
+    expect(parsedPackage?.dsh?.bundle).toBeUndefined();
+    expect(parsedPackage?.manifest?.exports.shell?.kind).toBe('shell');
+
+    const layerContract = {
+      kind: 'layer2:runtime-dynamic-feature',
+      schemaVersion: 1,
+      layer: 2,
+      packageId: '@aiapp/dual-plugin',
+      version: '1.2.3',
+      exportName: 'widget',
+      exportKind: 'view',
+      assembly: {
+        via: 'assembledExports',
+        asRole: 'view',
+        artifactDigest: `sha256:${'a'.repeat(64)}`,
+        viewId: 'widget',
+        viewLabel: 'Widget',
+      },
+      loadStrategy: 'lazy-on-demand',
+      hotToggle: true,
+      faultIsolation: {
+        scope: 'single-plugin',
+        preservesHostState: true,
+        independentRetry: true,
+      },
+      sharedExternals: [{ specifier: 'react', versionRange: '^19.0.0', singleton: true, owner: 'host-shell' }],
+    };
+    const before = computePluginLayerDigest(parsePluginLayerContract(layerContract));
+    derivePluginManifestFromDualNamespacePackage({
+      name: '@aiapp/dual-plugin',
+      version: '1.2.3',
+      dsh: { exports: { widget: { kind: 'view', entry: './widget.tsx' } } },
+    });
+    expect(computePluginLayerDigest(parsePluginLayerContract(layerContract))).toBe(before);
   });
 
   test('validateAssemblyDualNamespaces refuses phase:build in dsh.bundle, dsh.profile.bundles, and non-insert cordis.patch.yml', () => {
@@ -111,12 +325,22 @@ test.describe('Seat L4 — src/build dual-namespace wiring (package.json#dsh + p
     try {
       const okPluginDir = join(tmpRoot, 'hello-ok');
       cpSync(helloPluginDir(), okPluginDir, { recursive: true });
+      const legacyManifestBytes = readFileSync(join(okPluginDir, 'plugin.json'));
+      const legacyBaseline = await buildApp({
+        appJsonPath: exampleFullAppJson(),
+        workDir: join(tmpRoot, 'work-legacy-baseline'),
+        pluginDirs: { 'hello-plugin': okPluginDir },
+      });
       writeFileSync(
         join(okPluginDir, 'package.json'),
         JSON.stringify({
           name: 'hello-plugin',
           version: '1.0.0',
-          dsh: { manifestVersion: 1, bundle: { patch: './cordis.patch.yml' } },
+          dsh: {
+            manifestVersion: 1,
+            bundle: { patch: './cordis.patch.yml' },
+            exports: { shadow: { kind: 'client', entry: './missing-client.ts' } },
+          },
         }),
         'utf8',
       );
@@ -129,6 +353,8 @@ test.describe('Seat L4 — src/build dual-namespace wiring (package.json#dsh + p
         pluginDirs: { 'hello-plugin': okPluginDir },
       });
       expect(result.releaseId).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(result.releaseId).toBe(legacyBaseline.releaseId);
+      expect(readFileSync(join(okPluginDir, 'plugin.json'))).toEqual(legacyManifestBytes);
 
       const badPluginDir = join(tmpRoot, 'hello-bad');
       cpSync(okPluginDir, badPluginDir, { recursive: true });

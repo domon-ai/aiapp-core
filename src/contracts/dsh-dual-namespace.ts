@@ -8,6 +8,12 @@
  */
 import { ContractError } from './errors.js';
 import {
+  normalizeSharedExternalSpecifier,
+  parseManifestPackageId,
+} from './plugin-manifest.js';
+import { parsePluginManifest } from './parse.js';
+import type { PluginExportDecl, PluginManifest } from './types.js';
+import {
   expectArray,
   expectBoolean,
   expectCanonicalRelativePath,
@@ -16,7 +22,9 @@ import {
   expectObject,
   expectSafePluginEntry,
   expectUniqueStringList,
+  expectPattern,
   fmt,
+  VERSION_PATTERN,
 } from './validate.js';
 
 export interface DshBundleManifest {
@@ -41,6 +49,10 @@ export interface DshPackageNamespace {
   bundle?: DshBundleManifest;
   profile?: DshProfileManifest;
   client?: DshClientManifest;
+  /** Explicit runtime exports used to derive the canonical PluginManifest. */
+  exports?: Record<string, PluginExportDecl>;
+  /** Package-wide host-provided runtime module specifiers. */
+  sharedExternals?: string[];
 }
 
 export const AIAPP_BUILD_CAPABILITIES = [
@@ -62,6 +74,8 @@ export interface AiappBuildNamespace {
   devProfile?: boolean;
   envLoader?: boolean;
   capabilities?: AiappBuildCapability[];
+  /** Explicit static HTML exports used to derive the canonical PluginManifest. */
+  exports?: Record<string, PluginExportDecl>;
 }
 
 export type DshDualNamespaceKind = 'dsh-runtime' | 'aiapp-build' | 'dual-namespace';
@@ -72,6 +86,7 @@ export interface ParsedDualNamespacePackage {
   kind: DshDualNamespaceKind;
   dsh?: DshPackageNamespace;
   aiapp?: AiappBuildNamespace;
+  manifest?: PluginManifest;
 }
 
 const DSH_IDENTIFIER_FORBIDDEN_RE = /[\s\x00-\x1f\x7f]/;
@@ -91,6 +106,35 @@ function expectRelativePackagePath(value: unknown, where: string): string {
   return s.startsWith('./')
     ? expectSafePluginEntry(s, where)
     : expectCanonicalRelativePath(s, where);
+}
+
+function parseNamespaceExports(raw: unknown, where: string): Record<string, PluginExportDecl> {
+  try {
+    return parsePluginManifest({
+      schemaVersion: 1,
+      id: 'dual-namespace-export-validation',
+      version: '1.0.0',
+      exports: raw,
+    }).exports;
+  } catch (error) {
+    if (error instanceof ContractError) throw new ContractError(`${where}: ${error.message}`);
+    throw error;
+  }
+}
+
+function parseNamespaceSharedExternals(raw: unknown, where: string): string[] {
+  const values = expectArray(raw, where);
+  const seen = new Set<string>();
+  const externals: string[] = [];
+  for (const [index, value] of values.entries()) {
+    const specifier = normalizeSharedExternalSpecifier(value, `${where}[${index}]`);
+    if (seen.has(specifier)) {
+      throw new ContractError(`${where}[${index}]: duplicate sharedExternal specifier ${JSON.stringify(specifier)}`);
+    }
+    seen.add(specifier);
+    externals.push(specifier);
+  }
+  return externals;
 }
 
 function parseDshBundle(raw: unknown, where: string): DshBundleManifest {
@@ -178,7 +222,14 @@ function parseDshClient(raw: unknown, where: string): DshClientManifest {
 /** Parses and validates `package.json#dsh`. */
 export function parseDshPackageNamespace(raw: unknown, where = 'package.json.dsh'): DshPackageNamespace {
   const obj = expectObject(raw, where);
-  expectKnownFields(obj, where, ['manifestVersion', 'bundle', 'profile', 'client']);
+  expectKnownFields(obj, where, [
+    'manifestVersion',
+    'bundle',
+    'profile',
+    'client',
+    'exports',
+    'sharedExternals',
+  ]);
 
   const out: DshPackageNamespace = {};
   if (obj['manifestVersion'] !== undefined) {
@@ -195,6 +246,23 @@ export function parseDshPackageNamespace(raw: unknown, where = 'package.json.dsh
   }
   if (obj['client'] !== undefined) {
     out.client = parseDshClient(obj['client'], `${where}.client`);
+  }
+  if (obj['exports'] !== undefined) {
+    const exports = parseNamespaceExports(obj['exports'], `${where}.exports`);
+    for (const [name, decl] of Object.entries(exports)) {
+      if (decl.kind === 'shell' || decl.kind === 'public-detail') {
+        throw new ContractError(
+          `${where}.exports[${JSON.stringify(name)}].kind: DSH exports must be runtime exports`,
+        );
+      }
+    }
+    out.exports = exports;
+  }
+  if (obj['sharedExternals'] !== undefined) {
+    out.sharedExternals = parseNamespaceSharedExternals(
+      obj['sharedExternals'],
+      `${where}.sharedExternals`,
+    );
   }
   return out;
 }
@@ -214,6 +282,7 @@ export function parseAiappBuildNamespace(raw: unknown, where = 'package.json.aia
     'devProfile',
     'envLoader',
     'capabilities',
+    'exports',
   ]);
 
   if (obj['phase'] !== 'build') {
@@ -249,6 +318,27 @@ export function parseAiappBuildNamespace(raw: unknown, where = 'package.json.aia
       caps.push(cap);
     }
     out.capabilities = caps;
+  }
+  if (obj['exports'] !== undefined) {
+    const exports = parseNamespaceExports(obj['exports'], `${where}.exports`);
+    for (const [name, decl] of Object.entries(exports)) {
+      if (decl.kind !== 'shell' && decl.kind !== 'public-detail') {
+        throw new ContractError(
+          `${where}.exports[${JSON.stringify(name)}].kind: aiapp build exports must be static HTML`,
+        );
+      }
+      if (decl.kind === 'shell' && out.staticHtml !== true) {
+        throw new ContractError(
+          `${where}.exports[${JSON.stringify(name)}]: shell export requires staticHtml: true`,
+        );
+      }
+      if (decl.kind === 'public-detail' && out.publicPages !== true) {
+        throw new ContractError(
+          `${where}.exports[${JSON.stringify(name)}]: public-detail export requires publicPages: true`,
+        );
+      }
+    }
+    out.exports = exports;
   }
   return out;
 }
@@ -318,6 +408,70 @@ export function parseDshDualNamespacePackage(
   if (dsh !== undefined) parsed.dsh = dsh;
   if (aiapp !== undefined) parsed.aiapp = aiapp;
 
+  const namespaceExports = [dsh?.exports, aiapp?.exports].filter(
+    (exports): exports is Record<string, PluginExportDecl> => exports !== undefined,
+  );
+  if (namespaceExports.length > 0) {
+    const exports: Record<string, PluginExportDecl> = {};
+    for (const namespace of namespaceExports) {
+      for (const [exportName, declaration] of Object.entries(namespace)) {
+        if (Object.hasOwn(exports, exportName)) {
+          throw new ContractError(
+            `${where}: duplicate export name ${JSON.stringify(exportName)} across namespaces`,
+          );
+        }
+        exports[exportName] = declaration;
+      }
+    }
+
+    if (dsh?.client?.external !== undefined && dsh.client.external.length > 0) {
+      const clientDeclaration = exports['client'];
+      if (clientDeclaration === undefined || clientDeclaration.kind !== 'client') {
+        throw new ContractError(`${where}.dsh.client.external requires a dsh.exports.client client export`);
+      }
+      const clientSharedExternals = new Set([
+        ...(clientDeclaration.sharedExternals ?? []),
+        ...parseNamespaceSharedExternals(dsh.client.external, `${where}.dsh.client.external`),
+      ]);
+      exports['client'] = {
+        ...clientDeclaration,
+        sharedExternals: [...clientSharedExternals],
+      };
+    }
+
+    const orderedExports: Record<string, PluginExportDecl> = {};
+    for (const [exportName, declaration] of Object.entries(exports).sort(([left], [right]) =>
+      left < right ? -1 : left > right ? 1 : 0,
+    )) {
+      orderedExports[exportName] = declaration;
+    }
+
+    parsed.manifest = {
+      schemaVersion: 1,
+      id: parseManifestPackageId(name, `${where}.name`),
+      version: expectPattern(
+        version,
+        `${where}.version`,
+        VERSION_PATTERN,
+        'a semver version like "1.2.3" with optional "-prerelease"',
+      ),
+      exports: orderedExports,
+      ...(dsh?.sharedExternals !== undefined ? { sharedExternals: dsh.sharedExternals } : {}),
+    };
+  }
+
   assertNoBuildPluginInDshRuntime(parsed, where);
   return parsed;
+}
+
+/** Derives a validated canonical PluginManifest from explicit namespace exports. */
+export function derivePluginManifestFromDualNamespacePackage(
+  raw: unknown,
+  where = 'package.json',
+): PluginManifest {
+  const parsed = parseDshDualNamespacePackage(raw, where);
+  if (parsed.manifest === undefined) {
+    throw new ContractError(`${where}: dsh.exports or aiapp.exports is required for manifest derivation`);
+  }
+  return parsed.manifest;
 }

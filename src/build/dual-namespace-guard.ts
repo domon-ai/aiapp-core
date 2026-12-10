@@ -7,6 +7,7 @@ import {
   type ParsedDualNamespacePackage,
 } from '../contracts/dsh-dual-namespace.js';
 import { ContractError } from '../contracts/errors.js';
+import type { PluginManifest } from '../contracts/types.js';
 import { parseJsonText } from './repro-json.js';
 
 export interface AssemblyDualNamespaceEntry {
@@ -19,6 +20,7 @@ export interface AssemblyDualNamespaceEntry {
 
 export interface ValidatedAssemblyDualNamespaces {
   readonly packages: ReadonlyMap<string, ParsedDualNamespacePackage>;
+  readonly manifests: ReadonlyMap<string, PluginManifest>;
 }
 
 const MAX_CORDIS_PATCH_BYTES = 64 * 1024;
@@ -134,6 +136,7 @@ export function validateAssemblyDualNamespaces(
   const parsedList: Array<{ readonly pluginId: string; readonly parsed: ParsedDualNamespacePackage }> = [];
   const seenPluginIds = new Set<string>();
   const catalogByName = new Map<string, ParsedDualNamespacePackage>();
+  const manifests = new Map<string, PluginManifest>();
 
   const registerCatalogIdentifier = (
     identifier: string,
@@ -163,6 +166,7 @@ export function validateAssemblyDualNamespaces(
     const entryWhere = `${where}.plugins[${JSON.stringify(entry.pluginId)}].packageJson`;
     const parsed = parseDshDualNamespacePackage(entry.packageJson, entryWhere);
     parsedList.push({ pluginId: entry.pluginId, parsed });
+    if (parsed.manifest !== undefined) manifests.set(entry.pluginId, parsed.manifest);
     registerCatalogIdentifier(entry.pluginId, parsed, entryWhere);
     if (parsed.name.length > 0) {
       registerCatalogIdentifier(parsed.name, parsed, entryWhere);
@@ -212,7 +216,10 @@ export function validateAssemblyDualNamespaces(
     }
   }
 
-  return { packages: new Map(parsedList.map((item) => [item.pluginId, item.parsed])) };
+  return {
+    packages: new Map(parsedList.map((item) => [item.pluginId, item.parsed])),
+    manifests,
+  };
 }
 
 export async function validatePluginDirDualNamespaces(

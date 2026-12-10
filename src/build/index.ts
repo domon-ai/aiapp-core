@@ -162,6 +162,7 @@ import {
   validatePluginDirDualNamespaces,
 } from './dual-namespace-guard.js';
 export { validateAssemblyDualNamespaces, validatePluginDirDualNamespaces };
+export { derivePluginManifestFromDualNamespacePackage } from '../contracts/dsh-dual-namespace.js';
 export type {
   AssemblyDualNamespaceEntry,
   ValidatedAssemblyDualNamespaces,
@@ -194,7 +195,7 @@ export interface BuildOptions {
   appJsonPath: string;
   /** Output directory, created if missing (absolute, or relative to the cwd). */
   workDir: string;
-  /** plugin id -> directory containing that plugin's plugin.json. */
+  /** plugin id -> directory containing that plugin's plugin.json or dual-namespace package.json. */
   pluginDirs: Record<string, string>;
   /** Pre-built, content-addressed exports available for assembly and dependencies. */
   publishedExports?: PublishedExportInput[];
@@ -215,7 +216,7 @@ export interface BuildOptions {
 }
 
 export interface BuildPackageExportOptions {
-  /** Directory containing the plugin's plugin.json (absolute, or relative to the cwd). */
+  /** Directory containing the plugin's plugin.json or dual-namespace package.json (absolute, or relative to the cwd). */
   pluginDir: string;
   /** Export name in plugin.json to build. */
   exportName: string;
@@ -531,14 +532,9 @@ export async function buildLockedPackageExport(
   }
 
   const pluginDir = path.resolve(opts.pluginDir);
-  const manifestPath = path.join(pluginDir, 'plugin.json');
-  const manifestText = await readFileOrContractError(
-    manifestPath,
-    `buildPackageExport: cannot read plugin manifest`,
-  );
-  const manifest = parsePluginManifest(
-    parseJsonText(manifestText, manifestPath, 'plugin manifest'),
-  );
+  const manifest = await readPluginManifest(pluginDir, 'buildPackageExport', {
+    allowPackageAdapter: true,
+  });
   const decl = ownProp(manifest.exports, opts.exportName);
   if (decl === undefined) {
     const declared = Object.keys(manifest.exports)
@@ -720,8 +716,8 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
 
   // 1. Resolve plugins and assembledExports: mapping, manifest, selected exports, entry files.
   //    (Everything through step 5 runs before a single byte is written.)
-  const plugins = await resolvePlugins(opts.pluginDirs, app);
-  await validatePluginDirDualNamespaces(opts.pluginDirs, 'buildApp');
+  const dualNamespaces = await validatePluginDirDualNamespaces(opts.pluginDirs, 'buildApp');
+  const plugins = await resolvePlugins(opts.pluginDirs, app, dualNamespaces.manifests);
   const selection = collectSelection(plugins);
   const assembled = resolveAssembledExports(app, app.assembledExports ?? [], publishedMap);
   enforceSlotConstraints(app, selection, plugins, assembled, app.publicPages);
@@ -1412,6 +1408,7 @@ function extractDeviceExternalCapabilities(hostBytes: Buffer): string[] {
 async function resolvePlugins(
   pluginDirs: Record<string, string>,
   app: AppDeclaration,
+  dualNamespaceManifests: ReadonlyMap<string, PluginManifest>,
 ): Promise<ResolvedPlugin[]> {
   const resolved: ResolvedPlugin[] = [];
   for (const ref of app.plugins) {
@@ -1424,12 +1421,14 @@ async function resolvePlugins(
     }
     const pluginDir = path.resolve(dirSpec);
     const manifestPath = path.join(pluginDir, 'plugin.json');
-    const manifestText = await readFileOrContractError(
-      manifestPath,
-      `plugin "${ref.id}" (version ${ref.version}): cannot read plugin manifest`,
-    );
-    const manifest = parsePluginManifest(
-      parseJsonText(manifestText, manifestPath, `plugin manifest of "${ref.id}" (version ${ref.version})`),
+    const dualNamespaceManifest = dualNamespaceManifests.get(ref.id);
+    const manifest = await readPluginManifest(
+      pluginDir,
+      `plugin "${ref.id}" (version ${ref.version})`,
+      {
+        ...(dualNamespaceManifest !== undefined ? { manifest: dualNamespaceManifest } : {}),
+        allowPackageAdapter: false,
+      },
     );
     if (manifest.id !== ref.id) {
       throw new ContractError(
@@ -2354,6 +2353,50 @@ function verifyDshKernelBase(
 async function readJsonFile(file: string, what: string): Promise<unknown> {
   const text = await readFileOrContractError(file, `cannot read ${what}`);
   return parseJsonText(text, file, what);
+}
+
+interface PluginManifestFallback {
+  readonly manifest?: PluginManifest;
+  readonly allowPackageAdapter: boolean;
+}
+
+async function readPluginManifest(
+  pluginDir: string,
+  where: string,
+  fallback: PluginManifestFallback,
+): Promise<PluginManifest> {
+  const manifestPath = path.join(pluginDir, 'plugin.json');
+  let manifestText: string;
+  try {
+    manifestText = await readFile(manifestPath, 'utf8');
+  } catch (error) {
+    if (!isEnoent(error)) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new ContractError(redactHostPaths(`${where}: cannot read plugin manifest at ${manifestPath}: ${reason}`));
+    }
+    if (fallback.manifest !== undefined) return fallback.manifest;
+    if (!fallback.allowPackageAdapter) {
+      throw new ContractError(redactHostPaths(`${where}: cannot read plugin manifest at ${manifestPath}`));
+    }
+    const validated = await validatePluginDirDualNamespaces(
+      { 'dual-namespace-adapter': pluginDir },
+      `${where}.dualNamespace`,
+    );
+    const derived = validated.manifests.get('dual-namespace-adapter');
+    if (derived === undefined) {
+      throw new ContractError(
+        redactHostPaths(`${where}: package.json does not declare explicit dsh.exports or aiapp.exports`),
+      );
+    }
+    return derived;
+  }
+  return parsePluginManifest(
+    parseJsonText(manifestText, manifestPath, `plugin manifest for ${where}`),
+  );
+}
+
+function isEnoent(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error && Reflect.get(error, 'code') === 'ENOENT';
 }
 
 async function readFileOrContractError(file: string, intro: string): Promise<string> {
