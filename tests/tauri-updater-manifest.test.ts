@@ -11,7 +11,15 @@ import {
   type TauriUpdaterFeedParseOptions,
   type TauriUpdaterUpgradePolicy,
 } from '../hosts/tauri/contracts/updater-feed-manifest.js';
+import {
+  createHmacSha256SignatureAlgorithm,
+  TAURI_UPDATER_MANIFEST_FIELDS,
+  TAURI_UPDATER_MANIFEST_KIND,
+  signTauriUpdaterManifest,
+  verifyTauriUpdaterManifest,
+} from '../hosts/tauri/contracts/updater-manifest.js';
 import { ContractError } from '../src/contracts/errors.js';
+import { expectDigest } from '../src/contracts/validate.js';
 
 const PLATFORM = 'linux-x86_64' as const;
 const ALLOWED_ORIGIN = 'https://downloads.example.test';
@@ -94,6 +102,43 @@ function decisionReason(decision: Awaited<ReturnType<typeof evaluateUpdaterUpgra
 }
 
 test.describe('Tauri updater feed manifest and monotonic signature guard', () => {
+  test('keeps the signed artifact envelope and platform feed as separate wire contracts', () => {
+    const artifactEnvelope = {
+      kind: TAURI_UPDATER_MANIFEST_KIND,
+      version: '1.3.0',
+      appProfile: 'desktop',
+      artifact: {
+        name: 'app.tar.gz',
+        sha256: expectDigest(`sha256:${'a'.repeat(64)}`, 'artifactEnvelope.artifact.sha256'),
+        size: 4096,
+      },
+      signature: { keyId: 'release', mac: 'signature' },
+    };
+
+    expect(TAURI_UPDATER_MANIFEST_FIELDS).toEqual([
+      'kind',
+      'version',
+      'appProfile',
+      'artifact',
+      'signature',
+    ]);
+    expect(() => parseTauriUpdaterFeedManifest(artifactEnvelope, PARSE_OPTIONS)).toThrow(/unknown field/);
+    expect(() => signTauriUpdaterManifest({
+      kind: TAURI_UPDATER_MANIFEST_KIND,
+      version: '01.3.0',
+      appProfile: 'desktop',
+      artifact: artifactEnvelope.artifact,
+      keyId: 'release',
+      keystore: { keys: { release: 'secret' } },
+      algorithm: createHmacSha256SignatureAlgorithm(),
+    })).toThrow(/exact semver/);
+    expect(() => verifyTauriUpdaterManifest({
+      rawDocument: JSON.stringify(manifestInput()),
+      keystore: { keys: {} },
+      algorithm: createHmacSha256SignatureAlgorithm(),
+    })).toThrow(/unknown field/);
+  });
+
   test('verifies a real Ed25519 signature and returns the selected artifact target', async () => {
     const fixture = await signedFixture();
     const decision = await evaluateUpdaterUpgrade('1.2.0', fixture.manifest, PLATFORM, fixture.policy);
@@ -187,6 +232,11 @@ test.describe('Tauri updater feed manifest and monotonic signature guard', () =>
     expect(() => parseTauriUpdaterFeedManifest(manifestInput({
       platforms: {
         [PLATFORM]: { ...platformEntry(manifestInput()), url: 'https://other.example.test/app.tar.gz' },
+      },
+    }), PARSE_OPTIONS)).toThrow(ContractError);
+    expect(() => parseTauriUpdaterFeedManifest(manifestInput({
+      platforms: {
+        [PLATFORM]: { ...platformEntry(manifestInput()), sha256: 'sha256:ABC' },
       },
     }), PARSE_OPTIONS)).toThrow(ContractError);
     expect(() => parseTauriUpdaterFeedManifest(manifestInput({ platforms: {} }), PARSE_OPTIONS)).toThrow(ContractError);

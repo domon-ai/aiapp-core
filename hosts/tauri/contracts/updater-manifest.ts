@@ -20,10 +20,10 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { ContractError } from '../../../src/contracts/errors.js';
 import { canonicalJson, digestOfJson } from '../../../src/contracts/hash.js';
 import type { Digest } from '../../../src/contracts/types.js';
+import { parseExactSemverVersion } from '../../../src/contracts/version-range.js';
 import { parseSafeJson } from './safe-json.js';
 import {
   ID_PATTERN,
-  VERSION_PATTERN,
   expectCanonicalRelativePath,
   expectDigest,
   expectKnownFields,
@@ -252,12 +252,7 @@ function parseManifestDocument(document: unknown): TauriUpdaterManifest {
       `updater manifest document.kind: expected ${JSON.stringify(TAURI_UPDATER_MANIFEST_KIND)}, got ${fmt(kindRaw)}`,
     );
   }
-  const version = expectPattern(
-    obj['version'],
-    'updater manifest document.version',
-    VERSION_PATTERN,
-    'a semver version like "1.2.3" with an optional -prerelease suffix',
-  );
+  const version = parseExactSemverVersion(obj['version'], 'updater manifest document.version');
   const appProfile = expectPattern(
     obj['appProfile'],
     'updater manifest document.appProfile',
@@ -290,12 +285,7 @@ export function signTauriUpdaterManifest(args: {
       `signing keyId ${JSON.stringify(args.keyId)} carries no key in the keystore`,
     );
   }
-  const version = expectPattern(
-    args.version,
-    'tauri updater signing version',
-    VERSION_PATTERN,
-    'a semver version like "1.2.3" with an optional -prerelease suffix',
-  );
+  const version = parseExactSemverVersion(args.version, 'tauri updater signing version');
   const appProfile = expectPattern(
     args.appProfile,
     'tauri updater signing appProfile',

@@ -4,7 +4,7 @@ import { parseSemverVersion, type SemverVersion } from '../../../src/contracts/p
 import { parseExactSemverVersion } from '../../../src/contracts/version-range.js';
 import type { Digest } from '../../../src/contracts/types.js';
 import {
-  DIGEST_PATTERN,
+  expectDigest,
   expectKnownFields,
   expectObject,
   expectPositiveSafeInt,
@@ -223,10 +223,7 @@ function parsePlatformEntry(
   if (!allowedOrigins.has(download.origin)) {
     throw new ContractError(`${where}.url: origin ${JSON.stringify(download.origin)} is not admitted for ${platform}`);
   }
-  const sha256 = entry['sha256'];
-  if (typeof sha256 !== 'string' || !DIGEST_PATTERN.test(sha256)) {
-    throw new ContractError(`${where}.sha256: expected sha256:<64 lowercase hex>, got ${fmt(sha256)}`);
-  }
+  const sha256 = expectDigest(entry['sha256'], `${where}.sha256`);
   const signature = entry['signature'];
   if (typeof signature !== 'string' || !SIGNATURE_PATTERN.test(signature)) {
     throw new ContractError(`${where}.signature: expected a non-empty base64url signature payload of at most 1024 characters`);
