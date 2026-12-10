@@ -210,6 +210,16 @@ Revocation is monotonic and takes effect immediately without rebuilding releases
 | Published export dependency | `export-admin revoke` (`published_exports.revoked = 1`) | Rejected with `403 candidate-revoked` | Static/host dependency revocation returns HTTP `410` |
 | App service | `revokeAppService` (`revoked_app_services`) | Independent of static pages | HTTP `410` on `/host/<service>` and `/service/<alias>` |
 
+## Hosted Worker runtime, dual namespaces, and updater feeds
+
+The hosted catalog runtime is split across three layers. L1 provides the D1 catalog read face (`src/runtime/d1-catalog.ts`), compare-and-swap write operations (`src/control/store-publish/d1-operations.ts`), and catalog migration. L2 provides the content-addressed R2 artifact face (`src/runtime/r2-artifacts.ts`) and Cloudflare Worker entry shell (`src/runtime/hosted-worker.ts`), which wires D1 and R2 bindings into the hosted request handler. The Worker entry and its transitive runtime imports contain no `node:` imports; the Node-only candidate workdir loader stays outside that graph.
+
+L3 admission (`src/control/store-publish/hosted-admission.ts`) validates release lock, scope, allowed origins, and artifact digests, uploads verified artifacts to R2 before D1 compare-and-swap activation, and exposes rollback and revocation helpers. `src/control/store-publish/hosted-workdir-loader.ts` securely loads a packed candidate from disk. The `hosted:admit` CLI provides offline candidate verification and local Miniflare D1/R2 admission, rollback, and revocation workflows.
+
+The opt-in dual-namespace adapter in `src/contracts/dsh-dual-namespace.ts` validates `package.json#dsh` runtime declarations and `package.json#aiapp` build-phase declarations, then derives a canonical `PluginManifest` from explicit namespace exports. Build-phase exports are limited to static HTML; build-phase packages cannot enter DSH runtime bundle/profile declarations or supply `cordis.patch.yml`. DSH runtime bundle patches accept only top-level `- insert:` entries. The adapter carries declared shared externals into the derived manifest; legacy `plugin.json` packages remain on their existing path.
+
+Tauri updater feeds are validated and evaluated by `hosts/tauri/contracts/updater-feed-manifest.ts`. The contract checks version, platform, artifact digest and size, canonical payload signature, and explicitly allowed HTTPS download origins. `hosts/tauri/scripts/sign-updater-manifest.ts` exposes the `tauri:sign-updater` CLI: signing reads an Ed25519 private key from a named environment variable and writes the signed manifest atomically; verification evaluates the feed against the installed version, target platform, public key, and origin allowlist.
+
 ## Consumption matrix for the five applications
 
 | Application | Recommended package scope | Layer 1 (`static-first-screen`) | Layer 2 (`runtime-dynamic-feature`) | Layer 3 (`host-capability`) | Session and publish integration |

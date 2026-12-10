@@ -45,6 +45,8 @@ const CORE_PLAYWRIGHT_SUITES = [
   'tests/guide-decl-r9/public-pages-contract.test.ts',
   'tests/session-verifier-za01/session-verifier.e2e.test.ts',
   'tests/store-publish-z19/store-publish.blackbox.test.ts',
+  'tests/hosted-admit-cli.test.ts',
+  'tests/tauri-updater-sign-cli.test.ts',
   'tests/hello.e2e.test.ts',
 ];
 
@@ -839,7 +841,7 @@ export function checkHandshakeNoTmpPaths(handshakePath = null) {
 function checkCoreAndRegressionSuites() {
   const stdout = runSubprocess(
     PLAYWRIGHT_BIN,
-    ['test', ...CORE_PLAYWRIGHT_SUITES],
+    ['test', '--workers=1', ...CORE_PLAYWRIGHT_SUITES],
     'playwright core/downstream/staging suites',
   );
   const summaryLine = stdout
