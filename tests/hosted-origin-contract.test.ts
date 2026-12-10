@@ -353,6 +353,10 @@ test.describe('hosted-serve adapter scheme derivation', () => {
       expect(other.status).toBe(404);
       expect(other.body).not.toContain('https-host-ok');
 
+      const trailingDot = await fetchWithHost(port, 'demo.aiapp.run.');
+      expect(trailingDot.status).toBe(404);
+      expect(trailingDot.body).not.toContain('https-host-ok');
+
       const legacyHosted = await fetchWithHost(legacyPort, 'demo.aiapp.run');
       expect(legacyHosted.status).toBe(404);
     } finally {
