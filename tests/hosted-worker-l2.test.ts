@@ -52,6 +52,10 @@ function sha256Digest(bytes: Uint8Array): string {
 }
 
 function makeCandidate(version: 'one' | 'two'): HostedCandidate {
+  return makeAppCandidate(APP_ID, ORIGIN, version);
+}
+
+function makeAppCandidate(appId: string, origin: string, version: string): HostedCandidate {
   const encoder = new TextEncoder();
   const indexBytes = encoder.encode(`<!doctype html><html><body><h1>release-${version}</h1></body></html>\n`);
   const scriptBytes = encoder.encode(`export const release = ${JSON.stringify(version)};\n`);
@@ -63,7 +67,7 @@ function makeCandidate(version: 'one' | 'two'): HostedCandidate {
     {
       schemaVersion: 1,
       kernel: { name: 'aiapp-core', version: '0.1.0' },
-      app: { id: APP_ID, environment: ENVIRONMENT, domains: [ORIGIN] },
+      app: { id: appId, environment: ENVIRONMENT, domains: [origin] },
       plugins: [
         {
           id: 'demo-shell',
@@ -221,15 +225,30 @@ function findArtifact(candidate: HostedCandidate, role: string): CandidateArtifa
   return artifact;
 }
 
+async function expectHostedCandidate(
+  miniflare: Miniflare,
+  host: string,
+  origin: string,
+  candidate: HostedCandidate,
+): Promise<void> {
+  const response = await requestHostedEntry(miniflare, host);
+  const html = findArtifact(candidate, 'index-html');
+  expect(response.status).toBe(200);
+  expect(new Uint8Array(await response.arrayBuffer())).toEqual(html.bytes);
+  expect(response.headers.get('link')).toBe(`<${origin}/>; rel="canonical"`);
+  expect(response.headers.get('x-aiapp-release')).toBe(candidate.releaseId);
+}
+
 async function registerCandidate(db: D1DatabaseLike, candidate: HostedCandidate, createdAt: string): Promise<void> {
+  const { id: appId, environment } = candidate.lock.app;
   await db
     .prepare(
       'INSERT INTO releases(id, app_id, environment, kernel_version, lock_digest, lock_json, revoked, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)',
     )
     .bind(
       candidate.releaseId,
-      APP_ID,
-      ENVIRONMENT,
+      appId,
+      environment,
       candidate.lock.kernel.version,
       candidate.releaseId,
       canonicalJson(candidate.lock),
@@ -506,6 +525,120 @@ test('hosted Worker serves local D1/R2 releases and rejects invalid origins and 
     expect(new Uint8Array(await revokedResponse.arrayBuffer())).toHaveLength(0);
   } finally {
     if (wrongSchemeMiniflare !== undefined) await wrongSchemeMiniflare.dispose();
+    if (miniflare !== undefined) await miniflare.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('hosted Worker isolates three app catalogs, assets, upgrades, and entry revocation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'aiapp-hosted-worker-multi-app-'));
+  let miniflare: Miniflare | undefined;
+  try {
+    const bundle = await bundleWorker(join(root, 'bundle'));
+    expect(bundle.nodeSpecifiers).toEqual([]);
+    miniflare = createMiniflare(bundle.workerPath, {
+      bindingSet: 'both',
+      d1Persist: join(root, 'd1'),
+      r2Persist: join(root, 'r2'),
+    });
+
+    const db = await miniflare.getD1Database('CATALOG_DB');
+    const bindings = await miniflare.getBindings();
+    const bucket = parseTestR2Bucket(bindings['ARTIFACTS_BUCKET']);
+    const migrationSql = readFileSync(join(process.cwd(), 'db/d1/migrations/0001_hosted_catalog.sql'), 'utf8');
+    const statements = migrationSql.replace(/^\s*--.*$/gm, '').split(';').map((sql) => sql.trim()).filter(Boolean);
+    for (const statement of statements) await db.prepare(statement).run();
+
+    const apps = [
+      { id: 'demo', origin: ORIGIN, name: 'Demo app' },
+      { id: 'vivari', origin: 'https://vivari.aiapp.run', name: 'Vivari app' },
+      { id: 'comfyui', origin: 'https://comfyui.aiapp.run', name: 'Comfy app' },
+    ] as const;
+    for (const app of apps) {
+      await db
+        .prepare('INSERT INTO apps(id, name, created_at) VALUES (?, ?, ?)')
+        .bind(app.id, app.name, '2026-12-10T00:00:00.000Z')
+        .run();
+    }
+
+    const appA1 = makeAppCandidate(apps[0].id, apps[0].origin, 'app-a-generation-one');
+    const appA2 = makeAppCandidate(apps[0].id, apps[0].origin, 'app-a-generation-two');
+    const appB1 = makeAppCandidate(apps[1].id, apps[1].origin, 'app-b-generation-one');
+    const appC1 = makeAppCandidate(apps[2].id, apps[2].origin, 'app-c-generation-one');
+    const candidates = [appA1, appA2, appB1, appC1];
+    for (const [index, candidate] of candidates.entries()) {
+      await putCandidateArtifacts(bucket, candidate);
+      await registerCandidate(db, candidate, `2026-12-10T00:00:0${index + 1}.000Z`);
+    }
+
+    const publishA1 = await d1StorePublishActivate(db, {
+      publisher: 'hosted-worker-multi-app-test',
+      operationId: 'publish-demo-generation-one',
+      appId: apps[0].id,
+      environment: ENVIRONMENT,
+      candidateReleaseId: appA1.releaseId,
+      expectedGeneration: 0,
+      allowedOrigins: [apps[0].origin],
+      now: '2026-12-10T00:00:10.000Z',
+    });
+    const publishB1 = await d1StorePublishActivate(db, {
+      publisher: 'hosted-worker-multi-app-test',
+      operationId: 'publish-vivari-generation-one',
+      appId: apps[1].id,
+      environment: ENVIRONMENT,
+      candidateReleaseId: appB1.releaseId,
+      expectedGeneration: 0,
+      allowedOrigins: [apps[1].origin],
+      now: '2026-12-10T00:00:11.000Z',
+    });
+    const publishC1 = await d1StorePublishActivate(db, {
+      publisher: 'hosted-worker-multi-app-test',
+      operationId: 'publish-comfyui-generation-one',
+      appId: apps[2].id,
+      environment: ENVIRONMENT,
+      candidateReleaseId: appC1.releaseId,
+      expectedGeneration: 0,
+      allowedOrigins: [apps[2].origin],
+      now: '2026-12-10T00:00:12.000Z',
+    });
+    expect([publishA1.generation, publishB1.generation, publishC1.generation]).toEqual([1, 1, 1]);
+
+    await expectHostedCandidate(miniflare, 'demo.aiapp.run', apps[0].origin, appA1);
+    await expectHostedCandidate(miniflare, 'vivari.aiapp.run', apps[1].origin, appB1);
+    await expectHostedCandidate(miniflare, 'comfyui.aiapp.run', apps[2].origin, appC1);
+
+    const appBAsset = findArtifact(appB1, 'client-script');
+    const appBAssetPath = `/assets/${appBAsset.digest.slice('sha256:'.length)}.js`;
+    const appBAssetResponse = await requestHostedEntry(miniflare, 'vivari.aiapp.run', appBAssetPath);
+    expect(appBAssetResponse.status).toBe(200);
+    expect(new Uint8Array(await appBAssetResponse.arrayBuffer())).toEqual(appBAsset.bytes);
+    const crossAppAssetResponse = await requestHostedEntry(miniflare, 'demo.aiapp.run', appBAssetPath);
+    expect(crossAppAssetResponse.status).toBe(404);
+    expect(new Uint8Array(await crossAppAssetResponse.arrayBuffer())).toHaveLength(0);
+
+    const publishA2 = await d1StorePublishActivate(db, {
+      publisher: 'hosted-worker-multi-app-test',
+      operationId: 'publish-demo-generation-two',
+      appId: apps[0].id,
+      environment: ENVIRONMENT,
+      candidateReleaseId: appA2.releaseId,
+      expectedGeneration: 1,
+      allowedOrigins: [apps[0].origin],
+      now: '2026-12-10T00:00:13.000Z',
+    });
+    expect(publishA2.generation).toBe(2);
+    await expectHostedCandidate(miniflare, 'demo.aiapp.run', apps[0].origin, appA2);
+    await expectHostedCandidate(miniflare, 'vivari.aiapp.run', apps[1].origin, appB1);
+    await expectHostedCandidate(miniflare, 'comfyui.aiapp.run', apps[2].origin, appC1);
+
+    await db.prepare('UPDATE entries SET revoked = 1 WHERE origin = ?').bind(apps[0].origin).run();
+    const revokedAppAResponse = await requestHostedEntry(miniflare, 'demo.aiapp.run');
+    expect(revokedAppAResponse.status).toBe(404);
+    expect(new Uint8Array(await revokedAppAResponse.arrayBuffer())).toHaveLength(0);
+    expectBaselineSecurityHeaders(revokedAppAResponse);
+    await expectHostedCandidate(miniflare, 'vivari.aiapp.run', apps[1].origin, appB1);
+    await expectHostedCandidate(miniflare, 'comfyui.aiapp.run', apps[2].origin, appC1);
+  } finally {
     if (miniflare !== undefined) await miniflare.dispose();
     rmSync(root, { recursive: true, force: true });
   }
