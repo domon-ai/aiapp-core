@@ -717,7 +717,7 @@ function verifyCandidatePhase1(
 ): CompositionLock {
   let lock: CompositionLock;
   try {
-    lock = verifyWorkDirArtifacts(workDir);
+    lock = verifyWorkDirArtifacts(workDir, { hostedOriginAllowlist: allowedOrigins });
   } catch (err) {
     throw new CandidateValidationError(
       ['work-dir-artifacts'],
@@ -1218,7 +1218,7 @@ function verifyRegisteredLockArtifactsInTx(
   }
   let lock: CompositionLock;
   try {
-    lock = parseCompositionLock(parsed);
+    lock = parseCompositionLock(parsed, { admitPublishedHostedOrigins: true });
   } catch (err) {
     throw new CandidateValidationError(
       ['stored-lock-corrupt'],

@@ -15,11 +15,13 @@ function parseArgs(argv: string[]): {
   plugins: Record<string, string>;
   catalog?: string;
   exportWorkDir?: string;
+  allowOrigins: string[];
 } {
   const positionals: string[] = [];
   const plugins: Record<string, string> = {};
   let catalog: string | undefined;
   let exportWorkDir: string | undefined;
+  const allowOrigins: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
     if (arg === '--plugin') {
@@ -38,13 +40,17 @@ function parseArgs(argv: string[]): {
     } else if (arg === '--export-work-dir') {
       exportWorkDir = argv[++i];
       if (!exportWorkDir) throw new Error(`--export-work-dir expects <dir>`);
+    } else if (arg === '--allow-origin') {
+      const value = argv[++i];
+      if (!value || value.trim().length === 0) throw new Error(`--allow-origin expects an origin the deployer admits (repeatable)`);
+      allowOrigins.push(value.trim());
     } else if (arg.startsWith('--')) {
       throw new Error(`unknown option: ${arg}`);
     } else {
       positionals.push(arg);
     }
   }
-  return { positionals, plugins, catalog, exportWorkDir };
+  return { positionals, plugins, catalog, exportWorkDir, allowOrigins };
 }
 
 function collectPublishedExports(
@@ -53,8 +59,11 @@ function collectPublishedExports(
   plugins: Record<string, string>,
   dbPath: string,
   exportWorkDir: string,
+  allowOrigins: readonly string[],
 ): PublishedExportInput[] {
-  const app = parseAppDeclaration(parseSafeJson(readFileSync(appJsonPath, 'utf8')));
+  const app = parseAppDeclaration(parseSafeJson(readFileSync(appJsonPath, 'utf8')), {
+    hostedOriginAllowlist: allowOrigins.length > 0 ? allowOrigins : undefined,
+  });
   const seen = new Map<string, PublishedExportInput>();
   const artifactDir = join(exportWorkDir, 'artifacts');
   const add = (packageId: string, version: string, exportName: string): void => {
@@ -84,25 +93,36 @@ function collectPublishedExports(
 }
 
 async function main(): Promise<void> {
-  const { positionals, plugins, catalog, exportWorkDir } = parseArgs(process.argv.slice(2));
+  const { positionals, plugins, catalog, exportWorkDir, allowOrigins } = parseArgs(process.argv.slice(2));
   const [appJsonPath, workDir] = positionals;
   if (!appJsonPath || !workDir) {
     console.error(
-      'usage: tsx scripts/build.ts <app.json> <workDir> [--plugin <pluginId>=<pluginDir> ...] [--catalog <db.sqlite>] [--export-work-dir <dir>]',
+      'usage: tsx scripts/build.ts <app.json> <workDir> [--plugin <pluginId>=<pluginDir> ...] [--catalog <db.sqlite>] [--export-work-dir <dir>] [--allow-origin <origin> ...]',
     );
     process.exit(2);
   }
+  const hostedOriginAllowlist: readonly string[] | undefined =
+    allowOrigins.length > 0 ? allowOrigins : undefined;
   let publishedExports: PublishedExportInput[] | undefined;
   let dshKernelBase: BuildOptions['dshKernelBase'];
   if (catalog !== undefined) {
-    const app = parseAppDeclaration(parseSafeJson(readFileSync(appJsonPath, 'utf8')));
-    publishedExports = collectPublishedExports(appJsonPath, workDir, plugins, catalog, exportWorkDir ?? dirname(catalog));
+    const app = parseAppDeclaration(parseSafeJson(readFileSync(appJsonPath, 'utf8')), {
+      hostedOriginAllowlist,
+    });
+    publishedExports = collectPublishedExports(appJsonPath, workDir, plugins, catalog, exportWorkDir ?? dirname(catalog), allowOrigins);
     if (app.dshKernel !== undefined) {
       const kernelRecord = readDshKernelBase({ dbPath: catalog, pin: app.dshKernel });
       dshKernelBase = { pin: kernelRecord.pin, content: kernelRecord.content };
     }
   }
-  const result = await buildApp({ appJsonPath, workDir, pluginDirs: plugins, publishedExports, dshKernelBase });
+  const result = await buildApp({
+    appJsonPath,
+    workDir,
+    pluginDirs: plugins,
+    publishedExports,
+    dshKernelBase,
+    hostedOriginAllowlist,
+  });
   console.log(`build ok`);
   console.log(`  app:        ${result.lock.app.id} (${result.lock.app.environment})`);
   console.log(`  releaseId:  ${result.releaseId}`);

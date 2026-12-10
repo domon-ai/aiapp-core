@@ -28,7 +28,7 @@ import { assertArtifactTreeHygiene } from '../build/artifact-hygiene.js';
 import { requireVerifiedDshKernelBaseForLock } from './kernel-admin.js';
 import { findAffected } from './release-advisory.js';
 import type { AdvisoryMatch, AdvisoryStore, AdvisorySubject } from './release-advisory.js';
-import type { CompositionLock, Digest } from '../contracts/index.js';
+import type { CompositionLock, Digest, KernelIdentityValidationOptions } from '../contracts/index.js';
 
 function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -338,9 +338,11 @@ export function verifyLockArtifacts(workDir: string, lock: CompositionLock): voi
  * records, and the artifact tree must pass the hygiene audit (no sourcemaps,
  * env files, raw build reports, Python bytecode, or host path leaks).
  * Purely read-only, no database access, no origin admission —
- * callers layer their own admission rules on top of the returned lock.
+ * callers layer their own admission rules on top of the returned lock
+ * (optionally by passing the deployer's origin admission via `options`, which
+ * `parseCompositionLock` applies to the lock's `domains` list).
  */
-export function verifyWorkDirArtifacts(workDir: string): CompositionLock {
+export function verifyWorkDirArtifacts(workDir: string, options?: KernelIdentityValidationOptions): CompositionLock {
   const lockPath = join(workDir, 'lock.json');
   let lockStat: Stats;
   try {
@@ -363,7 +365,7 @@ export function verifyWorkDirArtifacts(workDir: string): CompositionLock {
   } catch (err) {
     throw new ContractError(`verifyWorkDir: lock.json at ${lockPath} is not valid JSON: ${errText(err)}`);
   }
-  const lock = parseCompositionLock(parsed);
+  const lock = parseCompositionLock(parsed, options);
   verifyLockArtifacts(workDir, lock);
   assertArtifactTreeHygiene({ rootDir: join(workDir, 'artifacts') });
   return lock;
@@ -371,7 +373,7 @@ export function verifyWorkDirArtifacts(workDir: string): CompositionLock {
 
 /** Phase 1 of initHello: full read-only verification of a build workDir. */
 function verifyWorkDir(workDir: string, allowedOrigins: string[]): CompositionLock {
-  const lock = verifyWorkDirArtifacts(workDir);
+  const lock = verifyWorkDirArtifacts(workDir, { hostedOriginAllowlist: allowedOrigins });
 
   const disallowed = lock.app.domains.filter((origin) => !allowedOrigins.includes(origin));
   if (disallowed.length > 0) {

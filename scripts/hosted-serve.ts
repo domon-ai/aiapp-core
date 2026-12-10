@@ -2,7 +2,8 @@
 //
 // Usage:
 //   tsx scripts/hosted-serve.ts --db <catalog.sqlite> --work-dir <dir> --port <n>
-//       [--frame-policy <policy.json>]
+//       [--frame-policy <policy.json>] [--scheme http|https]
+//       [--tls-cert <cert.pem> --tls-key <key.pem>]
 //
 // Binds 127.0.0.1 only. The catalog read face wraps the runtime's read-only
 // sqlite view (src/runtime/catalog.js); the artifact face reads the
@@ -38,10 +39,13 @@ interface ParsedCliArgs {
   workDir?: string;
   port?: number;
   framePolicyPath?: string;
+  scheme?: 'http' | 'https';
+  tlsCertPath?: string;
+  tlsKeyPath?: string;
 }
 
 const USAGE =
-  'usage: tsx scripts/hosted-serve.ts --db <catalog.sqlite> --work-dir <dir> --port <n> [--frame-policy <policy.json>]';
+  'usage: tsx scripts/hosted-serve.ts --db <catalog.sqlite> --work-dir <dir> --port <n> [--frame-policy <policy.json>] [--scheme http|https] [--tls-cert <cert.pem> --tls-key <key.pem>]';
 
 function failUsage(message: string): never {
   console.error(`hosted-serve: ${message}`);
@@ -71,6 +75,18 @@ function parseArgs(argv: string[]): ParsedCliArgs {
       const value = argv[++i];
       if (!value || value.trim().length === 0) failUsage('--frame-policy requires a policy JSON path');
       parsed.framePolicyPath = value.trim();
+    } else if (arg === '--scheme') {
+      const value = argv[++i];
+      if (value !== 'http' && value !== 'https') failUsage('--scheme expects "http" or "https"');
+      parsed.scheme = value;
+    } else if (arg === '--tls-cert') {
+      const value = argv[++i];
+      if (!value || value.trim().length === 0) failUsage('--tls-cert requires a certificate PEM path');
+      parsed.tlsCertPath = value.trim();
+    } else if (arg === '--tls-key') {
+      const value = argv[++i];
+      if (!value || value.trim().length === 0) failUsage('--tls-key requires a private key PEM path');
+      parsed.tlsKeyPath = value.trim();
     } else if (arg === '--help' || arg === '-h') {
       console.error(USAGE);
       process.exit(0);
@@ -151,10 +167,10 @@ export function makeArtifactFace(workDir: string): HostedArtifactFace {
   };
 }
 
-function requestUrlFromHost(req: IncomingMessage): string {
+function requestUrlFromHost(req: IncomingMessage, scheme: 'http' | 'https'): string {
   const hostHeader = req.headers.host;
   if (typeof hostHeader !== 'string' || hostHeader.length === 0) return '';
-  return `http://${hostHeader}${req.url ?? '/'}`;
+  return `${scheme}://${hostHeader}${req.url ?? '/'}`;
 }
 
 async function writeResponse(res: ServerResponse, outcome: HostedResponse): Promise<void> {
@@ -172,14 +188,20 @@ async function writeResponse(res: ServerResponse, outcome: HostedResponse): Prom
 /**
  * Injectable request handler factory: the node:http mapping over the hosted
  * entry face, exported so behavior tests drive the exact production handler.
+ * `scheme` decides the origin scheme derived from the Host header: 'http'
+ * (default, legacy loopback shape) or 'https' (production hosted origins,
+ * `https://<slug>.<zone>`); the transport TLS mode is orthogonal (`--tls-cert`
+ * / `--tls-key`), so a plain-HTTP test harness can drive https-origin routing.
  */
 export function createHostedRequestHandler(deps: {
   catalog: HostedCatalogFace;
   artifacts: HostedArtifactFace;
   framePolicy?: FrameEmbeddingPolicy;
+  scheme?: 'http' | 'https';
 }): (req: IncomingMessage, res: ServerResponse) => void {
+  const scheme = deps.scheme ?? 'http';
   return (req, res) => {
-    const requestUrl = requestUrlFromHost(req);
+    const requestUrl = requestUrlFromHost(req, scheme);
     void handleHostedRequest({
       method: req.method ?? 'GET',
       url: requestUrl,
@@ -220,19 +242,36 @@ async function main(): Promise<void> {
   const catalog = makeCatalogFace(args.dbPath as string);
   const artifacts = makeArtifactFace(args.workDir as string);
   const port = args.port as number;
+  const tlsConfigured = args.tlsCertPath !== undefined || args.tlsKeyPath !== undefined;
+  if (tlsConfigured && (args.tlsCertPath === undefined || args.tlsKeyPath === undefined)) {
+    failUsage('--tls-cert and --tls-key must be given together');
+  }
+  const scheme: 'http' | 'https' = tlsConfigured ? 'https' : (args.scheme ?? 'http');
   const handler = createHostedRequestHandler({
     catalog,
     artifacts,
+    scheme,
     ...(framePolicy.kind === 'allowlist' ? { framePolicy } : {}),
   });
 
-  const server = http.createServer(handler);
+  const server = tlsConfigured
+    ? await (async (): Promise<import('node:https').Server> => {
+        const https = await import('node:https');
+        return https.createServer(
+          {
+            cert: readFileSync(args.tlsCertPath as string),
+            key: readFileSync(args.tlsKeyPath as string),
+          },
+          handler,
+        );
+      })()
+    : http.createServer(handler);
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => resolve());
   });
-  console.log(`hosted-serve: listening on http://127.0.0.1:${port} (db=${args.dbPath}, workDir=${args.workDir}, framePolicy=${framePolicy.kind})`);
+  console.log(`hosted-serve: listening on ${scheme}://127.0.0.1:${port} (db=${args.dbPath}, workDir=${args.workDir}, framePolicy=${framePolicy.kind}, tls=${tlsConfigured})`);
 
   const shutdown = (): void => {
     server.close(() => process.exit(0));

@@ -172,7 +172,11 @@ function parseLockJson(lockJson: string, releaseId: string): CompositionLock {
   }
   let lock: CompositionLock;
   try {
-    lock = parseCompositionLock(parsed);
+    // Published read face: rows are written only by the bearer-authed CAS
+    // publish control plane after it admitted lock.app.domains against
+    // scope.allowedOrigins; canonical hosted origins re-validate structurally
+    // here (admission is a write-face duty).
+    lock = parseCompositionLock(parsed, { admitPublishedHostedOrigins: true });
   } catch (err) {
     throw new CatalogUnavailableError(`catalog inconsistent: lock_json of release ${releaseId} violates the composition lock contract`, { cause: err });
   }

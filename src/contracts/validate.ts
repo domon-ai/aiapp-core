@@ -12,7 +12,7 @@
 import { posix } from 'node:path';
 
 import { ContractError } from './errors.js';
-import type { Digest } from './types.js';
+import type { Digest, KernelIdentityValidationOptions } from './types.js';
 
 export const ID_PATTERN = /^[a-z][a-z0-9-]*$/;
 export const VIEW_ID_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
@@ -263,6 +263,156 @@ export function expectLocalOrigin(value: unknown, where: string): string {
 
 export function expectDigest(value: unknown, where: string): Digest {
   return expectPattern(value, where, DIGEST_PATTERN, DIGEST_DESCRIPTION);
+}
+
+/**
+ * One DNS label of a hosted origin hostname. Character class is aligned with
+ * the store's `SLUG_PATTERN` (`[a-z0-9][a-z0-9-]{0,79}`) but bounded by the
+ * DNS label length limit (63): the 64..80-character tail of that pattern
+ * cannot be a DNS label and is refused here.
+ */
+const HOSTED_ORIGIN_LABEL_PATTERN = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
+
+/**
+ * One canonical hosted origin: `https://` + a DNS name of at least two labels
+ * (e.g. `https://<slug>.aiapp.run`), no explicit port (443 implied), no
+ * userinfo, no path/query/fragment/trailing dot, hostname lowercase, at most
+ * 253 hostname characters. The string must equal its own URL canonicalization
+ * (`new URL(s).origin === s`), so every non-canonical spelling (uppercase,
+ * trailing slash, added port) is refused rather than silently repaired — the
+ * catalog and the hosted entry face match origins by exact string, and the
+ * contract never rewrites declared identity.
+ */
+export function isCanonicalHostedOrigin(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0) {
+    return false;
+  }
+  if (!value.startsWith('https://')) {
+    return false;
+  }
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return false;
+  }
+  if (url.protocol !== 'https:' || url.username !== '' || url.password !== '' || url.port !== '') {
+    return false;
+  }
+  if (url.origin !== value || url.hostname.length > 253) {
+    return false;
+  }
+  const labels = url.hostname.split('.');
+  if (labels.length < 2) {
+    return false;
+  }
+  return labels.every((label) => HOSTED_ORIGIN_LABEL_PATTERN.test(label));
+}
+
+/**
+ * Non-empty array of unique canonical origins — the deployer's admission list
+ * (the publish control plane's `scope.allowedOrigins` projection). Each entry
+ * is either an exact loopback origin (the legacy `expectLocalOrigin` shape) or
+ * a canonical hosted origin (`isCanonicalHostedOrigin`); anything else is a
+ * deployment configuration error, not data to repair, and fails the
+ * build/publish face with a readable error naming `where`.
+ */
+export function expectHostedOriginAllowlist(value: unknown, where: string): readonly string[] {
+  const arr = expectArray(value, where);
+  if (arr.length === 0) {
+    throw new ContractError(
+      `${where}: must be a non-empty array of canonical origins (loopback "http://127.0.0.1:<port>" / "http://localhost:<port>" or hosted "https://<dns-name>")`,
+    );
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const [index, item] of arr.entries()) {
+    const itemWhere = `${where}[${index}]`;
+    let origin: string;
+    try {
+      origin = expectLocalOrigin(item, itemWhere);
+    } catch (loopbackErr) {
+      if (!(loopbackErr instanceof ContractError)) throw loopbackErr;
+      if (!isCanonicalHostedOrigin(item)) {
+        throw new ContractError(
+          `${itemWhere}: expected a canonical origin (loopback "http://127.0.0.1:<port>" / "http://localhost:<port>" or hosted "https://<dns-name>" — lowercase DNS labels, at least two labels, no port, no path/query/userinfo/fragment/trailing dot), got ${fmt(item)}`,
+        );
+      }
+      origin = item;
+    }
+    if (seen.has(origin)) {
+      throw new ContractError(`${itemWhere}: duplicate origin ${JSON.stringify(origin)} (must be unique)`);
+    }
+    seen.add(origin);
+    out.push(origin);
+  }
+  return out;
+}
+
+/** Which origins a `domains` list may contain. */
+export type OriginAdmission =
+  | { readonly kind: 'loopback-only' }
+  | { readonly kind: 'allowlist'; readonly origins: readonly string[] }
+  | { readonly kind: 'published' };
+
+/**
+ * Resolve the origin admission rule from parse options. Passing both the
+ * explicit deployer allowlist and the published read-face mode is a caller
+ * contradiction and fails closed.
+ */
+export function resolveOriginAdmission(options?: KernelIdentityValidationOptions): OriginAdmission {
+  const hasAllowlist = options?.hostedOriginAllowlist !== undefined;
+  const hasPublished = options?.admitPublishedHostedOrigins === true;
+  if (hasAllowlist && hasPublished) {
+    throw new ContractError(
+      'options.hostedOriginAllowlist and options.admitPublishedHostedOrigins are mutually exclusive: pick the explicit deployer allowlist (build/publish faces) or the published read face',
+    );
+  }
+  if (hasAllowlist) {
+    return {
+      kind: 'allowlist',
+      origins: expectHostedOriginAllowlist(options.hostedOriginAllowlist, 'options.hostedOriginAllowlist'),
+    };
+  }
+  return hasPublished ? { kind: 'published' } : { kind: 'loopback-only' };
+}
+
+function expectAdmittedOrigin(value: unknown, where: string, admission: OriginAdmission): string {
+  try {
+    return expectLocalOrigin(value, where);
+  } catch (err) {
+    if (!(err instanceof ContractError)) throw err;
+  }
+  const s = expectString(value, where);
+  if (admission.kind === 'allowlist' && admission.origins.includes(s)) {
+    return s;
+  }
+  if (admission.kind === 'published' && isCanonicalHostedOrigin(s)) {
+    return s;
+  }
+  throw new ContractError(
+    `${where}: origin ${JSON.stringify(s)} is not admitted: ${
+      admission.kind === 'allowlist'
+        ? `it must be a loopback origin ("http://127.0.0.1:<port>" / "http://localhost:<port>") or an exact entry of options.hostedOriginAllowlist (${JSON.stringify(admission.origins)})`
+        : 'it must be a loopback origin ("http://127.0.0.1:<port>" / "http://localhost:<port>") or a canonical hosted origin "https://<dns-name>" already admitted by the publish control plane'
+    }`,
+  );
+}
+
+/**
+ * A non-empty `domains` list under the given admission rule. `loopback-only`
+ * delegates to `expectLocalOriginList` so the no-option behavior stays
+ * byte-identical to the legacy contract (same acceptance, same messages).
+ */
+export function expectAdmittedOriginList(value: unknown, where: string, admission: OriginAdmission): string[] {
+  if (admission.kind === 'loopback-only') {
+    return expectLocalOriginList(value, where);
+  }
+  const arr = expectArray(value, where);
+  if (arr.length === 0) {
+    throw new ContractError(`${where}: must be a non-empty array of local origins`);
+  }
+  return arr.map((item, index) => expectAdmittedOrigin(item, `${where}[${index}]`, admission));
 }
 
 /**

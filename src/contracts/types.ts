@@ -390,6 +390,25 @@ export interface KernelIdentityValidationOptions {
    * execution digest position even when the `sdk` field is omitted.
    */
   knownSdkDigests?: readonly Digest[];
+  /**
+   * Deployer-admitted origins (the publish control plane's
+   * `scope.allowedOrigins` projection): each entry an exact loopback origin or
+   * a canonical hosted origin (`https://<dns-name>`). Present: `domains`
+   * entries may additionally be an exact allowlist member (loopback entries
+   * stay admitted regardless, as in the legacy contract). Absent:
+   * loopback-only, byte-identical to the legacy contract. Mutually exclusive
+   * with `admitPublishedHostedOrigins`.
+   */
+  hostedOriginAllowlist?: readonly string[];
+  /**
+   * Catalog/stored-lock read-face mode: those rows are written only by the
+   * bearer-authed CAS publish control plane after it admitted
+   * `lock.app.domains ⊆ scope.allowedOrigins`, so any canonical hosted origin
+   * re-validates structurally here — admission is a write-face duty the read
+   * face cannot re-check (the allowlist is not known at read time). Mutually
+   * exclusive with `hostedOriginAllowlist`.
+   */
+  admitPublishedHostedOrigins?: boolean;
 }
 
 /**

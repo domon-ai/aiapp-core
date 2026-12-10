@@ -755,7 +755,7 @@ function parseStoredLock(releaseId: string, lockJson: string, operation: string)
   }
   let lock: CompositionLock;
   try {
-    lock = parseCompositionLock(parsed);
+    lock = parseCompositionLock(parsed, { admitPublishedHostedOrigins: true });
   } catch (err) {
     const message = errText(err);
     throw new ContractError(

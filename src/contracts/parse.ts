@@ -30,10 +30,10 @@ import {
   PUBLIC_PAGE_ROLE_PREFIX,
   VERSION_PATTERN,
   VIEW_ID_PATTERN,
+  expectAdmittedOriginList,
   expectArray,
   expectBoolean,
   expectKnownFields,
-  expectLocalOriginList,
   expectNonEmptyString,
   expectNonNegativeInt,
   expectObject,
@@ -45,6 +45,7 @@ import {
   fmt,
   isCanonicalRelativePath,
   isValidPublicPagePath,
+  resolveOriginAdmission,
 } from './validate.js';
 import type {
   AppAssembledExportRef,
@@ -285,7 +286,11 @@ export function parseAppDeclaration(
   if (root.environment !== 'local') {
     throw new ContractError(`app.json.environment: expected "local", got ${fmt(root.environment)}`);
   }
-  const domains = expectLocalOriginList(root.domains, 'app.json.domains');
+  const domains = expectAdmittedOriginList(
+    root.domains,
+    'app.json.domains',
+    resolveOriginAdmission(options),
+  );
 
   const assembledExports =
     root.assembledExports === undefined
@@ -667,7 +672,11 @@ export function parseCompositionLock(
   if (appRaw.environment !== 'local') {
     throw new ContractError(`composition-lock.app.environment: expected "local", got ${fmt(appRaw.environment)}`);
   }
-  const domains = expectLocalOriginList(appRaw.domains, 'composition-lock.app.domains');
+  const domains = expectAdmittedOriginList(
+    appRaw.domains,
+    'composition-lock.app.domains',
+    resolveOriginAdmission(options),
+  );
 
   const pluginsRaw = expectArray(root.plugins, 'composition-lock.plugins');
   const seenPluginIds = new Set<string>();

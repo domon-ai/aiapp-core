@@ -206,6 +206,12 @@ export interface BuildOptions {
   sharedExternals?: readonly SharedExternalInput[];
   /** Optional host-provided shared external versions enforced fail-closed against `sharedExternals`. */
   hostProvidedExternals?: Readonly<Record<string, string>>;
+  /**
+   * Deployer-admitted origins (publish control plane `scope.allowedOrigins`
+   * projection) the app's `domains` may declare besides loopback origins.
+   * Absent: loopback-only, byte-identical to the legacy contract.
+   */
+  hostedOriginAllowlist?: readonly string[];
 }
 
 export interface BuildPackageExportOptions {
@@ -705,7 +711,9 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
   const target: BuildTarget = opts.target ?? 'workerd';
 
   const appJsonAbs = path.resolve(opts.appJsonPath);
-  const app = parseAppDeclaration(await readJsonFile(appJsonAbs, 'app declaration'));
+  const app = parseAppDeclaration(await readJsonFile(appJsonAbs, 'app declaration'), {
+    hostedOriginAllowlist: opts.hostedOriginAllowlist,
+  });
   const workDir = path.resolve(opts.workDir);
   const kernelVersion = await readKernelVersion();
   const publishedMap = indexPublishedExports(opts.publishedExports);
@@ -1213,7 +1221,7 @@ export async function buildApp(opts: BuildOptions): Promise<BuildResult> {
     ...(lockedDshKernel !== undefined ? { dshKernel: lockedDshKernel } : {}),
   };
   // Invariant: never emit a lock the contract layer itself would reject.
-  parseCompositionLock(lock);
+  parseCompositionLock(lock, { hostedOriginAllowlist: opts.hostedOriginAllowlist });
   const releaseId = digestOfJson(lock);
 
   // Build-info trace: where the inputs physically lived during THIS build,
