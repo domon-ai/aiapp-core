@@ -4,8 +4,9 @@
 // Node sqlite read face (src/runtime/catalog.ts) and the D1 read face
 // (src/runtime/d1-catalog.ts) run this exact judgment; only the statement
 // execution differs per backend.
-import { digestOfJson, parseCompositionLock } from '../contracts/index.js';
-import type { CompositionLock } from '../contracts/index.js';
+import { digestOfJson } from '../contracts/hash.js';
+import { parseCompositionLock } from '../contracts/parse.js';
+import type { CompositionLock } from '../contracts/types.js';
 
 export class CatalogUnavailableError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {

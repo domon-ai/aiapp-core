@@ -1,0 +1,181 @@
+import { D1HostedCatalogFace, type D1DatabaseLike } from './d1-catalog.js';
+import { parseFrameEmbeddingPolicy, type FrameEmbeddingPolicy } from './frame-policy.js';
+import { handleHostedRequest, type HostedResponse } from './hosted-entry.js';
+import { BASELINE_SECURITY_HEADERS } from './security-headers.js';
+import { createR2ArtifactFace, type R2BucketLike } from './r2-artifacts.js';
+
+export interface HostedWorkerEnv {
+  readonly CATALOG_DB: D1DatabaseLike;
+  readonly ARTIFACTS_BUCKET: R2BucketLike;
+  readonly HOSTED_ORIGIN_SCHEME?: 'https' | 'http';
+  readonly HOSTED_FRAME_POLICY_JSON?: string;
+}
+
+export interface HostedWorkerHandlerOptions {
+  readonly framePolicy?: FrameEmbeddingPolicy;
+}
+
+type HostedOriginScheme = 'https' | 'http';
+
+type HostedWorkerBindings = {
+  readonly catalog: D1DatabaseLike;
+  readonly artifacts: R2BucketLike;
+  readonly scheme: HostedOriginScheme;
+  readonly framePolicyJson: string | undefined;
+};
+
+const HOSTED_HOST_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isD1DatabaseLike(value: unknown): value is D1DatabaseLike {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value['prepare'] === 'function' &&
+    typeof value['batch'] === 'function' &&
+    typeof value['exec'] === 'function'
+  );
+}
+
+function isR2BucketLike(value: unknown): value is R2BucketLike {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value['get'] === 'function' &&
+    typeof value['put'] === 'function' &&
+    typeof value['head'] === 'function'
+  );
+}
+
+function parseBindings(value: unknown): HostedWorkerBindings | null {
+  if (!isRecord(value)) return null;
+  const catalog = value['CATALOG_DB'];
+  const artifacts = value['ARTIFACTS_BUCKET'];
+  if (!isD1DatabaseLike(catalog) || !isR2BucketLike(artifacts)) return null;
+
+  const schemeInput = value['HOSTED_ORIGIN_SCHEME'];
+  const scheme = schemeInput === undefined ? 'https' : schemeInput;
+  if (scheme !== 'https' && scheme !== 'http') return null;
+
+  const framePolicyJsonInput = value['HOSTED_FRAME_POLICY_JSON'];
+  if (framePolicyJsonInput !== undefined && typeof framePolicyJsonInput !== 'string') return null;
+
+  return {
+    catalog,
+    artifacts,
+    scheme,
+    framePolicyJson: framePolicyJsonInput,
+  };
+}
+
+function canonicalHostedOrigin(scheme: HostedOriginScheme, hostHeader: string | null): string | null {
+  if (hostHeader === null || hostHeader.length === 0 || hostHeader.length > 253) return null;
+  const labels = hostHeader.split('.');
+  if (labels.length < 2 || !labels.every((label) => HOSTED_HOST_LABEL_RE.test(label))) return null;
+  const origin = `${scheme}://${hostHeader}`;
+  try {
+    const url = new URL(origin);
+    if (
+      url.protocol !== `${scheme}:` ||
+      url.username !== '' ||
+      url.password !== '' ||
+      url.port !== '' ||
+      url.hostname !== hostHeader ||
+      url.origin !== origin
+    ) {
+      return null;
+    }
+    return origin;
+  } catch {
+    return null;
+  }
+}
+
+function hostedRequestUrl(request: Request, origin: string): string | null {
+  try {
+    const url = new URL(request.url);
+    if (url.username !== '' || url.password !== '') return null;
+    return `${origin}${url.pathname}${url.search}`;
+  } catch {
+    return null;
+  }
+}
+
+function securityHeaders(extra: Record<string, string> = {}): Headers {
+  return new Headers({
+    ...BASELINE_SECURITY_HEADERS,
+    'cache-control': 'no-store',
+    ...extra,
+  });
+}
+
+function emptySecurityResponse(status: number): Response {
+  return new Response(null, {
+    status,
+    headers: securityHeaders({ 'content-length': '0' }),
+  });
+}
+
+function errorSecurityResponse(status: number, message: string): Response {
+  const body = new TextEncoder().encode(message);
+  return new Response(body, {
+    status,
+    headers: securityHeaders({
+      'content-type': 'text/plain; charset=utf-8',
+      'content-length': String(body.byteLength),
+    }),
+  });
+}
+
+function toResponse(outcome: HostedResponse): Response {
+  return new Response(outcome.body, {
+    status: outcome.status,
+    headers: new Headers(outcome.headers),
+  });
+}
+
+function framePolicyFromBindings(bindings: HostedWorkerBindings): FrameEmbeddingPolicy {
+  if (bindings.framePolicyJson === undefined) return parseFrameEmbeddingPolicy(undefined);
+  const policyInput: unknown = JSON.parse(bindings.framePolicyJson);
+  return parseFrameEmbeddingPolicy(policyInput);
+}
+
+export type HostedWorkerHandler = (request: Request, env: unknown) => Promise<Response>;
+
+export function createHostedWorkerHandler(options: HostedWorkerHandlerOptions = {}): HostedWorkerHandler {
+  return async (request, env) => {
+    try {
+      const bindings = parseBindings(env);
+      if (bindings === null) return errorSecurityResponse(503, 'aiapp-core: hosted service unavailable\n');
+
+      const origin = canonicalHostedOrigin(bindings.scheme, request.headers.get('host'));
+      if (origin === null) return emptySecurityResponse(404);
+
+      const url = hostedRequestUrl(request, origin);
+      if (url === null) return emptySecurityResponse(404);
+
+      const framePolicy = options.framePolicy ?? framePolicyFromBindings(bindings);
+      const outcome = await handleHostedRequest({
+        method: request.method,
+        url,
+        catalog: new D1HostedCatalogFace(bindings.catalog),
+        artifacts: createR2ArtifactFace(bindings.artifacts),
+        framePolicy,
+      });
+      return toResponse(outcome);
+    } catch {
+      return errorSecurityResponse(500, 'aiapp-core: internal error\n');
+    }
+  };
+}
+
+const hostedWorkerHandler = createHostedWorkerHandler();
+
+const hostedWorker = {
+  fetch(request: Request, env: HostedWorkerEnv): Promise<Response> {
+    return hostedWorkerHandler(request, env);
+  },
+};
+
+export default hostedWorker;

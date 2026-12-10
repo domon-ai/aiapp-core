@@ -25,7 +25,7 @@ const ROOT_BARREL = [
   "export * as contracts from './contracts/index.js';",
   "export * as pluginLayers from './contracts/plugin-layers.js';",
   "export * as build from './build/index.js';",
-  "export * as runtime from './runtime/entry.js';",
+  "export * as runtime from './runtime/index.js';",
   "export * as control from './control/index.js';",
   "export * as storePublish from './control/store-publish/index.js';",
   "export * as launcher from './launcher/index.js';",

@@ -254,6 +254,9 @@ export async function handleHostedRequest(input: HostedRequestInput): Promise<Ho
     etag: `"${resolution.releaseId}:${artifact.digest}"`,
     'x-aiapp-release': resolution.releaseId,
   });
+  if (artifact.mediaType === 'text/javascript') {
+    headers['cache-control'] = 'public, max-age=31536000, immutable';
+  }
   if (artifact.mediaType === 'text/html') {
     const frameCsp = frameAncestorsCsp(input.framePolicy ?? FRAME_EMBEDDING_DENY_POLICY, pathname);
     if (frameCsp === null) {

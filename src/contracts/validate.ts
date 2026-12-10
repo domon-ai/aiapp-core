@@ -9,8 +9,6 @@
  * with a concrete field path and the offending value; no data is ever
  * silently repaired.
  */
-import { posix } from 'node:path';
-
 import { ContractError } from './errors.js';
 import type { Digest, KernelIdentityValidationOptions } from './types.js';
 
@@ -189,16 +187,7 @@ export function expectPositiveSafeInt(value: unknown, where: string): number {
   return value;
 }
 
-/**
- * A plugin export entry: non-empty string starting with `./` that, after
- * `path.posix.normalize`, still resolves inside the plugin directory.
- *
- * Segment discipline (no empty segments, no dot-prefixed segments such as
- * `..`, `.git`, `.env` or hidden files; 200-char cap) is adapted from the
- * laimon-comfy repository (same author), published-apps/source-tree.ts,
- * `appSourcePath` (source repo carries no LICENSE file — internal reference
- * reuse within the same author's repositories).
- */
+/** A plugin export entry with non-empty, normalized segments inside its plugin directory. */
 export function expectSafePluginEntry(value: unknown, where: string): string {
   const entry = expectNonEmptyString(value, where);
   if (entry.length > 200) {
@@ -226,17 +215,6 @@ export function expectSafePluginEntry(value: unknown, where: string): string {
         `${where}: entry must not contain dot-prefixed path segments such as "..", ".git", ".env" or hidden files (got ${JSON.stringify(entry)})`,
       );
     }
-  }
-  const normalized = posix.normalize(entry);
-  if (posix.isAbsolute(normalized) || normalized === '..' || normalized.startsWith('../')) {
-    throw new ContractError(
-      `${where}: entry must stay inside the plugin directory (got ${JSON.stringify(entry)}, normalizes to ${JSON.stringify(normalized)})`,
-    );
-  }
-  if (normalized === '.' || normalized === './') {
-    throw new ContractError(
-      `${where}: entry must point to a file inside the plugin directory (got ${JSON.stringify(entry)})`,
-    );
   }
   return entry;
 }
@@ -454,12 +432,6 @@ export function expectCanonicalRelativePath(
       );
     }
   }
-  const normalized = posix.normalize(s);
-  if (normalized !== s) {
-    throw new ContractError(
-      `${where}: path is not in canonical normalized form (got ${JSON.stringify(s)}, expected ${JSON.stringify(normalized)})`,
-    );
-  }
   if (opts?.forbidDevLocks === true) {
     const basename = segments[segments.length - 1]!.toLowerCase();
     if (DEV_LOCK_BASENAMES_LOWER.has(basename)) {
@@ -585,12 +557,6 @@ export function expectPublicPagePath(value: unknown, where: string): string {
       );
     }
   }
-  const normalized = posix.normalize(s);
-  if (normalized !== s) {
-    throw new ContractError(
-      `${where}: public page path is not in canonical normalized form (got ${JSON.stringify(s)}, expected ${JSON.stringify(normalized)})`,
-    );
-  }
   return s;
 }
 
@@ -602,4 +568,3 @@ export function isValidPublicPagePath(value: unknown): value is string {
     return false;
   }
 }
-
