@@ -21,8 +21,7 @@ const CONTROL_CHARACTER_PATTERN = /[\x00-\x1f\x7f]/;
 const LOCAL_PORT = 19940;
 const COMPATIBILITY_DATE = '2026-07-12';
 const LOCAL_WORKER_SCRIPT = 'export default { fetch() { return new Response(null, { status: 204 }); } };';
-type HostedAdmitCommandName = 'verify' | 'admit' | 'rollback' | 'revoke';
-const COMMAND_NAMES: readonly HostedAdmitCommandName[] = ['verify', 'admit', 'rollback', 'revoke'];
+type HostedAdmitCommandName = 'verify' | 'admit' | 'rollback' | 'revoke' | 'status';
 
 export interface HostedAdmitConfig extends HostedCandidateWorkDirScope {
   readonly publisher: string;
@@ -51,6 +50,11 @@ export type HostedAdmitCommand =
       readonly configPath: string;
       readonly targetKind: 'entry' | 'release';
       readonly target: string;
+      readonly localPersist: string;
+    }
+  | {
+      readonly kind: 'status';
+      readonly configPath: string;
       readonly localPersist: string;
     };
 
@@ -86,6 +90,15 @@ export type HostedAdmitReceipt =
       readonly kind: 'release';
       readonly revoked: boolean;
       readonly releaseId: string;
+    }
+  | {
+      readonly ok: true;
+      readonly appId: string;
+      readonly environment: string;
+      readonly activeReleaseId: string | null;
+      readonly releaseGeneration: number;
+      readonly entries: readonly { readonly origin: string; readonly revoked: boolean }[];
+      readonly releases: readonly { readonly releaseId: string; readonly revoked: boolean }[];
     };
 
 export interface HostedAdmitCliResult {
@@ -120,7 +133,7 @@ function failOperation(): never {
 }
 
 function isCommandName(value: string | undefined): value is HostedAdmitCommandName {
-  return value === 'verify' || value === 'admit' || value === 'rollback' || value === 'revoke';
+  return value === 'verify' || value === 'admit' || value === 'rollback' || value === 'revoke' || value === 'status';
 }
 
 function allowedFlags(command: HostedAdmitCommandName): readonly string[] {
@@ -133,6 +146,8 @@ function allowedFlags(command: HostedAdmitCommandName): readonly string[] {
       return ['config', 'operation-id', 'target-release', 'expected-generation', 'local-persist'];
     case 'revoke':
       return ['config', 'kind', 'target', 'local-persist'];
+    case 'status':
+      return ['config', 'local-persist'];
     default: {
       const exhaustive: never = command;
       return exhaustive;
@@ -176,7 +191,7 @@ function parseOrigin(value: string, description: string): string {
 
 export function parseHostedAdmitArgs(argv: readonly string[]): HostedAdmitCommand {
   const commandName = argv[0];
-  if (!isCommandName(commandName)) failArguments('Expected verify, admit, rollback, or revoke.');
+  if (!isCommandName(commandName)) failArguments('Expected verify, admit, rollback, revoke, or status.');
 
   const allowed = new Set(allowedFlags(commandName));
   const values = new Map<string, string>();
@@ -236,6 +251,12 @@ export function parseHostedAdmitArgs(argv: readonly string[]): HostedAdmitComman
         localPersist: parseNonEmptySingleLine(requiredFlag(values, 'local-persist'), 'Local persistence path'),
       };
     }
+    case 'status':
+      return {
+        kind: 'status',
+        configPath,
+        localPersist: parseNonEmptySingleLine(requiredFlag(values, 'local-persist'), 'Local persistence path'),
+      };
     default: {
       const exhaustive: never = commandName;
       return exhaustive;
@@ -472,6 +493,95 @@ async function withLocalBindings<T>(
   }
 }
 
+function readStatusDigest(row: Record<string, unknown>, key: string): string {
+  const value = row[key];
+  if (typeof value !== 'string' || !SHA256_DIGEST_PATTERN.test(value)) failOperation();
+  return value;
+}
+
+function readStatusGeneration(row: Record<string, unknown>): number {
+  const value = row['releaseGeneration'];
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) failOperation();
+  return value;
+}
+
+function readStatusRevoked(row: Record<string, unknown>): boolean {
+  const value = row['revoked'];
+  if (value === 0) return false;
+  if (value === 1) return true;
+  return failOperation();
+}
+
+async function readHostedCatalogStatus(
+  db: D1DatabaseLike,
+  appId: string,
+  environment: string,
+): Promise<Extract<HostedAdmitReceipt, { readonly releaseGeneration: number }>> {
+  const environmentRow = await db
+    .prepare(
+      'SELECT active_release_id AS activeReleaseId, release_generation AS releaseGeneration FROM app_environments WHERE app_id = ? AND environment = ?',
+    )
+    .bind(appId, environment)
+    .first();
+  let activeReleaseId: string | null = null;
+  let releaseGeneration = 0;
+  if (environmentRow !== null) {
+    const activeValue = environmentRow['activeReleaseId'];
+    if (activeValue !== null && (typeof activeValue !== 'string' || !SHA256_DIGEST_PATTERN.test(activeValue))) {
+      failOperation();
+    }
+    activeReleaseId = activeValue;
+    releaseGeneration = readStatusGeneration(environmentRow);
+  }
+
+  const entryRows = (
+    await db
+      .prepare(
+        'SELECT origin AS origin, revoked AS revoked FROM entries WHERE app_id = ? AND environment = ? ORDER BY origin',
+      )
+      .bind(appId, environment)
+      .all()
+  ).results;
+  const entries: Array<{ readonly origin: string; readonly revoked: boolean }> = [];
+  const seenOrigins = new Set<string>();
+  for (const row of entryRows) {
+    const origin = row['origin'];
+    if (typeof origin !== 'string' || !isCanonicalBareHttpOrigin(origin) || seenOrigins.has(origin)) failOperation();
+    seenOrigins.add(origin);
+    entries.push({ origin, revoked: readStatusRevoked(row) });
+  }
+
+  const releaseRows = (
+    await db
+      .prepare('SELECT id AS releaseId, revoked AS revoked FROM releases WHERE app_id = ? AND environment = ? ORDER BY id')
+      .bind(appId, environment)
+      .all()
+  ).results;
+  const releases: Array<{ readonly releaseId: string; readonly revoked: boolean }> = [];
+  const seenReleaseIds = new Set<string>();
+  for (const row of releaseRows) {
+    const releaseId = readStatusDigest(row, 'releaseId');
+    if (seenReleaseIds.has(releaseId)) failOperation();
+    seenReleaseIds.add(releaseId);
+    releases.push({ releaseId, revoked: readStatusRevoked(row) });
+  }
+
+  if ((releaseGeneration === 0) !== (activeReleaseId === null)) failOperation();
+  if (activeReleaseId !== null && !seenReleaseIds.has(activeReleaseId)) failOperation();
+  if (releaseGeneration === 0 && (entries.length > 0 || releases.length > 0)) failOperation();
+  if (environmentRow === null && (entries.length > 0 || releases.length > 0)) failOperation();
+
+  return {
+    ok: true,
+    appId,
+    environment,
+    activeReleaseId,
+    releaseGeneration,
+    entries,
+    releases,
+  };
+}
+
 function configScope(config: HostedAdmitConfig) {
   return {
     appId: config.appId,
@@ -567,6 +677,14 @@ export async function runHostedAdmitCommand(argv: readonly string[]): Promise<Ho
             revoked: result.revoked,
             releaseId: result.releaseId,
           };
+        } catch (error) {
+          throw normalizeOperationFailure(error);
+        }
+      });
+    case 'status':
+      return withLocalBindings(command.localPersist, async ({ db }) => {
+        try {
+          return await readHostedCatalogStatus(db, config.appId, config.environment);
         } catch (error) {
           throw normalizeOperationFailure(error);
         }

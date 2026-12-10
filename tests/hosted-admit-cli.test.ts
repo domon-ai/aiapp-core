@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test } from '@playwright/test';
+import { Miniflare } from 'miniflare';
 import { buildApp } from '../src/build/index.js';
 import { digestOf } from '../src/contracts/hash.js';
 import { digestOfJson } from '../src/contracts/index.js';
@@ -203,6 +204,17 @@ test('hosted admission CLI verifies candidates and runs local D1 plus R2 publish
     );
     expect(existsSync(localPersist)).toBe(false);
 
+    const initialStatus = expectCliSuccess(['status', '--config', configPath, '--local-persist', localPersist]);
+    expect(initialStatus.receipt).toEqual({
+      ok: true,
+      appId: APP_ID,
+      environment: ENVIRONMENT,
+      activeReleaseId: null,
+      releaseGeneration: 0,
+      entries: [],
+      releases: [],
+    });
+
     const originalArtifact = new Uint8Array(readFileSync(candidateOne.firstArtifactPath));
     if (originalArtifact.byteLength === 0) throw new Error('Built candidate artifact is empty.');
     const tamperedArtifact = new Uint8Array(originalArtifact);
@@ -242,6 +254,25 @@ test('hosted admission CLI verifies candidates and runs local D1 plus R2 publish
       invalidConfigPath,
     ]);
     expect(invalidConfig.receipt).toMatchObject({ ok: false, error: 'invalid-config' });
+    const invalidStatusConfig = expectCliFailure([
+      'status',
+      '--config',
+      invalidConfigPath,
+      '--local-persist',
+      localPersist,
+    ]);
+    expect(invalidStatusConfig.receipt).toMatchObject({ ok: false, error: 'invalid-config' });
+    expect(invalidStatusConfig.run.stdout).not.toContain(root);
+    const statusUnknownFlag = expectCliFailure([
+      'status',
+      '--config',
+      configPath,
+      '--local-persist',
+      localPersist,
+      '--unexpected',
+      'value',
+    ]);
+    expect(statusUnknownFlag.receipt).toMatchObject({ ok: false, error: 'invalid-arguments' });
     const invalidOriginConfigPath = join(root, 'invalid-origin-scope.json');
     writeScopeConfig(invalidOriginConfigPath, workRoot, candidateOne.releaseId, [`${ORIGIN}/`]);
     const invalidOrigin = expectCliFailure([
@@ -292,6 +323,16 @@ test('hosted admission CLI verifies candidates and runs local D1 plus R2 publish
       generation: 1,
       releaseId: candidateOne.releaseId,
     });
+    const generationOneStatus = expectCliSuccess(['status', '--config', configPath, '--local-persist', localPersist]);
+    expect(generationOneStatus.receipt).toEqual({
+      ok: true,
+      appId: APP_ID,
+      environment: ENVIRONMENT,
+      activeReleaseId: candidateOne.releaseId,
+      releaseGeneration: 1,
+      entries: [{ origin: ORIGIN, revoked: false }],
+      releases: [{ releaseId: candidateOne.releaseId, revoked: false }],
+    });
 
     writeScopeConfig(configPath, workRoot, candidateTwo.releaseId);
     const secondAdmission = expectCliSuccess([
@@ -312,6 +353,18 @@ test('hosted admission CLI verifies candidates and runs local D1 plus R2 publish
       duplicate: false,
       generation: 2,
       releaseId: candidateTwo.releaseId,
+    });
+    const generationTwoStatus = expectCliSuccess(['status', '--config', configPath, '--local-persist', localPersist]);
+    expect(generationTwoStatus.receipt).toEqual({
+      ok: true,
+      appId: APP_ID,
+      environment: ENVIRONMENT,
+      activeReleaseId: candidateTwo.releaseId,
+      releaseGeneration: 2,
+      entries: [{ origin: ORIGIN, revoked: false }],
+      releases: [candidateOne.releaseId, candidateTwo.releaseId]
+        .sort()
+        .map((releaseId) => ({ releaseId, revoked: false })),
     });
 
     const rollback = expectCliSuccess([
@@ -334,6 +387,18 @@ test('hosted admission CLI verifies candidates and runs local D1 plus R2 publish
       generation: 3,
       releaseId: candidateOne.releaseId,
     });
+    const generationThreeStatus = expectCliSuccess(['status', '--config', configPath, '--local-persist', localPersist]);
+    expect(generationThreeStatus.receipt).toEqual({
+      ok: true,
+      appId: APP_ID,
+      environment: ENVIRONMENT,
+      activeReleaseId: candidateOne.releaseId,
+      releaseGeneration: 3,
+      entries: [{ origin: ORIGIN, revoked: false }],
+      releases: [candidateOne.releaseId, candidateTwo.releaseId]
+        .sort()
+        .map((releaseId) => ({ releaseId, revoked: false })),
+    });
 
     const entryRevocation = expectCliSuccess([
       'revoke',
@@ -353,6 +418,38 @@ test('hosted admission CLI verifies candidates and runs local D1 plus R2 publish
       bindingGeneration: 1,
       target: ORIGIN,
     });
+    const revokedEntryStatus = expectCliSuccess(['status', '--config', configPath, '--local-persist', localPersist]);
+    expect(revokedEntryStatus.receipt).toEqual({
+      ok: true,
+      appId: APP_ID,
+      environment: ENVIRONMENT,
+      activeReleaseId: candidateOne.releaseId,
+      releaseGeneration: 3,
+      entries: [{ origin: ORIGIN, revoked: true }],
+      releases: [candidateOne.releaseId, candidateTwo.releaseId]
+        .sort()
+        .map((releaseId) => ({ releaseId, revoked: false })),
+    });
+
+    const corruptCatalog = new Miniflare({
+      modules: true,
+      script: 'export default { fetch() { return new Response(null, { status: 204 }); } };',
+      compatibilityDate: '2026-07-12',
+      host: '127.0.0.1',
+      port: 19941,
+      d1Databases: { CATALOG_DB: 'hosted-admit-catalog' },
+      d1Persist: join(localPersist, 'd1'),
+    });
+    try {
+      await corruptCatalog.ready;
+      const database = await corruptCatalog.getD1Database('CATALOG_DB');
+      await database.prepare('UPDATE entries SET revoked = 2 WHERE origin = ?').bind(ORIGIN).run();
+    } finally {
+      await corruptCatalog.dispose();
+    }
+    const corruptStatus = expectCliFailure(['status', '--config', configPath, '--local-persist', localPersist]);
+    expect(corruptStatus.receipt).toMatchObject({ ok: false, error: 'operation-failed' });
+    expect(corruptStatus.run.stdout).not.toContain(root);
 
     const releaseRevocation = expectCliSuccess([
       'revoke',
