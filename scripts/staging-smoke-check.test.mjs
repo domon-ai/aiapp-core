@@ -23,15 +23,22 @@ const smoke = await import(pathToFileURL(SMOKE_SCRIPT).href);
 const EXPECTED_ISSUER = 'https://staging-auth.aiapp.run/api/auth';
 const DISCOVERY_PATH = '/.well-known/oauth-authorization-server/api/auth';
 
+const PORT_BAND = /^\s*(\d+)\s*[-:]\s*(\d+)\s*$/.exec(process.env.AIAPP_TEST_PORT_BAND ?? '19610-19619');
+const TEST_PORT_MIN = Number(PORT_BAND?.[1]);
+const TEST_PORT_MAX = Number(PORT_BAND?.[2]);
+if (!Number.isInteger(TEST_PORT_MIN) || !Number.isInteger(TEST_PORT_MAX) || TEST_PORT_MAX - TEST_PORT_MIN < 6) {
+  throw new RangeError('AIAPP_TEST_PORT_BAND must provide at least seven valid consecutive ports');
+}
+
 const WORKER_DOMAIN_PORTS = [
-  ['staging.aiapp.run', 19610],
-  ['staging-store.aiapp.run', 19611],
-  ['staging-dsh.aiapp.run', 19612],
-  ['staging-auth.aiapp.run', 19613],
-  ['staging-domon.aiapp.run', 19614],
-  ['staging-git.aiapp.run', 19615],
-  ['staging-comfyui.aiapp.run', 19616],
-];
+  'staging.aiapp.run',
+  'staging-store.aiapp.run',
+  'staging-dsh.aiapp.run',
+  'staging-auth.aiapp.run',
+  'staging-domon.aiapp.run',
+  'staging-git.aiapp.run',
+  'staging-comfyui.aiapp.run',
+].map((domain, index) => [domain, TEST_PORT_MIN + index]);
 
 const SECURE_HEADERS = {
   'content-type': 'text/html; charset=utf-8',
@@ -136,7 +143,7 @@ function createStubServer(t, preferredPort, options = {}) {
         resolve({ server, port: boundPort, state });
       });
     };
-    tryListen(preferredPort, 19619 - preferredPort);
+    tryListen(preferredPort, TEST_PORT_MAX - preferredPort);
   });
 }
 

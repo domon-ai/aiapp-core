@@ -52,6 +52,23 @@ const CORE_PLAYWRIGHT_SUITES = [
   'tests/hello.e2e.test.ts',
 ];
 
+const ADDITIONAL_NODE_TEST_SUITES = [
+  'scripts/staging-release-readiness.test.mjs',
+  'scripts/staging-smoke-check.test.mjs',
+  'tests/contracts-build-wave2.node.test.ts',
+  'tests/control-entry-admin.node.test.ts',
+  'tests/kernel-admin-digest-boundary.node.test.ts',
+  'tests/launcher-boundaries.node.test.ts',
+  'tests/official-web-offline-r12/offline-safety-config.node.test.ts',
+  'tests/port-band-and-isolation.node.test.ts',
+  'tests/source-hygiene/source-hygiene.test.mjs',
+  'tests/staging-smoke-etag.node.test.ts',
+  'tests/tauri-brand-profile.test.mjs',
+  'tests/write-core-contract-ready.test.mjs',
+];
+
+const ADDITIONAL_TEST_HARNESSES = ['tests/native-r7c/bundle-identity.node.test.ts'];
+
 function parseArgs(argv) {
   let rebuildDist = false;
   let jsonOutput = false;
@@ -74,11 +91,11 @@ function parseArgs(argv) {
   return { rebuildDist, jsonOutput };
 }
 
-function runSubprocess(cmd, args, label) {
+function runSubprocess(cmd, args, label, env = process.env) {
   const result = spawnSync(cmd, args, {
     cwd: REPO_ROOT,
     encoding: 'utf8',
-    env: process.env,
+    env,
     maxBuffer: 20 * 1024 * 1024,
   });
   if (result.error) {
@@ -164,8 +181,12 @@ function checkWorkersDryRun() {
   assert.equal(report.tmpCleaned, true, 'workers dry-run must clean temporary directory');
   runSubprocess(
     process.execPath,
-    ['--test', path.join(REPO_ROOT, 'tests', 'workers-dry-run', 'workers-dry-run.test.mjs')],
-    'node --test tests/workers-dry-run/workers-dry-run.test.mjs',
+    [
+      '--test',
+      '--test-concurrency=1',
+      path.join(REPO_ROOT, 'tests', 'workers-dry-run', 'workers-dry-run.test.mjs'),
+    ],
+    'node --test --test-concurrency=1 tests/workers-dry-run/workers-dry-run.test.mjs',
   );
   return `${report.mode} (${String(report.bundleBytes)} bytes, HTTP ${String(report.healthStatus)}, tmp cleaned)`;
 }
@@ -290,8 +311,12 @@ function checkDistAndExportsParity(rebuildDist) {
 
   runSubprocess(
     process.execPath,
-    ['--test', path.join(REPO_ROOT, 'tests', 'package-exports', 'package-exports.test.mjs')],
-    'node --test tests/package-exports/package-exports.test.mjs',
+    [
+      '--test',
+      '--test-concurrency=1',
+      path.join(REPO_ROOT, 'tests', 'package-exports', 'package-exports.test.mjs'),
+    ],
+    'node --test --test-concurrency=1 tests/package-exports/package-exports.test.mjs',
   );
 
   return `${String(Object.keys(exportsMap).length)} exports verified against fresh dist/ build`;
@@ -423,7 +448,7 @@ async function checkScopedIdPolicy() {
     runSubprocess(
       process.execPath,
       ['--test', scopedPackTest],
-      'node --test tests/pack-candidate-scoped/pack-candidate-scoped.test.mjs',
+      'node --test --test-concurrency=1 tests/pack-candidate-scoped/pack-candidate-scoped.test.mjs',
     );
   }
 
@@ -840,7 +865,7 @@ export function checkHandshakeNoTmpPaths(handshakePath = null) {
   );
 }
 
-function checkPlaywrightDiscovery() {
+function checkNodeTestRunnerBoundaries() {
   runSubprocess(
     process.execPath,
     [
@@ -850,23 +875,41 @@ function checkPlaywrightDiscovery() {
     ],
     'node --test scripts/playwright-discovery.test.mjs',
   );
-  return 'Playwright ignores node:test .test.mjs files';
+  return 'node:test files are excluded from Playwright and have explicit execution entries';
 }
 
 function checkAdditionalNodeTestSuites() {
-  const testFiles = [
-    'tests/source-hygiene/source-hygiene.test.mjs',
-    'tests/tauri-brand-profile.test.mjs',
-    'tests/write-core-contract-ready.test.mjs',
-  ];
-  for (const relPath of testFiles) {
+  const env = { ...process.env };
+  const configuredPortBand = [
+    env.AIAPP_TEST_PORT_BAND,
+    env.AIAPP_TEST_PORT_MIN,
+    env.AIAPP_TEST_PORT_MAX,
+  ].some((value) => value?.trim());
+  if (!configuredPortBand) env.AIAPP_TEST_PORT_BAND = '19900-19909';
+  for (const relPath of ADDITIONAL_NODE_TEST_SUITES) {
+    const isTypeScript = relPath.endsWith('.ts');
+    const args = isTypeScript
+      ? ['--import', 'tsx', '--test', '--test-concurrency=1', path.join(REPO_ROOT, relPath)]
+      : ['--test', '--test-concurrency=1', path.join(REPO_ROOT, relPath)];
+    const command = isTypeScript
+      ? `node --import tsx --test --test-concurrency=1 ${relPath}`
+      : `node --test --test-concurrency=1 ${relPath}`;
     runSubprocess(
       process.execPath,
-      ['--test', '--test-concurrency=1', path.join(REPO_ROOT, relPath)],
-      `node --test ${relPath}`,
+      args,
+      command,
+      env,
     );
   }
-  return `${String(testFiles.length)} additional node:test suites passed`;
+  for (const relPath of ADDITIONAL_TEST_HARNESSES) {
+    runSubprocess(
+      process.execPath,
+      ['--import', 'tsx', path.join(REPO_ROOT, relPath)],
+      `node --import tsx ${relPath}`,
+      env,
+    );
+  }
+  return `${String(ADDITIONAL_NODE_TEST_SUITES.length)} additional node:test suites and ${String(ADDITIONAL_TEST_HARNESSES.length)} assertion harness passed`;
 }
 
 function checkCoreAndRegressionSuites() {
@@ -895,7 +938,7 @@ async function main() {
     { id: 'staging-topology-contract', run: () => checkStagingTopologyAndContract() },
     { id: 'staging-audit-z-repos', run: () => checkStagingAuditZRepos() },
     { id: 'handshake-no-tmp-paths', run: () => checkHandshakeNoTmpPaths() },
-    { id: 'playwright-discovery', run: () => checkPlaywrightDiscovery() },
+    { id: 'playwright-discovery', run: () => checkNodeTestRunnerBoundaries() },
     { id: 'additional-node-test-suites', run: () => checkAdditionalNodeTestSuites() },
     { id: 'core-regression-suites', run: () => checkCoreAndRegressionSuites() },
   ];

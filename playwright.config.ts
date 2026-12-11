@@ -6,7 +6,7 @@ import { defineConfig } from '@playwright/test';
 // - failure artifacts (traces/screenshots) are written outside the repo
 export default defineConfig({
   testDir: 'tests',
-  testIgnore: '**/*.test.mjs',
+  testIgnore: ['**/*.test.mjs', '**/*.node.test.ts'],
   workers: 1,
   fullyParallel: false,
   forbidOnly: true,
