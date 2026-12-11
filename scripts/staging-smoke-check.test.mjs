@@ -26,7 +26,7 @@ const DISCOVERY_PATH = '/.well-known/oauth-authorization-server/api/auth';
 const PORT_BAND = /^\s*(\d+)\s*[-:]\s*(\d+)\s*$/.exec(process.env.AIAPP_TEST_PORT_BAND ?? '19610-19619');
 const TEST_PORT_MIN = Number(PORT_BAND?.[1]);
 const TEST_PORT_MAX = Number(PORT_BAND?.[2]);
-if (!Number.isInteger(TEST_PORT_MIN) || !Number.isInteger(TEST_PORT_MAX) || TEST_PORT_MAX - TEST_PORT_MIN < 6) {
+if (!Number.isSafeInteger(TEST_PORT_MIN) || !Number.isSafeInteger(TEST_PORT_MAX) || TEST_PORT_MAX - TEST_PORT_MIN < 6) {
   throw new RangeError('AIAPP_TEST_PORT_BAND must provide at least seven valid consecutive ports');
 }
 
