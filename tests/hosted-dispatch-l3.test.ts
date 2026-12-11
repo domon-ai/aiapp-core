@@ -220,15 +220,24 @@ async function requestHosted(
   });
 }
 
-function parseRefusalBody(body: string): { readonly outcome: string; readonly code: string } {
+function parseRefusalBody(body: string): {
+  readonly outcome: string;
+  readonly code: string;
+  readonly detail: string;
+} {
   const parsed: unknown = parseSafeJson(body);
   if (!isRecordValue(parsed)) {
     throw new TypeError(`Refusal body is not an object: ${body}`);
   }
-  if (typeof parsed['outcome'] !== 'string' || typeof parsed['code'] !== 'string') {
-    throw new TypeError(`Refusal body lacks outcome/code: ${body}`);
+  if (
+    typeof parsed['outcome'] !== 'string' ||
+    typeof parsed['code'] !== 'string' ||
+    typeof parsed['detail'] !== 'string'
+  ) {
+    throw new TypeError(`Refusal body lacks outcome/code/detail: ${body}`);
   }
-  return { outcome: parsed['outcome'], code: parsed['code'] };
+  expect(Object.keys(parsed).sort()).toEqual(['code', 'detail', 'outcome']);
+  return { outcome: parsed['outcome'], code: parsed['code'], detail: parsed['detail'] };
 }
 
 function parseTestR2Bucket(value: unknown): R2BucketLike {
@@ -478,6 +487,7 @@ test('hosted dispatch refuses consent, release-pin, and capability failures thro
     expect(parseRefusalBody(await consentMismatch.text())).toEqual({
       outcome: 'refuse',
       code: 'isolate-consent-token-mismatch',
+      detail: `consent token does not reproduce the domain-separated binding for (${PLUGIN_ID}, ${host.digest})`,
     });
 
     const unpinnedDigest = sha256Digest(new TextEncoder().encode('not-the-release-host-module\n'));
@@ -486,6 +496,7 @@ test('hosted dispatch refuses consent, release-pin, and capability failures thro
     expect(parseRefusalBody(await unpinned.text())).toEqual({
       outcome: 'refuse',
       code: 'artifact-digest-pin-mismatch',
+      detail: `attested artifact digest ${host.digest} does not match the pinned digest ${unpinnedDigest} — the loaded isolate is not the consented artifact`,
     });
 
     const capability = await postDispatch(
@@ -495,6 +506,7 @@ test('hosted dispatch refuses consent, release-pin, and capability failures thro
     expect(parseRefusalBody(await capability.text())).toEqual({
       outcome: 'refuse',
       code: 'capability-not-declared',
+      detail: 'requested capability "appdata" is outside the declared set ["secrets"]',
     });
 
     const malformed = await postDispatch('{"handle": broken');
@@ -680,11 +692,10 @@ test('dispatch face fails closed on bad documents, unknown origins, catalog outa
   expect(missingArtifact.status).toBe(503);
   expect(loaderCalls).toHaveLength(0);
 
+  const driftedModuleText = 'export default { async fetch() { return new Response("drifted"); } };\n';
   const driftedArtifacts = {
     async loadArtifact(digest: string): Promise<Uint8Array | null> {
-      return digest === host.digest
-        ? new TextEncoder().encode('export default { async fetch() { return new Response("drifted"); } };\n')
-        : null;
+      return digest === host.digest ? new TextEncoder().encode(driftedModuleText) : null;
     },
   };
   const drifted = await handleHostedDispatchRequest({
@@ -696,9 +707,11 @@ test('dispatch face fails closed on bad documents, unknown origins, catalog outa
     loader: makeFakeLoader(loaderCalls),
   });
   expect(drifted.status).toBe(403);
-  expect(parseRefusalBody(new TextDecoder().decode(drifted.body ?? new Uint8Array()))).toEqual({
+  const driftedRefusal = parseRefusalBody(new TextDecoder().decode(drifted.body ?? new Uint8Array()));
+  expect(driftedRefusal).toEqual({
     outcome: 'refuse',
     code: 'artifact-digest-pin-mismatch',
+    detail: `attested artifact digest sha256:${createHash('sha256').update(driftedModuleText).digest('hex')} does not match the pinned digest ${host.digest} — the loaded isolate is not the consented artifact`,
   });
 
   loaderCalls.length = 0;
