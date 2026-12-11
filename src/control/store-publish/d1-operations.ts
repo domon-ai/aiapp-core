@@ -544,6 +544,8 @@ export async function d1StorePublishActivate(
     outcomes = await db.batch(statements);
   } catch (error) {
     if (isFirstPublish && bindStatements.length > 0 && isEntryBindingUniqueViolation(error)) {
+      const committedReplay = await readPublishReplay(db, input, requestHash);
+      if (committedReplay !== null) return committedReplay;
       throw await classifyFirstPublishBindingRace(db, input, bindStatements);
     }
     throw error;

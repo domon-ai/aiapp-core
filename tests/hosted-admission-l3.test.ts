@@ -19,7 +19,7 @@ import {
   rollbackHostedReleaseInD1,
 } from '../src/control/store-publish/hosted-admission.js';
 import { loadHostedCandidateWorkDir } from '../src/control/store-publish/hosted-workdir-loader.js';
-import { ReleaseGenerationConflict } from '../src/control/store-publish/types.js';
+import { CandidateValidationError, ReleaseGenerationConflict } from '../src/control/store-publish/types.js';
 import {
   type D1DatabaseLike,
   type D1PreparedStatementLike,
@@ -590,6 +590,25 @@ test('hosted admission coordinates D1 and R2 through live Worker publish, rollba
       lock: loadedBuiltCandidate.lock,
       artifactMap: loadedBuiltCandidate.artifacts,
     };
+    let lockDigestError: unknown;
+    try {
+      await admitHostedCandidateToD1AndR2(
+        admissionInput(
+          { ...gen1, releaseId: digestOf('wrong-lock-digest') },
+          db,
+          bucket,
+          'publish-lock-digest-mismatch',
+          0,
+        ),
+      );
+    } catch (error) {
+      lockDigestError = error;
+    }
+    expect(lockDigestError).toBeInstanceOf(CandidateValidationError);
+    if (lockDigestError instanceof CandidateValidationError) {
+      expect(lockDigestError.failStages).toEqual(['lock-digest-mismatch']);
+    }
+
     const gen2 = makeCandidate('two');
     const firstPublish = await admitHostedCandidateToD1AndR2(
       admissionInput(gen1, db, bucket, 'publish-gen-1', 0),
