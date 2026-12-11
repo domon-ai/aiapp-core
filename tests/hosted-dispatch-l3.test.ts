@@ -962,3 +962,39 @@ test('a dispatch body over the worker shell byte budget is refused without dispa
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('a dispatch body with no declared length is measured by its accumulated bytes', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'aiapp-hosted-dispatch-bodystream-'));
+  let stack: DispatchMiniflare | undefined;
+  try {
+    const candidate = makeHostCandidate();
+    stack = await startDispatchMiniflare(root, 'bodystream', candidate);
+    const host = hostArtifactOf(candidate);
+    const budget = 1024 * 1024;
+    const documentWithPad = (padLength: number): string =>
+      JSON.stringify(dispatchDocument(host.digest, { input: { ping: 1, pad: 'x'.repeat(padLength) } }));
+    const post = (body: string): Promise<Response> =>
+      requestHosted(stack!.miniflare, 'demo.aiapp.run', '/host', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+      });
+    const paddedLength = budget - documentWithPad(0).length;
+    expect(documentWithPad(paddedLength).length).toBe(budget);
+
+    const atBudget = await post(documentWithPad(paddedLength));
+    expect(atBudget.status).toBe(200);
+    expect(parseSafeJson(await atBudget.text())).toEqual({
+      echo: { ping: 1, pad: 'x'.repeat(paddedLength) },
+      service: '/echo',
+    });
+
+    const oneOver = await post(documentWithPad(paddedLength + 1));
+    expect(oneOver.status).toBe(413);
+    expectBaselineSecurityHeaders(oneOver.headers);
+    expect(await oneOver.text()).toBe('aiapp-core: dispatch request too large\n');
+  } finally {
+    await stack?.miniflare.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
