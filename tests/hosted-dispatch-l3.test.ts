@@ -740,3 +740,54 @@ test('dispatch judgments run before any isolate load when the catalog flags revo
   expect(new TextDecoder().decode(response.body ?? new Uint8Array())).toBe('aiapp-core: dispatch revoked\n');
   expect(loaderCalls).toHaveLength(0);
 });
+
+test('the loader seam confines the dispatched isolate to an empty env, no outbound, the requested limits, and the pinned module', async () => {
+  const candidate = makeHostCandidate();
+  const host = hostArtifactOf(candidate);
+  const requestedLimits = { cpuMs: 100, subRequests: 5 };
+  const workerConfigs: HostedLoaderWorkerConfig[] = [];
+  const recordingLoader: HostedLoaderBinding = {
+    async get(key, factory) {
+      workerConfigs.push(await factory({}));
+      return {
+        getEntrypoint: () => ({
+          fetch: async () => new Response(JSON.stringify({ loaded: key }), { status: 200 }),
+        }),
+      };
+    },
+  };
+
+  const response = await handleHostedDispatchRequest({
+    method: 'POST',
+    url: `${ORIGIN}/host`,
+    bodyText: JSON.stringify(dispatchDocument(host.digest, { limits: requestedLimits })),
+    catalog: {
+      resolveEntry: () => ({
+        status: 'ok' as const,
+        appId: APP_ID,
+        environment: ENVIRONMENT,
+        releaseId: candidate.releaseId,
+        canonicalOrigin: ORIGIN,
+        publicOrigins: [ORIGIN],
+        hostDepsRevoked: false,
+        artifacts: candidate.lock.artifacts,
+      }),
+    },
+    artifacts: { async loadArtifact() { return host.bytes; } },
+    loader: recordingLoader,
+  });
+
+  expect(response.status).toBe(200);
+  expect(workerConfigs).toHaveLength(1);
+  const [config] = workerConfigs;
+  if (config === undefined) throw new Error('the loader seam was never asked for a worker config');
+  expect(config.env).toEqual({});
+  expect(config.globalOutbound).toBeNull();
+  expect(config.limits).toEqual(requestedLimits);
+  expect(config.compatibilityDate).toBe('2026-07-12');
+  expect(config.compatibilityFlags).toEqual(['nodejs_compat']);
+  expect(config.mainModule).toBe('main.js');
+  expect(Object.keys(config.modules)).toEqual(['main.js']);
+  const mainModule = config.modules['main.js'];
+  expect(typeof mainModule === 'string' ? mainModule : mainModule?.js).toBe(new TextDecoder().decode(host.bytes));
+});
