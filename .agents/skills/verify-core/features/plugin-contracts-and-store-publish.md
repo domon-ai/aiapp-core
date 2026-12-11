@@ -1,6 +1,6 @@
 # Plugin contracts and store-publish
 
-Plugin contracts and store-publish verifies the 10-gate `node scripts/check-all.mjs` script covering `tsc --noEmit`, zero hardcoded `/home/` paths, stale `dist/` and `package.json` `exports` parity, offline Workers bundling, canonical scoped ID policy, shared externals deduplication, 6-repo staging topology contract, Z-repo staging drift audit, handshake temporary-worktree path rejection, and the 8 core Playwright suites covering three-layer plugin contracts, scoped packaging, downstream contracts, staging config, `publicPages`, `ZA01` session verification, `store-publish/1`, and `hello` end-to-end behavior.
+Plugin contracts and store-publish verifies the 12-gate `node scripts/check-all.mjs` script covering `tsc --noEmit`, zero hardcoded `/home/` paths, stale `dist/` and `package.json` `exports` parity, offline Workers bundling, canonical scoped ID policy, shared externals deduplication, 6-repo staging topology contract, Z-repo staging drift audit, handshake temporary-worktree path rejection, Playwright ignoring `node:test` `.test.mjs` files, the three `node:test` suites no other gate runs, and the 8 core Playwright suites covering three-layer plugin contracts, scoped packaging, downstream contracts, staging config, `publicPages`, `ZA01` session verification, `store-publish/1`, and `hello` end-to-end behavior.
 
 ## Sub-features
 
@@ -13,6 +13,8 @@ Plugin contracts and store-publish verifies the 10-gate `node scripts/check-all.
 - `staging-topology-contract` validates `buildStagingTopologyArtifact()` and `computeStagingTopologyDigest()` from `dist/control/staging-config.js`, and verifies `/tmp/aiapp-6repo-sync/staging-topology.json` digest parity when the sync artifact is present.
 - `staging-audit-z-repos` invokes `node scripts/audit-6repo-staging.mjs --repos core,gitcell,comfyui --fail-on-drift --json` (auditing only present sibling checkouts in isolated CI where `aiapp-gitcell` and `aiapp-comfyui` are absent, or all three strictly when `AIAPP_REPOS_DIR` is set) and fails if any selected repository or worker reports `drifted`.
 - `handshake-no-tmp-paths` inspects `/tmp/aiapp-6repo-sync/core-contract-ready.json` when present and fails if any field references a temporary `/tmp/` worktree or non-allowlisted `/tmp/` path.
+- `playwright-discovery` runs `node --test scripts/playwright-discovery.test.mjs`: a temporary `node:test` probe written under `tests/` must stay unloaded by `playwright test --list` (`playwright.config.ts` sets `testIgnore: '**/*.test.mjs'`).
+- `additional-node-test-suites` runs the `node:test` suites that Playwright no longer imports and no other gate runs: `node --test tests/source-hygiene/source-hygiene.test.mjs`, `tests/tauri-brand-profile.test.mjs`, and `tests/write-core-contract-ready.test.mjs`.
 - `core-regression-suites` runs `tests/plugin-layers/plugin-layers.contract.test.ts`, `tests/plugin-packaging/plugin-packaging.test.ts`, `tests/downstream-contracts/downstream-contracts.test.ts`, `tests/staging-config/staging-config.test.ts`, `tests/guide-decl-r9/public-pages-contract.test.ts`, `tests/session-verifier-za01/session-verifier.e2e.test.ts`, `tests/store-publish-z19/store-publish.blackbox.test.ts`, and `tests/hello.e2e.test.ts`.
 
 ## How to get to it (user POV)
@@ -29,7 +31,7 @@ Preconditions:
 - No live `verify-core` server is required to run `check`.
 
 - **Run the unified check gate.** Run `.agents/skills/verify-core/scripts/verify-core.mjs check --evidence-dir /tmp/aiapp-core-verify-evidence`. Exit code is `0` and stdout reports `"passed": true`.
-- **Inspect proof.** Read `/tmp/aiapp-core-verify-evidence/core-checks.json`. Confirm `checkAll.exitCode` is `0` and all ten entries in `checkAll.results` (`typecheck`, `no-hardcoded-home-paths`, `dist-exports-parity`, `workers-dry-run`, `scoped-id-policy`, `shared-externals-dedup`, `staging-topology-contract`, `staging-audit-z-repos`, `handshake-no-tmp-paths`, `core-regression-suites`) have `"ok": true`.
+- **Inspect proof.** Read `/tmp/aiapp-core-verify-evidence/core-checks.json`. Confirm `checkAll.exitCode` is `0` and all twelve entries in `checkAll.results` (`typecheck`, `no-hardcoded-home-paths`, `dist-exports-parity`, `workers-dry-run`, `scoped-id-policy`, `shared-externals-dedup`, `staging-topology-contract`, `staging-audit-z-repos`, `handshake-no-tmp-paths`, `playwright-discovery`, `additional-node-test-suites`, `core-regression-suites`) have `"ok": true`.
 
 ## Gotchas
 

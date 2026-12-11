@@ -62,7 +62,7 @@ Every run writes structured JSON receipts to `--evidence-dir` (default `/tmp/aia
 - `static-first-screen.json`: dual-origin status codes, byte equality verdict, `Link` and `Server-Timing` headers, `/sitemap.xml` check, `404` check, and `loaderGets === 0` before any host call.
 - `host-dispatch.json`: `POST /host/greet` response (`pid: "workerd"`, `hostMode: "dsh-plugin"`), `POST /host/unregistered-probe` `404` body, and before/after `/_aiapp/stats` counters.
 - `entry-revocation.json`: `entry-admin revoke` exit status, secondary origin HTTP `410` response, primary origin HTTP `200` response, and read-only `entry-admin list` verification.
-- `core-checks.json`: exact `node scripts/check-all.mjs --json` command, exit code, duration, and per-gate results (`typecheck`, `no-hardcoded-home-paths`, `dist-exports-parity`, `workers-dry-run`, `scoped-id-policy`, `shared-externals-dedup`, `staging-topology-contract`, `staging-audit-z-repos`, `handshake-no-tmp-paths`, `core-regression-suites`).
+- `core-checks.json`: exact `node scripts/check-all.mjs --json` command, exit code, duration, and per-gate results (`typecheck`, `no-hardcoded-home-paths`, `dist-exports-parity`, `workers-dry-run`, `scoped-id-policy`, `shared-externals-dedup`, `staging-topology-contract`, `staging-audit-z-repos`, `handshake-no-tmp-paths`, `playwright-discovery`, `additional-node-test-suites`, `core-regression-suites`).
 
 Proof standards:
 
