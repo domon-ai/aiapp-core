@@ -2,7 +2,7 @@ import * as http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { expect, test } from '@playwright/test';
@@ -730,25 +730,36 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     ).toThrow(/revoked/);
   });
 
-  test('Wave K11: src/build non-template production files have zero bare JSON.parse( and zero unbounded .text()/.json()', () => {
-    const BARE_JSON_PARSE_RE = /\bJSON\.parse\s*\(/;
-    const UNBOUNDED_READ_RE = /\.(?:text|json)\(\s*\)/;
-    const scanBuildFile = (filePath: string, text: string): readonly string[] => {
-      const base = filePath.split('/').pop() ?? '';
-      if (base === 'repro-json.ts' || base === 'module-map.ts') {
-        return [];
+  test('Wave K11: src/build and recursive src/runtime boundary scans reject unregistered JSON and read violations', () => {
+    type Rule = 'bare-json-parse' | 'unbounded-response-read';
+    type Hit = { readonly rule: Rule; readonly line: number; readonly column: number };
+    const scanners: readonly { readonly rule: Rule; readonly pattern: RegExp }[] = [
+      { rule: 'bare-json-parse', pattern: /\bJSON\.parse\s*\(/g },
+      { rule: 'unbounded-response-read', pattern: /\.(?:text|json)\(\s*\)/g },
+    ];
+    const scanText = (text: string): readonly Hit[] => {
+      const hits: Hit[] = [];
+      for (const scanner of scanners) {
+        for (const match of text.matchAll(scanner.pattern)) {
+          const position = match.index ?? 0;
+          const lineStart = text.lastIndexOf('\n', position - 1) + 1;
+          hits.push({
+            rule: scanner.rule,
+            line: text.slice(0, position).split('\n').length,
+            column: position - lineStart + 1,
+          });
+        }
       }
-      const hits: string[] = [];
-      if (BARE_JSON_PARSE_RE.test(text)) hits.push('bare-json-parse');
-      if (UNBOUNDED_READ_RE.test(text)) hits.push('unbounded-response-read');
       return hits;
     };
+    const formatHits = (filePath: string, hits: readonly Hit[]): readonly string[] =>
+      hits.map((hit) => `${filePath}:${String(hit.line)}:${String(hit.column)}:${hit.rule}`);
 
     const tmpFixtureDir = mkdtempSync(join(tmpdir(), 'aiapp-core-k11-scan-'));
     try {
       const badPath = join(tmpFixtureDir, 'bad-build.ts');
       writeFileSync(badPath, 'export async function bad(r: Response) { JSON.parse(await r.text()); }\n', 'utf8');
-      expect(scanBuildFile(badPath, readFileSync(badPath, 'utf8'))).toEqual([
+      expect(scanText(readFileSync(badPath, 'utf8')).map((hit) => hit.rule)).toEqual([
         'bare-json-parse',
         'unbounded-response-read',
       ]);
@@ -761,11 +772,49 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     for (const entry of readdirSync(buildDir, { withFileTypes: true })) {
       if (!entry.isFile() || !entry.name.endsWith('.ts') || entry.name.includes('.test.')) continue;
       const full = join(buildDir, entry.name);
-      const hits = scanBuildFile(full, readFileSync(full, 'utf8'));
+      const base = entry.name;
+      if (base === 'repro-json.ts' || base === 'module-map.ts') continue;
+      const hits = scanText(readFileSync(full, 'utf8'));
       if (hits.length > 0) {
-        violations.push(`${entry.name}: ${hits.join(',')}`);
+        violations.push(...formatHits(`src/build/${entry.name}`, hits));
       }
     }
     expect(violations).toEqual([]);
+
+    const runtimeDir = resolve(dirname(fileURLToPath(import.meta.url)), '../src/runtime');
+    const runtimeViolations: string[] = [];
+    const visitRuntime = (dir: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          visitRuntime(full);
+        } else if (entry.isFile() && entry.name.endsWith('.ts') && !entry.name.includes('.test.')) {
+          const relativePath = relative(runtimeDir, full).replaceAll('\\', '/');
+          runtimeViolations.push(...formatHits(`src/runtime/${relativePath}`, scanText(readFileSync(full, 'utf8'))));
+        }
+      }
+    };
+    visitRuntime(runtimeDir);
+
+    const registeredRuntimeDebt = [
+      'src/runtime/execute.ts:546:29:bare-json-parse',
+      'src/runtime/execute.ts:734:32:bare-json-parse',
+      'src/runtime/execute.ts:972:22:bare-json-parse',
+      'src/runtime/identity.ts:104:14:bare-json-parse',
+      'src/runtime/loader/index.ts:379:26:unbounded-response-read',
+      'src/runtime/loader/index.ts:656:23:unbounded-response-read',
+      'src/runtime/loader/index.ts:1043:63:unbounded-response-read',
+      'src/runtime/loader/module-graph.ts:175:24:unbounded-response-read',
+      'src/runtime/loader/module-graph.ts:186:26:bare-json-parse',
+      'src/runtime/loader/module-graph.ts:581:24:unbounded-response-read',
+      'src/runtime/loader/module-graph.ts:592:26:bare-json-parse',
+      'src/runtime/loader/module-graph.ts:604:24:bare-json-parse',
+      'src/runtime/loader/module-graph.ts:616:25:bare-json-parse',
+      'src/runtime/server.ts:250:14:bare-json-parse',
+      'src/runtime/server.ts:1889:14:bare-json-parse',
+      'src/runtime/server.ts:2614:29:bare-json-parse',
+      'src/runtime/server.ts:2919:54:bare-json-parse',
+    ];
+    expect(runtimeViolations.sort()).toEqual(registeredRuntimeDebt.sort());
   });
 });
