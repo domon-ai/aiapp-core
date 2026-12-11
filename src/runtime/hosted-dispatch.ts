@@ -1,24 +1,8 @@
-// Hosted dispatch face: POST /host on the hosted entry dispatches a
-// caller-supplied document through the isolate-dispatcher judgment sequence
-// (parse -> consent -> capabilities -> loader.get -> digest pin -> fetch) with
-// the real `env.LOADER` Dynamic Worker Loader binding. Pure Web APIs — no node
+// Hosted dispatch face: POST /host dispatches the active release's single
+// `host-module` artifact through the isolate-dispatcher judgment sequence over
+// the `env.LOADER` Dynamic Worker Loader binding. Pure Web APIs — no node
 // builtins — so the module bundles into the hosted Worker next to the static
 // face (src/runtime/hosted-entry.ts).
-//
-// Fail-closed posture, layered on top of the dispatcher's own verdicts:
-// - The loader seam binds ONLY the active release's single `host-module` lock
-//   artifact; a handle naming any other digest never sees those bytes and is
-//   refused by the dispatcher's digest-pin judgment (`artifact-digest-pin-
-//   mismatch`), so a caller cannot self-consent code the release does not pin.
-// - A release whose host-scope export dependency is revoked (`hostDepsRevoked`)
-//   answers 410 before any loader call; the flag is dependency-derived, so the
-//   same request recovers once the dependency is live again.
-// - The loader seam attests the SHA-256 of the exact main-module text handed to
-//   `env.LOADER`; the dispatcher's digest-pin judgment compares it with the
-//   handle. Artifact bytes missing or not valid UTF-8 refuse the load (503).
-// - Malformed documents and grammar refusals answer 400 with a constant body;
-//   dispatcher refusals pass through as the shared verdict JSON with their own
-//   status; loader/time/execution failures answer 503 without internal detail.
 import { ContractError } from '../contracts/errors.js';
 import { canonicalJson, sha256Hex } from '../contracts/hash.js';
 import { parseSafeJson } from '../contracts/safe-json.js';
