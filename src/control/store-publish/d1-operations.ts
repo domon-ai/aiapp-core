@@ -172,6 +172,49 @@ function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * True for the one batch failure a concurrent first-publish loser can produce:
+ * its entry-binding insert (armed by the winner's post-CAS pointer state)
+ * collides on the `entries.origin` primary key. D1 surfaces this only as
+ * message text, so the match is on the constraint report; every other failure
+ * propagates unchanged.
+ */
+function isEntryBindingUniqueViolation(error: unknown): boolean {
+  return error instanceof Error && error.message.includes('UNIQUE constraint failed: entries.origin');
+}
+
+/**
+ * Classify a lost first-publish binding race against the committed state (the
+ * failed batch rolled back, so this reads only winner rows): an origin bound
+ * by a different app/environment is the scope gate losing its race, and
+ * otherwise the caller's expectedGeneration has been superseded — the same
+ * typed `ReleaseGenerationConflict` a retried operation with the stale
+ * generation receives from the CAS branch.
+ */
+async function classifyFirstPublishBindingRace(
+  db: D1DatabaseLike,
+  input: D1StorePublishActivateInput,
+  bindStatements: Array<{ origin: string; isCanonical: number }>,
+): Promise<never> {
+  for (const bind of bindStatements) {
+    const owner = await db.prepare(ENTRY_BINDING_OWNER_SQL).bind(bind.origin).first();
+    if (owner !== null && (owner['appId'] !== input.appId || owner['environment'] !== input.environment)) {
+      throw new ScopeViolation(
+        'origin',
+        `${OPERATION_NAME}: origin "${bind.origin}" is already bound to (${String(owner['appId'])}, ${String(owner['environment'])}), not (${input.appId}, ${input.environment}) (a concurrent first publish bound it first)`,
+      );
+    }
+  }
+  const current = await db.prepare(ENV_SELECT_SQL).bind(input.appId, input.environment).first();
+  if (current !== null) {
+    throw new ReleaseGenerationConflict(
+      readGeneration(current, 'releaseGeneration'),
+      readNullableString(current, 'activeReleaseId'),
+    );
+  }
+  throw new ContractError(`${OPERATION_NAME}: entry binding raced but no committed catalog state could classify it`);
+}
+
 function ledgerSummary(row: LedgerRow): OperationLedgerSummary {
   let origin: string | null = null;
   let activatedAt: string | null = null;
@@ -486,7 +529,15 @@ export async function d1StorePublishActivate(
     );
   statements.push(ledgerStatement);
 
-  const outcomes = await db.batch(statements);
+  let outcomes: Array<{ meta: { changes: number } }>;
+  try {
+    outcomes = await db.batch(statements);
+  } catch (error) {
+    if (isFirstPublish && bindStatements.length > 0 && isEntryBindingUniqueViolation(error)) {
+      throw await classifyFirstPublishBindingRace(db, input, bindStatements);
+    }
+    throw error;
+  }
   const casChanges = outcomes[0]?.meta.changes ?? 0;
   const ledgerChanges = outcomes[outcomes.length - 1]?.meta.changes ?? 0;
   if (casChanges !== 1) {

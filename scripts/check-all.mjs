@@ -46,6 +46,8 @@ const CORE_PLAYWRIGHT_SUITES = [
   'tests/session-verifier-za01/session-verifier.e2e.test.ts',
   'tests/store-publish-z19/store-publish.blackbox.test.ts',
   'tests/hosted-admit-cli.test.ts',
+  'tests/hosted-admission-concurrency.test.ts',
+  'tests/contracts-validate-normalization.test.ts',
   'tests/tauri-updater-sign-cli.test.ts',
   'tests/hello.e2e.test.ts',
 ];

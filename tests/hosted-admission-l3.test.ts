@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
+import { pickPort } from './helpers/pickPort.js';
 
 import { digestOf, digestOfJson, parseCompositionLock, type Digest } from '../src/contracts/index.js';
 import type { CompositionLock } from '../src/contracts/types.js';
@@ -29,7 +30,6 @@ import type { R2BucketLike, R2PutOptionsLike, R2ObjectBodyLike } from '../src/ru
 const ORIGIN = 'https://demo.aiapp.run';
 const APP_ID = 'demo';
 const ENVIRONMENT = 'local';
-const MINIFLARE_PORT = 19953;
 const COMPATIBILITY_DATE = '2026-07-12';
 
 interface CandidateArtifact {
@@ -372,14 +372,14 @@ async function bundleWorker(outDir: string): Promise<{ workerPath: string; nodeS
   return { workerPath: join(outDir, 'worker.js'), nodeSpecifiers };
 }
 
-function createMiniflare(workerPath: string, setup: MiniflareSetup): Miniflare {
+async function createMiniflare(workerPath: string, setup: MiniflareSetup): Promise<Miniflare> {
   return new Miniflare({
     modules: true,
     modulesRoot: dirname(workerPath),
     scriptPath: workerPath,
     compatibilityDate: COMPATIBILITY_DATE,
     host: '127.0.0.1',
-    port: MINIFLARE_PORT,
+    port: await pickPort(),
     d1Databases: { CATALOG_DB: 'hosted-admission-l3-catalog' },
     r2Buckets: { ARTIFACTS_BUCKET: 'hosted-admission-l3-artifacts' },
     d1Persist: setup.d1Persist,
@@ -394,11 +394,11 @@ async function requestHostedEntry(
   method = 'GET',
 ): Promise<Response> {
   return new Promise((resolve, reject) => {
-    void miniflare.ready.then(() => {
+    void miniflare.ready.then((bound) => {
       const outgoing = httpRequest(
         {
           hostname: '127.0.0.1',
-          port: MINIFLARE_PORT,
+          port: Number(bound.port),
           path: pathname,
           method,
           headers: { host: hostHeader },
@@ -470,7 +470,7 @@ test('hosted admission coordinates D1 and R2 through live Worker publish, rollba
     const bundle = await bundleWorker(join(root, 'bundle'));
     expect(bundle.nodeSpecifiers).toEqual([]);
 
-    miniflare = createMiniflare(bundle.workerPath, {
+    miniflare = await createMiniflare(bundle.workerPath, {
       d1Persist: join(root, 'd1'),
       r2Persist: join(root, 'r2'),
     });

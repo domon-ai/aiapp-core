@@ -8,6 +8,8 @@ import { Miniflare } from 'miniflare';
 import { buildApp } from '../src/build/index.js';
 import { digestOf } from '../src/contracts/hash.js';
 import { digestOfJson } from '../src/contracts/index.js';
+import { pickPort } from './helpers/pickPort.js';
+import { parseSafeJson } from '../hosts/tauri/contracts/safe-json.js';
 
 const ORIGIN = 'https://demo.aiapp.run';
 const APP_ID = 'demo';
@@ -34,14 +36,14 @@ function runCli(args: readonly string[]): CliRun {
     cwd: REPOSITORY_ROOT,
     encoding: 'utf8',
     timeout: 60_000,
-    env: { ...process.env, AIAPP_TEST_PORT_BAND: '19940-19954' },
+    env: process.env,
   });
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
 function parseOutput(run: CliRun): unknown {
   try {
-    return JSON.parse(run.stdout.trim());
+    return parseSafeJson(run.stdout.trim());
   } catch {
     throw new Error(`Hosted admission CLI did not return JSON: ${run.stderr}`);
   }
@@ -334,6 +336,27 @@ test('hosted admission CLI verifies candidates and runs local D1 plus R2 publish
       releases: [{ releaseId: candidateOne.releaseId, revoked: false }],
     });
 
+    const staleGenerationAdmission = expectCliFailure([
+      'admit',
+      '--work-dir',
+      candidateOne.candidateDir,
+      '--config',
+      configPath,
+      '--operation-id',
+      'publish-stale-generation',
+      '--expected-generation',
+      '0',
+      '--local-persist',
+      localPersist,
+    ]);
+    expect(staleGenerationAdmission.receipt).toEqual({
+      ok: false,
+      error: 'release-generation-conflict',
+      message: 'Expected generation does not match the catalog.',
+    });
+    expect(staleGenerationAdmission.run.stdout).not.toContain('UNIQUE');
+    expect(staleGenerationAdmission.run.stdout).not.toContain('D1_ERROR');
+
     writeScopeConfig(configPath, workRoot, candidateTwo.releaseId);
     const secondAdmission = expectCliSuccess([
       'admit',
@@ -436,7 +459,7 @@ test('hosted admission CLI verifies candidates and runs local D1 plus R2 publish
       script: 'export default { fetch() { return new Response(null, { status: 204 }); } };',
       compatibilityDate: '2026-07-12',
       host: '127.0.0.1',
-      port: 19941,
+      port: await pickPort(),
       d1Databases: { CATALOG_DB: 'hosted-admit-catalog' },
       d1Persist: join(localPersist, 'd1'),
     });

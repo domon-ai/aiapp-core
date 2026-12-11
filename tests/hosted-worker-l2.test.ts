@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
+import { pickPort } from './helpers/pickPort.js';
 
 import { canonicalJson, digestOfJson, parseCompositionLock } from '../src/contracts/index.js';
 import type { CompositionLock } from '../src/contracts/types.js';
@@ -20,7 +21,6 @@ import type { R2BucketLike } from '../src/runtime/r2-artifacts.js';
 const ORIGIN = 'https://demo.aiapp.run';
 const APP_ID = 'demo';
 const ENVIRONMENT = 'local';
-const MINIFLARE_PORT = 19954;
 const COMPATIBILITY_DATE = '2026-07-12';
 
 interface CandidateArtifact {
@@ -112,14 +112,14 @@ async function bundleWorker(outDir: string): Promise<{ workerPath: string; nodeS
   return { workerPath: join(outDir, 'worker.js'), nodeSpecifiers };
 }
 
-function createMiniflare(workerPath: string, setup: MiniflareSetup): Miniflare {
+async function createMiniflare(workerPath: string, setup: MiniflareSetup): Promise<Miniflare> {
   const options = {
     modules: true,
     modulesRoot: dirname(workerPath),
     scriptPath: workerPath,
     compatibilityDate: COMPATIBILITY_DATE,
     host: '127.0.0.1',
-    port: MINIFLARE_PORT,
+    port: await pickPort(),
     ...(setup.bindingSet === 'both' || setup.bindingSet === 'd1'
       ? { d1Databases: { CATALOG_DB: 'hosted-worker-l2-catalog' } }
       : {}),
@@ -140,11 +140,11 @@ async function requestHostedEntry(
   options: { readonly method?: string; readonly headers?: Record<string, string> } = {},
 ): Promise<Response> {
   return new Promise((resolve, reject) => {
-    void miniflare.ready.then(() => {
+    void miniflare.ready.then((bound) => {
       const outgoing = httpRequest(
         {
           hostname: '127.0.0.1',
-          port: MINIFLARE_PORT,
+          port: Number(bound.port),
           path: pathname,
           method: options.method ?? 'GET',
           headers: { ...options.headers, host: hostHeader },
@@ -340,7 +340,7 @@ test('hosted Worker serves local D1/R2 releases and rejects invalid origins and 
     const bundle = await bundleWorker(join(root, 'bundle'));
     expect(bundle.nodeSpecifiers).toEqual([]);
 
-    miniflare = createMiniflare(bundle.workerPath, { bindingSet: 'both', d1Persist, r2Persist });
+    miniflare = await createMiniflare(bundle.workerPath, { bindingSet: 'both', d1Persist, r2Persist });
     let db = await miniflare.getD1Database('CATALOG_DB');
     const bindings = await miniflare.getBindings();
     const bucket = parseTestR2Bucket(bindings['ARTIFACTS_BUCKET']);
@@ -504,7 +504,7 @@ test('hosted Worker serves local D1/R2 releases and rejects invalid origins and 
 
     await miniflare.dispose();
     miniflare = undefined;
-    wrongSchemeMiniflare = createMiniflare(bundle.workerPath, {
+    wrongSchemeMiniflare = await createMiniflare(bundle.workerPath, {
       bindingSet: 'both',
       d1Persist,
       r2Persist,
@@ -517,7 +517,7 @@ test('hosted Worker serves local D1/R2 releases and rejects invalid origins and 
     await wrongSchemeMiniflare.dispose();
     wrongSchemeMiniflare = undefined;
 
-    miniflare = createMiniflare(bundle.workerPath, { bindingSet: 'both', d1Persist, r2Persist });
+    miniflare = await createMiniflare(bundle.workerPath, { bindingSet: 'both', d1Persist, r2Persist });
     db = await miniflare.getD1Database('CATALOG_DB');
     await db.prepare('UPDATE entries SET revoked = 1 WHERE origin = ?').bind(ORIGIN).run();
     const revokedResponse = await requestHostedEntry(miniflare, 'demo.aiapp.run');
@@ -536,7 +536,7 @@ test('hosted Worker isolates three app catalogs, assets, upgrades, and entry rev
   try {
     const bundle = await bundleWorker(join(root, 'bundle'));
     expect(bundle.nodeSpecifiers).toEqual([]);
-    miniflare = createMiniflare(bundle.workerPath, {
+    miniflare = await createMiniflare(bundle.workerPath, {
       bindingSet: 'both',
       d1Persist: join(root, 'd1'),
       r2Persist: join(root, 'r2'),
@@ -651,7 +651,7 @@ test('hosted Worker missing bindings and internal errors fail closed with baseli
     expect(bundle.nodeSpecifiers).toEqual([]);
 
     for (const bindingSet of ['d1', 'r2'] as const) {
-      const miniflare = createMiniflare(bundle.workerPath, { bindingSet });
+      const miniflare = await createMiniflare(bundle.workerPath, { bindingSet });
       try {
         const response = await miniflare.dispatchFetch('https://demo.aiapp.run/');
         expect(response.status).toBe(503);
@@ -662,7 +662,7 @@ test('hosted Worker missing bindings and internal errors fail closed with baseli
       }
     }
 
-    const miniflare = createMiniflare(bundle.workerPath, {
+    const miniflare = await createMiniflare(bundle.workerPath, {
       bindingSet: 'both',
       envBindings: { HOSTED_FRAME_POLICY_JSON: '{' },
     });
