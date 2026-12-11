@@ -1,6 +1,7 @@
 export const SAFE_JSON_MAX_DEPTH: number;
 export class UnsafeJsonError extends Error {
-  constructor(reason: 'forbidden-key' | 'too-deep');
+  readonly reason: 'duplicate-key' | 'forbidden-key' | 'too-deep';
+  constructor(reason: 'duplicate-key' | 'forbidden-key' | 'too-deep');
 }
 export class ResponseTooLargeError extends Error {
   readonly limitBytes: number;
