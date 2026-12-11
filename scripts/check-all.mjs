@@ -840,6 +840,35 @@ export function checkHandshakeNoTmpPaths(handshakePath = null) {
   );
 }
 
+function checkPlaywrightDiscovery() {
+  runSubprocess(
+    process.execPath,
+    [
+      '--test',
+      '--test-concurrency=1',
+      path.join(REPO_ROOT, 'scripts', 'playwright-discovery.test.mjs'),
+    ],
+    'node --test scripts/playwright-discovery.test.mjs',
+  );
+  return 'Playwright ignores node:test .test.mjs files';
+}
+
+function checkAdditionalNodeTestSuites() {
+  const testFiles = [
+    'tests/source-hygiene/source-hygiene.test.mjs',
+    'tests/tauri-brand-profile.test.mjs',
+    'tests/write-core-contract-ready.test.mjs',
+  ];
+  for (const relPath of testFiles) {
+    runSubprocess(
+      process.execPath,
+      ['--test', '--test-concurrency=1', path.join(REPO_ROOT, relPath)],
+      `node --test ${relPath}`,
+    );
+  }
+  return `${String(testFiles.length)} additional node:test suites passed`;
+}
+
 function checkCoreAndRegressionSuites() {
   const stdout = runSubprocess(
     PLAYWRIGHT_BIN,
@@ -866,6 +895,8 @@ async function main() {
     { id: 'staging-topology-contract', run: () => checkStagingTopologyAndContract() },
     { id: 'staging-audit-z-repos', run: () => checkStagingAuditZRepos() },
     { id: 'handshake-no-tmp-paths', run: () => checkHandshakeNoTmpPaths() },
+    { id: 'playwright-discovery', run: () => checkPlaywrightDiscovery() },
+    { id: 'additional-node-test-suites', run: () => checkAdditionalNodeTestSuites() },
     { id: 'core-regression-suites', run: () => checkCoreAndRegressionSuites() },
   ];
 
