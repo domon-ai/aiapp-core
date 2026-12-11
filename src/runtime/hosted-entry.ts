@@ -130,7 +130,7 @@ function canonicalLinkHeader(canonicalOrigin: string | null, pathname: string): 
  * no userinfo, canonical form. Anything else is simply an origin no entry can
  * ever be registered under, so it answers 404 — it is not an error condition.
  */
-function canonicalRequestOrigin(rawUrl: string): string | null {
+export function canonicalRequestOrigin(rawUrl: string): string | null {
   if (typeof rawUrl !== 'string' || rawUrl.length === 0) return null;
   let url: URL;
   try {

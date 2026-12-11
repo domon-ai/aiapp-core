@@ -1,6 +1,7 @@
 import { parseSafeJson } from '../contracts/safe-json.js';
 import { D1HostedCatalogFace, type D1DatabaseLike } from './d1-catalog.js';
 import { parseFrameEmbeddingPolicy, type FrameEmbeddingPolicy } from './frame-policy.js';
+import { handleHostedDispatchRequest, type HostedLoaderBinding } from './hosted-dispatch.js';
 import { handleHostedRequest, type HostedResponse } from './hosted-entry.js';
 import { BASELINE_SECURITY_HEADERS } from './security-headers.js';
 import { createR2ArtifactFace, type R2BucketLike } from './r2-artifacts.js';
@@ -8,6 +9,7 @@ import { createR2ArtifactFace, type R2BucketLike } from './r2-artifacts.js';
 export interface HostedWorkerEnv {
   readonly CATALOG_DB: D1DatabaseLike;
   readonly ARTIFACTS_BUCKET: R2BucketLike;
+  readonly LOADER?: HostedLoaderBinding;
   readonly HOSTED_ORIGIN_SCHEME?: 'https' | 'http';
   readonly HOSTED_FRAME_POLICY_JSON?: string;
 }
@@ -21,6 +23,7 @@ type HostedOriginScheme = 'https' | 'http';
 type HostedWorkerBindings = {
   readonly catalog: D1DatabaseLike;
   readonly artifacts: R2BucketLike;
+  readonly loader: HostedLoaderBinding | null;
   readonly scheme: HostedOriginScheme;
   readonly framePolicyJson: string | undefined;
 };
@@ -49,11 +52,19 @@ function isR2BucketLike(value: unknown): value is R2BucketLike {
   );
 }
 
+function isHostedLoaderBinding(value: unknown): value is HostedLoaderBinding {
+  if (!isRecord(value)) return false;
+  return typeof value['get'] === 'function';
+}
+
 function parseBindings(value: unknown): HostedWorkerBindings | null {
   if (!isRecord(value)) return null;
   const catalog = value['CATALOG_DB'];
   const artifacts = value['ARTIFACTS_BUCKET'];
   if (!isD1DatabaseLike(catalog) || !isR2BucketLike(artifacts)) return null;
+
+  const loaderInput = value['LOADER'];
+  if (loaderInput !== undefined && !isHostedLoaderBinding(loaderInput)) return null;
 
   const schemeInput = value['HOSTED_ORIGIN_SCHEME'];
   const scheme = schemeInput === undefined ? 'https' : schemeInput;
@@ -65,6 +76,7 @@ function parseBindings(value: unknown): HostedWorkerBindings | null {
   return {
     catalog,
     artifacts,
+    loader: loaderInput === undefined ? null : loaderInput,
     scheme,
     framePolicyJson: framePolicyJsonInput,
   };
@@ -136,6 +148,50 @@ function toResponse(outcome: HostedResponse): Response {
   });
 }
 
+const MAX_DISPATCH_BODY_BYTES = 1024 * 1024;
+const DECLARED_CONTENT_LENGTH_RE = /^\d+$/;
+
+class DispatchBodyTooLargeError extends Error {
+  constructor() {
+    super(`dispatch request body exceeds the ${String(MAX_DISPATCH_BODY_BYTES)} byte limit`);
+    this.name = 'DispatchBodyTooLargeError';
+  }
+}
+
+/**
+ * Stream the dispatch request body under a hard byte budget: the declared
+ * content-length is rejected before buffering, and the accumulated stream size
+ * is checked per chunk so a lying header cannot bypass the cap.
+ */
+async function readBoundedDispatchBody(request: Request): Promise<string> {
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const trimmed = declared.trim();
+    if (!DECLARED_CONTENT_LENGTH_RE.test(trimmed)) {
+      throw new Error('invalid content-length header');
+    }
+    if (Number(trimmed) > MAX_DISPATCH_BODY_BYTES) {
+      throw new DispatchBodyTooLargeError();
+    }
+  }
+  const reader = request.body?.getReader();
+  if (reader === undefined) return '';
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_DISPATCH_BODY_BYTES) {
+      await reader.cancel().catch(() => {});
+      throw new DispatchBodyTooLargeError();
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
 function framePolicyFromBindings(bindings: HostedWorkerBindings): FrameEmbeddingPolicy {
   if (bindings.framePolicyJson === undefined) return parseFrameEmbeddingPolicy(undefined);
   return parseFrameEmbeddingPolicy(parseSafeJson(bindings.framePolicyJson));
@@ -154,6 +210,29 @@ export function createHostedWorkerHandler(options: HostedWorkerHandlerOptions = 
 
       const url = hostedRequestUrl(request, origin);
       if (url === null) return emptySecurityResponse(404);
+
+      if (new URL(url).pathname === '/host') {
+        let bodyText: string | null = null;
+        if (request.method.toUpperCase() === 'POST' && bindings.loader !== null) {
+          try {
+            bodyText = await readBoundedDispatchBody(request);
+          } catch (err) {
+            if (err instanceof DispatchBodyTooLargeError) {
+              return errorSecurityResponse(413, 'aiapp-core: dispatch request too large\n');
+            }
+            return errorSecurityResponse(400, 'aiapp-core: dispatch request rejected\n');
+          }
+        }
+        const outcome = await handleHostedDispatchRequest({
+          method: request.method,
+          url,
+          bodyText,
+          catalog: new D1HostedCatalogFace(bindings.catalog),
+          artifacts: createR2ArtifactFace(bindings.artifacts),
+          loader: bindings.loader,
+        });
+        return toResponse(outcome);
+      }
 
       const framePolicy = options.framePolicy ?? framePolicyFromBindings(bindings);
       const outcome = await handleHostedRequest({
