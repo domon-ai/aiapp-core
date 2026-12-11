@@ -40,6 +40,13 @@ const COMPATIBILITY_DATE = '2026-07-12';
 const CHILD_MODULE_JS =
   'export default { async fetch(request) { const input = await request.json(); return Response.json({ echo: input, service: new URL(request.url).pathname }); } };\n';
 
+function versionedChildModuleJs(version: string): string {
+  return `export default { async fetch() { return Response.json({ version: ${JSON.stringify(version)} }); } };\n`;
+}
+
+const TOKEN_CHILD_MODULE_JS =
+  'let myToken = null; export default { async fetch() { if (myToken === null) myToken = crypto.randomUUID(); return Response.json({ token: myToken }); } };\n';
+
 interface CandidateArtifact {
   readonly role: string;
   readonly digest: string;
@@ -57,12 +64,12 @@ function sha256Digest(bytes: Uint8Array): string {
   return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 }
 
-function makeHostCandidate(): HostCandidate {
+function makeHostCandidate(hostModuleJs: string = CHILD_MODULE_JS): HostCandidate {
   const encoder = new TextEncoder();
   const indexBytes = encoder.encode(
     '<!doctype html><html><body><h1>host-call-release</h1></body></html>\n',
   );
-  const hostBytes = encoder.encode(CHILD_MODULE_JS);
+  const hostBytes = encoder.encode(hostModuleJs);
   const artifacts: CandidateArtifact[] = [
     { role: 'index-html', digest: sha256Digest(indexBytes), mediaType: 'text/html', bytes: indexBytes },
     {
@@ -111,11 +118,15 @@ function expectOkResolution(
   return resolution;
 }
 
-function dispatchDocument(hostDigest: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+function dispatchDocument(
+  hostDigest: string,
+  overrides: Record<string, unknown> = {},
+  handleKey: string = HANDLE_KEY,
+): Record<string, unknown> {
   return {
     pluginId: PLUGIN_ID,
     environment: 'production',
-    handle: { key: HANDLE_KEY, artifactDigest: hostDigest },
+    handle: { key: handleKey, artifactDigest: hostDigest },
     consent: {
       pluginId: PLUGIN_ID,
       artifactDigest: hostDigest,
@@ -282,6 +293,7 @@ async function installHostRelease(
   db: D1DatabaseLike,
   bucket: R2BucketLike,
   candidate: HostCandidate,
+  generation = 1,
 ): Promise<void> {
   const migrationSql = readFileSync(join(process.cwd(), 'db/d1/migrations/0001_hosted_catalog.sql'), 'utf8');
   const statements = migrationSql
@@ -293,7 +305,7 @@ async function installHostRelease(
     await db.prepare(statement).run();
   }
   await db
-    .prepare('INSERT INTO apps(id, name, created_at) VALUES (?, ?, ?)')
+    .prepare('INSERT OR IGNORE INTO apps(id, name, created_at) VALUES (?, ?, ?)')
     .bind(APP_ID, 'Hosted dispatch test', '2026-12-11T00:00:00.000Z')
     .run();
   await db
@@ -317,11 +329,13 @@ async function installHostRelease(
       .run();
   }
   await db
-    .prepare('INSERT INTO app_environments(app_id, environment, active_release_id, release_generation) VALUES (?, ?, ?, 1)')
-    .bind(APP_ID, ENVIRONMENT, candidate.releaseId)
+    .prepare(
+      'INSERT INTO app_environments(app_id, environment, active_release_id, release_generation) VALUES (?, ?, ?, ?) ON CONFLICT(app_id, environment) DO UPDATE SET active_release_id = excluded.active_release_id, release_generation = excluded.release_generation',
+    )
+    .bind(APP_ID, ENVIRONMENT, candidate.releaseId, generation)
     .run();
   await db
-    .prepare('INSERT INTO entries(origin, app_id, environment, revoked, binding_generation, is_canonical, created_at) VALUES (?, ?, ?, 0, 1, 1, ?)')
+    .prepare('INSERT OR IGNORE INTO entries(origin, app_id, environment, revoked, binding_generation, is_canonical, created_at) VALUES (?, ?, ?, 0, 1, 1, ?)')
     .bind(ORIGIN, APP_ID, ENVIRONMENT, '2026-12-11T00:00:02.000Z')
     .run();
   for (const artifact of candidate.artifacts) {
@@ -684,11 +698,27 @@ test('dispatch face fails closed on bad documents, unknown origins, catalog outa
   expectBaselineSecurityHeaders(
     new Headers(Object.entries(dispatched.headers)),
   );
+  const dispatchLimits = { cpuMs: 100, subRequests: 5 };
+  const expectedCacheKey = `aiapp-hosted-dispatch:${createHash('sha256')
+    .update(
+      canonicalJson({
+        schemaVersion: 1,
+        releaseId: candidate.releaseId,
+        moduleDigest: host.digest,
+        compatibilityDate: '2026-07-12',
+        compatibilityFlags: ['nodejs_compat'],
+        mainModule: 'main.js',
+        limits: dispatchLimits,
+        globalOutbound: null,
+      }),
+    )
+    .digest('hex')}`;
   expect(new TextDecoder().decode(dispatched.body ?? new Uint8Array())).toBe(
-    JSON.stringify({ loaded: HANDLE_KEY, saw: canonicalJson({ ping: 1 }) }),
+    JSON.stringify({ loaded: expectedCacheKey, saw: canonicalJson({ ping: 1 }) }),
   );
   expect(loaderCalls).toHaveLength(1);
-  expect(loaderCalls[0]?.key).toBe(HANDLE_KEY);
+  expect(loaderCalls[0]?.key).not.toBe(HANDLE_KEY);
+  expect(loaderCalls[0]?.key).toBe(expectedCacheKey);
   expect(loaderCalls[0]?.mainModuleText).toBe(CHILD_MODULE_JS);
 });
 
@@ -790,4 +820,71 @@ test('the loader seam confines the dispatched isolate to an empty env, no outbou
   expect(Object.keys(config.modules)).toEqual(['main.js']);
   const mainModule = config.modules['main.js'];
   expect(typeof mainModule === 'string' ? mainModule : mainModule?.js).toBe(new TextDecoder().decode(host.bytes));
+});
+
+test('the same caller handle key across releases executes the new release code in workerd', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'aiapp-hosted-dispatch-cache-release-'));
+  let stack: DispatchMiniflare | undefined;
+  try {
+    const release1 = makeHostCandidate(versionedChildModuleJs('first'));
+    stack = await startDispatchMiniflare(root, 'cache-release', release1);
+    const sharedKey = 'aiapp-isolate:shared-caller-key';
+    const postDispatch = async (candidate: HostCandidate): Promise<Response> =>
+      requestHosted(stack!.miniflare, 'demo.aiapp.run', '/host', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(dispatchDocument(hostArtifactOf(candidate).digest, {}, sharedKey)),
+      });
+
+    const first = await postDispatch(release1);
+    expect(first.status).toBe(200);
+    expect(parseSafeJson(await first.text())).toEqual({ version: 'first' });
+
+    const release2 = makeHostCandidate(versionedChildModuleJs('second'));
+    await installHostRelease(stack.db, stack.bucket, release2, 2);
+    expect((await new D1HostedCatalogFace(stack.db).resolveEntry(ORIGIN)).status).toBe('ok');
+
+    const second = await postDispatch(release2);
+    expect(second.status).toBe(200);
+    expect(second.headers.get('x-aiapp-release')).toBe(release2.releaseId);
+    expect(parseSafeJson(await second.text())).toEqual({ version: 'second' });
+  } finally {
+    await stack?.miniflare.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the same release and digest under different limits does not reuse the cached isolate in workerd', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'aiapp-hosted-dispatch-cache-limits-'));
+  let stack: DispatchMiniflare | undefined;
+  try {
+    const candidate = makeHostCandidate(TOKEN_CHILD_MODULE_JS);
+    stack = await startDispatchMiniflare(root, 'cache-limits', candidate);
+    const host = hostArtifactOf(candidate);
+    const dispatchWithLimits = async (limits: { cpuMs: number; subRequests: number }): Promise<string> => {
+      const response = await requestHosted(stack!.miniflare, 'demo.aiapp.run', '/host', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(dispatchDocument(host.digest, { limits })),
+      });
+      expect(response.status).toBe(200);
+      const served: unknown = parseSafeJson(await response.text());
+      if (!isRecordValue(served)) {
+        throw new TypeError(`Dispatch answer is not an object: ${JSON.stringify(served)}`);
+      }
+      const token = served['token'];
+      if (typeof token !== 'string') throw new TypeError('Dispatch answer carries no creation token');
+      return token;
+    };
+
+    const relaxedToken = await dispatchWithLimits({ cpuMs: 100, subRequests: 0 });
+    const tighterToken = await dispatchWithLimits({ cpuMs: 200, subRequests: 5 });
+    expect(tighterToken).not.toBe(relaxedToken);
+
+    const repeatToken = await dispatchWithLimits({ cpuMs: 100, subRequests: 0 });
+    expect(repeatToken).toBe(relaxedToken);
+  } finally {
+    await stack?.miniflare.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

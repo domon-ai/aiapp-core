@@ -20,7 +20,7 @@
 //   dispatcher refusals pass through as the shared verdict JSON with their own
 //   status; loader/time/execution failures answer 503 without internal detail.
 import { ContractError } from '../contracts/errors.js';
-import { sha256Hex } from '../contracts/hash.js';
+import { canonicalJson, sha256Hex } from '../contracts/hash.js';
 import { parseSafeJson } from '../contracts/safe-json.js';
 import {
   createPluginIsolateDispatcher,
@@ -152,22 +152,50 @@ function pinnedHostModuleDigest(artifacts: HostedEntryResolution & { status: 'ok
   return typeof digest === 'string' && SHA256_DIGEST_RE.test(digest) ? digest : null;
 }
 
-function createHostedLoaderPlugin(loader: HostedLoaderBinding): LoaderPlugin {
+/**
+ * The `env.LOADER` Dynamic Worker Loader binding caches isolates by key across
+ * requests and keeps the limits of the first creation, so this key — not the
+ * caller-supplied handle key — decides cross-dispatch reuse. Same key therefore
+ * implies the same releaseId, the same attested module digest, the same
+ * compatibility settings and the same limits; a cache hit can never serve
+ * module bytes other than the ones this config pins.
+ */
+function hostedIsolateCacheKey(
+  releaseId: string,
+  moduleDigest: string,
+  config: HostedLoaderWorkerConfig,
+): string {
+  return `aiapp-hosted-dispatch:${sha256Hex(
+    canonicalJson({
+      schemaVersion: 1,
+      releaseId,
+      moduleDigest,
+      compatibilityDate: config.compatibilityDate,
+      compatibilityFlags: [...config.compatibilityFlags].sort(),
+      mainModule: config.mainModule,
+      limits: { cpuMs: config.limits.cpuMs, subRequests: config.limits.subRequests },
+      globalOutbound: null,
+    }),
+  )}`;
+}
+
+function createHostedLoaderPlugin(loader: HostedLoaderBinding, releaseId: string): LoaderPlugin {
   return {
-    async get(key, makeWorker) {
+    async get(_callerKey, makeWorker) {
       const config = await makeWorker({ plugins: [] });
       const mainModule = config.modules[config.mainModule];
       const mainModuleText = typeof mainModule === 'string' ? mainModule : mainModule?.js;
       if (typeof mainModuleText !== 'string') {
         throw new Error('aiapp-core: isolate load failed');
       }
-      const stub = await loader.get(key, async () => config);
+      const moduleDigest = `sha256:${sha256Hex(mainModuleText)}`;
+      const stub = await loader.get(hostedIsolateCacheKey(releaseId, moduleDigest, config), async () => config);
       if (stub === null) {
         throw new Error('aiapp-core: isolate load failed');
       }
       return {
         entrypoint: { getEntrypoint: () => stub.getEntrypoint() },
-        artifactDigest: `sha256:${sha256Hex(mainModuleText)}`,
+        artifactDigest: moduleDigest,
       };
     },
   };
@@ -227,7 +255,7 @@ export async function handleHostedDispatchRequest(
   }
 
   const dispatcher = createPluginIsolateDispatcher({
-    loader: createHostedLoaderPlugin(input.loader),
+    loader: createHostedLoaderPlugin(input.loader, resolution.releaseId),
     bindWorker: async (_key, _env, policy) => {
       const bytes = await input.artifacts.loadArtifact(hostDigest);
       if (bytes === null) {
