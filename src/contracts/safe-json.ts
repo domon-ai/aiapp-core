@@ -1,6 +1,8 @@
+import { DuplicateJsonObjectKeyError, parseJsonRejectingDuplicateKeys } from './duplicate-json.mjs';
+
 /**
  * Shared JSON boundary for the src tree: every untrusted or on-disk JSON
- * document is parsed here, never with a bare JSON.parse, so
+ * document is parsed here with duplicate-aware JSON parsing, so
  * prototype-pollution keys and unbounded nesting are refused before any field
  * is read. Dependency-free by design so the Worker bundle graph stays free of
  * `node:` imports (the `parseJsonText` choke point in src/build pulls
@@ -11,14 +13,23 @@ export const SAFE_JSON_MAX_DEPTH = 64;
 const FORBIDDEN_JSON_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
 export class UnsafeJsonError extends Error {
-  constructor(reason: 'forbidden-key' | 'too-deep' | 'not-an-object') {
-    super(`unsafe JSON payload: ${reason}`);
+  readonly reason: 'duplicate-key' | 'forbidden-key' | 'too-deep' | 'not-an-object';
+
+  constructor(reason: 'duplicate-key' | 'forbidden-key' | 'too-deep' | 'not-an-object') {
+    super(reason === 'duplicate-key' ? 'unsafe JSON payload: duplicate JSON object key' : `unsafe JSON payload: ${reason}`);
     this.name = 'UnsafeJsonError';
+    this.reason = reason;
   }
 }
 
 export function parseSafeJson(text: string): unknown {
-  const parsed: unknown = JSON.parse(text);
+  let parsed: unknown;
+  try {
+    parsed = parseJsonRejectingDuplicateKeys(text);
+  } catch (error) {
+    if (error instanceof DuplicateJsonObjectKeyError) throw new UnsafeJsonError('duplicate-key');
+    throw error;
+  }
   const pending: Array<{ readonly value: unknown; readonly depth: number }> = [{ value: parsed, depth: 1 }];
   for (;;) {
     const item = pending.pop();

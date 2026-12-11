@@ -11,7 +11,7 @@ import {
   expectString,
   fmt,
 } from '../../../src/contracts/validate.js';
-import { parseSafeJson } from './safe-json.js';
+import { UnsafeJsonError, parseSafeJson } from './safe-json.js';
 
 export const TAURI_UPDATER_FEED_SCHEMA_VERSION = 1 as const;
 
@@ -275,128 +275,18 @@ export function parseTauriUpdaterFeedManifest(
   };
 }
 
-function assertUniqueJsonObjectKeys(raw: string): void {
-  let cursor = 0;
-  const whitespace = new Set([' ', '\t', '\n', '\r']);
-  const skipWhitespace = (): void => {
-    while (cursor < raw.length && whitespace.has(raw[cursor] ?? '')) cursor += 1;
-  };
-  const readString = (): string => {
-    if (raw[cursor] !== '"') throw new ContractError('updater feed manifest: malformed JSON string');
-    cursor += 1;
-    let decoded = '';
-    while (cursor < raw.length) {
-      const character = raw[cursor] ?? '';
-      cursor += 1;
-      if (character === '"') return decoded;
-      if (character === '\\') {
-        const escaped = raw[cursor] ?? '';
-        cursor += 1;
-        switch (escaped) {
-          case '"': decoded += '"'; break;
-          case '\\': decoded += '\\'; break;
-          case '/': decoded += '/'; break;
-          case 'b': decoded += '\b'; break;
-          case 'f': decoded += '\f'; break;
-          case 'n': decoded += '\n'; break;
-          case 'r': decoded += '\r'; break;
-          case 't': decoded += '\t'; break;
-          case 'u': {
-            const hex = raw.slice(cursor, cursor + 4);
-            if (!/^[0-9A-Fa-f]{4}$/.test(hex)) {
-              throw new ContractError('updater feed manifest: malformed JSON unicode escape');
-            }
-            decoded += String.fromCharCode(Number.parseInt(hex, 16));
-            cursor += 4;
-            break;
-          }
-          default:
-            throw new ContractError('updater feed manifest: malformed JSON escape');
-        }
-        continue;
-      }
-      if (character.charCodeAt(0) < 0x20) {
-        throw new ContractError('updater feed manifest: control character in JSON string');
-      }
-      decoded += character;
-    }
-    throw new ContractError('updater feed manifest: unterminated JSON string');
-  };
-  const parseValue = (): void => {
-    skipWhitespace();
-    const next = raw[cursor];
-    if (next === '"') {
-      readString();
-      return;
-    }
-    if (next === '{') {
-      cursor += 1;
-      skipWhitespace();
-      if (raw[cursor] === '}') {
-        cursor += 1;
-        return;
-      }
-      const keys = new Set<string>();
-      for (;;) {
-        skipWhitespace();
-        const key = readString();
-        if (keys.has(key)) throw new ContractError(`updater feed manifest: duplicate JSON object key ${JSON.stringify(key)}`);
-        keys.add(key);
-        skipWhitespace();
-        if (raw[cursor] !== ':') throw new ContractError('updater feed manifest: malformed JSON object');
-        cursor += 1;
-        parseValue();
-        skipWhitespace();
-        if (raw[cursor] === '}') {
-          cursor += 1;
-          return;
-        }
-        if (raw[cursor] !== ',') throw new ContractError('updater feed manifest: malformed JSON object');
-        cursor += 1;
-      }
-    }
-    if (next === '[') {
-      cursor += 1;
-      skipWhitespace();
-      if (raw[cursor] === ']') {
-        cursor += 1;
-        return;
-      }
-      for (;;) {
-        parseValue();
-        skipWhitespace();
-        if (raw[cursor] === ']') {
-          cursor += 1;
-          return;
-        }
-        if (raw[cursor] !== ',') throw new ContractError('updater feed manifest: malformed JSON array');
-        cursor += 1;
-      }
-    }
-    const start = cursor;
-    while (cursor < raw.length) {
-      const character = raw[cursor] ?? '';
-      if (whitespace.has(character) || character === ',' || character === ']' || character === '}') break;
-      cursor += 1;
-    }
-    if (cursor === start) throw new ContractError('updater feed manifest: malformed JSON value');
-  };
-  parseValue();
-  skipWhitespace();
-  if (cursor !== raw.length) throw new ContractError('updater feed manifest: trailing data after JSON value');
-}
-
 export function parseTauriUpdaterFeedManifestJson(
   raw: string,
   options: TauriUpdaterFeedParseOptions,
 ): TauriUpdaterFeedManifest {
   if (typeof raw !== 'string') throw new ContractError('updater feed manifest: expected a JSON string');
-  assertUniqueJsonObjectKeys(raw);
   let parsed: unknown;
   try {
     parsed = parseSafeJson(raw);
-  } catch {
-    throw new ContractError('updater feed manifest: unsafe or malformed JSON document');
+  } catch (error) {
+    const duplicateReason =
+      error instanceof UnsafeJsonError && error.reason === 'duplicate-key' ? `: ${error.message}` : '';
+    throw new ContractError(`updater feed manifest: unsafe or malformed JSON document${duplicateReason}`);
   }
   return parseTauriUpdaterFeedManifest(parsed, options);
 }

@@ -1,11 +1,17 @@
+import {
+  DuplicateJsonObjectKeyError,
+  parseJsonRejectingDuplicateKeys,
+} from '../src/contracts/duplicate-json.mjs';
+
 export const SAFE_JSON_MAX_DEPTH = 64;
 
 const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 export class UnsafeJsonError extends Error {
   constructor(reason) {
-    super(`unsafe JSON payload: ${reason}`);
+    super(reason === 'duplicate-key' ? 'unsafe JSON payload: duplicate JSON object key' : `unsafe JSON payload: ${reason}`);
     this.name = 'UnsafeJsonError';
+    this.reason = reason;
   }
 }
 
@@ -18,7 +24,13 @@ export class ResponseTooLargeError extends Error {
 }
 
 export const parseSafeJson = (text) => {
-  const parsed = JSON.parse(text);
+  let parsed;
+  try {
+    parsed = parseJsonRejectingDuplicateKeys(text);
+  } catch (error) {
+    if (error instanceof DuplicateJsonObjectKeyError) throw new UnsafeJsonError('duplicate-key');
+    throw error;
+  }
   const pending = [{ value: parsed, depth: 1 }];
   for (;;) {
     const item = pending.pop();

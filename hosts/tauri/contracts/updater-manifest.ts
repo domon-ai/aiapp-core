@@ -21,7 +21,7 @@ import { ContractError } from '../../../src/contracts/errors.js';
 import { canonicalJson, digestOfJson } from '../../../src/contracts/hash.js';
 import type { Digest } from '../../../src/contracts/types.js';
 import { parseExactSemverVersion } from '../../../src/contracts/version-range.js';
-import { parseSafeJson } from './safe-json.js';
+import { UnsafeJsonError, parseSafeJson } from './safe-json.js';
 import {
   ID_PATTERN,
   expectCanonicalRelativePath,
@@ -224,7 +224,10 @@ function parseRawDocument(rawDocument: string): unknown {
   }
   try {
     return parseSafeJson(rawDocument);
-  } catch {
+  } catch (error) {
+    if (error instanceof UnsafeJsonError && error.reason === 'duplicate-key') {
+      refuse('malformed-document', `rawDocument: ${error.message}`);
+    }
     const end = firstContainerEndIndex(rawDocument);
     if (end >= 0 && !/^\s*$/.test(rawDocument.slice(end))) {
       refuse(

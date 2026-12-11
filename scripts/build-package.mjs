@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseSafeJson } from './safe-json.mjs';
@@ -59,6 +59,11 @@ execFileSync(TSC_BIN, ['-p', path.join(REPO_ROOT, 'tsconfig.build.json')], {
   cwd: REPO_ROOT,
   stdio: 'inherit',
 });
+
+copyFileSync(
+  path.join(REPO_ROOT, 'src', 'contracts', 'duplicate-json.mjs'),
+  path.join(DIST_DIR, 'contracts', 'duplicate-json.mjs'),
+);
 
 writeFileSync(path.join(DIST_DIR, 'index.js'), ROOT_BARREL, 'utf8');
 writeFileSync(path.join(DIST_DIR, 'index.d.ts'), ROOT_BARREL, 'utf8');

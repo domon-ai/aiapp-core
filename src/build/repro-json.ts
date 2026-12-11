@@ -13,6 +13,7 @@
 //   serializes to identical bytes no matter how the caller's objects were
 //   assembled, which is what makes the committed lock reproducible.
 import { ContractError } from '../contracts/index.js';
+import { parseJsonRejectingDuplicateKeys } from '../contracts/duplicate-json.mjs';
 import { redactHostPaths } from './artifact-hygiene.js';
 
 const POLLUTION_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
@@ -60,7 +61,7 @@ function assertNoPollutionKeys(value: unknown, where: string, file: string, what
 export function parseJsonText(text: string, file: string, what: string): unknown {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = parseJsonRejectingDuplicateKeys(text);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     throw new ContractError(`cannot parse ${what} (${redactHostPaths(file)}) as JSON: ${reason}`);
