@@ -1,6 +1,7 @@
 import { parseSafeJson } from '../contracts/safe-json.js';
 import { D1HostedCatalogFace, type D1DatabaseLike } from './d1-catalog.js';
 import { parseFrameEmbeddingPolicy, type FrameEmbeddingPolicy } from './frame-policy.js';
+import { handleHostedDispatchRequest, type HostedLoaderBinding } from './hosted-dispatch.js';
 import { handleHostedRequest, type HostedResponse } from './hosted-entry.js';
 import { BASELINE_SECURITY_HEADERS } from './security-headers.js';
 import { createR2ArtifactFace, type R2BucketLike } from './r2-artifacts.js';
@@ -8,6 +9,7 @@ import { createR2ArtifactFace, type R2BucketLike } from './r2-artifacts.js';
 export interface HostedWorkerEnv {
   readonly CATALOG_DB: D1DatabaseLike;
   readonly ARTIFACTS_BUCKET: R2BucketLike;
+  readonly LOADER?: HostedLoaderBinding;
   readonly HOSTED_ORIGIN_SCHEME?: 'https' | 'http';
   readonly HOSTED_FRAME_POLICY_JSON?: string;
 }
@@ -21,6 +23,7 @@ type HostedOriginScheme = 'https' | 'http';
 type HostedWorkerBindings = {
   readonly catalog: D1DatabaseLike;
   readonly artifacts: R2BucketLike;
+  readonly loader: HostedLoaderBinding | null;
   readonly scheme: HostedOriginScheme;
   readonly framePolicyJson: string | undefined;
 };
@@ -49,11 +52,19 @@ function isR2BucketLike(value: unknown): value is R2BucketLike {
   );
 }
 
+function isHostedLoaderBinding(value: unknown): value is HostedLoaderBinding {
+  if (!isRecord(value)) return false;
+  return typeof value['get'] === 'function';
+}
+
 function parseBindings(value: unknown): HostedWorkerBindings | null {
   if (!isRecord(value)) return null;
   const catalog = value['CATALOG_DB'];
   const artifacts = value['ARTIFACTS_BUCKET'];
   if (!isD1DatabaseLike(catalog) || !isR2BucketLike(artifacts)) return null;
+
+  const loaderInput = value['LOADER'];
+  if (loaderInput !== undefined && !isHostedLoaderBinding(loaderInput)) return null;
 
   const schemeInput = value['HOSTED_ORIGIN_SCHEME'];
   const scheme = schemeInput === undefined ? 'https' : schemeInput;
@@ -65,6 +76,7 @@ function parseBindings(value: unknown): HostedWorkerBindings | null {
   return {
     catalog,
     artifacts,
+    loader: loaderInput === undefined ? null : loaderInput,
     scheme,
     framePolicyJson: framePolicyJsonInput,
   };
@@ -154,6 +166,18 @@ export function createHostedWorkerHandler(options: HostedWorkerHandlerOptions = 
 
       const url = hostedRequestUrl(request, origin);
       if (url === null) return emptySecurityResponse(404);
+
+      if (new URL(url).pathname === '/host') {
+        const outcome = await handleHostedDispatchRequest({
+          method: request.method,
+          url,
+          bodyText: await request.text(),
+          catalog: new D1HostedCatalogFace(bindings.catalog),
+          artifacts: createR2ArtifactFace(bindings.artifacts),
+          loader: bindings.loader,
+        });
+        return toResponse(outcome);
+      }
 
       const framePolicy = options.framePolicy ?? framePolicyFromBindings(bindings);
       const outcome = await handleHostedRequest({
