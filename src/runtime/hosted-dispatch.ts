@@ -218,11 +218,8 @@ export async function handleHostedDispatchRequest(
   let resolution: HostedEntryResolution;
   try {
     resolution = await input.catalog.resolveEntry(origin);
-  } catch (err) {
-    if (err instanceof HostedCatalogUnavailableError) {
-      return constantTextResponse(503, 'aiapp-core: dispatch unavailable\n');
-    }
-    throw err;
+  } catch {
+    return constantTextResponse(503, 'aiapp-core: dispatch unavailable\n');
   }
   if (resolution.status !== 'ok') {
     return emptyResponse(404);
@@ -237,11 +234,8 @@ export async function handleHostedDispatchRequest(
   let hostDigest: string | null;
   try {
     hostDigest = pinnedHostModuleDigest(resolution);
-  } catch (err) {
-    if (err instanceof HostedCatalogUnavailableError) {
-      return constantTextResponse(503, 'aiapp-core: dispatch unavailable\n');
-    }
-    throw err;
+  } catch {
+    return constantTextResponse(503, 'aiapp-core: dispatch unavailable\n');
   }
   if (hostDigest === null) {
     return emptyResponse(404);

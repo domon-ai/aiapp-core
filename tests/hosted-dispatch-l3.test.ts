@@ -567,6 +567,24 @@ test('dispatch face fails closed on bad documents, unknown origins, catalog outa
     'aiapp-core: dispatch unavailable\n',
   );
 
+  const hostileCatalog = {
+    resolveEntry(): never {
+      throw new TypeError('probe plain error outside the unavailable envelope');
+    },
+  };
+  const plainErrorOutcome = await handleHostedDispatchRequest({
+    method: 'POST',
+    url: `${ORIGIN}/host`,
+    bodyText: JSON.stringify(dispatchDocument(host.digest)),
+    catalog: hostileCatalog,
+    artifacts: { async loadArtifact() { return null; } },
+    loader: makeFakeLoader(loaderCalls),
+  });
+  expect(plainErrorOutcome.status).toBe(503);
+  expect(new TextDecoder().decode(plainErrorOutcome.body ?? new Uint8Array())).toBe(
+    'aiapp-core: dispatch unavailable\n',
+  );
+
   const notFound = await handleHostedDispatchRequest({
     method: 'POST',
     url: 'https://other.aiapp.run/host',
