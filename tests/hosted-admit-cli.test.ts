@@ -9,7 +9,7 @@ import { buildApp } from '../src/build/index.js';
 import { digestOf } from '../src/contracts/hash.js';
 import { digestOfJson } from '../src/contracts/index.js';
 import { pickPort } from './helpers/pickPort.js';
-import { parseSafeJson } from '../hosts/tauri/contracts/safe-json.js';
+import { parseSafeJson } from '../src/contracts/safe-json.js';
 
 const ORIGIN = 'https://demo.aiapp.run';
 const APP_ID = 'demo';

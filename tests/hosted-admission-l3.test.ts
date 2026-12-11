@@ -7,6 +7,7 @@ import { expect, test } from '@playwright/test';
 import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
 import { pickPort } from './helpers/pickPort.js';
+import { parseSafeJson } from '../src/contracts/safe-json.js';
 
 import { digestOf, digestOfJson, parseCompositionLock, type Digest } from '../src/contracts/index.js';
 import type { CompositionLock } from '../src/contracts/types.js';
@@ -547,9 +548,23 @@ test('hosted admission coordinates D1 and R2 through live Worker publish, rollba
       loadBuiltCandidate(tamperedDir, builtCandidateDirectory.workRoot, builtCandidateDirectory.candidate.releaseId),
     ).toThrow();
 
+    const malformedJsonDir = join(builtCandidateDirectory.workRoot, 'malformed-json');
+    copyCandidateDirectory(builtCandidateDirectory.candidateDir, malformedJsonDir);
+    writeFileSync(join(malformedJsonDir, 'candidate.json'), '{"schema":');
+    expect(() =>
+      loadBuiltCandidate(malformedJsonDir, builtCandidateDirectory.workRoot, builtCandidateDirectory.candidate.releaseId),
+    ).toThrow(/candidate\.json is not valid JSON/);
+
+    const pollutionKeyDir = join(builtCandidateDirectory.workRoot, 'pollution-key');
+    copyCandidateDirectory(builtCandidateDirectory.candidateDir, pollutionKeyDir);
+    writeFileSync(join(pollutionKeyDir, 'candidate.json'), '{"schema":"app-candidate.v1","__proto__":{}}');
+    expect(() =>
+      loadBuiltCandidate(pollutionKeyDir, builtCandidateDirectory.workRoot, builtCandidateDirectory.candidate.releaseId),
+    ).toThrow(/candidate\.json is not valid JSON/);
+
     const mismatchedLockDigestDir = join(builtCandidateDirectory.workRoot, 'mismatched-lock-digest');
     copyCandidateDirectory(builtCandidateDirectory.candidateDir, mismatchedLockDigestDir);
-    const rawManifest: unknown = JSON.parse(readFileSync(join(mismatchedLockDigestDir, 'candidate.json'), 'utf8'));
+    const rawManifest: unknown = parseSafeJson(readFileSync(join(mismatchedLockDigestDir, 'candidate.json'), 'utf8'));
     if (!isRecord(rawManifest)) throw new Error('Built candidate manifest is not an object');
     writeFileSync(
       join(mismatchedLockDigestDir, 'candidate.json'),

@@ -2,6 +2,7 @@
 import { mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseSafeJson } from './safe-json.mjs';
 import { Miniflare } from 'miniflare';
 import type { D1DatabaseLike, D1PreparedStatementLike } from '../src/runtime/d1-catalog.js';
 import { isCanonicalBareHttpOrigin } from '../src/runtime/catalog-contract.js';
@@ -284,7 +285,7 @@ function readHostedAdmitConfig(configPath: string): HostedAdmitConfig {
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawText);
+    parsed = parseSafeJson(rawText);
   } catch {
     return failConfig();
   }

@@ -662,19 +662,21 @@ test('hosted Worker missing bindings and internal errors fail closed with baseli
       }
     }
 
-    const miniflare = await createMiniflare(bundle.workerPath, {
-      bindingSet: 'both',
-      envBindings: { HOSTED_FRAME_POLICY_JSON: '{' },
-    });
-    try {
-      const workerBindings = await miniflare.getBindings();
-      expect(workerBindings['HOSTED_FRAME_POLICY_JSON']).toBe('{');
-      const response = await requestHostedEntry(miniflare, 'demo.aiapp.run');
-      expect(response.status).toBe(500);
-      expectBaselineSecurityHeaders(response);
-      expect(await response.text()).toBe('aiapp-core: internal error\n');
-    } finally {
-      await miniflare.dispose();
+    for (const framePolicyJson of ['{', '{"kind":"allowlist","allowedOrigins":["https://demo.aiapp.run"],"__proto__":{}}']) {
+      const miniflare = await createMiniflare(bundle.workerPath, {
+        bindingSet: 'both',
+        envBindings: { HOSTED_FRAME_POLICY_JSON: framePolicyJson },
+      });
+      try {
+        const workerBindings = await miniflare.getBindings();
+        expect(workerBindings['HOSTED_FRAME_POLICY_JSON']).toBe(framePolicyJson);
+        const response = await requestHostedEntry(miniflare, 'demo.aiapp.run');
+        expect(response.status).toBe(500);
+        expectBaselineSecurityHeaders(response);
+        expect(await response.text()).toBe('aiapp-core: internal error\n');
+      } finally {
+        await miniflare.dispose();
+      }
     }
   } finally {
     rmSync(root, { recursive: true, force: true });

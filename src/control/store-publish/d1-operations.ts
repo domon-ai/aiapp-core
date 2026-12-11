@@ -240,30 +240,40 @@ function ledgerSummary(row: LedgerRow): OperationLedgerSummary {
 }
 
 function readLedgerRow(row: Record<string, unknown>, publisher: string, operationId: string): LedgerRow {
-  const fields = ['publisher', 'operationId', 'requestHash', 'status', 'releaseId', 'responseJson', 'createdAt', 'updatedAt'];
-  for (const field of fields) {
-    if (typeof row[field] !== 'string') {
+  const ledgerContext = `${publisher}, ${operationId}`;
+  const requireRowString = (field: string): string => {
+    const value = row[field];
+    if (typeof value !== 'string') {
       throw new ContractError(
-        `${OPERATION_NAME}: store_publish_operations row for (${publisher}, ${operationId}) has non-string fields (corrupt ledger row)`,
+        `${OPERATION_NAME}: store_publish_operations row for (${ledgerContext}) has non-string fields (corrupt ledger row)`,
       );
     }
-  }
+    return value;
+  };
+  const publisherValue = requireRowString('publisher');
+  const operationIdValue = requireRowString('operationId');
+  const requestHash = requireRowString('requestHash');
+  const status = requireRowString('status');
+  const releaseId = requireRowString('releaseId');
+  const responseJson = requireRowString('responseJson');
+  const createdAt = requireRowString('createdAt');
+  const updatedAt = requireRowString('updatedAt');
   const generation = row['generation'];
   if (typeof generation !== 'number' && typeof generation !== 'bigint') {
     throw new ContractError(
-      `${OPERATION_NAME}: store_publish_operations row for (${publisher}, ${operationId}) has non-integer generation (corrupt ledger row)`,
+      `${OPERATION_NAME}: store_publish_operations row for (${ledgerContext}) has non-integer generation (corrupt ledger row)`,
     );
   }
   return {
-    publisher: row['publisher'] as string,
-    operationId: row['operationId'] as string,
-    requestHash: row['requestHash'] as string,
-    status: row['status'] as string,
-    releaseId: row['releaseId'] as string,
+    publisher: publisherValue,
+    operationId: operationIdValue,
+    requestHash,
+    status,
+    releaseId,
     generation: Number(generation),
-    responseJson: row['responseJson'] as string,
-    createdAt: row['createdAt'] as string,
-    updatedAt: row['updatedAt'] as string,
+    responseJson,
+    createdAt,
+    updatedAt,
   };
 }
 

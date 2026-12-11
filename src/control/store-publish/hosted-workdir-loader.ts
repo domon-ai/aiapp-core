@@ -1,5 +1,6 @@
 import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep, join } from 'node:path';
+import { parseJsonText } from '../../build/repro-json.js';
 import { ContractError } from '../../contracts/errors.js';
 import { digestOf, digestOfJson } from '../../contracts/hash.js';
 import { parseCompositionLock } from '../../contracts/parse.js';
@@ -130,7 +131,7 @@ export function loadHostedCandidateWorkDir(
 
   let candidateInput: unknown;
   try {
-    candidateInput = JSON.parse(readFileSync(candidatePath, 'utf8'));
+    candidateInput = parseJsonText(readFileSync(candidatePath, 'utf8'), candidatePath, 'candidate.json');
   } catch (error) {
     fail(`candidate.json is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -154,7 +155,7 @@ export function loadHostedCandidateWorkDir(
   if (digestOf(lockBytes) !== lockFileSha256) fail('lock.json does not match candidate.json.lockFileSha256');
   let lockInput: unknown;
   try {
-    lockInput = JSON.parse(lockBytes.toString('utf8'));
+    lockInput = parseJsonText(lockBytes.toString('utf8'), lockPath, 'lock.json');
   } catch (error) {
     fail(`lock.json is not valid JSON: ${error instanceof Error ? error.message : String(error)}`);
   }

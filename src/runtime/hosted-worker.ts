@@ -1,3 +1,4 @@
+import { parseSafeJson } from '../contracts/safe-json.js';
 import { D1HostedCatalogFace, type D1DatabaseLike } from './d1-catalog.js';
 import { parseFrameEmbeddingPolicy, type FrameEmbeddingPolicy } from './frame-policy.js';
 import { handleHostedRequest, type HostedResponse } from './hosted-entry.js';
@@ -137,8 +138,7 @@ function toResponse(outcome: HostedResponse): Response {
 
 function framePolicyFromBindings(bindings: HostedWorkerBindings): FrameEmbeddingPolicy {
   if (bindings.framePolicyJson === undefined) return parseFrameEmbeddingPolicy(undefined);
-  const policyInput: unknown = JSON.parse(bindings.framePolicyJson);
-  return parseFrameEmbeddingPolicy(policyInput);
+  return parseFrameEmbeddingPolicy(parseSafeJson(bindings.framePolicyJson));
 }
 
 export type HostedWorkerHandler = (request: Request, env: unknown) => Promise<Response>;

@@ -1,0 +1,39 @@
+/**
+ * Shared JSON boundary for the src tree: every untrusted or on-disk JSON
+ * document is parsed here, never with a bare JSON.parse, so
+ * prototype-pollution keys and unbounded nesting are refused before any field
+ * is read. Dependency-free by design so the Worker bundle graph stays free of
+ * `node:` imports (the `parseJsonText` choke point in src/build pulls
+ * `node:fs` through artifact-hygiene and cannot serve the runtime face).
+ */
+export const SAFE_JSON_MAX_DEPTH = 64;
+
+const FORBIDDEN_JSON_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
+export class UnsafeJsonError extends Error {
+  constructor(reason: 'forbidden-key' | 'too-deep' | 'not-an-object') {
+    super(`unsafe JSON payload: ${reason}`);
+    this.name = 'UnsafeJsonError';
+  }
+}
+
+export function parseSafeJson(text: string): unknown {
+  const parsed: unknown = JSON.parse(text);
+  const pending: Array<{ readonly value: unknown; readonly depth: number }> = [{ value: parsed, depth: 1 }];
+  for (;;) {
+    const item = pending.pop();
+    if (item === undefined) return parsed;
+    if (item.value === null || typeof item.value !== 'object') continue;
+    if (item.depth > SAFE_JSON_MAX_DEPTH) throw new UnsafeJsonError('too-deep');
+    if (Array.isArray(item.value)) {
+      for (const element of item.value) {
+        pending.push({ value: element, depth: item.depth + 1 });
+      }
+      continue;
+    }
+    for (const key of Object.getOwnPropertyNames(item.value)) {
+      if (FORBIDDEN_JSON_KEYS.has(key)) throw new UnsafeJsonError('forbidden-key');
+      pending.push({ value: Reflect.get(item.value, key), depth: item.depth + 1 });
+    }
+  }
+}
