@@ -888,3 +888,46 @@ test('the same release and digest under different limits does not reuse the cach
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('the worker shell does not buffer the request body when dispatch cannot proceed', async () => {
+  const handler = createHostedWorkerHandler();
+  const encoder = new TextEncoder();
+  const request = new Request(`${ORIGIN}/host`, {
+    method: 'POST',
+    headers: { host: 'demo.aiapp.run', 'content-type': 'application/json' },
+    body: new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"ping":1}'));
+        controller.close();
+      },
+    }),
+    duplex: 'half',
+  });
+  const response = await handler(request, { CATALOG_DB: stubCatalogDb(), ARTIFACTS_BUCKET: stubBucket() });
+  expect(response.status).toBe(404);
+  await expect(request.text()).resolves.toBe('{"ping":1}');
+});
+
+test('a dispatch body over the worker shell byte budget is refused without dispatching in workerd', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'aiapp-hosted-dispatch-bodycap-'));
+  let stack: DispatchMiniflare | undefined;
+  try {
+    const candidate = makeHostCandidate(versionedChildModuleJs('never'));
+    stack = await startDispatchMiniflare(root, 'bodycap', candidate);
+    const host = hostArtifactOf(candidate);
+    const oversized = JSON.stringify(
+      dispatchDocument(host.digest, { input: { ping: 1, pad: 'x'.repeat(1024 * 1024) } }),
+    );
+    const response = await requestHosted(stack.miniflare, 'demo.aiapp.run', '/host', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': String(oversized.length) },
+      body: oversized,
+    });
+    expect(response.status).toBe(413);
+    expectBaselineSecurityHeaders(response.headers);
+    expect(await response.text()).toBe('aiapp-core: dispatch request too large\n');
+  } finally {
+    await stack?.miniflare.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

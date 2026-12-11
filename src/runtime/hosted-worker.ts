@@ -148,6 +148,50 @@ function toResponse(outcome: HostedResponse): Response {
   });
 }
 
+const MAX_DISPATCH_BODY_BYTES = 1024 * 1024;
+const DECLARED_CONTENT_LENGTH_RE = /^\d+$/;
+
+class DispatchBodyTooLargeError extends Error {
+  constructor() {
+    super(`dispatch request body exceeds the ${String(MAX_DISPATCH_BODY_BYTES)} byte limit`);
+    this.name = 'DispatchBodyTooLargeError';
+  }
+}
+
+/**
+ * Stream the dispatch request body under a hard byte budget: the declared
+ * content-length is rejected before buffering, and the accumulated stream size
+ * is checked per chunk so a lying header cannot bypass the cap.
+ */
+async function readBoundedDispatchBody(request: Request): Promise<string> {
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    const trimmed = declared.trim();
+    if (!DECLARED_CONTENT_LENGTH_RE.test(trimmed)) {
+      throw new Error('invalid content-length header');
+    }
+    if (Number(trimmed) > MAX_DISPATCH_BODY_BYTES) {
+      throw new DispatchBodyTooLargeError();
+    }
+  }
+  const reader = request.body?.getReader();
+  if (reader === undefined) return '';
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_DISPATCH_BODY_BYTES) {
+      await reader.cancel().catch(() => {});
+      throw new DispatchBodyTooLargeError();
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
 function framePolicyFromBindings(bindings: HostedWorkerBindings): FrameEmbeddingPolicy {
   if (bindings.framePolicyJson === undefined) return parseFrameEmbeddingPolicy(undefined);
   return parseFrameEmbeddingPolicy(parseSafeJson(bindings.framePolicyJson));
@@ -168,10 +212,21 @@ export function createHostedWorkerHandler(options: HostedWorkerHandlerOptions = 
       if (url === null) return emptySecurityResponse(404);
 
       if (new URL(url).pathname === '/host') {
+        let bodyText: string | null = null;
+        if (request.method.toUpperCase() === 'POST' && bindings.loader !== null) {
+          try {
+            bodyText = await readBoundedDispatchBody(request);
+          } catch (err) {
+            if (err instanceof DispatchBodyTooLargeError) {
+              return errorSecurityResponse(413, 'aiapp-core: dispatch request too large\n');
+            }
+            return errorSecurityResponse(400, 'aiapp-core: dispatch request rejected\n');
+          }
+        }
         const outcome = await handleHostedDispatchRequest({
           method: request.method,
           url,
-          bodyText: await request.text(),
+          bodyText,
           catalog: new D1HostedCatalogFace(bindings.catalog),
           artifacts: createR2ArtifactFace(bindings.artifacts),
           loader: bindings.loader,
