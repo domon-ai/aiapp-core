@@ -6,6 +6,7 @@
 // execution differs per backend.
 import { digestOfJson } from '../contracts/hash.js';
 import { parseCompositionLock } from '../contracts/parse.js';
+import { parseSafeJson, UnsafeJsonError } from '../contracts/safe-json.js';
 import type { CompositionLock } from '../contracts/types.js';
 
 export class CatalogUnavailableError extends Error {
@@ -66,8 +67,14 @@ export function isCanonicalBareHttpOrigin(origin: string): boolean {
 export function parseLockContractJson(lockJson: string, releaseId: string): CompositionLock {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(lockJson);
+    parsed = parseSafeJson(lockJson);
   } catch (err) {
+    if (err instanceof UnsafeJsonError) {
+      throw new CatalogUnavailableError(
+        `catalog inconsistent: lock_json of release ${releaseId} is unsafe JSON (${err.reason})`,
+        { cause: err },
+      );
+    }
     throw new CatalogUnavailableError(`catalog inconsistent: lock_json of release ${releaseId} is not valid JSON`, { cause: err });
   }
   let lock: CompositionLock;

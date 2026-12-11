@@ -901,6 +901,26 @@ test.describe('P53 Seat 2 Face C — 损坏 DB fail-closed', () => {
     expectCatalogUnavailable('contract-violating lock_json listing', () => listActiveReleases(badContract));
   });
 
+  test('a duplicate JSON object key in lock_json is refused as unsafe without echoing lock contents', () => {
+    const duplicate = freshCopy('lock-duplicate-key');
+    const workDir = fx.workDirs.get(releaseC);
+    if (workDir === undefined) {
+      throw new Error('the release C workDir exists');
+    }
+    const lockJson = readFileSync(join(workDir, 'lock.json'), 'utf8').trim();
+    const schemaVersion = '"schemaVersion":1';
+    expect(lockJson.includes(schemaVersion), 'the fixture lock has schemaVersion 1').toBe(true);
+    const duplicateLockJson = lockJson.replace(schemaVersion, `${schemaVersion},${schemaVersion}`);
+    expect(duplicateLockJson).not.toBe(lockJson);
+    withDb(duplicate, (db) => {
+      db.prepare('UPDATE releases SET lock_json = ? WHERE id = ?').run(duplicateLockJson, releaseC);
+    });
+
+    const error = expectCatalogUnavailable('duplicate-key lock_json', () => resolveActiveEntry(duplicate, ORIGIN_C));
+    expect(error.message, 'the refusal identifies unsafe JSON').toContain('unsafe JSON');
+    expect(error.message, 'the refusal does not echo the stored lock').not.toContain(lockJson);
+  });
+
   test('C7 a stored lock that drifted from its content-derived release id refuses instead of answering', () => {
     const drifted = freshCopy('lock-digest-drift');
     const lockPath = fx.workDirs.get(releaseC);
