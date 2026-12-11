@@ -176,7 +176,7 @@ async function readBoundedDispatchBody(request: Request): Promise<string> {
   }
   const reader = request.body?.getReader();
   if (reader === undefined) return '';
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
   let total = 0;
   let text = '';
   while (true) {
@@ -187,7 +187,12 @@ async function readBoundedDispatchBody(request: Request): Promise<string> {
       await reader.cancel().catch(() => {});
       throw new DispatchBodyTooLargeError();
     }
-    text += decoder.decode(value, { stream: true });
+    try {
+      text += decoder.decode(value, { stream: true });
+    } catch (error) {
+      await reader.cancel().catch(() => {});
+      throw error;
+    }
   }
   return text + decoder.decode();
 }
