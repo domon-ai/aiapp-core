@@ -268,6 +268,11 @@ function descriptor(bounds: RangeBounds): string {
 }
 
 function parseRangeParts(input: string, where: string): readonly Comparator[] {
+  if (input.length > MAX_RANGE_LENGTH) {
+    throw new ContractError(
+      `${where}: version range exceeds ${String(MAX_RANGE_LENGTH)} characters (got ${String(input.length)})`,
+    );
+  }
   const tokens = input.split(/\s+/);
   if (tokens.length > MAX_COMPARATORS) {
     throw new ContractError(
@@ -292,11 +297,6 @@ export function parseVersionRange(input: unknown, where = 'versionRange'): Versi
   if (input.trim().length === 0) {
     throw new ContractError(
       `${where}: version range must not be empty (expected e.g. "1.2.3", "^19.0.0", ">=1.0.0 <2.0.0")`,
-    );
-  }
-  if (input.length > MAX_RANGE_LENGTH) {
-    throw new ContractError(
-      `${where}: version range exceeds ${String(MAX_RANGE_LENGTH)} characters (got ${String(input.length)})`,
     );
   }
   parseRangeParts(input, where);

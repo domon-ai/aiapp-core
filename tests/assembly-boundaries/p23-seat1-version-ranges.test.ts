@@ -20,6 +20,16 @@ import type { DynamicFeaturePluginContract } from '../../src/contracts/plugin-la
 import { resolveSharedExternals } from '../../src/build/packaging.js';
 
 const VALID_DIGEST = `sha256:${'a'.repeat(64)}`;
+const RANGE_COMPARATOR = '>=1.0.0';
+
+function makeRepeatedRange(prereleaseLength: number): string {
+  const longComparator = `>=1.0.0-${'a'.repeat(prereleaseLength)}`;
+  const remainingComparators = Array.from({ length: 15 }, () => RANGE_COMPARATOR).join(' ');
+  return `${longComparator} ${remainingComparators}`;
+}
+
+const RANGE_AT_LIMIT = makeRepeatedRange(128);
+const RANGE_OVER_LIMIT = makeRepeatedRange(129);
 
 function makeLayer2(args: {
   packageId: string;
@@ -57,6 +67,42 @@ function makeLayer2(args: {
 }
 
 test.describe('P23-B: fail-closed version range negotiation', () => {
+  test('all public range APIs accept a valid 256-character range', () => {
+    expect(RANGE_AT_LIMIT.length).toBe(256);
+    expect(parseVersionRange(RANGE_AT_LIMIT, 'declared.range')).toBe(RANGE_AT_LIMIT);
+    expect(versionRangesIntersect(RANGE_AT_LIMIT, RANGE_COMPARATOR)).toBe(true);
+    expect(intersectVersionRanges([RANGE_AT_LIMIT], 'negotiation')).toBe(RANGE_COMPARATOR);
+  });
+
+  test('parseVersionRange preserves non-string and Unicode whitespace rejection', () => {
+    expect(() => parseVersionRange(123, 'declared.range')).toThrow(/expected a semver version range string/);
+    expect(() => parseVersionRange('\u30001.2.3', 'declared.range')).toThrow(/malformed comparator/);
+  });
+
+  test('parseVersionRange rejects a valid range above the shared length limit', () => {
+    expect(RANGE_OVER_LIMIT.length).toBe(257);
+    expect(() => parseVersionRange(RANGE_OVER_LIMIT, 'declared.range')).toThrow(ContractError);
+    expect(() => parseVersionRange(RANGE_OVER_LIMIT, 'declared.range')).toThrow(
+      /declared\.range: version range exceeds 256 characters \(got 257\)/,
+    );
+  });
+
+  test('versionRangesIntersect rejects a valid range above the shared length limit', () => {
+    expect(RANGE_OVER_LIMIT.length).toBe(257);
+    expect(() => versionRangesIntersect(RANGE_OVER_LIMIT, RANGE_COMPARATOR)).toThrow(ContractError);
+    expect(() => versionRangesIntersect(RANGE_OVER_LIMIT, RANGE_COMPARATOR)).toThrow(
+      /versionRangesIntersect\.a: version range exceeds 256 characters \(got 257\)/,
+    );
+  });
+
+  test('intersectVersionRanges rejects a valid range above the shared length limit', () => {
+    expect(RANGE_OVER_LIMIT.length).toBe(257);
+    expect(() => intersectVersionRanges([RANGE_OVER_LIMIT], 'negotiation')).toThrow(ContractError);
+    expect(() => intersectVersionRanges([RANGE_OVER_LIMIT], 'negotiation')).toThrow(
+      /negotiation\.declared\[0\]: version range exceeds 256 characters \(got 257\)/,
+    );
+  });
+
   test('parseVersionRange accepts the declared grammar verbatim', () => {
     for (const range of [
       '1.2.3',
