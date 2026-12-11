@@ -998,3 +998,33 @@ test('a dispatch body with no declared length is measured by its accumulated byt
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('the dispatch body is decoded as strict UTF-8 across chunk boundaries', async () => {
+  const handler = createHostedWorkerHandler();
+  const encoder = new TextEncoder();
+  const post = (chunks: readonly Uint8Array[]): Promise<Response> =>
+    handler(
+      new Request(`${ORIGIN}/host`, {
+        method: 'POST',
+        headers: { host: 'demo.aiapp.run', 'content-type': 'application/json' },
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const chunk of chunks) controller.enqueue(chunk);
+            controller.close();
+          },
+        }),
+        duplex: 'half',
+      }),
+      { CATALOG_DB: stubCatalogDb(), ARTIFACTS_BUCKET: stubBucket(), LOADER: makeFakeLoader([]) },
+    );
+  const rejected = await post([encoder.encode('{"pad":"'), new Uint8Array([0xc3, 0x28]), encoder.encode('"}')]);
+  expect(rejected.status).toBe(400);
+  expect(await rejected.text()).toBe('aiapp-core: dispatch request rejected\n');
+
+  const split = await post([
+    encoder.encode('{"pad":"'),
+    new Uint8Array([0xc3]),
+    new Uint8Array([0xa9, 0x22, 0x7d]),
+  ]);
+  expect(split.status).not.toBe(400);
+});
