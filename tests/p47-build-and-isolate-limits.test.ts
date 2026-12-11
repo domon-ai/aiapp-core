@@ -356,7 +356,9 @@ test.describe('P47 Face D — the build error face carries zero host filesystem 
     }
   });
 
-  test('an unreadable plugin manifest refuses without the host path', async () => {
+  // The package adapter derives a manifest from package.json#dsh / #aiapp, so a missing
+  // plugin.json alone is not a read failure; with neither source the refusal is still path-free.
+  test('a plugin directory with neither a manifest nor explicit exports refuses without the host path', async () => {
     const fx = makeFixture();
     try {
       const dir = join(fx.root, 'p47-nomanifest');
@@ -368,8 +370,8 @@ test.describe('P47 Face D — the build error face carries zero host filesystem 
         expect(err).toBeInstanceOf(ContractError);
         message = err instanceof Error ? err.message : '';
       }
-      expect(message).toContain('cannot read plugin manifest');
-      assertMessageSafe(message, fx.root, 'unreadable manifest');
+      expect(message).toContain('package.json does not declare explicit dsh.exports or aiapp.exports');
+      assertMessageSafe(message, fx.root, 'no manifest and no explicit exports');
     } finally {
       fx.dispose();
     }
