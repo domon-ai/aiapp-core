@@ -56,6 +56,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 import { digestOf, ContractError, type CompositionLock, type Digest } from '../contracts/index.js';
+import { UnsafeJsonError, parseSafeJson } from '../contracts/safe-json.js';
 import {
   CatalogUnavailableError,
   isAppServiceRevoked,
@@ -2916,12 +2917,7 @@ async function readJsonRequestBody(
       sendJson(res, 400, { error: 'invalid-utf-8', message: 'request body must be well-formed UTF-8' });
       return { ok: false };
     }
-    const value: unknown = raw.length === 0 ? null : JSON.parse(raw.toString('utf8'));
-    const forbiddenKey = findForbiddenPrototypeKey(value);
-    if (forbiddenKey !== null) {
-      sendJsonError(res, 400, `invalid JSON body: forbidden key "${forbiddenKey}"`);
-      return { ok: false };
-    }
+    const value: unknown = raw.length === 0 ? null : parseSafeJson(raw.toString('utf8'));
     return { ok: true, value };
   } catch (err) {
     if (err instanceof RequestBodyTooLargeError) {
@@ -2932,6 +2928,10 @@ async function readJsonRequestBody(
       sendJson(res, 400, { error: 'invalid-content-length', message: err.message }, undefined, {
         connection: 'close',
       });
+    } else if (err instanceof UnsafeJsonError && err.reason === 'forbidden-key' && err.key !== null) {
+      sendJsonError(res, 400, `invalid JSON body: forbidden key "${err.key}"`);
+    } else if (err instanceof UnsafeJsonError && err.reason === 'too-deep') {
+      sendJsonError(res, 400, 'invalid JSON body: forbidden key "__max_depth__"');
     } else {
       process.stderr.write(`aiapp-core: dispatch request body refused: ${describeError(err)}\n`);
       sendJson(res, 400, { error: 'invalid-json', message: 'request body must be valid JSON' });

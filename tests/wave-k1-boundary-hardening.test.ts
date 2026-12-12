@@ -144,6 +144,12 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     expect(res.body).toContain('__max_depth__');
   });
 
+  test('server rejects duplicate JSON object keys in the dispatch body with 400 invalid-json', async () => {
+    const res = await postJsonRaw(port, '/host/greet', '{"name":"first","name":"second"}');
+    expect(res.status).toBe(400);
+    expect(JSON.parse(res.body)).toMatchObject({ error: 'invalid-json' });
+  });
+
   test('HOST_NODE_FS_PROMISES_GUARD rejects malformed UTF-8 bytes via fatal TextDecoder', async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'aiapp-core-w-k1-'));
     try {
@@ -810,10 +816,9 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
       'src/runtime/loader/module-graph.ts:669:26:bare-json-parse',
       'src/runtime/loader/module-graph.ts:681:24:bare-json-parse',
       'src/runtime/loader/module-graph.ts:693:25:bare-json-parse',
-      'src/runtime/server.ts:250:14:bare-json-parse',
-      'src/runtime/server.ts:1889:14:bare-json-parse',
-      'src/runtime/server.ts:2614:29:bare-json-parse',
-      'src/runtime/server.ts:2919:54:bare-json-parse',
+      'src/runtime/server.ts:251:14:bare-json-parse',
+      'src/runtime/server.ts:1890:14:bare-json-parse',
+      'src/runtime/server.ts:2615:29:bare-json-parse',
     ];
     expect(runtimeViolations.sort()).toEqual(registeredRuntimeDebt.sort());
   });
