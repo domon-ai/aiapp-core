@@ -528,11 +528,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return true;
 }
 
+const REFUSED_BODY_ERROR_MESSAGE = 'unreadable downstream error body';
+
 function bodyErrorMessage(text: string): string {
   try {
     const parsed: unknown = parseSafeJson(text);
     if (isRecord(parsed) && typeof parsed['error'] === 'string') return parsed['error'];
-  } catch {
+  } catch (err) {
+    if (err instanceof UnsafeJsonError) return REFUSED_BODY_ERROR_MESSAGE;
   }
   return text.slice(0, 200);
 }

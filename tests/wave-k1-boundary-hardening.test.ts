@@ -42,9 +42,10 @@ import {
   materializeWorkerdModuleGraph,
 } from '../src/runtime/loader/module-graph.js';
 import { startDevServer } from '../src/runtime/server.js';
+import type { LoaderGateway } from '../src/runtime/loader/index.js';
 import type { DevServer } from '../src/runtime/entry.js';
 import { exampleFullAppJson, helloPluginDir } from './helpers/modules.js';
-import { makeScenario, type Scenario } from './helpers/makeScenario.js';
+import { cleanupScenario, makeScenario, type Scenario } from './helpers/makeScenario.js';
 
 const RUNTIME_PORT_BAND = { min: 19910, max: 19919 } as const;
 
@@ -153,6 +154,91 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
       error: 'invalid-json',
       message: 'request body must be valid JSON',
     });
+  });
+
+  test('server keeps refused loader 501 bodies out of the dispatch error envelope', async () => {
+    const dupBodyGateway: LoaderGateway = {
+      async dispatch() {
+        return {
+          status: 501,
+          body: '{"error":"first","error":"second"}',
+          loaderGets: 1,
+          loaderBinds: 1,
+          codeFetches: 1,
+          businessDispatches: 1,
+          unregisteredRejects: 0,
+          contractViolations: 0,
+          digestFailures: 0,
+          businessHandlerInvoked: true,
+          actualAudit: null,
+        };
+      },
+      stats() {
+        return {
+          loaderGets: 0,
+          loaderBinds: 0,
+          codeFetches: 0,
+          boundKeys: [],
+          businessDispatches: 0,
+          unregisteredRejects: 0,
+          contractViolations: 0,
+          digestFailures: 0,
+          lastDispatchAudit: null,
+        };
+      },
+      lastDispatchModuleSample() {
+        return null;
+      },
+      async dispose() {},
+    };
+
+    let lastErr: unknown;
+    let dupServer: DevServer | undefined;
+    let dupScenario: Scenario | undefined;
+    try {
+      for (let candidate = RUNTIME_PORT_BAND.min; candidate <= RUNTIME_PORT_BAND.max; candidate += 1) {
+        if (candidate === port) continue;
+        const nextScenario = makeScenario({
+          name: `wave-k1-501-dup-${String(candidate)}`,
+          fixturePath: exampleFullAppJson(),
+          ports: [candidate],
+        });
+        await buildApp({
+          appJsonPath: nextScenario.appJsonPath,
+          workDir: nextScenario.workDir,
+          pluginDirs: { 'hello-plugin': helloPluginDir() },
+        });
+        runMigrations(nextScenario.dbPath);
+        prepareDshKernel({ dbPath: nextScenario.dbPath, workDir: nextScenario.workDir, version: '0.2.2-rc.4' });
+        initHello({ dbPath: nextScenario.dbPath, workDir: nextScenario.workDir, allowedOrigins: nextScenario.origins });
+        try {
+          dupServer = await startDevServer({
+            dbPath: nextScenario.dbPath,
+            workDir: nextScenario.workDir,
+            port: candidate,
+            gateway: dupBodyGateway,
+          });
+          dupScenario = nextScenario;
+          break;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes('EADDRINUSE')) throw err;
+          lastErr = err;
+        }
+      }
+      if (dupServer === undefined) throw lastErr;
+
+      const res = await postJsonRaw(dupServer.port, '/host/greet', '{}');
+      expect(res.status).toBe(501);
+      expect(res.body).not.toContain('first');
+      expect(res.body).not.toContain('second');
+      expect(parseSafeJson(res.body)).toEqual({
+        error: 'aiapp-core: loader answered 501 for service greet: unreadable downstream error body',
+      });
+    } finally {
+      if (dupServer !== undefined) await dupServer.close();
+      if (dupScenario !== undefined) cleanupScenario(dupScenario);
+    }
   });
 
   test('HOST_NODE_FS_PROMISES_GUARD rejects malformed UTF-8 bytes via fatal TextDecoder', async () => {
