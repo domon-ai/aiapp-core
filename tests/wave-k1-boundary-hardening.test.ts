@@ -188,6 +188,22 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     expect(verifySyntheticSessionToken(`${payloadB64}.${sigB64}`, secret)).toBeNull();
   });
 
+  test('Wave K2: verifySyntheticSessionToken rejects validly signed duplicate-key and forbidden-key payloads', async () => {
+    const { createHmac } = await import('node:crypto');
+    const secret = 'k2-test-secret';
+    const signed = (payload: string): string => {
+      const payloadB64 = Buffer.from(payload, 'utf8').toString('base64url');
+      const sigB64 = createHmac('sha256', secret).update(payloadB64).digest('base64url');
+      return `${payloadB64}.${sigB64}`;
+    };
+    expect(verifySyntheticSessionToken(signed('{"id":"alice","id":"bob","scopes":[]}'), secret)).toBeNull();
+    expect(verifySyntheticSessionToken(signed('{"id":"alice","scopes":[],"__proto__":{}}'), secret)).toBeNull();
+    expect(verifySyntheticSessionToken(signed('{"id":"alice","scopes":["read"]}'), secret)).toMatchObject({
+      id: 'alice',
+      scopes: ['read'],
+    });
+  });
+
   test('Wave K3: parseTauriAppSwitchTarget rejects port 0 and oversized URLs fail-closed', () => {
     expect(() =>
       parseTauriAppSwitchTarget({ url: 'http://127.0.0.1:0', appProfile: 'alpha-app' }),
@@ -806,7 +822,6 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     visitRuntime(runtimeDir);
 
     const registeredRuntimeDebt = [
-      'src/runtime/identity.ts:104:14:bare-json-parse',
       'src/runtime/loader/index.ts:1049:63:unbounded-response-read',
       'src/runtime/server.ts:251:14:bare-json-parse',
       'src/runtime/server.ts:2615:29:bare-json-parse',

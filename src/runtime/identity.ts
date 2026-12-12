@@ -1,5 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
+import { parseSafeJson } from '../contracts/safe-json.js';
+
 export interface SyntheticUser {
   id: string;
   scopes: string[];
@@ -70,7 +72,6 @@ export function mintSyntheticSessionToken(
 }
 
 const MAX_SYNTHETIC_TOKEN_BYTES = 16 * 1024;
-const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 /**
  * Verify an HMAC-SHA256 signed synthetic session token using timing-safe comparison.
@@ -101,18 +102,13 @@ export function verifySyntheticSessionToken(
   let parsed: unknown;
   try {
     const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-    parsed = JSON.parse(decoder.decode(Buffer.from(payloadB64, 'base64url')));
+    parsed = parseSafeJson(decoder.decode(Buffer.from(payloadB64, 'base64url')));
   } catch {
     return null;
   }
 
   if (!isPlainRecord(parsed)) {
     return null;
-  }
-  for (const key of Object.getOwnPropertyNames(parsed)) {
-    if (FORBIDDEN_PROTO_KEYS.has(key)) {
-      return null;
-    }
   }
   const userId = parsed['id'];
   if (typeof userId !== 'string' || userId.length === 0) {
