@@ -186,7 +186,7 @@ function updaterPayloadBinding(payload: {
 /**
  * Index one past the end of the first complete JSON container (object or
  * array), tracking string/escape state; -1 when no complete container exists.
- * Only consulted after JSON.parse already failed, to name trailing garbage.
+ * Only consulted after the document parse already failed, to name trailing garbage.
  */
 function firstContainerEndIndex(text: string): number {
   let depth = 0;

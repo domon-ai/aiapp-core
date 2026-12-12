@@ -365,4 +365,25 @@ test.describe('hosted-serve adapter scheme derivation', () => {
       releasePorts([port, legacyPort]);
     }
   });
+
+  test('the adapter judges Host headers by the URL-canonicalized origin: case folds, dots are never folded away', async () => {
+    const port = await pickPort();
+    const server = await listen(createHostedRequestHandler({ catalog, artifacts, scheme: 'https' }), port);
+    try {
+      const foldedCase = await fetchWithHost(port, 'DEMO.AIAPP.RUN');
+      expect(foldedCase.status).toBe(200);
+      expect(foldedCase.body).toContain('https-host-ok');
+
+      const doubleTrailingDot = await fetchWithHost(port, 'demo.aiapp.run..');
+      expect(doubleTrailingDot.status).toBe(404);
+      expect(doubleTrailingDot.body).not.toContain('https-host-ok');
+
+      const dotAndCase = await fetchWithHost(port, 'DEMO.AIAPP.RUN.');
+      expect(dotAndCase.status).toBe(404);
+      expect(dotAndCase.body).not.toContain('https-host-ok');
+    } finally {
+      await new Promise((resolve) => server.close(() => resolve(undefined)));
+      releasePorts([port]);
+    }
+  });
 });
