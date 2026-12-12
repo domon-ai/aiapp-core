@@ -1235,12 +1235,13 @@ test('Wave K16: the injected worker JSON readers pin budget equality and stream 
     let next = 0;
     const stream = new ReadableStream<Uint8Array>({
       pull(controller) {
-        if (next < chunks.length) {
-          controller.enqueue(chunks[next]);
-          next += 1;
-        } else {
+        const chunk = chunks[next];
+        next += 1;
+        if (chunk === undefined) {
           controller.close();
+          return;
         }
+        controller.enqueue(chunk);
       },
       cancel() {
         cancelled = true;
