@@ -1,8 +1,3 @@
-// Hosted dispatch face: POST /host dispatches the active release's single
-// `host-module` artifact through the isolate-dispatcher judgment sequence over
-// the `env.LOADER` Dynamic Worker Loader binding. Pure Web APIs — no node
-// builtins — so the module bundles into the hosted Worker next to the static
-// face (src/runtime/hosted-entry.ts).
 import { ContractError } from '../contracts/errors.js';
 import { canonicalJson, sha256Hex } from '../contracts/hash.js';
 import { parseSafeJson } from '../contracts/safe-json.js';
@@ -120,11 +115,6 @@ function methodNotAllowedResponse(): HostedResponse {
   };
 }
 
-/**
- * The single `host-module` artifact digest of the active release, or null when
- * the release does not pin one. More than one `host-module` role is a catalog
- * inconsistency and throws (fail-closed 503 at the caller).
- */
 function pinnedHostModuleDigest(artifacts: HostedEntryResolution & { status: 'ok' }): string | null {
   const matches = artifacts.artifacts.filter((artifact) => artifact.role === HOST_MODULE_ROLE);
   if (matches.length > 1) {
