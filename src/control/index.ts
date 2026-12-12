@@ -22,6 +22,7 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseSafeJson } from '../contracts/safe-json.js';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, canonicalJson, digestOf, digestOfJson, parseCompositionLock } from '../contracts/index.js';
 import { assertArtifactTreeHygiene } from '../build/artifact-hygiene.js';
@@ -361,7 +362,7 @@ export function verifyWorkDirArtifacts(workDir: string, options?: KernelIdentity
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    parsed = parseSafeJson(raw);
   } catch (err) {
     throw new ContractError(`verifyWorkDir: lock.json at ${lockPath} is not valid JSON: ${errText(err)}`);
   }

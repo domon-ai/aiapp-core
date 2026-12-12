@@ -1,6 +1,7 @@
 // Store-publish control-plane operations (store-publish/1): atomic first-publish,
 // compare-and-swap (CAS) release updates, and idempotency ledger recording.
 import { existsSync, realpathSync } from 'node:fs';
+import { parseSafeJson } from '../../contracts/safe-json.js';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
@@ -1134,7 +1135,7 @@ function verifyRegisteredLockArtifactsInTx(
 ): CompositionLock {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(lockJson);
+    parsed = parseSafeJson(lockJson);
   } catch (err) {
     throw new CandidateValidationError(
       ['stored-lock-corrupt'],

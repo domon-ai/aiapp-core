@@ -85,6 +85,7 @@
  * an unhandled rejection).
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { parseSafeJson, UnsafeJsonError } from '../../contracts/safe-json.js';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import * as http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -500,7 +501,7 @@ export function loadServerConfig(configPath: string): ResolvedServerConfig {
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = parseSafeJson(text);
   } catch {
     throw new Error(`server-config is not valid JSON: ${absPath}`);
   }
@@ -1532,8 +1533,20 @@ async function readJsonRequestBody(
     return undefined;
   }
   try {
-    return JSON.parse(bodyText);
-  } catch {
+    return parseSafeJson(bodyText);
+  } catch (err) {
+    if (err instanceof UnsafeJsonError && err.reason === 'forbidden-key' && err.key !== null) {
+      sendJson(res, 400, { error: 'invalid-request', message: `unexpected field: ${err.key}` });
+      return undefined;
+    }
+    if (err instanceof UnsafeJsonError && err.reason === 'duplicate-key') {
+      sendJson(res, 400, { error: 'invalid-json', message: 'request body contains duplicate JSON object keys' });
+      return undefined;
+    }
+    if (err instanceof UnsafeJsonError && err.reason === 'too-deep') {
+      sendJson(res, 400, { error: 'invalid-request', message: 'request body nesting exceeds the depth limit' });
+      return undefined;
+    }
     sendJson(res, 400, { error: 'invalid-json', message: 'request body must be valid JSON' });
     return undefined;
   }

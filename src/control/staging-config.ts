@@ -1,6 +1,7 @@
 import { lstatSync, readFileSync } from 'node:fs';
 
 import { ContractError } from '../contracts/errors.js';
+import { parseSafeJson, UnsafeJsonError } from '../contracts/safe-json.js';
 import { digestOfJson } from '../contracts/hash.js';
 import type { Digest } from '../contracts/types.js';
 import {
@@ -351,34 +352,18 @@ export function stripJsoncCommentsAndTrailingCommas(raw: string): string {
   return cleaned.join('');
 }
 
-function assertNoPollutionKeys(value: unknown, where: string): void {
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      assertNoPollutionKeys(value[i], `${where}[${String(i)}]`);
-    }
-    return;
-  }
-  if (typeof value !== 'object' || value === null) return;
-  for (const key of Object.getOwnPropertyNames(value)) {
-    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
-      throw new ContractError(`${where}: forbidden object key "${key}" (prototype pollution)`);
-    }
-    if (Object.hasOwn(value, key) && Object.prototype.propertyIsEnumerable.call(value, key)) {
-      assertNoPollutionKeys(Reflect.get(value, key), `${where}.${key}`);
-    }
-  }
-}
-
 export function parseJsonc(raw: string, where = 'wrangler-staging.jsonc'): unknown {
   const jsonText = stripJsoncCommentsAndTrailingCommas(raw);
   let parsed: unknown;
   try {
-    parsed = JSON.parse(jsonText);
+    parsed = parseSafeJson(jsonText);
   } catch (err) {
+    if (err instanceof UnsafeJsonError && err.reason === 'forbidden-key' && err.key !== null) {
+      throw new ContractError(`${where}: forbidden object key "${err.key}" (prototype pollution)`);
+    }
     const detail = err instanceof Error ? err.message : String(err);
     throw new ContractError(`${where}: invalid JSONC syntax: ${detail}`);
   }
-  assertNoPollutionKeys(parsed, where);
   return parsed;
 }
 
@@ -2298,12 +2283,14 @@ export function loadStagingTopologyArtifact(
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawText);
+    parsed = parseSafeJson(rawText);
   } catch (err) {
+    if (err instanceof UnsafeJsonError && err.reason === 'forbidden-key' && err.key !== null) {
+      throw new ContractError(`${filePath}: forbidden object key "${err.key}" (prototype pollution)`);
+    }
     const detail = err instanceof Error ? err.message : String(err);
     throw new ContractError(`${filePath}: invalid JSON syntax: ${detail}`);
   }
-  assertNoPollutionKeys(parsed, filePath);
   const artifact = parseStagingTopologyArtifact(parsed, filePath);
   if (options?.expectedDigest !== undefined) {
     verifyStagingTopologyDigest(artifact, options.expectedDigest);
