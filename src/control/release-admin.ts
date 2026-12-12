@@ -64,6 +64,7 @@
 import { lstatSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError, digestOfJson, parseCompositionLock } from '../contracts/index.js';
+import { parseSafeJson } from '../contracts/safe-json.js';
 import type { CompositionLock, Digest } from '../contracts/index.js';
 import { requireVerifiedDshKernelBaseForLock, requireVerifiedRegisteredDshKernelBase } from './kernel-admin.js';
 // Function-level cycle with ./index.js (which re-exports this module): safe
@@ -736,7 +737,7 @@ function selectPreviousReleaseId(
 function parseStoredLock(releaseId: string, lockJson: string, operation: string): CompositionLock {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(lockJson);
+    parsed = parseSafeJson(lockJson);
   } catch (err) {
     const message = errText(err);
     throw new ContractError(`${operation}: stored lock_json for release ${releaseId} is not valid JSON: ${message}`);
@@ -837,7 +838,7 @@ function readGeneration(row: Record<string, unknown>, column: string): number {
 function readHostInterfaceVersion(lockJson: string): number | null {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(lockJson);
+    parsed = parseSafeJson(lockJson);
   } catch {
     return null;
   }
