@@ -17,6 +17,7 @@ import {
 import { buildApp } from '../src/build/index.js';
 import { parseJsonText } from '../src/build/repro-json.js';
 import { ContractError } from '../src/contracts/errors.js';
+import { parseSafeJson } from '../src/contracts/safe-json.js';
 import { deriveIsolateConsentToken } from '../src/contracts/isolate-dispatch.js';
 import { parseExactSemverVersion, parseVersionRange } from '../src/contracts/version-range.js';
 import {
@@ -148,7 +149,10 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
   test('server rejects duplicate JSON object keys in the dispatch body with 400 invalid-json', async () => {
     const res = await postJsonRaw(port, '/host/greet', '{"name":"first","name":"second"}');
     expect(res.status).toBe(400);
-    expect(JSON.parse(res.body)).toMatchObject({ error: 'invalid-json' });
+    expect(parseSafeJson(res.body)).toEqual({
+      error: 'invalid-json',
+      message: 'request body must be valid JSON',
+    });
   });
 
   test('HOST_NODE_FS_PROMISES_GUARD rejects malformed UTF-8 bytes via fatal TextDecoder', async () => {
@@ -946,14 +950,21 @@ test('Wave K13: dsh wrapper refuses unsafe JSON bodies and internal contexts at 
     const ok = await post(JSON.stringify({ hello: 'dsh' }));
     expect(ok.status).toBe(200);
     expect(ok.headers.get('x-aiapp-business-invoked')).toBe('1');
-    const okBody = (await ok.json()) as { input: unknown; dshKernel: { loaderActive: boolean } };
-    expect(okBody.input).toEqual({ hello: 'dsh' });
-    expect(okBody.dshKernel.loaderActive).toBe(true);
+    const okBody: unknown = parseSafeJson(await ok.text());
+    expect(okBody).toEqual({
+      input: { hello: 'dsh' },
+      ctx: null,
+      dshKernel: expect.objectContaining({ loaderActive: true }),
+    });
 
     const withContext = await post('{}', JSON.stringify({ user: { id: 'u1' } }));
     expect(withContext.status).toBe(200);
-    const ctxBody = (await withContext.json()) as { input: unknown; ctx: unknown };
-    expect(ctxBody.ctx).toEqual({ user: { id: 'u1' } });
+    const ctxBody: unknown = parseSafeJson(await withContext.text());
+    expect(ctxBody).toEqual({
+      input: {},
+      ctx: { user: { id: 'u1' } },
+      dshKernel: expect.anything(),
+    });
 
     await expectBadRequest(await post('{not json'), 'invalid JSON body');
     await expectBadRequest(await post('{"pad":"' + 'x'.repeat(17 * 1024 * 1024) + '"}'), 'invalid JSON body');
@@ -1005,9 +1016,12 @@ test('Wave K14: dsh wrapper refuses unsafe and shape-mismatched dsh kernel pins'
     });
     const ok = await postWithPin(validPin);
     expect(ok.status).toBe(200);
-    const okBody = (await ok.json()) as { dshKernel: { upstreamTag: string; pluginInterfaceVersion: number } };
-    expect(okBody.dshKernel.upstreamTag).toBe('up');
-    expect(okBody.dshKernel.pluginInterfaceVersion).toBe(3);
+    const okBody: unknown = parseSafeJson(await ok.text());
+    expect(okBody).toEqual(
+      expect.objectContaining({
+        dshKernel: expect.objectContaining({ upstreamTag: 'up', pluginInterfaceVersion: 3 }),
+      }),
+    );
 
     const expectPinRefused = async (pinHeader: string): Promise<void> => {
       const res = await postWithPin(pinHeader);

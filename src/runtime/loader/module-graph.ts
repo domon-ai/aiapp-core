@@ -144,7 +144,7 @@ export const WORKER_JSON_GATEWAY_PAYLOAD_BYTE_BUDGET = 64 * 1024 * 1024;
  * Safe-parse + bounded-read helpers interpolated into every generated worker
  * source: duplicate keys, forbidden prototype keys, and nesting past 64 are
  * rejected before any value is consumed; every JSON read is byte-budgeted and
- * decoded as strict UTF-8.
+ * decoded with strict UTF-8.
  */
 export const WORKER_SAFE_JSON_HELPERS = `
 ${DUPLICATE_JSON_PARSER_SOURCE}

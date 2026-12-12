@@ -56,6 +56,10 @@ test('core Safe JSON keeps forbidden-key rejection and its nesting ceiling', () 
   expect(() => parseCoreSafeJson(nestedArrays(SAFE_JSON_MAX_DEPTH + 1))).toThrow(UnsafeJsonError);
 });
 
+function refusedUnsafeJson(err: unknown): UnsafeJsonError | null {
+  return err instanceof UnsafeJsonError ? err : null;
+}
+
 test('core Safe JSON names the offending forbidden key on the refusal error', () => {
   let caught: unknown;
   try {
@@ -64,20 +68,20 @@ test('core Safe JSON names the offending forbidden key on the refusal error', ()
     caught = err;
   }
   expect(caught).toBeInstanceOf(UnsafeJsonError);
-  expect((caught as UnsafeJsonError).key).toBe('constructor');
+  expect(refusedUnsafeJson(caught)?.key).toBe('constructor');
   try {
     parseCoreSafeJson('{"__proto__":{"x":1}}');
   } catch (err) {
     caught = err;
   }
-  expect((caught as UnsafeJsonError).key).toBe('__proto__');
+  expect(refusedUnsafeJson(caught)?.key).toBe('__proto__');
   try {
     parseCoreSafeJson(nestedArrays(SAFE_JSON_MAX_DEPTH + 1));
   } catch (err) {
     caught = err;
   }
-  expect((caught as UnsafeJsonError).reason).toBe('too-deep');
-  expect((caught as UnsafeJsonError).key).toBeNull();
+  expect(refusedUnsafeJson(caught)?.reason).toBe('too-deep');
+  expect(refusedUnsafeJson(caught)?.key ?? null).toBeNull();
 });
 
 test('a validly signed updater document with a repeated version is refused', () => {
