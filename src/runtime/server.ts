@@ -1887,7 +1887,7 @@ function claimedScopesRefusal(user: SyntheticUser | null, req: IncomingMessage):
   const raw = rawHeaderValue(req, 'x-aiapp-scopes');
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw ?? '');
+    parsed = parseSafeJson(raw ?? '');
   } catch {
     return CLAIMED_SCOPES_REFUSAL_INVALID;
   }

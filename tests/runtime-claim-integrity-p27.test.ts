@@ -372,7 +372,14 @@ test.describe('P27 Face A: runtime claim forgery and cross-tenant probing', () =
 
   test('A1 host: malformed claims (bad JSON, non-string element, duplicate lines) fail closed with the named 403', async () => {
     const f = fixture!;
-    for (const claim of ['not-json', '{"read":1}', JSON.stringify(['read', 1]), '[]extra']) {
+    for (const claim of [
+      'not-json',
+      '{"read":1}',
+      '{"read":1,"read":2}',
+      '{"__proto__":{"x":1}}',
+      JSON.stringify(['read', 1]),
+      '[]extra',
+    ]) {
       const res = await postEntry(f.serverPort, f.consumerOrigin, '/host/greet', {
         'x-aiapp-session': aliceToken,
         'x-aiapp-scopes': claim,
