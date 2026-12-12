@@ -22,6 +22,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { parseSafeJson } from '../contracts/safe-json.js';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { ContractError, canonicalJson, digestOf, digestOfJson } from '../contracts/index.js';
@@ -589,7 +590,7 @@ export function readVendorKernelManifest(
   }
   let parsedRaw: unknown;
   try {
-    parsedRaw = JSON.parse(raw);
+    parsedRaw = parseSafeJson(raw);
   } catch (err) {
     throw new ContractError(`readVendorKernelManifest: invalid JSON at ${manifestPath}: ${errText(err)}`);
   }
@@ -1425,14 +1426,9 @@ function verifyTargetRowWithDb(
 
   let params: Record<string, unknown>;
   try {
-    const parsed: unknown = JSON.parse(paramsJson);
+    const parsed: unknown = parseSafeJson(paramsJson);
     if (!isPlainObject(parsed)) {
       throw new Error('params_json is not an object');
-    }
-    for (const key of Object.getOwnPropertyNames(parsed)) {
-      if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
-        throw new Error(`params_json contains forbidden key "${key}"`);
-      }
     }
     params = parsed;
   } catch (err) {
@@ -1902,13 +1898,8 @@ export function getKernelStatus(opts: {
 
               let parsedParams: Record<string, unknown> = {};
               try {
-                const rawParams: unknown = JSON.parse(String(row['paramsJson']));
-                if (
-                  isPlainObject(rawParams) &&
-                  !Object.getOwnPropertyNames(rawParams).some(
-                    (key) => key === '__proto__' || key === 'constructor' || key === 'prototype',
-                  )
-                ) {
+                const rawParams: unknown = parseSafeJson(String(row['paramsJson']));
+                if (isPlainObject(rawParams)) {
                   parsedParams = rawParams;
                 }
               } catch {
