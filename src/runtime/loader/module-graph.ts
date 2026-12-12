@@ -137,8 +137,8 @@ const DUPLICATE_JSON_PARSER_SOURCE = readFileSync(
   .replaceAll('export function ', 'function ');
 
 /** Byte ceilings for generated-worker JSON reads (request bodies, gateway payloads, response bodies). */
-const WORKER_JSON_BODY_BYTE_BUDGET = 16 * 1024 * 1024;
-const WORKER_JSON_GATEWAY_PAYLOAD_BYTE_BUDGET = 64 * 1024 * 1024;
+export const WORKER_JSON_BODY_BYTE_BUDGET = 16 * 1024 * 1024;
+export const WORKER_JSON_GATEWAY_PAYLOAD_BYTE_BUDGET = 64 * 1024 * 1024;
 
 /**
  * Safe-parse + bounded-read helpers interpolated into every generated worker
@@ -170,8 +170,8 @@ function parseJsonBounded(text) {
   assertJsonShapeBounded(value);
   return value;
 }
-async function readJsonBodyBounded(stream, maxBytes) {
-  if (stream === null || stream === undefined) return parseJsonBounded('');
+async function readBodyBytesBounded(stream, maxBytes) {
+  if (stream === null || stream === undefined) return new Uint8Array(0);
   const reader = stream.getReader();
   const chunks = [];
   let total = 0;
@@ -191,7 +191,11 @@ async function readJsonBodyBounded(stream, maxBytes) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return parseJsonBounded(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  return bytes;
+}
+async function readJsonBodyBounded(stream, maxBytes) {
+  if (stream === null || stream === undefined) return parseJsonBounded('');
+  return parseJsonBounded(new TextDecoder('utf-8', { fatal: true }).decode(await readBodyBytesBounded(stream, maxBytes)));
 }
 `;
 

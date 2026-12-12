@@ -810,9 +810,7 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
       'src/runtime/execute.ts:734:32:bare-json-parse',
       'src/runtime/execute.ts:972:22:bare-json-parse',
       'src/runtime/identity.ts:104:14:bare-json-parse',
-      'src/runtime/loader/index.ts:379:26:unbounded-response-read',
-      'src/runtime/loader/index.ts:656:23:unbounded-response-read',
-      'src/runtime/loader/index.ts:1043:63:unbounded-response-read',
+      'src/runtime/loader/index.ts:1049:63:unbounded-response-read',
       'src/runtime/server.ts:251:14:bare-json-parse',
       'src/runtime/server.ts:2615:29:bare-json-parse',
     ];

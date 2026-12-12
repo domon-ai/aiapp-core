@@ -7,6 +7,9 @@ import {
   CONTRACT_VIOLATION_PREFIX,
   DEFAULT_DSH_ADAPTER_GRAPH_DIGEST,
   DEFAULT_HOST_MODULE_ADAPTER_GRAPH_DIGEST,
+  WORKER_JSON_BODY_BYTE_BUDGET,
+  WORKER_JSON_GATEWAY_PAYLOAD_BYTE_BUDGET,
+  WORKER_SAFE_JSON_HELPERS,
   materializeWorkerdModuleGraph,
 } from './module-graph.js';
 import type {
@@ -331,6 +334,7 @@ export function resetLastLoaderDispatchSample(): void {
  *   business execution counters (`businessDispatches`, `unregisteredRejects`).
  */
 const GATEWAY_SOURCE = `
+${WORKER_SAFE_JSON_HELPERS}
 let loaderGets = 0;
 let loaderBinds = 0;
 let codeFetches = 0;
@@ -376,7 +380,7 @@ export default {
   async fetch(req, env) {
     let payload;
     try {
-      payload = await req.json();
+      payload = await readJsonBodyBounded(req.body, ${WORKER_JSON_GATEWAY_PAYLOAD_BYTE_BUDGET});
     } catch {
       contractViolations += 1;
       return Response.json({
@@ -653,7 +657,9 @@ export default {
           redirect: 'manual',
         },
       );
-      body = await res.text();
+      body = new TextDecoder('utf-8', { fatal: true }).decode(
+        await readBodyBytesBounded(res.body, ${WORKER_JSON_BODY_BYTE_BUDGET}),
+      );
     } catch (err) {
       const rawMsg = (err && err.message) || String(err);
       const safeMsg = rawMsg.includes('had hung and would never generate a response')
