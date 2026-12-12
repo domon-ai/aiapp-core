@@ -22,7 +22,7 @@
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { parseSafeJson } from '../contracts/safe-json.js';
+import { parseSafeJson, UnsafeJsonError } from '../contracts/safe-json.js';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { ContractError, canonicalJson, digestOf, digestOfJson } from '../contracts/index.js';
@@ -1432,6 +1432,11 @@ function verifyTargetRowWithDb(
     }
     params = parsed;
   } catch (err) {
+    if (err instanceof UnsafeJsonError && err.reason === 'forbidden-key' && err.key !== null) {
+      throw new ContractError(
+        `${operation}: corrupt params_json on target ${targetId}: params_json contains forbidden key "${err.key}"`,
+      );
+    }
     throw new ContractError(`${operation}: corrupt params_json on target ${targetId}: ${errText(err)}`);
   }
 

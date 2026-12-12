@@ -77,6 +77,7 @@ test.describe('src/control stored-state JSON parses through the safe boundary', 
     expect(() => parseJsonc(deep)).toThrow(ContractError);
     expect(() => parseJsonc(deep)).toThrow(/too-deep/);
     expect(parseJsonc('{"a":[1,2]}')).toEqual({ a: [1, 2] });
+    expect(() => parseJsonc('{"constructor":1}')).toThrow(/wrangler-staging.jsonc: forbidden object key "constructor" \(prototype pollution\)/);
   });
 
   test('loadStagingTopologyArtifact refuses duplicate-key artifact files', () => {
@@ -88,6 +89,11 @@ test.describe('src/control stored-state JSON parses through the safe boundary', 
       writeFileSync(file, `${injected}\n`, 'utf8');
       expect(() => loadStagingTopologyArtifact(file)).toThrow(ContractError);
       expect(() => loadStagingTopologyArtifact(file)).toThrow(unsafeContractMessage);
+      const polluted = join(dir, 'polluted-topology.json');
+      writeFileSync(polluted, '{"schemaVersion":1,"topologyDigest":"sha256:aa","topology":{"__proto__":1}}\n', 'utf8');
+      expect(() => loadStagingTopologyArtifact(polluted)).toThrow(
+        new RegExp(`${polluted.replace(/[\\/]/g, '.')}: forbidden object key "__proto__" \\(prototype pollution\\)`),
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -107,7 +113,7 @@ test.describe('src/control stored-state JSON parses through the safe boundary', 
       updatedAt: '2026-01-01T00:00:00Z',
     };
     expect(() => parseStoredPublishResult(row)).toThrow(ContractError);
-    expect(() => parseStoredPublishResult(row)).toThrow(unsafeContractMessage);
+    expect(() => parseStoredPublishResult(row)).toThrow(/contains forbidden key "constructor"/);
     const dupRow = {
       ...row,
       responseJson:
@@ -121,6 +127,15 @@ test.describe('src/control stored-state JSON parses through the safe boundary', 
         '{"status":"published","releaseId":"sha256:aa","generation":1,"origin":"http://127.0.0.1:8801","activatedAt":"2026-01-01T00:00:00Z"}',
     };
     expect(parseStoredPublishResult(cleanRow).status).toBe('published');
+    const forbiddenRow = {
+      ...row,
+      responseJson:
+        '{"status":"published","releaseId":"sha256:aa","generation":1,"origin":"http://127.0.0.1:8801","activatedAt":"2026-01-01T00:00:00Z","nested":{"prototype":1}}',
+    };
+    expect(() => parseStoredPublishResult(forbiddenRow)).toThrow(ContractError);
+    expect(() => parseStoredPublishResult(forbiddenRow)).toThrow(
+      /store_publish_operations\.response_json for \(pub, op-1\) contains forbidden key "prototype"/,
+    );
   });
 
   test('readVendorKernelManifest refuses duplicate-key MANIFEST.json', () => {
@@ -367,9 +382,25 @@ test.describe('store-publish HTTP request body boundary', () => {
     await fixture.cleanup();
   });
 
-  test('duplicate-key, forbidden-key, and over-deep request bodies are rejected as invalid-json', async () => {
-    const bodies = ['{"x":1,"x":2}', '{"__proto__":{}}', `${'['.repeat(65)}1${']'.repeat(65)}`];
-    for (const body of bodies) {
+  test('request bodies are rejected with the reason-named existing contract', async () => {
+    const expectations: readonly { readonly body: string; readonly status: number; readonly payload: Record<string, string> }[] = [
+      {
+        body: '{"x":1,"x":2}',
+        status: 400,
+        payload: { error: 'invalid-json', message: 'request body contains duplicate JSON object keys' },
+      },
+      {
+        body: '{"__proto__":{}}',
+        status: 400,
+        payload: { error: 'invalid-request', message: 'unexpected field: __proto__' },
+      },
+      {
+        body: `{'a':${'['.repeat(65)}1${']'.repeat(65)}}`,
+        status: 400,
+        payload: { error: 'invalid-request', message: 'request body nesting exceeds the depth limit' },
+      },
+    ];
+    for (const { body, status, payload } of expectations) {
       const res = await fetch(`${fixture.baseUrl}/store-publish/1/publish`, {
         method: 'POST',
         headers: {
@@ -377,11 +408,11 @@ test.describe('store-publish HTTP request body boundary', () => {
           'x-store-identity': fixture.identity,
           'x-store-token': fixture.token,
         },
-        body,
+        body: body.replace(/'/g, '"'),
       });
-      expect(res.status, body).toBe(400);
+      expect(res.status, body).toBe(status);
       const json = jsonObject(await res.json());
-      expect(json['error'], body).toBe('invalid-json');
+      expect(json, body).toEqual(payload);
     }
     expect(fixture.countLedgerRows()).toBe(0);
   });

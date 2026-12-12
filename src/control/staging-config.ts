@@ -1,7 +1,7 @@
 import { lstatSync, readFileSync } from 'node:fs';
 
 import { ContractError } from '../contracts/errors.js';
-import { parseSafeJson } from '../contracts/safe-json.js';
+import { parseSafeJson, UnsafeJsonError } from '../contracts/safe-json.js';
 import { digestOfJson } from '../contracts/hash.js';
 import type { Digest } from '../contracts/types.js';
 import {
@@ -358,6 +358,9 @@ export function parseJsonc(raw: string, where = 'wrangler-staging.jsonc'): unkno
   try {
     parsed = parseSafeJson(jsonText);
   } catch (err) {
+    if (err instanceof UnsafeJsonError && err.reason === 'forbidden-key' && err.key !== null) {
+      throw new ContractError(`${where}: forbidden object key "${err.key}" (prototype pollution)`);
+    }
     const detail = err instanceof Error ? err.message : String(err);
     throw new ContractError(`${where}: invalid JSONC syntax: ${detail}`);
   }
@@ -2282,6 +2285,9 @@ export function loadStagingTopologyArtifact(
   try {
     parsed = parseSafeJson(rawText);
   } catch (err) {
+    if (err instanceof UnsafeJsonError && err.reason === 'forbidden-key' && err.key !== null) {
+      throw new ContractError(`${filePath}: forbidden object key "${err.key}" (prototype pollution)`);
+    }
     const detail = err instanceof Error ? err.message : String(err);
     throw new ContractError(`${filePath}: invalid JSON syntax: ${detail}`);
   }

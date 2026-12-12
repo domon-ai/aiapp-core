@@ -5,7 +5,7 @@
 // ok-state snapshot) into a deterministically ordered export-impact report
 // aligned with Z17-LANES.md.
 
-import { parseSafeJson } from '../../contracts/safe-json.js';
+import { parseSafeJson, UnsafeJsonError } from '../../contracts/safe-json.js';
 
 // Input Types (structurally compatible with Z171 ok-state raw facts)
 
@@ -381,6 +381,20 @@ function toNullableBool(value: boolean | number | null | undefined): boolean | n
 
 const FORBIDDEN_OWN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
+function invalidLock(parseError: string): NormalizedLock {
+  return {
+    state: 'invalid',
+    parseError,
+    exportDepsPresent: false,
+    exportDeps: [],
+    assembledExportsPresent: false,
+    assembledExports: [],
+    plugins: [],
+    serviceRefs: [],
+    invalidLockFields: [],
+  };
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   for (const key of Object.getOwnPropertyNames(value)) {
@@ -544,32 +558,15 @@ function parseNormalizedLock(raw: ReleaseFactInput): NormalizedLock {
     try {
       const parsed: unknown = parseSafeJson(trimmed);
       if (!isPlainRecord(parsed)) {
-        return {
-          state: 'invalid',
-          parseError: 'lock_json root is not a JSON object',
-          exportDepsPresent: false,
-          exportDeps: [],
-          assembledExportsPresent: false,
-          assembledExports: [],
-          plugins: [],
-          serviceRefs: [],
-          invalidLockFields: [],
-        };
+        return invalidLock('lock_json root is not a JSON object');
       }
       obj = parsed;
     } catch (err: unknown) {
+      if (err instanceof UnsafeJsonError && err.reason === 'forbidden-key') {
+        return invalidLock('lock_json root is not a JSON object');
+      }
       const msg = err instanceof Error ? err.message : String(err);
-      return {
-        state: 'invalid',
-        parseError: `lock_json parse error: ${msg}`,
-        exportDepsPresent: false,
-        exportDeps: [],
-        assembledExportsPresent: false,
-        assembledExports: [],
-        plugins: [],
-        serviceRefs: [],
-        invalidLockFields: [],
-      };
+      return invalidLock(`lock_json parse error: ${msg}`);
     }
   } else {
     return {
