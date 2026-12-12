@@ -14,11 +14,14 @@ const FORBIDDEN_JSON_KEYS: ReadonlySet<string> = new Set(['__proto__', 'construc
 
 export class UnsafeJsonError extends Error {
   readonly reason: 'duplicate-key' | 'forbidden-key' | 'too-deep' | 'not-an-object';
+  /** The offending object key for `forbidden-key`, null for every other reason. */
+  readonly key: string | null;
 
-  constructor(reason: 'duplicate-key' | 'forbidden-key' | 'too-deep' | 'not-an-object') {
+  constructor(reason: 'duplicate-key' | 'forbidden-key' | 'too-deep' | 'not-an-object', key: string | null = null) {
     super(reason === 'duplicate-key' ? 'unsafe JSON payload: duplicate JSON object key' : `unsafe JSON payload: ${reason}`);
     this.name = 'UnsafeJsonError';
     this.reason = reason;
+    this.key = key;
   }
 }
 
@@ -43,7 +46,7 @@ export function parseSafeJson(text: string): unknown {
       continue;
     }
     for (const key of Object.getOwnPropertyNames(item.value)) {
-      if (FORBIDDEN_JSON_KEYS.has(key)) throw new UnsafeJsonError('forbidden-key');
+      if (FORBIDDEN_JSON_KEYS.has(key)) throw new UnsafeJsonError('forbidden-key', key);
       pending.push({ value: Reflect.get(item.value, key), depth: item.depth + 1 });
     }
   }

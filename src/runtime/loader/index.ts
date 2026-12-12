@@ -1,14 +1,43 @@
 import { Miniflare } from 'miniflare';
 
 import { canonicalJson, ContractError, sha256Hex } from '../../contracts/index.js';
+import { parseSafeJson } from '../../contracts/safe-json.js';
 import type { Digest, DshKernelPin } from '../../contracts/index.js';
 import type { SyntheticUser } from '../identity.js';
 import {
   CONTRACT_VIOLATION_PREFIX,
   DEFAULT_DSH_ADAPTER_GRAPH_DIGEST,
   DEFAULT_HOST_MODULE_ADAPTER_GRAPH_DIGEST,
+  WORKER_JSON_BODY_BYTE_BUDGET,
+  WORKER_JSON_GATEWAY_PAYLOAD_BYTE_BUDGET,
+  WORKER_SAFE_JSON_HELPERS,
   materializeWorkerdModuleGraph,
 } from './module-graph.js';
+
+/** Byte-budgeted body read for the parent-side gateway IPC answer. */
+export async function readResponseBodyBounded(res: Response, maxBytes: number): Promise<Uint8Array> {
+  const reader = res.body?.getReader();
+  if (reader === undefined) return new Uint8Array(0);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const read = await reader.read();
+    if (read.done) break;
+    total += read.value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new Error(`aiapp-core: loader gateway response exceeds the ${String(maxBytes)} byte limit`);
+    }
+    chunks.push(read.value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
 import type {
   MaterializedWorkerdGraph,
   WorkerModuleGraphDigest,
@@ -331,6 +360,7 @@ export function resetLastLoaderDispatchSample(): void {
  *   business execution counters (`businessDispatches`, `unregisteredRejects`).
  */
 const GATEWAY_SOURCE = `
+${WORKER_SAFE_JSON_HELPERS}
 let loaderGets = 0;
 let loaderBinds = 0;
 let codeFetches = 0;
@@ -376,7 +406,7 @@ export default {
   async fetch(req, env) {
     let payload;
     try {
-      payload = await req.json();
+      payload = await readJsonBodyBounded(req.body, ${WORKER_JSON_GATEWAY_PAYLOAD_BYTE_BUDGET});
     } catch {
       contractViolations += 1;
       return Response.json({
@@ -653,7 +683,9 @@ export default {
           redirect: 'manual',
         },
       );
-      body = await res.text();
+      body = new TextDecoder('utf-8', { fatal: true }).decode(
+        await readBodyBytesBounded(res.body, ${WORKER_JSON_BODY_BYTE_BUDGET}),
+      );
     } catch (err) {
       const rawMsg = (err && err.message) || String(err);
       const safeMsg = rawMsg.includes('had hung and would never generate a response')
@@ -1040,7 +1072,13 @@ export async function createLoaderGateway(
         await res.body?.cancel?.().catch(() => {});
         throw new Error(`aiapp-core: loader gateway returned HTTP ${String(res.status)}`);
       }
-      const payload = parseLoaderGatewayWireResponse(await res.json());
+      const payload = parseLoaderGatewayWireResponse(
+        parseSafeJson(
+          new TextDecoder('utf-8', { fatal: true }).decode(
+            await readResponseBodyBounded(res, WORKER_JSON_BODY_BYTE_BUDGET),
+          ),
+        ),
+      );
       loaderGets = Math.max(loaderGets, payload.loaderGets);
       loaderBinds = Math.max(loaderBinds, payload.loaderBinds);
       codeFetches = Math.max(codeFetches, payload.codeFetches);

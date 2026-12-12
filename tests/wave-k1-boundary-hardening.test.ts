@@ -6,6 +6,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { expect, test } from '@playwright/test';
+import { Miniflare } from 'miniflare';
 
 import { parseTauriAppSwitchTarget } from '../hosts/tauri/contracts/app-switch.js';
 import { resolveAndVerifyKernelIdentity } from '../hosts/tauri/frontend-src/kernel-identity.js';
@@ -16,6 +17,7 @@ import {
 import { buildApp } from '../src/build/index.js';
 import { parseJsonText } from '../src/build/repro-json.js';
 import { ContractError } from '../src/contracts/errors.js';
+import { parseSafeJson } from '../src/contracts/safe-json.js';
 import { deriveIsolateConsentToken } from '../src/contracts/isolate-dispatch.js';
 import { parseExactSemverVersion, parseVersionRange } from '../src/contracts/version-range.js';
 import {
@@ -31,16 +33,19 @@ import {
 import { portOfOrigin } from '../src/launcher/index.js';
 import { verifySyntheticSessionToken } from '../src/runtime/identity.js';
 import { createPluginIsolateDispatcher } from '../src/runtime/isolate-dispatcher.js';
-import { createLoaderGateway } from '../src/runtime/loader/index.js';
+import { createLoaderGateway, readResponseBodyBounded } from '../src/runtime/loader/index.js';
 import {
+  DSH_WRAPPER_SOURCE,
   HOST_NODE_FS_PROMISES_GUARD,
+  WRAPPER_SOURCE,
   createVfsAssetsModuleSource,
   materializeWorkerdModuleGraph,
 } from '../src/runtime/loader/module-graph.js';
 import { startDevServer } from '../src/runtime/server.js';
+import type { LoaderGateway } from '../src/runtime/loader/index.js';
 import type { DevServer } from '../src/runtime/entry.js';
 import { exampleFullAppJson, helloPluginDir } from './helpers/modules.js';
-import { makeScenario, type Scenario } from './helpers/makeScenario.js';
+import { cleanupScenario, makeScenario, type Scenario } from './helpers/makeScenario.js';
 
 const RUNTIME_PORT_BAND = { min: 19910, max: 19919 } as const;
 
@@ -142,6 +147,158 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     expect(res.body).toContain('__max_depth__');
   });
 
+  test('server rejects duplicate JSON object keys in the dispatch body with 400 invalid-json', async () => {
+    const res = await postJsonRaw(port, '/host/greet', '{"name":"first","name":"second"}');
+    expect(res.status).toBe(400);
+    expect(parseSafeJson(res.body)).toEqual({
+      error: 'invalid-json',
+      message: 'request body must be valid JSON',
+    });
+  });
+
+  function fixedAnswerGateway(status: number, body: string): LoaderGateway {
+    return {
+      async dispatch() {
+        return {
+          status,
+          body,
+          loaderGets: 1,
+          loaderBinds: 1,
+          codeFetches: 1,
+          businessDispatches: 1,
+          unregisteredRejects: 0,
+          contractViolations: 0,
+          digestFailures: 0,
+          businessHandlerInvoked: true,
+          actualAudit: null,
+        };
+      },
+      stats() {
+        return {
+          loaderGets: 0,
+          loaderBinds: 0,
+          codeFetches: 0,
+          boundKeys: [],
+          businessDispatches: 0,
+          unregisteredRejects: 0,
+          contractViolations: 0,
+          digestFailures: 0,
+          lastDispatchAudit: null,
+        };
+      },
+      lastDispatchModuleSample() {
+        return null;
+      },
+      async dispose() {},
+    };
+  }
+
+  async function startInjectedGatewayServer(
+    gateway: LoaderGateway,
+  ): Promise<{ server: DevServer; scenario: Scenario }> {
+    let lastErr: unknown;
+    for (let candidate = RUNTIME_PORT_BAND.min; candidate <= RUNTIME_PORT_BAND.max; candidate += 1) {
+      if (candidate === port) continue;
+      const nextScenario = makeScenario({
+        name: `wave-k1-injected-${String(candidate)}`,
+        fixturePath: exampleFullAppJson(),
+        ports: [candidate],
+      });
+      await buildApp({
+        appJsonPath: nextScenario.appJsonPath,
+        workDir: nextScenario.workDir,
+        pluginDirs: { 'hello-plugin': helloPluginDir() },
+      });
+      runMigrations(nextScenario.dbPath);
+      prepareDshKernel({ dbPath: nextScenario.dbPath, workDir: nextScenario.workDir, version: '0.2.2-rc.4' });
+      initHello({ dbPath: nextScenario.dbPath, workDir: nextScenario.workDir, allowedOrigins: nextScenario.origins });
+      try {
+        const server = await startDevServer({
+          dbPath: nextScenario.dbPath,
+          workDir: nextScenario.workDir,
+          port: candidate,
+          gateway,
+        });
+        return { server, scenario: nextScenario };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes('EADDRINUSE')) throw err;
+        lastErr = err;
+        cleanupScenario(nextScenario);
+      }
+    }
+    throw lastErr;
+  }
+
+  test('server keeps refused loader 501 bodies out of the dispatch error envelope and the stats face', async () => {
+    const { server: dupServer, scenario: dupScenario } = await startInjectedGatewayServer(
+      fixedAnswerGateway(501, '{"error":"first","error":"second"}'),
+    );
+    try {
+      const res = await postJsonRaw(dupServer.port, '/host/greet', '{}');
+      expect(res.status).toBe(501);
+      expect(res.body).not.toContain('first');
+      expect(res.body).not.toContain('second');
+      expect(parseSafeJson(res.body)).toEqual({
+        error: 'aiapp-core: loader answered 501 for service greet: unreadable downstream error body',
+      });
+
+      const statsRes = await fetch(`http://127.0.0.1:${String(dupServer.port)}/_aiapp/stats`, {
+        headers: { accept: 'application/json' },
+      });
+      expect(statsRes.status).toBe(200);
+      const statsText = await statsRes.text();
+      expect(statsText).not.toContain('first');
+      expect(statsText).not.toContain('second');
+      const statsBody: unknown = parseSafeJson(statsText);
+      expect(statsBody).toEqual(
+        expect.objectContaining({
+          hostLastDispatch: expect.objectContaining({ status: 501, responseSnippet: 'unreadable downstream error body' }),
+        }),
+      );
+    } finally {
+      await dupServer.close();
+      cleanupScenario(dupScenario);
+    }
+  });
+
+  test('server keeps unparseable downstream 501 bodies out of the dispatch response and the stats face', async () => {
+    const marker = 'DOWNSTREAM-MARKER-Q3F8';
+    const { server: htmlServer, scenario: htmlScenario } = await startInjectedGatewayServer(
+      fixedAnswerGateway(501, `<html><body>${marker} rejected</body></html>`),
+    );
+    try {
+      const res = await postJsonRaw(htmlServer.port, '/host/greet', '{}');
+      expect(res.status).toBe(501);
+      expect(res.body).not.toContain(marker);
+      expect(parseSafeJson(res.body)).toEqual({
+        error: 'aiapp-core: loader answered 501 for service greet: unreadable downstream error body',
+      });
+
+      const statsRes = await fetch(`http://127.0.0.1:${String(htmlServer.port)}/_aiapp/stats`, {
+        headers: { accept: 'application/json' },
+      });
+      expect(statsRes.status).toBe(200);
+      const statsText = await statsRes.text();
+      expect(statsText).not.toContain(marker);
+    } finally {
+      await htmlServer.close();
+      cleanupScenario(htmlScenario);
+    }
+  });
+
+  test('Wave K17: /host accepts a body of exactly the 1 MiB budget and refuses one byte more', async () => {
+    const at = '{"pad":"' + 'x'.repeat(1048576 - 10) + '"}';
+    expect(Buffer.byteLength(at, 'utf8')).toBe(1048576);
+    const okRes = await postJsonRaw(port, '/host/greet', at);
+    expect(okRes.status).toBe(200);
+
+    const over = '{"pad":"' + 'x'.repeat(1048576 - 9) + '"}';
+    expect(Buffer.byteLength(over, 'utf8')).toBe(1048577);
+    const overRes = await postJsonRaw(port, '/host/greet', over);
+    expect(overRes.status).toBe(413);
+  });
+
   test('HOST_NODE_FS_PROMISES_GUARD rejects malformed UTF-8 bytes via fatal TextDecoder', async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), 'aiapp-core-w-k1-'));
     try {
@@ -177,6 +334,22 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     const payloadB64 = Buffer.from([0xff, 0xfe, 0x80]).toString('base64url');
     const sigB64 = createHmac('sha256', secret).update(payloadB64).digest('base64url');
     expect(verifySyntheticSessionToken(`${payloadB64}.${sigB64}`, secret)).toBeNull();
+  });
+
+  test('Wave K2: verifySyntheticSessionToken rejects validly signed duplicate-key and forbidden-key payloads', async () => {
+    const { createHmac } = await import('node:crypto');
+    const secret = 'k2-test-secret';
+    const signed = (payload: string): string => {
+      const payloadB64 = Buffer.from(payload, 'utf8').toString('base64url');
+      const sigB64 = createHmac('sha256', secret).update(payloadB64).digest('base64url');
+      return `${payloadB64}.${sigB64}`;
+    };
+    expect(verifySyntheticSessionToken(signed('{"id":"alice","id":"bob","scopes":[]}'), secret)).toBeNull();
+    expect(verifySyntheticSessionToken(signed('{"id":"alice","scopes":[],"__proto__":{}}'), secret)).toBeNull();
+    expect(verifySyntheticSessionToken(signed('{"id":"alice","scopes":["read"]}'), secret)).toMatchObject({
+      id: 'alice',
+      scopes: ['read'],
+    });
   });
 
   test('Wave K3: parseTauriAppSwitchTarget rejects port 0 and oversized URLs fail-closed', () => {
@@ -796,25 +969,385 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     };
     visitRuntime(runtimeDir);
 
-    const registeredRuntimeDebt = [
-      'src/runtime/execute.ts:546:29:bare-json-parse',
-      'src/runtime/execute.ts:734:32:bare-json-parse',
-      'src/runtime/execute.ts:972:22:bare-json-parse',
-      'src/runtime/identity.ts:104:14:bare-json-parse',
-      'src/runtime/loader/index.ts:379:26:unbounded-response-read',
-      'src/runtime/loader/index.ts:656:23:unbounded-response-read',
-      'src/runtime/loader/index.ts:1043:63:unbounded-response-read',
-      'src/runtime/loader/module-graph.ts:175:24:unbounded-response-read',
-      'src/runtime/loader/module-graph.ts:186:26:bare-json-parse',
-      'src/runtime/loader/module-graph.ts:581:24:unbounded-response-read',
-      'src/runtime/loader/module-graph.ts:592:26:bare-json-parse',
-      'src/runtime/loader/module-graph.ts:604:24:bare-json-parse',
-      'src/runtime/loader/module-graph.ts:616:25:bare-json-parse',
-      'src/runtime/server.ts:250:14:bare-json-parse',
-      'src/runtime/server.ts:1889:14:bare-json-parse',
-      'src/runtime/server.ts:2614:29:bare-json-parse',
-      'src/runtime/server.ts:2919:54:bare-json-parse',
-    ];
+    const registeredRuntimeDebt: string[] = [];
     expect(runtimeViolations.sort()).toEqual(registeredRuntimeDebt.sort());
   });
+
+  test('Wave K12: host wrapper refuses unsafe JSON bodies and internal contexts at its fetch boundary', async () => {
+    const mf = new Miniflare({
+      modules: [
+        { type: 'ESModule', path: 'main.js', contents: WRAPPER_SOURCE },
+        {
+          type: 'ESModule',
+          path: 'host.js',
+          contents: 'export default { services: { echo: async (input, ctx) => ({ input, ctx }) } };',
+        },
+      ],
+      compatibilityDate: '2026-07-12',
+      compatibilityFlags: ['nodejs_compat'],
+      outboundService: () => {
+        throw new Error('External network prohibited');
+      },
+    });
+    try {
+      const post = async (body: string, contextHeader?: string): Promise<Response> =>
+        mf.dispatchFetch('https://host.invalid/echo', {
+          method: 'POST',
+          redirect: 'manual',
+          headers: {
+            'content-type': 'application/json',
+            ...(contextHeader !== undefined ? { 'x-aiapp-internal-context': contextHeader } : {}),
+          },
+          body,
+        });
+
+      const expectBadRequest = async (res: Response, expectedError: string): Promise<void> => {
+        expect(res.status).toBe(400);
+        expect(res.headers.get('x-aiapp-business-invoked')).toBe('0');
+        await expect(res.json()).resolves.toEqual({ error: expectedError });
+      };
+
+      const ok = await post(JSON.stringify({ hello: 'world' }));
+      expect(ok.status).toBe(200);
+      expect(ok.headers.get('x-aiapp-business-invoked')).toBe('1');
+      await expect(ok.json()).resolves.toEqual({ input: { hello: 'world' }, ctx: null });
+
+      const withContext = await post('{}', JSON.stringify({ user: { id: 'u1' } }));
+      expect(withContext.status).toBe(200);
+      await expect(withContext.json()).resolves.toEqual({ input: {}, ctx: { user: { id: 'u1' } } });
+
+      await expectBadRequest(await post('{not json'), 'invalid JSON body');
+      await expectBadRequest(await post('{"pad":"' + 'x'.repeat(17 * 1024 * 1024) + '"}'), 'invalid JSON body');
+      await expectBadRequest(await post('{"a":1,"a":2}'), 'invalid JSON body');
+      await expectBadRequest(await post(deepJsonContainers(70)), 'invalid JSON body');
+
+      await expectBadRequest(await post('{}', '{not json'), 'invalid internal context');
+      await expectBadRequest(await post('{}', '{"a":1,"a":2}'), 'invalid internal context');
+      await expectBadRequest(await post('{}', '{"constructor":1}'), 'invalid internal context');
+      await expectBadRequest(await post('{}', '{"__proto__":{"x":1}}'), 'invalid internal context');
+      await expectBadRequest(await post('{}', deepJsonContainers(70)), 'invalid internal context');
+      await expectBadRequest(await post('{}', '[1,2]'), 'invalid internal context');
+      await expectBadRequest(await post('{}', '"just a string"'), 'invalid internal context');
+    } finally {
+      await mf.dispose();
+    }
+  });
 });
+
+const DSH_KERNEL_BASE_FAKE = [
+  'export async function openTrustedAppBaseContext() {',
+  '  return {',
+  '    ctx: { aiappHost: { services: { echo: async (input, ctx) => ({ input, ctx }) } }, fiber: { dispose: async () => {} } },',
+  '    mount: { batch: async () => {} },',
+  '  };',
+  '}',
+  'export function hostLoaderStatus() {',
+  '  return { entries: [{ id: "app-host", active: true }] };',
+  '}',
+].join('\n');
+
+const DSH_VALID_EXECUTED_GRAPH = JSON.stringify({
+  schema: 'aiapp-kernel-module-graph-v1',
+  target: 'workerd',
+  mainModule: 'main.js',
+  modules: [{ name: 'main.js', role: 'wrapper', sha256: `sha256:${'a'.repeat(64)}`, byteSize: 10 }],
+  graphDigest: `sha256:${'b'.repeat(64)}`,
+  adapterGraphDigest: `sha256:${'c'.repeat(64)}`,
+  executedKernelDigest: `sha256:${'d'.repeat(64)}`,
+  executedKernelByteSize: 100,
+  hostModuleDigest: `sha256:${'e'.repeat(64)}`,
+  hostModuleByteSize: 10,
+});
+
+test('Wave K13: dsh wrapper refuses unsafe JSON bodies and internal contexts at its fetch boundary', async () => {
+  const mf = new Miniflare({
+    modules: [
+      { type: 'ESModule', path: 'main.js', contents: DSH_WRAPPER_SOURCE },
+      { type: 'ESModule', path: 'dsh-kernel-base.js', contents: DSH_KERNEL_BASE_FAKE },
+      { type: 'ESModule', path: 'host.js', contents: 'export default { name: "p", apply() {} };' },
+    ],
+    compatibilityDate: '2026-07-12',
+    compatibilityFlags: ['nodejs_compat'],
+    outboundService: () => {
+      throw new Error('External network prohibited');
+    },
+  });
+  try {
+    const post = async (body: string, contextHeader?: string): Promise<Response> =>
+      mf.dispatchFetch('https://host.invalid/echo', {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          'content-type': 'application/json',
+          'x-aiapp-executed-module-graph': DSH_VALID_EXECUTED_GRAPH,
+          ...(contextHeader !== undefined ? { 'x-aiapp-internal-context': contextHeader } : {}),
+        },
+        body,
+      });
+
+    const expectBadRequest = async (res: Response, expectedError: string): Promise<void> => {
+      expect(res.status).toBe(400);
+      expect(res.headers.get('x-aiapp-business-invoked')).toBe('0');
+      await expect(res.json()).resolves.toEqual({ error: expectedError });
+    };
+
+    const ok = await post(JSON.stringify({ hello: 'dsh' }));
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get('x-aiapp-business-invoked')).toBe('1');
+    const okBody: unknown = parseSafeJson(await ok.text());
+    expect(okBody).toEqual({
+      input: { hello: 'dsh' },
+      ctx: null,
+      dshKernel: expect.objectContaining({ loaderActive: true }),
+    });
+
+    const withContext = await post('{}', JSON.stringify({ user: { id: 'u1' } }));
+    expect(withContext.status).toBe(200);
+    const ctxBody: unknown = parseSafeJson(await withContext.text());
+    expect(ctxBody).toEqual({
+      input: {},
+      ctx: { user: { id: 'u1' } },
+      dshKernel: expect.anything(),
+    });
+
+    await expectBadRequest(await post('{not json'), 'invalid JSON body');
+    await expectBadRequest(await post('{"pad":"' + 'x'.repeat(17 * 1024 * 1024) + '"}'), 'invalid JSON body');
+    await expectBadRequest(await post('{"a":1,"a":2}'), 'invalid JSON body');
+    await expectBadRequest(await post(deepJsonContainers(70)), 'invalid JSON body');
+
+    await expectBadRequest(await post('{}', '{not json'), 'invalid internal context');
+    await expectBadRequest(await post('{}', '{"a":1,"a":2}'), 'invalid internal context');
+    await expectBadRequest(await post('{}', '{"constructor":1}'), 'invalid internal context');
+    await expectBadRequest(await post('{}', deepJsonContainers(70)), 'invalid internal context');
+    await expectBadRequest(await post('{}', '[1,2]'), 'invalid internal context');
+    await expectBadRequest(await post('{}', '"just a string"'), 'invalid internal context');
+  } finally {
+    await mf.dispose();
+  }
+});
+
+test('Wave K14: dsh wrapper refuses unsafe and shape-mismatched dsh kernel pins', async () => {
+  const mf = new Miniflare({
+    modules: [
+      { type: 'ESModule', path: 'main.js', contents: DSH_WRAPPER_SOURCE },
+      { type: 'ESModule', path: 'dsh-kernel-base.js', contents: DSH_KERNEL_BASE_FAKE },
+      { type: 'ESModule', path: 'host.js', contents: 'export default { name: "p", apply() {} };' },
+    ],
+    compatibilityDate: '2026-07-12',
+    compatibilityFlags: ['nodejs_compat'],
+    outboundService: () => {
+      throw new Error('External network prohibited');
+    },
+  });
+  try {
+    const postWithPin = async (pinHeader?: string): Promise<Response> =>
+      mf.dispatchFetch('https://host.invalid/echo', {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          'content-type': 'application/json',
+          'x-aiapp-executed-module-graph': DSH_VALID_EXECUTED_GRAPH,
+          ...(pinHeader !== undefined ? { 'x-aiapp-dsh-kernel-pin': pinHeader } : {}),
+        },
+        body: '{}',
+      });
+
+    const validPin = JSON.stringify({
+      upstreamTag: 'up',
+      version: '0.2.2-rc.4',
+      commit: 'a'.repeat(40),
+      pluginInterfaceVersion: 3,
+    });
+    const ok = await postWithPin(validPin);
+    expect(ok.status).toBe(200);
+    const okBody: unknown = parseSafeJson(await ok.text());
+    expect(okBody).toEqual(
+      expect.objectContaining({
+        dshKernel: expect.objectContaining({ upstreamTag: 'up', pluginInterfaceVersion: 3 }),
+      }),
+    );
+
+    const expectPinRefused = async (pinHeader: string): Promise<void> => {
+      const res = await postWithPin(pinHeader);
+      expect(res.status).toBe(400);
+      expect(res.headers.get('x-aiapp-business-invoked')).toBe('0');
+      await expect(res.json()).resolves.toEqual({ error: 'invalid dsh kernel pin' });
+    };
+
+    await expectPinRefused('{not json');
+    await expectPinRefused('{"upstreamTag":"a","upstreamTag":"b"}');
+    await expectPinRefused('{"__proto__":{"x":1}}');
+    await expectPinRefused(
+      JSON.stringify({ upstreamTag: 'up', version: '0.2.2-rc.4', commit: 'a'.repeat(40), pluginInterfaceVersion: '3' }),
+    );
+    await expectPinRefused(
+      JSON.stringify({ upstreamTag: 'up', version: '0.2.2-rc.4', commit: 'a'.repeat(40), pluginInterfaceVersion: 1.5 }),
+    );
+    await expectPinRefused(JSON.stringify({ version: '0.2.2-rc.4' }));
+    await expectPinRefused(JSON.stringify({ upstreamTag: ['up'] }));
+    await expectPinRefused('['.repeat(70) + ']'.repeat(70));
+  } finally {
+    await mf.dispose();
+  }
+});
+
+test('Wave K15: dsh wrapper refuses unsafe and shape-mismatched executed module graphs', async () => {
+  const mf = new Miniflare({
+    modules: [
+      { type: 'ESModule', path: 'main.js', contents: DSH_WRAPPER_SOURCE },
+      { type: 'ESModule', path: 'dsh-kernel-base.js', contents: DSH_KERNEL_BASE_FAKE },
+      { type: 'ESModule', path: 'host.js', contents: 'export default { name: "p", apply() {} };' },
+    ],
+    compatibilityDate: '2026-07-12',
+    compatibilityFlags: ['nodejs_compat'],
+    outboundService: () => {
+      throw new Error('External network prohibited');
+    },
+  });
+  try {
+    const postWithGraph = async (graphHeader: string): Promise<Response> =>
+      mf.dispatchFetch('https://host.invalid/echo', {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          'content-type': 'application/json',
+          'x-aiapp-executed-module-graph': graphHeader,
+        },
+        body: '{}',
+      });
+
+    const expectGraphRefused = async (graphHeader: string, expectedError: string): Promise<void> => {
+      const res = await postWithGraph(graphHeader);
+      expect(res.status).toBe(500);
+      expect(res.headers.get('x-aiapp-business-invoked')).toBe('0');
+      await expect(res.json()).resolves.toEqual({ error: expectedError });
+    };
+
+    const ok = await postWithGraph(DSH_VALID_EXECUTED_GRAPH);
+    expect(ok.status).toBe(200);
+
+    const digest = `"executedKernelDigest":"sha256:${'d'.repeat(64)}"`;
+    await expectGraphRefused(
+      `{"schema":"aiapp-kernel-module-graph-v1","target":"workerd","mainModule":"main.js","modules":[{"name":"main.js","role":"wrapper","sha256":"sha256:${'a'.repeat(64)}","byteSize":10}],"graphDigest":"sha256:${'b'.repeat(64)}","adapterGraphDigest":"sha256:${'c'.repeat(64)}","executedKernelByteSize":100,${digest},${digest}}`,
+      'invalid executed module graph header',
+    );
+    await expectGraphRefused(
+      `{"executedKernelDigest":1,"modules":[],"graphDigest":"g","adapterGraphDigest":"a","executedKernelByteSize":1}`,
+      'missing gateway-verified executed module graph',
+    );
+    await expectGraphRefused(
+      `{"executedKernelDigest":"sha256:${'d'.repeat(64)}","modules":{"name":"main.js"},"graphDigest":"g","adapterGraphDigest":"a","executedKernelByteSize":1}`,
+      'missing gateway-verified executed module graph',
+    );
+    await expectGraphRefused(
+      `{"executedKernelDigest":"sha256:${'d'.repeat(64)}","modules":[{"name":"main.js","role":"wrapper","sha256":"sha256:${'a'.repeat(64)}"}],"graphDigest":"g","adapterGraphDigest":"a","executedKernelByteSize":1}`,
+      'missing gateway-verified executed module graph',
+    );
+    await expectGraphRefused(
+      `{"executedKernelDigest":"sha256:${'d'.repeat(64)}","modules":[{"name":"main.js","role":"wrapper","sha256":"sha256:${'a'.repeat(64)}","byteSize":10}],"graphDigest":7,"adapterGraphDigest":"a","executedKernelByteSize":1}`,
+      'missing gateway-verified executed module graph',
+    );
+    await expectGraphRefused(
+      '{"constructor":1,"executedKernelDigest":"sha256:' + 'd'.repeat(64) + '","modules":[],"graphDigest":"g","adapterGraphDigest":"a","executedKernelByteSize":1}',
+      'invalid executed module graph header',
+    );
+    await expectGraphRefused('['.repeat(70) + ']'.repeat(70), 'invalid executed module graph header');
+  } finally {
+    await mf.dispose();
+  }
+});
+
+test('Wave K16: the injected worker JSON readers pin budget equality and stream cancellation', async () => {
+  const helpers = WRAPPER_SOURCE.slice(0, WRAPPER_SOURCE.indexOf('export default'));
+  const helpersModule: {
+    readJsonBodyBounded: (stream: ReadableStream, maxBytes: number) => Promise<unknown>;
+    readBodyBytesBounded: (stream: ReadableStream, maxBytes: number) => Promise<Uint8Array>;
+    parseJsonBounded: (text: string) => unknown;
+  } = await import(
+    `data:text/javascript;base64,${Buffer.from(
+      `${helpers}\nexport { readJsonBodyBounded, readBodyBytesBounded, parseJsonBounded };`,
+      'utf8',
+    ).toString('base64')}`
+  );
+
+  const budget = 64;
+  const jsonOfLength = (length: number): string => {
+    const body = '{"pad":"' + 'x'.repeat(length - 10) + '"}';
+    expect(Buffer.byteLength(body, 'utf8')).toBe(length);
+    return body;
+  };
+  const exactStream = (chunks: Uint8Array[]): { stream: ReadableStream<Uint8Array>; wasCancelled(): boolean } => {
+    let cancelled = false;
+    let next = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        const chunk = chunks[next];
+        next += 1;
+        if (chunk === undefined) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return { stream, wasCancelled: () => cancelled };
+  };
+  const overStream = (chunk: Uint8Array[]): { stream: ReadableStream<Uint8Array>; wasCancelled(): boolean } => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const item of chunk) controller.enqueue(item);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return { stream, wasCancelled: () => cancelled };
+  };
+
+  let dupCaught: unknown;
+  try {
+    helpersModule.parseJsonBounded('{"a":1,"a":2}');
+  } catch (err) {
+    dupCaught = err;
+  }
+  expect(dupCaught).toBeInstanceOf(Error);
+
+  const exact = jsonOfLength(budget);
+  const exactBody = exactStream([Buffer.from(exact, 'utf8')]);
+  await expect(helpersModule.readJsonBodyBounded(exactBody.stream, budget)).resolves.toEqual({
+    pad: 'x'.repeat(budget - 10),
+  });
+  expect(exactBody.wasCancelled()).toBe(false);
+
+  const over = jsonOfLength(budget + 1);
+  const overBody = overStream([Buffer.from(over, 'utf8')]);
+  await expect(helpersModule.readJsonBodyBounded(overBody.stream, budget)).rejects.toThrow();
+  expect(overBody.wasCancelled()).toBe(true);
+
+  const exactBytes = exactStream([Buffer.from(exact, 'utf8')]);
+  const read = await helpersModule.readBodyBytesBounded(exactBytes.stream, budget);
+  expect(read.byteLength).toBe(budget);
+  expect(exactBytes.wasCancelled()).toBe(false);
+
+  const overBytes = overStream([Buffer.from(over, 'utf8')]);
+  await expect(helpersModule.readBodyBytesBounded(overBytes.stream, budget)).rejects.toThrow();
+  expect(overBytes.wasCancelled()).toBe(true);
+
+  const ipcExact = exactStream([Buffer.from(exact, 'utf8')]);
+  const ipcResponse = new Response(ipcExact.stream);
+  const ipcBytes = await readResponseBodyBounded(ipcResponse, budget);
+  expect(ipcBytes.byteLength).toBe(budget);
+  expect(ipcExact.wasCancelled()).toBe(false);
+
+  const ipcOver = overStream([Buffer.from(over, 'utf8')]);
+  await expect(readResponseBodyBounded(new Response(ipcOver.stream), budget)).rejects.toThrow();
+  expect(ipcOver.wasCancelled()).toBe(true);
+});
+
+function deepJsonContainers(depth: number): string {
+  return '['.repeat(depth) + ']'.repeat(depth);
+}

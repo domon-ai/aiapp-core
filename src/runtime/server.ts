@@ -56,6 +56,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 import { digestOf, ContractError, type CompositionLock, type Digest } from '../contracts/index.js';
+import { UnsafeJsonError, parseSafeJson } from '../contracts/safe-json.js';
 import {
   CatalogUnavailableError,
   isAppServiceRevoked,
@@ -247,7 +248,7 @@ function readKernelId(): string {
   const packageJsonPath = path.resolve(fileURLToPath(new URL('../../package.json', import.meta.url)));
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(packageJsonPath, 'utf8'));
+    parsed = parseSafeJson(readFileSync(packageJsonPath, 'utf8'));
   } catch (err) {
     const code = err instanceof Error && typeof (err as NodeJS.ErrnoException).code === 'string'
       ? (err as NodeJS.ErrnoException).code
@@ -1886,7 +1887,7 @@ function claimedScopesRefusal(user: SyntheticUser | null, req: IncomingMessage):
   const raw = rawHeaderValue(req, 'x-aiapp-scopes');
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw ?? '');
+    parsed = parseSafeJson(raw ?? '');
   } catch {
     return CLAIMED_SCOPES_REFUSAL_INVALID;
   }
@@ -2611,11 +2612,7 @@ function answerStaticRevocationRefusal(
 
 export function parseJsonSafe(text: string, fallback: unknown): unknown {
   try {
-    const parsed: unknown = JSON.parse(text);
-    if (findForbiddenPrototypeKey(parsed) !== null) {
-      return fallback;
-    }
-    return parsed;
+    return parseSafeJson(text);
   } catch {
     return fallback;
   }
@@ -2837,32 +2834,6 @@ function controlPlaneJsonContentType(req: IncomingMessage): { ok: true } | { ok:
   return { ok: false, reason: `unsupported Content-Type "${declared}"; control-plane requests accept application/json` };
 }
 
-const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-function findForbiddenPrototypeKey(value: unknown): string | null {
-  const stack: Array<{ readonly node: unknown; readonly depth: number }> = [{ node: value, depth: 0 }];
-  const seen = new Set<object>();
-  while (stack.length > 0) {
-    const current = stack.pop()!;
-    const { node, depth } = current;
-    if (node === null || typeof node !== 'object') continue;
-    if (depth > 64) return '__max_depth__';
-    if (seen.has(node)) continue;
-    seen.add(node);
-    if (Array.isArray(node)) {
-      for (const item of node) {
-        stack.push({ node: item, depth: depth + 1 });
-      }
-      continue;
-    }
-    for (const key of Object.getOwnPropertyNames(node)) {
-      if (FORBIDDEN_PROTO_KEYS.has(key)) return key;
-      stack.push({ node: Reflect.get(node, key), depth: depth + 1 });
-    }
-  }
-  return null;
-}
-
 /**
  * Well-formedness verdict for one request body. Node's `toString('utf8')`
  * silently replaces malformed sequences (overlong forms, truncated multibyte,
@@ -2916,12 +2887,7 @@ async function readJsonRequestBody(
       sendJson(res, 400, { error: 'invalid-utf-8', message: 'request body must be well-formed UTF-8' });
       return { ok: false };
     }
-    const value: unknown = raw.length === 0 ? null : JSON.parse(raw.toString('utf8'));
-    const forbiddenKey = findForbiddenPrototypeKey(value);
-    if (forbiddenKey !== null) {
-      sendJsonError(res, 400, `invalid JSON body: forbidden key "${forbiddenKey}"`);
-      return { ok: false };
-    }
+    const value: unknown = raw.length === 0 ? null : parseSafeJson(raw.toString('utf8'));
     return { ok: true, value };
   } catch (err) {
     if (err instanceof RequestBodyTooLargeError) {
@@ -2932,6 +2898,10 @@ async function readJsonRequestBody(
       sendJson(res, 400, { error: 'invalid-content-length', message: err.message }, undefined, {
         connection: 'close',
       });
+    } else if (err instanceof UnsafeJsonError && err.reason === 'forbidden-key' && err.key !== null) {
+      sendJsonError(res, 400, `invalid JSON body: forbidden key "${err.key}"`);
+    } else if (err instanceof UnsafeJsonError && err.reason === 'too-deep') {
+      sendJsonError(res, 400, 'invalid JSON body: forbidden key "__max_depth__"');
     } else {
       process.stderr.write(`aiapp-core: dispatch request body refused: ${describeError(err)}\n`);
       sendJson(res, 400, { error: 'invalid-json', message: 'request body must be valid JSON' });

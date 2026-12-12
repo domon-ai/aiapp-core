@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+
 import { digestOf, digestOfJson } from '../../contracts/index.js';
 import type { Digest } from '../../contracts/index.js';
 
@@ -121,7 +123,83 @@ export interface MaterializeWorkerdGraphInput {
  */
 export const CONTRACT_VIOLATION_PREFIX = '{"error":"host bundle violates the HostModule contract:';
 
-export const WRAPPER_SOURCE = `export default {
+/**
+ * The duplicate-aware JSON parser text of src/contracts/duplicate-json.mjs,
+ * inlined verbatim (exports stripped) into every generated worker source so the
+ * workerd face shares the exact Node-face parsing semantics without adding a
+ * module to the workerd graph.
+ */
+const DUPLICATE_JSON_PARSER_SOURCE = readFileSync(
+  new URL('../../contracts/duplicate-json.mjs', import.meta.url),
+  'utf8',
+)
+  .replaceAll('export class ', 'class ')
+  .replaceAll('export function ', 'function ');
+
+/** Byte ceilings for generated-worker JSON reads (request bodies, gateway payloads, response bodies). */
+export const WORKER_JSON_BODY_BYTE_BUDGET = 16 * 1024 * 1024;
+export const WORKER_JSON_GATEWAY_PAYLOAD_BYTE_BUDGET = 64 * 1024 * 1024;
+
+/**
+ * Safe-parse + bounded-read helpers interpolated into every generated worker
+ * source: duplicate keys, forbidden prototype keys, and nesting past 64 are
+ * rejected before any value is consumed; every JSON read is byte-budgeted and
+ * decoded with strict UTF-8.
+ */
+export const WORKER_SAFE_JSON_HELPERS = `
+${DUPLICATE_JSON_PARSER_SOURCE}
+const AIAPP_FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+function assertJsonShapeBounded(value) {
+  const pending = [{ v: value, d: 1 }];
+  while (pending.length > 0) {
+    const item = pending.pop();
+    if (item.v === null || typeof item.v !== 'object') continue;
+    if (item.d > 64) throw new Error('unsafe JSON payload: too deep');
+    if (Array.isArray(item.v)) {
+      for (const element of item.v) pending.push({ v: element, d: item.d + 1 });
+      continue;
+    }
+    for (const key of Object.getOwnPropertyNames(item.v)) {
+      if (AIAPP_FORBIDDEN_JSON_KEYS.has(key)) throw new Error('unsafe JSON payload: forbidden key');
+      pending.push({ v: Reflect.get(item.v, key), d: item.d + 1 });
+    }
+  }
+}
+function parseJsonBounded(text) {
+  const value = parseJsonRejectingDuplicateKeys(text);
+  assertJsonShapeBounded(value);
+  return value;
+}
+async function readBodyBytesBounded(stream, maxBytes) {
+  if (stream === null || stream === undefined) return new Uint8Array(0);
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const read = await reader.read();
+    if (read.done) break;
+    total += read.value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new Error('json body exceeds the byte budget');
+    }
+    chunks.push(read.value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+async function readJsonBodyBounded(stream, maxBytes) {
+  if (stream === null || stream === undefined) return parseJsonBounded('');
+  return parseJsonBounded(new TextDecoder('utf-8', { fatal: true }).decode(await readBodyBytesBounded(stream, maxBytes)));
+}
+`;
+
+export const WRAPPER_SOURCE = `${WORKER_SAFE_JSON_HELPERS}export default {
   async fetch(req) {
     const url = new URL(req.url);
     let service;
@@ -172,7 +250,7 @@ export const WRAPPER_SOURCE = `export default {
     }
     let input;
     try {
-      input = await req.json();
+      input = await readJsonBodyBounded(req.body, ${WORKER_JSON_BODY_BYTE_BUDGET});
     } catch {
       return Response.json(
         { error: 'invalid JSON body' },
@@ -183,7 +261,10 @@ export const WRAPPER_SOURCE = `export default {
     let trustedContext = null;
     if (rawContext) {
       try {
-        trustedContext = JSON.parse(rawContext);
+        trustedContext = parseJsonBounded(rawContext);
+        if (trustedContext !== null && (typeof trustedContext !== 'object' || Array.isArray(trustedContext))) {
+          throw new Error('internal context must be a JSON object or null');
+        }
       } catch {
         return Response.json(
           { error: 'invalid internal context' },
@@ -562,7 +643,7 @@ export default { readFile, writeFile, unlink, stat, readdir };
  * - Execution digests in `dshKernel` are populated strictly from the gateway's
  *   verified `x-aiapp-executed-module-graph` header (never echoed from `dshKernelPin`).
  */
-export const DSH_WRAPPER_SOURCE = `import { openTrustedAppBaseContext, hostLoaderStatus } from './dsh-kernel-base.js';
+export const DSH_WRAPPER_SOURCE = `${WORKER_SAFE_JSON_HELPERS}import { openTrustedAppBaseContext, hostLoaderStatus } from './dsh-kernel-base.js';
 
 export default {
   async fetch(req) {
@@ -578,7 +659,7 @@ export default {
     }
     let input;
     try {
-      input = await req.json();
+      input = await readJsonBodyBounded(req.body, ${WORKER_JSON_BODY_BYTE_BUDGET});
     } catch {
       return Response.json(
         { error: 'invalid JSON body' },
@@ -589,7 +670,10 @@ export default {
     let trustedContext = null;
     if (rawContext) {
       try {
-        trustedContext = JSON.parse(rawContext);
+        trustedContext = parseJsonBounded(rawContext);
+        if (trustedContext !== null && (typeof trustedContext !== 'object' || Array.isArray(trustedContext))) {
+          throw new Error('internal context must be a JSON object or null');
+        }
       } catch {
         return Response.json(
           { error: 'invalid internal context' },
@@ -601,7 +685,19 @@ export default {
     let dshKernelPin = null;
     if (rawPin) {
       try {
-        dshKernelPin = JSON.parse(rawPin);
+        dshKernelPin = parseJsonBounded(rawPin);
+        const pinShapeValid =
+          dshKernelPin !== null &&
+          typeof dshKernelPin === 'object' &&
+          !Array.isArray(dshKernelPin) &&
+          typeof dshKernelPin.upstreamTag === 'string' &&
+          typeof dshKernelPin.version === 'string' &&
+          typeof dshKernelPin.commit === 'string' &&
+          typeof dshKernelPin.pluginInterfaceVersion === 'number' &&
+          Number.isSafeInteger(dshKernelPin.pluginInterfaceVersion);
+        if (!pinShapeValid) {
+          throw new Error('dsh kernel pin shape mismatch');
+        }
       } catch {
         return Response.json(
           { error: 'invalid dsh kernel pin' },
@@ -613,7 +709,7 @@ export default {
     let executedGraph = null;
     if (rawExecutedGraph) {
       try {
-        executedGraph = JSON.parse(rawExecutedGraph);
+        executedGraph = parseJsonBounded(rawExecutedGraph);
       } catch {
         return Response.json(
           { error: 'invalid executed module graph header' },
@@ -621,7 +717,27 @@ export default {
         );
       }
     }
-    if (!executedGraph || typeof executedGraph.executedKernelDigest !== 'string') {
+    const executedGraphShapeValid =
+      executedGraph !== null &&
+      typeof executedGraph === 'object' &&
+      !Array.isArray(executedGraph) &&
+      typeof executedGraph.executedKernelDigest === 'string' &&
+      typeof executedGraph.executedKernelByteSize === 'number' &&
+      Number.isSafeInteger(executedGraph.executedKernelByteSize) &&
+      typeof executedGraph.graphDigest === 'string' &&
+      typeof executedGraph.adapterGraphDigest === 'string' &&
+      Array.isArray(executedGraph.modules) &&
+      executedGraph.modules.every((m) => (
+        m !== null &&
+        typeof m === 'object' &&
+        !Array.isArray(m) &&
+        typeof m.name === 'string' &&
+        typeof m.role === 'string' &&
+        typeof m.sha256 === 'string' &&
+        typeof m.byteSize === 'number' &&
+        Number.isSafeInteger(m.byteSize)
+      ));
+    if (!executedGraphShapeValid) {
       return Response.json(
         { error: 'missing gateway-verified executed module graph' },
         { status: 500, headers: { 'x-aiapp-business-invoked': '0' } },

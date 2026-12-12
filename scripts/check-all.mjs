@@ -279,9 +279,18 @@ function checkDistAndExportsParity(rebuildDist) {
     }
 
     const orphanDistFiles = distFiles.filter(
-      (rel) => !freshSet.has(rel) && !GENERATED_BARREL_FILES.has(rel),
+      (rel) => !freshSet.has(rel) && !GENERATED_BARREL_FILES.has(rel) && !rel.endsWith('.mjs'),
     );
     const missingBarrels = [...GENERATED_BARREL_FILES].filter((rel) => !distSet.has(rel));
+
+    const srcMjsFiles = collectFiles(path.join(REPO_ROOT, 'src'), (rel) => rel.endsWith('.mjs'));
+    const distMjsFiles = collectFiles(DIST_DIR, (rel) => rel.endsWith('.mjs'));
+    const distMjsSet = new Set(distMjsFiles);
+    const staleMjs = distMjsFiles.filter((rel) => {
+      const srcPath = path.join(REPO_ROOT, 'src', rel);
+      return !existsSync(srcPath) || !readFileSync(srcPath).equals(readFileSync(path.join(DIST_DIR, rel)));
+    });
+    const missingMjsInDist = srcMjsFiles.filter((rel) => !distMjsSet.has(rel));
 
     const problems = [];
     if (missingFromDist.length > 0) {
@@ -297,6 +306,12 @@ function checkDistAndExportsParity(rebuildDist) {
     }
     if (missingBarrels.length > 0) {
       problems.push(`missing generated barrel files: ${missingBarrels.join(', ')}`);
+    }
+    if (staleMjs.length > 0) {
+      problems.push(`stale dist/ .mjs copies (${String(staleMjs.length)}): ${staleMjs.slice(0, 10).join(', ')}`);
+    }
+    if (missingMjsInDist.length > 0) {
+      problems.push(`src/ .mjs files missing from dist/: ${missingMjsInDist.slice(0, 10).join(', ')}`);
     }
 
     if (problems.length > 0) {
