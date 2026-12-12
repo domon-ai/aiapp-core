@@ -34,6 +34,7 @@ import { verifySyntheticSessionToken } from '../src/runtime/identity.js';
 import { createPluginIsolateDispatcher } from '../src/runtime/isolate-dispatcher.js';
 import { createLoaderGateway } from '../src/runtime/loader/index.js';
 import {
+  DSH_WRAPPER_SOURCE,
   HOST_NODE_FS_PROMISES_GUARD,
   WRAPPER_SOURCE,
   createVfsAssetsModuleSource,
@@ -812,10 +813,8 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
       'src/runtime/loader/index.ts:379:26:unbounded-response-read',
       'src/runtime/loader/index.ts:656:23:unbounded-response-read',
       'src/runtime/loader/index.ts:1043:63:unbounded-response-read',
-      'src/runtime/loader/module-graph.ts:658:24:unbounded-response-read',
-      'src/runtime/loader/module-graph.ts:669:26:bare-json-parse',
-      'src/runtime/loader/module-graph.ts:681:24:bare-json-parse',
-      'src/runtime/loader/module-graph.ts:693:25:bare-json-parse',
+      'src/runtime/loader/module-graph.ts:684:24:bare-json-parse',
+      'src/runtime/loader/module-graph.ts:696:25:bare-json-parse',
       'src/runtime/server.ts:251:14:bare-json-parse',
       'src/runtime/server.ts:1890:14:bare-json-parse',
       'src/runtime/server.ts:2615:29:bare-json-parse',
@@ -882,6 +881,91 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
       await mf.dispose();
     }
   });
+});
+
+const DSH_KERNEL_BASE_FAKE = [
+  'export async function openTrustedAppBaseContext() {',
+  '  return {',
+  '    ctx: { aiappHost: { services: { echo: async (input, ctx) => ({ input, ctx }) } }, fiber: { dispose: async () => {} } },',
+  '    mount: { batch: async () => {} },',
+  '  };',
+  '}',
+  'export function hostLoaderStatus() {',
+  '  return { entries: [{ id: "app-host", active: true }] };',
+  '}',
+].join('\n');
+
+const DSH_VALID_EXECUTED_GRAPH = JSON.stringify({
+  schema: 'aiapp-kernel-module-graph-v1',
+  target: 'workerd',
+  mainModule: 'main.js',
+  modules: [{ name: 'main.js', role: 'wrapper', sha256: `sha256:${'a'.repeat(64)}`, byteSize: 10 }],
+  graphDigest: `sha256:${'b'.repeat(64)}`,
+  adapterGraphDigest: `sha256:${'c'.repeat(64)}`,
+  executedKernelDigest: `sha256:${'d'.repeat(64)}`,
+  executedKernelByteSize: 100,
+  hostModuleDigest: `sha256:${'e'.repeat(64)}`,
+  hostModuleByteSize: 10,
+});
+
+test('Wave K13: dsh wrapper refuses unsafe JSON bodies and internal contexts at its fetch boundary', async () => {
+  const mf = new Miniflare({
+    modules: [
+      { type: 'ESModule', path: 'main.js', contents: DSH_WRAPPER_SOURCE },
+      { type: 'ESModule', path: 'dsh-kernel-base.js', contents: DSH_KERNEL_BASE_FAKE },
+      { type: 'ESModule', path: 'host.js', contents: 'export default { name: "p", apply() {} };' },
+    ],
+    compatibilityDate: '2026-07-12',
+    compatibilityFlags: ['nodejs_compat'],
+    outboundService: () => {
+      throw new Error('External network prohibited');
+    },
+  });
+  try {
+    const post = async (body: string, contextHeader?: string): Promise<Response> =>
+      mf.dispatchFetch('https://host.invalid/echo', {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          'content-type': 'application/json',
+          'x-aiapp-executed-module-graph': DSH_VALID_EXECUTED_GRAPH,
+          ...(contextHeader !== undefined ? { 'x-aiapp-internal-context': contextHeader } : {}),
+        },
+        body,
+      });
+
+    const expectBadRequest = async (res: Response, expectedError: string): Promise<void> => {
+      expect(res.status).toBe(400);
+      expect(res.headers.get('x-aiapp-business-invoked')).toBe('0');
+      await expect(res.json()).resolves.toEqual({ error: expectedError });
+    };
+
+    const ok = await post(JSON.stringify({ hello: 'dsh' }));
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get('x-aiapp-business-invoked')).toBe('1');
+    const okBody = (await ok.json()) as { input: unknown; dshKernel: { loaderActive: boolean } };
+    expect(okBody.input).toEqual({ hello: 'dsh' });
+    expect(okBody.dshKernel.loaderActive).toBe(true);
+
+    const withContext = await post('{}', JSON.stringify({ user: { id: 'u1' } }));
+    expect(withContext.status).toBe(200);
+    const ctxBody = (await withContext.json()) as { input: unknown; ctx: unknown };
+    expect(ctxBody.ctx).toEqual({ user: { id: 'u1' } });
+
+    await expectBadRequest(await post('{not json'), 'invalid JSON body');
+    await expectBadRequest(await post('{"pad":"' + 'x'.repeat(17 * 1024 * 1024) + '"}'), 'invalid JSON body');
+    await expectBadRequest(await post('{"a":1,"a":2}'), 'invalid JSON body');
+    await expectBadRequest(await post(deepJsonContainers(70)), 'invalid JSON body');
+
+    await expectBadRequest(await post('{}', '{not json'), 'invalid internal context');
+    await expectBadRequest(await post('{}', '{"a":1,"a":2}'), 'invalid internal context');
+    await expectBadRequest(await post('{}', '{"constructor":1}'), 'invalid internal context');
+    await expectBadRequest(await post('{}', deepJsonContainers(70)), 'invalid internal context');
+    await expectBadRequest(await post('{}', '[1,2]'), 'invalid internal context');
+    await expectBadRequest(await post('{}', '"just a string"'), 'invalid internal context');
+  } finally {
+    await mf.dispose();
+  }
 });
 
 function deepJsonContainers(depth: number): string {

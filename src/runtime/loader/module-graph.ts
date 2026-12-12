@@ -639,7 +639,7 @@ export default { readFile, writeFile, unlink, stat, readdir };
  * - Execution digests in `dshKernel` are populated strictly from the gateway's
  *   verified `x-aiapp-executed-module-graph` header (never echoed from `dshKernelPin`).
  */
-export const DSH_WRAPPER_SOURCE = `import { openTrustedAppBaseContext, hostLoaderStatus } from './dsh-kernel-base.js';
+export const DSH_WRAPPER_SOURCE = `${WORKER_SAFE_JSON_HELPERS}import { openTrustedAppBaseContext, hostLoaderStatus } from './dsh-kernel-base.js';
 
 export default {
   async fetch(req) {
@@ -655,7 +655,7 @@ export default {
     }
     let input;
     try {
-      input = await req.json();
+      input = await readJsonBodyBounded(req.body, ${WORKER_JSON_BODY_BYTE_BUDGET});
     } catch {
       return Response.json(
         { error: 'invalid JSON body' },
@@ -666,7 +666,10 @@ export default {
     let trustedContext = null;
     if (rawContext) {
       try {
-        trustedContext = JSON.parse(rawContext);
+        trustedContext = parseJsonBounded(rawContext);
+        if (trustedContext !== null && (typeof trustedContext !== 'object' || Array.isArray(trustedContext))) {
+          throw new Error('internal context must be a JSON object or null');
+        }
       } catch {
         return Response.json(
           { error: 'invalid internal context' },
