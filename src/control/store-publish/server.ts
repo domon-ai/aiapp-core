@@ -85,6 +85,7 @@
  * an unhandled rejection).
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { parseSafeJson } from '../../contracts/safe-json.js';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import * as http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -500,7 +501,7 @@ export function loadServerConfig(configPath: string): ResolvedServerConfig {
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    parsed = parseSafeJson(text);
   } catch {
     throw new Error(`server-config is not valid JSON: ${absPath}`);
   }
@@ -1532,7 +1533,7 @@ async function readJsonRequestBody(
     return undefined;
   }
   try {
-    return JSON.parse(bodyText);
+    return parseSafeJson(bodyText);
   } catch {
     sendJson(res, 400, { error: 'invalid-json', message: 'request body must be valid JSON' });
     return undefined;
