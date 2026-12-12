@@ -1030,6 +1030,7 @@ test('declared dispatch body length accepts the byte budget and rejects one byte
 });
 
 test('a declared dispatch body length one over the budget is rejected before the body is read', async () => {
+  test.setTimeout(10_000);
   const handler = createHostedWorkerHandler();
   const response = await handler(
     new Request(`${ORIGIN}/host`, {
