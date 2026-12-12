@@ -12,6 +12,7 @@
 // - Returns raw catalog facts only; performs no current/historical impact
 //   classification (delegated to Z172) and never fabricates missing fields.
 import { existsSync, lstatSync } from 'node:fs';
+import { parseSafeJson } from '../../contracts/safe-json.js';
 import { DatabaseSync } from 'node:sqlite';
 import type { ExportDependencyDecl } from '../../contracts/index.js';
 import type {
@@ -243,7 +244,7 @@ function parseDependenciesJson(
 ): ExportDependencyDecl[] | null {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawJson);
+    parsed = parseSafeJson(rawJson);
   } catch (err) {
     unprovable.push(`${label}: dependencies_json is not valid JSON (${errText(err)})`);
     return null;
@@ -539,7 +540,7 @@ function parseReleaseLockJson(
 ): ParsedReleaseLock | null {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(lockJson);
+    parsed = parseSafeJson(lockJson);
   } catch (err) {
     const detail = `release ${releaseId}: lock_json is not valid JSON (${errText(err)})`;
     throw new IncompatibleCatalogError(detail, detail);
