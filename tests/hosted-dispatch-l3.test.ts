@@ -21,7 +21,7 @@ import type { CompositionLock } from '../src/contracts/types.js';
 import { deriveIsolateConsentToken } from '../src/contracts/isolate-dispatch.js';
 import type { D1DatabaseLike } from '../src/runtime/d1-catalog.js';
 import { D1HostedCatalogFace } from '../src/runtime/d1-catalog.js';
-import type { HostedEntryResolution } from '../src/runtime/hosted-entry.js';
+import type { HostedArtifactRef, HostedEntryResolution, HostedResponse } from '../src/runtime/hosted-entry.js';
 import { handleHostedDispatchRequest } from '../src/runtime/hosted-dispatch.js';
 import type { HostedLoaderBinding, HostedLoaderWorkerConfig } from '../src/runtime/hosted-dispatch.js';
 import { createHostedWorkerHandler } from '../src/runtime/hosted-worker.js';
@@ -751,6 +751,70 @@ test('dispatch face fails closed on bad documents, unknown origins, catalog outa
   expect(loaderCalls[0]?.key).not.toBe(HANDLE_KEY);
   expect(loaderCalls[0]?.key).toBe(expectedCacheKey);
   expect(loaderCalls[0]?.mainModuleText).toBe(CHILD_MODULE_JS);
+});
+
+test('catalog entry shapes stay fail-closed: duplicate host-module answers 503, missing or non-sha256 host-module digest answers 404', async () => {
+  const candidate = makeHostCandidate();
+  const host = hostArtifactOf(candidate);
+  const loaderCalls: FakeLoaderCall[] = [];
+  const catalogWithArtifacts = (artifacts: readonly HostedArtifactRef[]) => ({
+    resolveEntry: () => ({
+      status: 'ok' as const,
+      appId: APP_ID,
+      environment: ENVIRONMENT,
+      releaseId: candidate.releaseId,
+      canonicalOrigin: ORIGIN,
+      publicOrigins: [ORIGIN],
+      hostDepsRevoked: false,
+      artifacts,
+    }),
+  });
+  const artifactsFace = {
+    async loadArtifact(digest: string): Promise<Uint8Array | null> {
+      return digest === host.digest ? host.bytes : null;
+    },
+  };
+  const dispatch = (artifacts: readonly HostedArtifactRef[]): Promise<HostedResponse> =>
+    handleHostedDispatchRequest({
+      method: 'POST',
+      url: `${ORIGIN}/host`,
+      bodyText: JSON.stringify(dispatchDocument(host.digest)),
+      catalog: catalogWithArtifacts(artifacts),
+      artifacts: artifactsFace,
+      loader: makeFakeLoader(loaderCalls),
+    });
+
+  const duplicatedHostModule: HostedArtifactRef[] = [
+    ...candidate.lock.artifacts,
+    { role: 'host-module', digest: `sha256:${'cd'.repeat(32)}`, mediaType: 'text/javascript' },
+  ];
+  const duplicate = await dispatch(duplicatedHostModule);
+  expect(duplicate.status).toBe(503);
+  expectBaselineSecurityHeaders(new Headers(Object.entries(duplicate.headers)));
+  expect(new TextDecoder().decode(duplicate.body ?? new Uint8Array())).toBe(
+    'aiapp-core: dispatch unavailable\n',
+  );
+
+  const withoutHostModule = candidate.lock.artifacts.filter(
+    (artifact) => artifact.role !== 'host-module',
+  );
+  expect(withoutHostModule.length).toBeGreaterThan(0);
+  const missing = await dispatch(withoutHostModule);
+  expect(missing.status).toBe(404);
+  expect(missing.body).toBeNull();
+  expect(missing.headers['content-length']).toBe('0');
+
+  const malformedDigestShapes = [`sha256:${'zz'.repeat(32)}`, `sha256:${'ab'.repeat(31)}`];
+  for (const malformedDigest of malformedDigestShapes) {
+    const malformedArtifacts = candidate.lock.artifacts.map((artifact) =>
+      artifact.role === 'host-module' ? { ...artifact, digest: malformedDigest } : artifact,
+    );
+    const invalid = await dispatch(malformedArtifacts);
+    expect(invalid.status, malformedDigest).toBe(404);
+    expect(invalid.body).toBeNull();
+  }
+
+  expect(loaderCalls).toHaveLength(0);
 });
 
 test('hosted worker without a LOADER binding keeps /host dark while the static face stays served', async () => {
