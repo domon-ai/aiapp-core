@@ -681,7 +681,19 @@ export default {
     let dshKernelPin = null;
     if (rawPin) {
       try {
-        dshKernelPin = JSON.parse(rawPin);
+        dshKernelPin = parseJsonBounded(rawPin);
+        const pinShapeValid =
+          dshKernelPin !== null &&
+          typeof dshKernelPin === 'object' &&
+          !Array.isArray(dshKernelPin) &&
+          typeof dshKernelPin.upstreamTag === 'string' &&
+          typeof dshKernelPin.version === 'string' &&
+          typeof dshKernelPin.commit === 'string' &&
+          typeof dshKernelPin.pluginInterfaceVersion === 'number' &&
+          Number.isSafeInteger(dshKernelPin.pluginInterfaceVersion);
+        if (!pinShapeValid) {
+          throw new Error('dsh kernel pin shape mismatch');
+        }
       } catch {
         return Response.json(
           { error: 'invalid dsh kernel pin' },

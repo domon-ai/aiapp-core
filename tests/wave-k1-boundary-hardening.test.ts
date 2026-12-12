@@ -813,8 +813,7 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
       'src/runtime/loader/index.ts:379:26:unbounded-response-read',
       'src/runtime/loader/index.ts:656:23:unbounded-response-read',
       'src/runtime/loader/index.ts:1043:63:unbounded-response-read',
-      'src/runtime/loader/module-graph.ts:684:24:bare-json-parse',
-      'src/runtime/loader/module-graph.ts:696:25:bare-json-parse',
+      'src/runtime/loader/module-graph.ts:708:25:bare-json-parse',
       'src/runtime/server.ts:251:14:bare-json-parse',
       'src/runtime/server.ts:1890:14:bare-json-parse',
       'src/runtime/server.ts:2615:29:bare-json-parse',
@@ -963,6 +962,68 @@ test('Wave K13: dsh wrapper refuses unsafe JSON bodies and internal contexts at 
     await expectBadRequest(await post('{}', deepJsonContainers(70)), 'invalid internal context');
     await expectBadRequest(await post('{}', '[1,2]'), 'invalid internal context');
     await expectBadRequest(await post('{}', '"just a string"'), 'invalid internal context');
+  } finally {
+    await mf.dispose();
+  }
+});
+
+test('Wave K14: dsh wrapper refuses unsafe and shape-mismatched dsh kernel pins', async () => {
+  const mf = new Miniflare({
+    modules: [
+      { type: 'ESModule', path: 'main.js', contents: DSH_WRAPPER_SOURCE },
+      { type: 'ESModule', path: 'dsh-kernel-base.js', contents: DSH_KERNEL_BASE_FAKE },
+      { type: 'ESModule', path: 'host.js', contents: 'export default { name: "p", apply() {} };' },
+    ],
+    compatibilityDate: '2026-07-12',
+    compatibilityFlags: ['nodejs_compat'],
+    outboundService: () => {
+      throw new Error('External network prohibited');
+    },
+  });
+  try {
+    const postWithPin = async (pinHeader?: string): Promise<Response> =>
+      mf.dispatchFetch('https://host.invalid/echo', {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          'content-type': 'application/json',
+          'x-aiapp-executed-module-graph': DSH_VALID_EXECUTED_GRAPH,
+          ...(pinHeader !== undefined ? { 'x-aiapp-dsh-kernel-pin': pinHeader } : {}),
+        },
+        body: '{}',
+      });
+
+    const validPin = JSON.stringify({
+      upstreamTag: 'up',
+      version: '0.2.2-rc.4',
+      commit: 'a'.repeat(40),
+      pluginInterfaceVersion: 3,
+    });
+    const ok = await postWithPin(validPin);
+    expect(ok.status).toBe(200);
+    const okBody = (await ok.json()) as { dshKernel: { upstreamTag: string; pluginInterfaceVersion: number } };
+    expect(okBody.dshKernel.upstreamTag).toBe('up');
+    expect(okBody.dshKernel.pluginInterfaceVersion).toBe(3);
+
+    const expectPinRefused = async (pinHeader: string): Promise<void> => {
+      const res = await postWithPin(pinHeader);
+      expect(res.status).toBe(400);
+      expect(res.headers.get('x-aiapp-business-invoked')).toBe('0');
+      await expect(res.json()).resolves.toEqual({ error: 'invalid dsh kernel pin' });
+    };
+
+    await expectPinRefused('{not json');
+    await expectPinRefused('{"upstreamTag":"a","upstreamTag":"b"}');
+    await expectPinRefused('{"__proto__":{"x":1}}');
+    await expectPinRefused(
+      JSON.stringify({ upstreamTag: 'up', version: '0.2.2-rc.4', commit: 'a'.repeat(40), pluginInterfaceVersion: '3' }),
+    );
+    await expectPinRefused(
+      JSON.stringify({ upstreamTag: 'up', version: '0.2.2-rc.4', commit: 'a'.repeat(40), pluginInterfaceVersion: 1.5 }),
+    );
+    await expectPinRefused(JSON.stringify({ version: '0.2.2-rc.4' }));
+    await expectPinRefused(JSON.stringify({ upstreamTag: ['up'] }));
+    await expectPinRefused('['.repeat(70) + ']'.repeat(70));
   } finally {
     await mf.dispose();
   }
