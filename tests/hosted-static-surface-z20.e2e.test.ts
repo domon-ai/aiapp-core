@@ -12,7 +12,7 @@ import {
   type Digest,
 } from '../src/contracts/index.js';
 import { parseSafeJson } from '../src/contracts/safe-json.js';
-import { initHello, prepareActivation, activateRelease, runMigrations } from '../src/control/index.js';
+import { initHello, prepareActivation, activateRelease, revokeEntry, runMigrations } from '../src/control/index.js';
 import { startDevServer, type DevServer } from '../src/runtime/entry.js';
 import type { LoaderDispatchRequest, LoaderGateway } from '../src/runtime/loader/index.js';
 import { pickPort } from './helpers/pickPort.js';
@@ -194,6 +194,7 @@ function buildRelease(
   pages: readonly { readonly path: string; readonly artifactDigest: Digest }[],
   artifacts: readonly ArtifactRecord[],
   dbPath: string,
+  allowedOrigins?: readonly string[],
 ): ReleaseBuild {
   const dir = join(root, name);
   const artifactsDir = join(dir, 'artifacts');
@@ -224,7 +225,8 @@ function buildRelease(
     ...(pages.length > 0 ? { publicPages: [...pages] } : {}),
   };
   writeFileSync(join(dir, 'lock.json'), `${canonicalJson(lock)}\n`, 'utf8');
-  return { dir, releaseId: initHello({ dbPath, workDir: dir, allowedOrigins: [...domains] }).releaseId, artifacts };
+  const allowlist = allowedOrigins ?? domains;
+  return { dir, releaseId: initHello({ dbPath, workDir: dir, allowedOrigins: [...allowlist] }).releaseId, artifacts };
 }
 
 const artifactBytesByDigest: ReadonlyMap<Digest, Buffer> = new Map<Digest, Buffer>([
@@ -245,7 +247,12 @@ let releaseR2 = '';
 let guideR1Etag = '';
 let activateR2: (() => void) | undefined;
 let activateR3: (() => void) | undefined;
+let activateR5: (() => void) | undefined;
 let orphanLockDir = '';
+let sitemapServer: DevServer | undefined;
+let sitemapRevokedOriginalCanonical = '';
+let sitemapFirstPublicOrigin = '';
+let sitemapCanonicalOrigin = '';
 
 test.describe('Z20 hosted static surface', () => {
   test.describe.configure({ mode: 'serial' });
@@ -327,6 +334,36 @@ test.describe('Z20 hosted static surface', () => {
       });
     };
 
+    const r5 = buildRelease(
+      fixtureRoot,
+      'r5',
+      [originA],
+      [],
+      [
+        { role: 'index-html', digest: index.digest, mediaType: 'text/html', byteSize: index.bytes.byteLength },
+        { role: 'client-script', digest: client.digest, mediaType: 'text/javascript', byteSize: client.bytes.byteLength },
+        { role: 'host-module', digest: host.digest, mediaType: 'text/javascript', byteSize: host.bytes.byteLength },
+      ],
+      dbPath,
+    );
+    activateR5 = (): void => {
+      const prep = prepareActivation({
+        dbPath,
+        workDir: r1.dir,
+        appId: APP_ID,
+        environment: ENVIRONMENT,
+        targetReleaseId: r5.releaseId,
+      });
+      activateRelease({
+        dbPath,
+        workDir: r1.dir,
+        appId: APP_ID,
+        environment: ENVIRONMENT,
+        targetReleaseId: prep.targetReleaseId,
+        expectedReleaseGeneration: prep.expectedReleaseGeneration,
+      });
+    };
+
     const r4Dir = join(fixtureRoot, 'r4');
     const r4ArtifactsDir = join(r4Dir, 'artifacts');
     mkdirSync(r4ArtifactsDir, { recursive: true });
@@ -354,11 +391,41 @@ test.describe('Z20 hosted static surface', () => {
     orphanLockDir = r4Dir;
 
     server = await startDevServer({ dbPath, workDir: r1.dir, port, gateway: makeStubGateway() });
+
+    const sitemapPort = await pickPort({ min: 19910, max: 19919 });
+    sitemapRevokedOriginalCanonical = `http://127.0.0.1:${String(sitemapPort)}`;
+    sitemapFirstPublicOrigin = `http://127.0.0.1:${String(await pickPort({ min: 19910, max: 19919 }))}`;
+    sitemapCanonicalOrigin = `http://127.0.0.1:${String(await pickPort({ min: 19910, max: 19919 }))}`;
+    const sitemapDb = join(fixtureRoot, 'sitemap-catalog.sqlite');
+    runMigrations(sitemapDb);
+    const sitemapAllowlist = [sitemapRevokedOriginalCanonical, sitemapFirstPublicOrigin, sitemapCanonicalOrigin];
+    buildRelease(
+      fixtureRoot,
+      'sitemap-r1',
+      [sitemapRevokedOriginalCanonical, sitemapFirstPublicOrigin],
+      [],
+      indexOnlyArtifactRecords(),
+      sitemapDb,
+      sitemapAllowlist,
+    );
+    buildRelease(
+      fixtureRoot,
+      'sitemap-r2',
+      [sitemapCanonicalOrigin],
+      [],
+      indexOnlyArtifactRecords(),
+      sitemapDb,
+      sitemapAllowlist,
+    );
+    revokeEntry({ dbPath: sitemapDb, origin: sitemapRevokedOriginalCanonical });
+    sitemapServer = await startDevServer({ dbPath: sitemapDb, workDir: join(fixtureRoot, 'sitemap-r1'), port: sitemapPort, gateway: makeStubGateway() });
   });
 
   test.afterAll(async () => {
     await server?.close().catch(() => {});
     server = undefined;
+    await sitemapServer?.close().catch(() => {});
+    sitemapServer = undefined;
     rmSync(fixtureRoot, { recursive: true, force: true });
   });
 
@@ -367,8 +434,13 @@ test.describe('Z20 hosted static surface', () => {
     return server.port;
   }
 
-  function requireActivation(name: 'R2' | 'R3'): () => void {
-    const activate = name === 'R2' ? activateR2 : activateR3;
+  function sitemapPort(): number {
+    if (sitemapServer === undefined) throw new Error('sitemap fixture server missing');
+    return sitemapServer.port;
+  }
+
+  function requireActivation(name: 'R2' | 'R3' | 'R5'): () => void {
+    const activate = name === 'R2' ? activateR2 : name === 'R3' ? activateR3 : activateR5;
     if (activate === undefined) throw new Error(`fixture ${name} activation missing`);
     return activate;
   }
@@ -495,6 +567,27 @@ test.describe('Z20 hosted static surface', () => {
       error: 'malformed-header',
       message: 'malformed "accept" request header',
     });
+
+    const detailRefused = await probe(port(), 'GET', '/detail', host, { accept: 'application/json' });
+    expect(detailRefused.statusCode).toBe(406);
+    expect(detailRefused.headers['content-type']).toBe('application/json; charset=utf-8');
+    expect(detailRefused.headers['cache-control']).toBe('no-store');
+    expect(detailRefused.headers['etag']).toBeUndefined();
+    expect(detailRefused.headers['x-aiapp-release']).toBeUndefined();
+    expectBaselineHeaders('GET /detail 406', detailRefused.headers);
+    expectExactJsonBody('GET /detail 406 body', detailRefused.rawBody, {
+      error: 'not-acceptable',
+      message: 'not acceptable: text/html',
+    });
+
+    const detailMalformed = await probe(port(), 'GET', '/detail', host, { accept: 'text/html;q=2' });
+    expect(detailMalformed.statusCode).toBe(400);
+    expect(detailMalformed.headers['etag']).toBeUndefined();
+    expectBaselineHeaders('GET /detail 400 malformed accept', detailMalformed.headers);
+    expectExactJsonBody('GET /detail 400 body', detailMalformed.rawBody, {
+      error: 'malformed-header',
+      message: 'malformed "accept" request header',
+    });
   });
 
   test('3. methods outside GET/HEAD never reach the static face and answer the bare 404 shape', async () => {
@@ -565,7 +658,27 @@ test.describe('Z20 hosted static surface', () => {
     expect(head.headers['content-length']).toBe(String(expectedBytes.byteLength));
     expect(head.rawBody.byteLength).toBe(0);
   });
-  test('6. public-page cache identity: a literal role key serves, activation rotates bytes and etag, a dropped page becomes unreadable', async () => {
+  test('6. sitemap and canonical link prefer the live canonical origin over the first public origin', async () => {
+    // Fixture state (built through initHello/revokeEntry only): the first
+    // registration's canonical origin (the sitemap server's bound port) is now
+    // revoked; the second registration's first domain holds the canonical bit;
+    // the first registration's alias is the first LIVE entry by insertion
+    // order, so the two origin sources differ.
+    const sitemapHost = sitemapFirstPublicOrigin.slice('http://'.length);
+    const home = await probe(sitemapPort(), 'GET', '/', sitemapHost);
+    expect(home.statusCode).toBe(200);
+    expect(home.headers['link']).toBe(`<${sitemapCanonicalOrigin}/>; rel="canonical"`);
+
+    const res = await probe(sitemapPort(), 'GET', '/sitemap.xml', sitemapHost);
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['content-type']).toBe('application/xml; charset=utf-8');
+    const expectedDoc =
+      `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="${SITEMAP_NS}">\n` +
+      `  <url>\n    <loc>${sitemapCanonicalOrigin}/</loc>\n  </url>\n</urlset>\n`;
+    expect(res.rawBody.equals(Buffer.from(expectedDoc, 'utf8'))).toBe(true);
+  });
+
+  test('7. public-page cache identity: a literal role key serves, activation rotates bytes and etag, a dropped page becomes unreadable', async () => {
     const host = hostOf(originA);
 
     const before = await probe(port(), 'GET', GUIDE_PATH, host);
@@ -598,6 +711,11 @@ test.describe('Z20 hosted static surface', () => {
     expect(home.headers['x-aiapp-release']).not.toBe(releaseR1);
     expect(home.rawBody.equals(index.bytes)).toBe(true);
     expect(home.headers['etag']).not.toBe(etagOver(releaseR1, index.bytes));
+
+    requireActivation('R5')();
+
+    const detailWithoutRole = await probe(port(), 'GET', '/detail', host);
+    expectNotFoundShape('GET /detail without a public-detail role (R5)', detailWithoutRole);
 
     let orphanRefusal: unknown = null;
     try {
