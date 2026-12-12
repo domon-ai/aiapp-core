@@ -15,7 +15,7 @@ import {
 } from './module-graph.js';
 
 /** Byte-budgeted body read for the parent-side gateway IPC answer. */
-async function readResponseBodyBounded(res: Response, maxBytes: number): Promise<Uint8Array> {
+export async function readResponseBodyBounded(res: Response, maxBytes: number): Promise<Uint8Array> {
   const reader = res.body?.getReader();
   if (reader === undefined) return new Uint8Array(0);
   const chunks: Uint8Array[] = [];

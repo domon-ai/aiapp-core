@@ -33,7 +33,7 @@ import {
 import { portOfOrigin } from '../src/launcher/index.js';
 import { verifySyntheticSessionToken } from '../src/runtime/identity.js';
 import { createPluginIsolateDispatcher } from '../src/runtime/isolate-dispatcher.js';
-import { createLoaderGateway } from '../src/runtime/loader/index.js';
+import { createLoaderGateway, readResponseBodyBounded } from '../src/runtime/loader/index.js';
 import {
   DSH_WRAPPER_SOURCE,
   HOST_NODE_FS_PROMISES_GUARD,
@@ -239,6 +239,18 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
       if (dupServer !== undefined) await dupServer.close();
       if (dupScenario !== undefined) cleanupScenario(dupScenario);
     }
+  });
+
+  test('Wave K17: /host accepts a body of exactly the 1 MiB budget and refuses one byte more', async () => {
+    const at = '{"pad":"' + 'x'.repeat(1048576 - 10) + '"}';
+    expect(Buffer.byteLength(at, 'utf8')).toBe(1048576);
+    const okRes = await postJsonRaw(port, '/host/greet', at);
+    expect(okRes.status).toBe(200);
+
+    const over = '{"pad":"' + 'x'.repeat(1048576 - 9) + '"}';
+    expect(Buffer.byteLength(over, 'utf8')).toBe(1048577);
+    const overRes = await postJsonRaw(port, '/host/greet', over);
+    expect(overRes.status).toBe(413);
   });
 
   test('HOST_NODE_FS_PROMISES_GUARD rejects malformed UTF-8 bytes via fatal TextDecoder', async () => {
@@ -1197,6 +1209,96 @@ test('Wave K15: dsh wrapper refuses unsafe and shape-mismatched executed module 
   } finally {
     await mf.dispose();
   }
+});
+
+test('Wave K16: the injected worker JSON readers pin budget equality and stream cancellation', async () => {
+  const helpers = WRAPPER_SOURCE.slice(0, WRAPPER_SOURCE.indexOf('export default'));
+  const helpersModule: {
+    readJsonBodyBounded: (stream: ReadableStream, maxBytes: number) => Promise<unknown>;
+    readBodyBytesBounded: (stream: ReadableStream, maxBytes: number) => Promise<Uint8Array>;
+    parseJsonBounded: (text: string) => unknown;
+  } = await import(
+    `data:text/javascript;base64,${Buffer.from(
+      `${helpers}\nexport { readJsonBodyBounded, readBodyBytesBounded, parseJsonBounded };`,
+      'utf8',
+    ).toString('base64')}`
+  );
+
+  const budget = 64;
+  const jsonOfLength = (length: number): string => {
+    const body = '{"pad":"' + 'x'.repeat(length - 10) + '"}';
+    expect(Buffer.byteLength(body, 'utf8')).toBe(length);
+    return body;
+  };
+  const exactStream = (chunks: Uint8Array[]): { stream: ReadableStream<Uint8Array>; wasCancelled(): boolean } => {
+    let cancelled = false;
+    let next = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (next < chunks.length) {
+          controller.enqueue(chunks[next]);
+          next += 1;
+        } else {
+          controller.close();
+        }
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return { stream, wasCancelled: () => cancelled };
+  };
+  const overStream = (chunk: Uint8Array[]): { stream: ReadableStream<Uint8Array>; wasCancelled(): boolean } => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const item of chunk) controller.enqueue(item);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    return { stream, wasCancelled: () => cancelled };
+  };
+
+  let dupCaught: unknown;
+  try {
+    helpersModule.parseJsonBounded('{"a":1,"a":2}');
+  } catch (err) {
+    dupCaught = err;
+  }
+  expect(dupCaught).toBeInstanceOf(Error);
+
+  const exact = jsonOfLength(budget);
+  const exactBody = exactStream([Buffer.from(exact, 'utf8')]);
+  await expect(helpersModule.readJsonBodyBounded(exactBody.stream, budget)).resolves.toEqual({
+    pad: 'x'.repeat(budget - 10),
+  });
+  expect(exactBody.wasCancelled()).toBe(false);
+
+  const over = jsonOfLength(budget + 1);
+  const overBody = overStream([Buffer.from(over, 'utf8')]);
+  await expect(helpersModule.readJsonBodyBounded(overBody.stream, budget)).rejects.toThrow();
+  expect(overBody.wasCancelled()).toBe(true);
+
+  const exactBytes = exactStream([Buffer.from(exact, 'utf8')]);
+  const read = await helpersModule.readBodyBytesBounded(exactBytes.stream, budget);
+  expect(read.byteLength).toBe(budget);
+  expect(exactBytes.wasCancelled()).toBe(false);
+
+  const overBytes = overStream([Buffer.from(over, 'utf8')]);
+  await expect(helpersModule.readBodyBytesBounded(overBytes.stream, budget)).rejects.toThrow();
+  expect(overBytes.wasCancelled()).toBe(true);
+
+  const ipcExact = exactStream([Buffer.from(exact, 'utf8')]);
+  const ipcResponse = new Response(ipcExact.stream);
+  const ipcBytes = await readResponseBodyBounded(ipcResponse, budget);
+  expect(ipcBytes.byteLength).toBe(budget);
+  expect(ipcExact.wasCancelled()).toBe(false);
+
+  const ipcOver = overStream([Buffer.from(over, 'utf8')]);
+  await expect(readResponseBodyBounded(new Response(ipcOver.stream), budget)).rejects.toThrow();
+  expect(ipcOver.wasCancelled()).toBe(true);
 });
 
 function deepJsonContainers(depth: number): string {
