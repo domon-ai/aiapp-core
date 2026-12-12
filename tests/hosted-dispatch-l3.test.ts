@@ -999,6 +999,63 @@ test('a dispatch body with no declared length is measured by its accumulated byt
   }
 });
 
+test('declared dispatch body length accepts the byte budget and rejects one byte over', async () => {
+  const handler = createHostedWorkerHandler();
+  const budget = 1024 * 1024;
+  const post = (body: string, declaredLength: number): Promise<Response> =>
+    handler(
+      new Request(`${ORIGIN}/host`, {
+        method: 'POST',
+        headers: {
+          host: 'demo.aiapp.run',
+          'content-type': 'application/json',
+          'content-length': String(declaredLength),
+        },
+        body,
+      }),
+      { CATALOG_DB: stubCatalogDb(), ARTIFACTS_BUCKET: stubBucket(), LOADER: makeFakeLoader([]) },
+    );
+
+  const atBudgetBody = JSON.stringify({ pad: 'x'.repeat(budget - 10) });
+  expect(new TextEncoder().encode(atBudgetBody).byteLength).toBe(budget);
+  const atBudget = await post(atBudgetBody, budget);
+  expect(atBudget.status).toBe(503);
+
+  const oneOverBody = JSON.stringify({ pad: 'x'.repeat(budget - 9) });
+  expect(new TextEncoder().encode(oneOverBody).byteLength).toBe(budget + 1);
+  const oneOver = await post(oneOverBody, budget + 1);
+  expect(oneOver.status).toBe(413);
+  expectBaselineSecurityHeaders(oneOver.headers);
+  expect(await oneOver.text()).toBe('aiapp-core: dispatch request too large\n');
+});
+
+test('a small declared dispatch body length does not bypass the accumulated byte budget', async () => {
+  const handler = createHostedWorkerHandler();
+  const oversized = new Uint8Array(1024 * 1024 + 1);
+  const response = await handler(
+    new Request(`${ORIGIN}/host`, {
+      method: 'POST',
+      headers: {
+        host: 'demo.aiapp.run',
+        'content-type': 'application/json',
+        'content-length': '10',
+      },
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(oversized);
+          controller.close();
+        },
+      }),
+      duplex: 'half',
+    }),
+    { CATALOG_DB: stubCatalogDb(), ARTIFACTS_BUCKET: stubBucket(), LOADER: makeFakeLoader([]) },
+  );
+
+  expect(response.status).toBe(413);
+  expectBaselineSecurityHeaders(response.headers);
+  expect(await response.text()).toBe('aiapp-core: dispatch request too large\n');
+});
+
 test('the dispatch body is decoded as strict UTF-8 across chunk boundaries', async () => {
   const handler = createHostedWorkerHandler();
   const encoder = new TextEncoder();
@@ -1019,6 +1076,7 @@ test('the dispatch body is decoded as strict UTF-8 across chunk boundaries', asy
     );
   const rejected = await post([encoder.encode('{"pad":"'), new Uint8Array([0xc3, 0x28]), encoder.encode('"}')]);
   expect(rejected.status).toBe(400);
+  expectBaselineSecurityHeaders(rejected.headers);
   expect(await rejected.text()).toBe('aiapp-core: dispatch request rejected\n');
 
   const split = await post([
@@ -1026,5 +1084,10 @@ test('the dispatch body is decoded as strict UTF-8 across chunk boundaries', asy
     new Uint8Array([0xc3]),
     new Uint8Array([0xa9, 0x22, 0x7d]),
   ]);
-  expect(split.status).not.toBe(400);
+  expect(split.status).toBe(503);
+
+  const truncated = await post([encoder.encode('{"pad":"'), new Uint8Array([0xc3])]);
+  expect(truncated.status).toBe(400);
+  expectBaselineSecurityHeaders(truncated.headers);
+  expect(await truncated.text()).toBe('aiapp-core: dispatch request rejected\n');
 });
