@@ -1029,6 +1029,27 @@ test('declared dispatch body length accepts the byte budget and rejects one byte
   expect(await oneOver.text()).toBe('aiapp-core: dispatch request too large\n');
 });
 
+test('a declared dispatch body length one over the budget is rejected before the body is read', async () => {
+  const handler = createHostedWorkerHandler();
+  const response = await handler(
+    new Request(`${ORIGIN}/host`, {
+      method: 'POST',
+      headers: {
+        host: 'demo.aiapp.run',
+        'content-type': 'application/json',
+        'content-length': String(1024 * 1024 + 1),
+      },
+      body: new ReadableStream<Uint8Array>({ start() {} }),
+      duplex: 'half',
+    }),
+    { CATALOG_DB: stubCatalogDb(), ARTIFACTS_BUCKET: stubBucket(), LOADER: makeFakeLoader([]) },
+  );
+
+  expect(response.status).toBe(413);
+  expectBaselineSecurityHeaders(response.headers);
+  expect(await response.text()).toBe('aiapp-core: dispatch request too large\n');
+});
+
 test('a small declared dispatch body length does not bypass the accumulated byte budget', async () => {
   const handler = createHostedWorkerHandler();
   const oversized = new Uint8Array(1024 * 1024 + 1);
