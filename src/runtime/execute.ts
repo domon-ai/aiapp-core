@@ -530,13 +530,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 const REFUSED_BODY_ERROR_MESSAGE = 'unreadable downstream error body';
 
-/**
- * One verdict for a downstream response body, shared by the dispatch error
- * description and the stats snapshot so neither can become a second echo
- * path: a body the safe parser refuses or cannot parse collapses to one
- * fixed phrase; a parseable body keeps the legacy excerpt and, when present,
- * the body's own `error` string.
- */
 function verdictOfDownstreamBody(text: string): {
   readonly excerpt: string;
   readonly errorMessage: string;
