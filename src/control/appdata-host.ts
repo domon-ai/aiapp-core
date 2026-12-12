@@ -40,6 +40,7 @@ import {
   type AppDataSetResult,
 } from '../contracts/appdata.js';
 import { ContractError } from '../contracts/errors.js';
+import { parseSafeJson } from '../contracts/safe-json.js';
 import { canonicalJson } from '../contracts/hash.js';
 import { expectKnownFields, fmt, isRecord } from '../contracts/validate.js';
 
@@ -445,7 +446,7 @@ function parseEntryRow(row: Record<string, unknown> | undefined): EntryRow | und
   const valueJson = expectColumnText(row, 'value_json');
   let value: unknown;
   try {
-    value = JSON.parse(valueJson);
+    value = parseSafeJson(valueJson);
   } catch {
     throw new ContractError('appdata-host store: stored value_json is not valid JSON');
   }
