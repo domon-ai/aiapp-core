@@ -813,7 +813,6 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
       'src/runtime/loader/index.ts:379:26:unbounded-response-read',
       'src/runtime/loader/index.ts:656:23:unbounded-response-read',
       'src/runtime/loader/index.ts:1043:63:unbounded-response-read',
-      'src/runtime/loader/module-graph.ts:708:25:bare-json-parse',
       'src/runtime/server.ts:251:14:bare-json-parse',
       'src/runtime/server.ts:1890:14:bare-json-parse',
       'src/runtime/server.ts:2615:29:bare-json-parse',
@@ -1024,6 +1023,72 @@ test('Wave K14: dsh wrapper refuses unsafe and shape-mismatched dsh kernel pins'
     await expectPinRefused(JSON.stringify({ version: '0.2.2-rc.4' }));
     await expectPinRefused(JSON.stringify({ upstreamTag: ['up'] }));
     await expectPinRefused('['.repeat(70) + ']'.repeat(70));
+  } finally {
+    await mf.dispose();
+  }
+});
+
+test('Wave K15: dsh wrapper refuses unsafe and shape-mismatched executed module graphs', async () => {
+  const mf = new Miniflare({
+    modules: [
+      { type: 'ESModule', path: 'main.js', contents: DSH_WRAPPER_SOURCE },
+      { type: 'ESModule', path: 'dsh-kernel-base.js', contents: DSH_KERNEL_BASE_FAKE },
+      { type: 'ESModule', path: 'host.js', contents: 'export default { name: "p", apply() {} };' },
+    ],
+    compatibilityDate: '2026-07-12',
+    compatibilityFlags: ['nodejs_compat'],
+    outboundService: () => {
+      throw new Error('External network prohibited');
+    },
+  });
+  try {
+    const postWithGraph = async (graphHeader: string): Promise<Response> =>
+      mf.dispatchFetch('https://host.invalid/echo', {
+        method: 'POST',
+        redirect: 'manual',
+        headers: {
+          'content-type': 'application/json',
+          'x-aiapp-executed-module-graph': graphHeader,
+        },
+        body: '{}',
+      });
+
+    const expectGraphRefused = async (graphHeader: string, expectedError: string): Promise<void> => {
+      const res = await postWithGraph(graphHeader);
+      expect(res.status).toBe(500);
+      expect(res.headers.get('x-aiapp-business-invoked')).toBe('0');
+      await expect(res.json()).resolves.toEqual({ error: expectedError });
+    };
+
+    const ok = await postWithGraph(DSH_VALID_EXECUTED_GRAPH);
+    expect(ok.status).toBe(200);
+
+    const digest = `"executedKernelDigest":"sha256:${'d'.repeat(64)}"`;
+    await expectGraphRefused(
+      `{"schema":"aiapp-kernel-module-graph-v1","target":"workerd","mainModule":"main.js","modules":[{"name":"main.js","role":"wrapper","sha256":"sha256:${'a'.repeat(64)}","byteSize":10}],"graphDigest":"sha256:${'b'.repeat(64)}","adapterGraphDigest":"sha256:${'c'.repeat(64)}","executedKernelByteSize":100,${digest},${digest}}`,
+      'invalid executed module graph header',
+    );
+    await expectGraphRefused(
+      `{"executedKernelDigest":1,"modules":[],"graphDigest":"g","adapterGraphDigest":"a","executedKernelByteSize":1}`,
+      'missing gateway-verified executed module graph',
+    );
+    await expectGraphRefused(
+      `{"executedKernelDigest":"sha256:${'d'.repeat(64)}","modules":{"name":"main.js"},"graphDigest":"g","adapterGraphDigest":"a","executedKernelByteSize":1}`,
+      'missing gateway-verified executed module graph',
+    );
+    await expectGraphRefused(
+      `{"executedKernelDigest":"sha256:${'d'.repeat(64)}","modules":[{"name":"main.js","role":"wrapper","sha256":"sha256:${'a'.repeat(64)}"}],"graphDigest":"g","adapterGraphDigest":"a","executedKernelByteSize":1}`,
+      'missing gateway-verified executed module graph',
+    );
+    await expectGraphRefused(
+      `{"executedKernelDigest":"sha256:${'d'.repeat(64)}","modules":[{"name":"main.js","role":"wrapper","sha256":"sha256:${'a'.repeat(64)}","byteSize":10}],"graphDigest":7,"adapterGraphDigest":"a","executedKernelByteSize":1}`,
+      'missing gateway-verified executed module graph',
+    );
+    await expectGraphRefused(
+      '{"constructor":1,"executedKernelDigest":"sha256:' + 'd'.repeat(64) + '","modules":[],"graphDigest":"g","adapterGraphDigest":"a","executedKernelByteSize":1}',
+      'invalid executed module graph header',
+    );
+    await expectGraphRefused('['.repeat(70) + ']'.repeat(70), 'invalid executed module graph header');
   } finally {
     await mf.dispose();
   }

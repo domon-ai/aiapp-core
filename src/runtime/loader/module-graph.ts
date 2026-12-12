@@ -705,7 +705,7 @@ export default {
     let executedGraph = null;
     if (rawExecutedGraph) {
       try {
-        executedGraph = JSON.parse(rawExecutedGraph);
+        executedGraph = parseJsonBounded(rawExecutedGraph);
       } catch {
         return Response.json(
           { error: 'invalid executed module graph header' },
@@ -713,7 +713,27 @@ export default {
         );
       }
     }
-    if (!executedGraph || typeof executedGraph.executedKernelDigest !== 'string') {
+    const executedGraphShapeValid =
+      executedGraph !== null &&
+      typeof executedGraph === 'object' &&
+      !Array.isArray(executedGraph) &&
+      typeof executedGraph.executedKernelDigest === 'string' &&
+      typeof executedGraph.executedKernelByteSize === 'number' &&
+      Number.isSafeInteger(executedGraph.executedKernelByteSize) &&
+      typeof executedGraph.graphDigest === 'string' &&
+      typeof executedGraph.adapterGraphDigest === 'string' &&
+      Array.isArray(executedGraph.modules) &&
+      executedGraph.modules.every((m) => (
+        m !== null &&
+        typeof m === 'object' &&
+        !Array.isArray(m) &&
+        typeof m.name === 'string' &&
+        typeof m.role === 'string' &&
+        typeof m.sha256 === 'string' &&
+        typeof m.byteSize === 'number' &&
+        Number.isSafeInteger(m.byteSize)
+      ));
+    if (!executedGraphShapeValid) {
       return Response.json(
         { error: 'missing gateway-verified executed module graph' },
         { status: 500, headers: { 'x-aiapp-business-invoked': '0' } },
