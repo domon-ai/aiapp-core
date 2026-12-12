@@ -5,6 +5,8 @@
 // ok-state snapshot) into a deterministically ordered export-impact report
 // aligned with Z17-LANES.md.
 
+import { parseSafeJson } from '../../contracts/safe-json.js';
+
 // Input Types (structurally compatible with Z171 ok-state raw facts)
 
 export interface ExportImpactQuery {
@@ -540,7 +542,7 @@ function parseNormalizedLock(raw: ReleaseFactInput): NormalizedLock {
       };
     }
     try {
-      const parsed: unknown = JSON.parse(trimmed);
+      const parsed: unknown = parseSafeJson(trimmed);
       if (!isPlainRecord(parsed)) {
         return {
           state: 'invalid',
