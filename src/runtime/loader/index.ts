@@ -1,6 +1,7 @@
 import { Miniflare } from 'miniflare';
 
 import { canonicalJson, ContractError, sha256Hex } from '../../contracts/index.js';
+import { parseSafeJson } from '../../contracts/safe-json.js';
 import type { Digest, DshKernelPin } from '../../contracts/index.js';
 import type { SyntheticUser } from '../identity.js';
 import {
@@ -12,6 +13,31 @@ import {
   WORKER_SAFE_JSON_HELPERS,
   materializeWorkerdModuleGraph,
 } from './module-graph.js';
+
+/** Byte-budgeted body read for the parent-side gateway IPC answer. */
+async function readResponseBodyBounded(res: Response, maxBytes: number): Promise<Uint8Array> {
+  const reader = res.body?.getReader();
+  if (reader === undefined) return new Uint8Array(0);
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const read = await reader.read();
+    if (read.done) break;
+    total += read.value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      throw new Error(`aiapp-core: loader gateway response exceeds the ${String(maxBytes)} byte limit`);
+    }
+    chunks.push(read.value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
 import type {
   MaterializedWorkerdGraph,
   WorkerModuleGraphDigest,
@@ -1046,7 +1072,13 @@ export async function createLoaderGateway(
         await res.body?.cancel?.().catch(() => {});
         throw new Error(`aiapp-core: loader gateway returned HTTP ${String(res.status)}`);
       }
-      const payload = parseLoaderGatewayWireResponse(await res.json());
+      const payload = parseLoaderGatewayWireResponse(
+        parseSafeJson(
+          new TextDecoder('utf-8', { fatal: true }).decode(
+            await readResponseBodyBounded(res, WORKER_JSON_BODY_BYTE_BUDGET),
+          ),
+        ),
+      );
       loaderGets = Math.max(loaderGets, payload.loaderGets);
       loaderBinds = Math.max(loaderBinds, payload.loaderBinds);
       codeFetches = Math.max(codeFetches, payload.codeFetches);

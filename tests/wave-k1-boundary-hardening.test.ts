@@ -821,8 +821,7 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     };
     visitRuntime(runtimeDir);
 
-    const registeredRuntimeDebt = [
-      'src/runtime/loader/index.ts:1049:63:unbounded-response-read',
+    const registeredRuntimeDebt: string[] = [
     ];
     expect(runtimeViolations.sort()).toEqual(registeredRuntimeDebt.sort());
   });
