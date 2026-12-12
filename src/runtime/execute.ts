@@ -530,14 +530,31 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 const REFUSED_BODY_ERROR_MESSAGE = 'unreadable downstream error body';
 
-function bodyErrorMessage(text: string): string {
+/**
+ * One verdict for a downstream response body, shared by the dispatch error
+ * description and the stats snapshot so neither can become a second echo
+ * path: a body the safe parser refuses or cannot parse collapses to one
+ * fixed phrase; a parseable body keeps the legacy excerpt and, when present,
+ * the body's own `error` string.
+ */
+function verdictOfDownstreamBody(text: string): {
+  readonly excerpt: string;
+  readonly errorMessage: string;
+} {
+  let parsed: unknown;
   try {
-    const parsed: unknown = parseSafeJson(text);
-    if (isRecord(parsed) && typeof parsed['error'] === 'string') return parsed['error'];
-  } catch (err) {
-    if (err instanceof UnsafeJsonError) return REFUSED_BODY_ERROR_MESSAGE;
+    parsed = parseSafeJson(text);
+  } catch {
+    return { excerpt: REFUSED_BODY_ERROR_MESSAGE, errorMessage: REFUSED_BODY_ERROR_MESSAGE };
   }
-  return text.slice(0, 200);
+  if (isRecord(parsed) && typeof parsed['error'] === 'string') {
+    return { excerpt: text.slice(0, 200), errorMessage: parsed['error'] };
+  }
+  return { excerpt: text.slice(0, 200), errorMessage: text.slice(0, 200) };
+}
+
+function bodyErrorMessage(text: string): string {
+  return verdictOfDownstreamBody(text).errorMessage;
 }
 
 /**
@@ -923,10 +940,11 @@ export class HostExecutor {
       result.businessHandlerInvoked ?? (status !== 404 && status !== 400);
     const verifiedModules = result.actualAudit?.modules ?? graph.digest.modules;
 
+    const bodyVerdict = verdictOfDownstreamBody(text);
     this.#lastDispatch = {
       service,
       status,
-      responseSnippet: text.slice(0, 120),
+      responseSnippet: bodyVerdict.excerpt.slice(0, 120),
       runtime: 'workerd',
       hostKey: effectiveHostKey,
       releaseId: releaseId ?? null,

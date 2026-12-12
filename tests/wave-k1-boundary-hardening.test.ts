@@ -156,12 +156,12 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     });
   });
 
-  test('server keeps refused loader 501 bodies out of the dispatch error envelope', async () => {
-    const dupBodyGateway: LoaderGateway = {
+  function fixedAnswerGateway(status: number, body: string): LoaderGateway {
+    return {
       async dispatch() {
         return {
-          status: 501,
-          body: '{"error":"first","error":"second"}',
+          status,
+          body,
           loaderGets: 1,
           loaderBinds: 1,
           codeFetches: 1,
@@ -191,43 +191,50 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
       },
       async dispose() {},
     };
+  }
 
+  async function startInjectedGatewayServer(
+    gateway: LoaderGateway,
+  ): Promise<{ server: DevServer; scenario: Scenario }> {
     let lastErr: unknown;
-    let dupServer: DevServer | undefined;
-    let dupScenario: Scenario | undefined;
-    try {
-      for (let candidate = RUNTIME_PORT_BAND.min; candidate <= RUNTIME_PORT_BAND.max; candidate += 1) {
-        if (candidate === port) continue;
-        const nextScenario = makeScenario({
-          name: `wave-k1-501-dup-${String(candidate)}`,
-          fixturePath: exampleFullAppJson(),
-          ports: [candidate],
-        });
-        await buildApp({
-          appJsonPath: nextScenario.appJsonPath,
+    for (let candidate = RUNTIME_PORT_BAND.min; candidate <= RUNTIME_PORT_BAND.max; candidate += 1) {
+      if (candidate === port) continue;
+      const nextScenario = makeScenario({
+        name: `wave-k1-injected-${String(candidate)}`,
+        fixturePath: exampleFullAppJson(),
+        ports: [candidate],
+      });
+      await buildApp({
+        appJsonPath: nextScenario.appJsonPath,
+        workDir: nextScenario.workDir,
+        pluginDirs: { 'hello-plugin': helloPluginDir() },
+      });
+      runMigrations(nextScenario.dbPath);
+      prepareDshKernel({ dbPath: nextScenario.dbPath, workDir: nextScenario.workDir, version: '0.2.2-rc.4' });
+      initHello({ dbPath: nextScenario.dbPath, workDir: nextScenario.workDir, allowedOrigins: nextScenario.origins });
+      try {
+        const server = await startDevServer({
+          dbPath: nextScenario.dbPath,
           workDir: nextScenario.workDir,
-          pluginDirs: { 'hello-plugin': helloPluginDir() },
+          port: candidate,
+          gateway,
         });
-        runMigrations(nextScenario.dbPath);
-        prepareDshKernel({ dbPath: nextScenario.dbPath, workDir: nextScenario.workDir, version: '0.2.2-rc.4' });
-        initHello({ dbPath: nextScenario.dbPath, workDir: nextScenario.workDir, allowedOrigins: nextScenario.origins });
-        try {
-          dupServer = await startDevServer({
-            dbPath: nextScenario.dbPath,
-            workDir: nextScenario.workDir,
-            port: candidate,
-            gateway: dupBodyGateway,
-          });
-          dupScenario = nextScenario;
-          break;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (!msg.includes('EADDRINUSE')) throw err;
-          lastErr = err;
-        }
+        return { server, scenario: nextScenario };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!msg.includes('EADDRINUSE')) throw err;
+        lastErr = err;
+        cleanupScenario(nextScenario);
       }
-      if (dupServer === undefined) throw lastErr;
+    }
+    throw lastErr;
+  }
 
+  test('server keeps refused loader 501 bodies out of the dispatch error envelope and the stats face', async () => {
+    const { server: dupServer, scenario: dupScenario } = await startInjectedGatewayServer(
+      fixedAnswerGateway(501, '{"error":"first","error":"second"}'),
+    );
+    try {
       const res = await postJsonRaw(dupServer.port, '/host/greet', '{}');
       expect(res.status).toBe(501);
       expect(res.body).not.toContain('first');
@@ -235,9 +242,48 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
       expect(parseSafeJson(res.body)).toEqual({
         error: 'aiapp-core: loader answered 501 for service greet: unreadable downstream error body',
       });
+
+      const statsRes = await fetch(`http://127.0.0.1:${String(dupServer.port)}/_aiapp/stats`, {
+        headers: { accept: 'application/json' },
+      });
+      expect(statsRes.status).toBe(200);
+      const statsText = await statsRes.text();
+      expect(statsText).not.toContain('first');
+      expect(statsText).not.toContain('second');
+      const statsBody: unknown = parseSafeJson(statsText);
+      expect(statsBody).toEqual(
+        expect.objectContaining({
+          hostLastDispatch: expect.objectContaining({ status: 501, responseSnippet: 'unreadable downstream error body' }),
+        }),
+      );
     } finally {
-      if (dupServer !== undefined) await dupServer.close();
-      if (dupScenario !== undefined) cleanupScenario(dupScenario);
+      await dupServer.close();
+      cleanupScenario(dupScenario);
+    }
+  });
+
+  test('server keeps unparseable downstream 501 bodies out of the dispatch response and the stats face', async () => {
+    const marker = 'DOWNSTREAM-MARKER-Q3F8';
+    const { server: htmlServer, scenario: htmlScenario } = await startInjectedGatewayServer(
+      fixedAnswerGateway(501, `<html><body>${marker} rejected</body></html>`),
+    );
+    try {
+      const res = await postJsonRaw(htmlServer.port, '/host/greet', '{}');
+      expect(res.status).toBe(501);
+      expect(res.body).not.toContain(marker);
+      expect(parseSafeJson(res.body)).toEqual({
+        error: 'aiapp-core: loader answered 501 for service greet: unreadable downstream error body',
+      });
+
+      const statsRes = await fetch(`http://127.0.0.1:${String(htmlServer.port)}/_aiapp/stats`, {
+        headers: { accept: 'application/json' },
+      });
+      expect(statsRes.status).toBe(200);
+      const statsText = await statsRes.text();
+      expect(statsText).not.toContain(marker);
+    } finally {
+      await htmlServer.close();
+      cleanupScenario(htmlScenario);
     }
   });
 
