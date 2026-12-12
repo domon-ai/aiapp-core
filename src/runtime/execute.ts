@@ -32,6 +32,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { ContractError, sha256Hex } from '../contracts/index.js';
+import { UnsafeJsonError, parseSafeJson } from '../contracts/safe-json.js';
 import type { Digest, DshKernelPin } from '../contracts/index.js';
 import { HostQuotaExceeded } from './quota.js';
 import type { PluginResourceQuota, QuotaLedger } from './quota.js';
@@ -505,29 +506,15 @@ function bodyToText(body: unknown): string {
   }
 }
 
-const FORBIDDEN_ISOLATE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-function findForbiddenIsolateKey(value: unknown): string | null {
-  const stack: Array<{ readonly node: unknown; readonly depth: number }> = [{ node: value, depth: 0 }];
-  const seen = new Set<object>();
-  while (stack.length > 0) {
-    const current = stack.pop()!;
-    const { node, depth } = current;
-    if (node === null || typeof node !== 'object') continue;
-    if (depth > 64) return '__max_depth__';
-    if (seen.has(node)) continue;
-    seen.add(node);
-    if (Array.isArray(node)) {
-      for (const item of node) {
-        stack.push({ node: item, depth: depth + 1 });
-      }
-      continue;
-    }
-    for (const key of Object.getOwnPropertyNames(node)) {
-      if (FORBIDDEN_ISOLATE_KEYS.has(key)) return key;
-      stack.push({ node: Reflect.get(node, key), depth: depth + 1 });
-    }
-  }
+/**
+ * The legacy forbidden-key report of a value that parseSafeJson refused:
+ * the actual key for `forbidden-key`, the `__max_depth__` marker for the
+ * nesting ceiling, null when the refusal was a different category.
+ */
+function forbiddenKeyOfUnsafeJson(err: unknown): string | null {
+  if (!(err instanceof UnsafeJsonError)) return null;
+  if (err.reason === 'forbidden-key' && err.key !== null) return err.key;
+  if (err.reason === 'too-deep') return '__max_depth__';
   return null;
 }
 
@@ -543,7 +530,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function bodyErrorMessage(text: string): string {
   try {
-    const parsed: unknown = JSON.parse(text);
+    const parsed: unknown = parseSafeJson(text);
     if (isRecord(parsed) && typeof parsed['error'] === 'string') return parsed['error'];
   } catch {
   }
@@ -731,9 +718,12 @@ export class HostExecutor {
       }
     }
     const serialized = JSON.stringify(input ?? null) ?? 'null';
-    const jsonInput: unknown = JSON.parse(serialized);
-    const forbiddenInputKey = findForbiddenIsolateKey(jsonInput);
-    if (forbiddenInputKey !== null) {
+    let jsonInput: unknown;
+    try {
+      jsonInput = parseSafeJson(serialized);
+    } catch (err) {
+      const forbiddenInputKey = forbiddenKeyOfUnsafeJson(err);
+      if (forbiddenInputKey === null) throw err;
       throw new ContractError(
         `aiapp-core: host dispatch input carries forbidden key "${forbiddenInputKey}"`,
       );
@@ -969,20 +959,20 @@ export class HostExecutor {
       if (result.body.trim() === '') return undefined;
       let parsedBody: unknown;
       try {
-        parsedBody = JSON.parse(result.body);
-      } catch {
+        parsedBody = parseSafeJson(result.body);
+      } catch (err) {
+        const forbidden = forbiddenKeyOfUnsafeJson(err);
+        if (forbidden !== null) {
+          throw new HostDispatchFailed(
+            service,
+            200,
+            `aiapp-core: loader returned unsafe JSON 200 body for service ${service}: forbidden key "${forbidden}"`,
+          );
+        }
         throw new HostDispatchFailed(
           service,
           200,
           `aiapp-core: loader returned a non-JSON 200 body for service ${service}: invalid JSON payload`,
-        );
-      }
-      const forbidden = findForbiddenIsolateKey(parsedBody);
-      if (forbidden !== null) {
-        throw new HostDispatchFailed(
-          service,
-          200,
-          `aiapp-core: loader returned unsafe JSON 200 body for service ${service}: forbidden key "${forbidden}"`,
         );
       }
       return parsedBody;
