@@ -28,7 +28,7 @@ import { ContractError } from '../src/contracts/errors.js';
 import { repoRoot } from './helpers/modules.js';
 import { createStorePublishFixture, type StorePublishFixture } from './store-publish-z19/harness.js';
 
-const unsafeContractMessage = /unsafe JSON payload: (duplicate-key|forbidden-key|too-deep)/;
+const unsafeContractMessage = /unsafe JSON payload: (duplicate JSON object key|forbidden-key|too-deep)/;
 
 function deeplyNestedArray(depth: number): unknown {
   let value: unknown = 1;
@@ -152,7 +152,7 @@ test.describe('src/control stored-state JSON parses through the safe boundary', 
         params: deepParams,
       });
       expect(registered.params).toEqual(deepParams);
-      const verify = (): unknown => verifyExecutionTarget({ dbPath, workDir });
+      const verify = (): unknown => verifyExecutionTarget({ dbPath, targetId: registered.targetId });
       expect(verify).toThrow(ContractError);
       expect(verify).toThrow(/corrupt params_json.*too-deep/s);
     } finally {
@@ -220,7 +220,7 @@ test.describe('src/control stored-state JSON parses through the safe boundary', 
       const rollback = (): unknown =>
         rollbackRelease({ dbPath, appId: 'app', environment: 'dev', targetReleaseId: 'sha256:b', expectedGeneration: 1 });
       expect(rollback).toThrow(ContractError);
-      expect(rollback).toThrow(/is not valid JSON.*duplicate-key/s);
+      expect(rollback).toThrow(/is not valid JSON.*duplicate/s);
     } finally {
       cleanup();
     }
@@ -251,7 +251,7 @@ test.describe('src/control stored-state JSON parses through the safe boundary', 
     try {
       writeFileSync(join(dir, 'lock.json'), '{"schemaVersion":1,"schemaVersion":1}\n', 'utf8');
       expect(() => verifyWorkDirArtifacts(dir)).toThrow(ContractError);
-      expect(() => verifyWorkDirArtifacts(dir)).toThrow(/is not valid JSON.*duplicate-key/s);
+      expect(() => verifyWorkDirArtifacts(dir)).toThrow(/is not valid JSON.*duplicate/s);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -277,19 +277,17 @@ test.describe('src/control stored-state JSON parses through the safe boundary', 
       const dbPath = join(dir, 'catalog.sqlite');
       copyFileSync(join(repoRoot, 'tests', 'export-impact-z17', 'fixtures', 'generated', 'catalog.sqlite'), dbPath);
       const db = new DatabaseSync(dbPath);
-      const exportRow = queryRow(
-        db,
-        "SELECT rowid FROM published_exports WHERE package_id='provider-pkg' AND package_version='1.0.0' AND export_name='viewX' LIMIT 1",
-      );
-      db.prepare('UPDATE published_exports SET dependencies_json = ? WHERE rowid = ?').run(
-        '[{"packageId":"wrapper-pkg","version":"1.0.0","exportName":"wrapperQ"},{"packageId":"wrapper-pkg","version":"1.0.0","exportName":"wrapperQ"}]',
-        requireRowId(exportRow),
+      db.prepare('UPDATE published_exports SET dependencies_json = ? WHERE package_id = ? AND package_version = ? AND export_name = ?').run(
+        '[{"packageId":"wrapper-pkg","packageId":"wrapper-pkg","version":"1.0.0","exportName":"wrapperQ"}]',
+        'provider-pkg',
+        '1.0.0',
+        'viewX',
       );
       db.close();
       const impacted = readExportImpact({ dbPath, packageId: 'provider-pkg', packageVersion: '1.0.0', exportName: 'viewX' });
       expect(impacted.status).toBe('ok');
       expect(JSON.stringify(impacted.unprovable)).toContain('dependencies_json is not valid JSON');
-      expect(JSON.stringify(impacted.unprovable)).toContain('duplicate-key');
+      expect(JSON.stringify(impacted.unprovable)).toContain('duplicate');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -308,7 +306,7 @@ test.describe('src/control stored-state JSON parses through the safe boundary', 
       const impacted = readExportImpact({ dbPath, packageId: 'provider-pkg', packageVersion: '1.0.0', exportName: 'viewX' });
       expect(impacted.status).toBe('db-incompatible');
       expect(JSON.stringify(impacted.unprovable)).toContain('lock_json is not valid JSON');
-      expect(JSON.stringify(impacted.unprovable)).toContain('duplicate-key');
+      expect(JSON.stringify(impacted.unprovable)).toContain('duplicate');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -318,11 +316,13 @@ test.describe('src/control stored-state JSON parses through the safe boundary', 
     const output = classifyExportImpact({
       query: { packageId: 'provider-pkg', packageVersion: '1.0.0', exportName: 'viewX' },
       registration: {
+        sourceKind: 'published_exports',
         packageId: 'provider-pkg',
         packageVersion: '1.0.0',
         exportName: 'viewX',
-        appId: 'provider-app',
-        environment: 'dev',
+        exportKind: 'static',
+        artifactDigest: 'sha256:aa',
+        providerAppId: 'provider-app',
         revoked: false,
       },
       depRows: [
@@ -332,7 +332,7 @@ test.describe('src/control stored-state JSON parses through the safe boundary', 
           packageId: 'provider-pkg',
           packageVersion: '1.0.0',
           exportName: 'viewX',
-          dependencyKind: 'direct',
+          direct: true,
         },
       ],
       releasesById: {
