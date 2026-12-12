@@ -102,8 +102,7 @@ function expectAppDataLimitError(
 }
 
 function forbiddenNestedValue(): unknown {
-  const parsed: unknown = JSON.parse('{"nested":{"constructor":1}}');
-  return parsed;
+  return { nested: { constructor: 1 } };
 }
 
 export async function runAppDataHostConformance(input: AppDataConformanceInput): Promise<ConformanceSuiteReport> {
