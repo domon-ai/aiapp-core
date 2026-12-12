@@ -6,6 +6,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { expect, test } from '@playwright/test';
+import { Miniflare } from 'miniflare';
 
 import { parseTauriAppSwitchTarget } from '../hosts/tauri/contracts/app-switch.js';
 import { resolveAndVerifyKernelIdentity } from '../hosts/tauri/frontend-src/kernel-identity.js';
@@ -34,6 +35,7 @@ import { createPluginIsolateDispatcher } from '../src/runtime/isolate-dispatcher
 import { createLoaderGateway } from '../src/runtime/loader/index.js';
 import {
   HOST_NODE_FS_PROMISES_GUARD,
+  WRAPPER_SOURCE,
   createVfsAssetsModuleSource,
   materializeWorkerdModuleGraph,
 } from '../src/runtime/loader/module-graph.js';
@@ -804,12 +806,10 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
       'src/runtime/loader/index.ts:379:26:unbounded-response-read',
       'src/runtime/loader/index.ts:656:23:unbounded-response-read',
       'src/runtime/loader/index.ts:1043:63:unbounded-response-read',
-      'src/runtime/loader/module-graph.ts:175:24:unbounded-response-read',
-      'src/runtime/loader/module-graph.ts:186:26:bare-json-parse',
-      'src/runtime/loader/module-graph.ts:581:24:unbounded-response-read',
-      'src/runtime/loader/module-graph.ts:592:26:bare-json-parse',
-      'src/runtime/loader/module-graph.ts:604:24:bare-json-parse',
-      'src/runtime/loader/module-graph.ts:616:25:bare-json-parse',
+      'src/runtime/loader/module-graph.ts:658:24:unbounded-response-read',
+      'src/runtime/loader/module-graph.ts:669:26:bare-json-parse',
+      'src/runtime/loader/module-graph.ts:681:24:bare-json-parse',
+      'src/runtime/loader/module-graph.ts:693:25:bare-json-parse',
       'src/runtime/server.ts:250:14:bare-json-parse',
       'src/runtime/server.ts:1889:14:bare-json-parse',
       'src/runtime/server.ts:2614:29:bare-json-parse',
@@ -817,4 +817,68 @@ test.describe('Wave K1 — boundary hardening in module-graph and runtime server
     ];
     expect(runtimeViolations.sort()).toEqual(registeredRuntimeDebt.sort());
   });
+
+  test('Wave K12: host wrapper refuses unsafe JSON bodies and internal contexts at its fetch boundary', async () => {
+    const mf = new Miniflare({
+      modules: [
+        { type: 'ESModule', path: 'main.js', contents: WRAPPER_SOURCE },
+        {
+          type: 'ESModule',
+          path: 'host.js',
+          contents: 'export default { services: { echo: async (input, ctx) => ({ input, ctx }) } };',
+        },
+      ],
+      compatibilityDate: '2026-07-12',
+      compatibilityFlags: ['nodejs_compat'],
+      outboundService: () => {
+        throw new Error('External network prohibited');
+      },
+    });
+    try {
+      const post = async (body: string, contextHeader?: string): Promise<Response> =>
+        mf.dispatchFetch('https://host.invalid/echo', {
+          method: 'POST',
+          redirect: 'manual',
+          headers: {
+            'content-type': 'application/json',
+            ...(contextHeader !== undefined ? { 'x-aiapp-internal-context': contextHeader } : {}),
+          },
+          body,
+        });
+
+      const expectBadRequest = async (res: Response, expectedError: string): Promise<void> => {
+        expect(res.status).toBe(400);
+        expect(res.headers.get('x-aiapp-business-invoked')).toBe('0');
+        await expect(res.json()).resolves.toEqual({ error: expectedError });
+      };
+
+      const ok = await post(JSON.stringify({ hello: 'world' }));
+      expect(ok.status).toBe(200);
+      expect(ok.headers.get('x-aiapp-business-invoked')).toBe('1');
+      await expect(ok.json()).resolves.toEqual({ input: { hello: 'world' }, ctx: null });
+
+      const withContext = await post('{}', JSON.stringify({ user: { id: 'u1' } }));
+      expect(withContext.status).toBe(200);
+      await expect(withContext.json()).resolves.toEqual({ input: {}, ctx: { user: { id: 'u1' } } });
+
+      await expectBadRequest(await post('{not json'), 'invalid JSON body');
+      await expectBadRequest(await post('{"pad":"' + 'x'.repeat(17 * 1024 * 1024) + '"}'), 'invalid JSON body');
+      await expectBadRequest(await post('{"a":1,"a":2}'), 'invalid JSON body');
+      await expectBadRequest(await post(deepJsonContainers(70)), 'invalid JSON body');
+
+      await expectBadRequest(await post('{}', '{not json'), 'invalid internal context');
+      await expectBadRequest(await post('{}', '{"a":1,"a":2}'), 'invalid internal context');
+      await expectBadRequest(await post('{}', '{"constructor":1}'), 'invalid internal context');
+      await expectBadRequest(await post('{}', '{"__proto__":{"x":1}}'), 'invalid internal context');
+      await expectBadRequest(await post('{}', deepJsonContainers(70)), 'invalid internal context');
+      await expectBadRequest(await post('{}', '[1,2]'), 'invalid internal context');
+      await expectBadRequest(await post('{}', '"just a string"'), 'invalid internal context');
+    } finally {
+      await mf.dispose();
+    }
+  });
 });
+
+function deepJsonContainers(depth: number): string {
+  return '['.repeat(depth) + ']'.repeat(depth);
+}
