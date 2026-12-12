@@ -65,10 +65,11 @@ test.describe('runtime fetch redirect, parseJsonSafe prototype guard, and own-pr
     expect(seenRedirect).toBe('manual');
   });
 
-  test('parseJsonSafe falls back on prototype-polluting JSON payloads', () => {
+  test('parseJsonSafe falls back on prototype-polluting and duplicate-key JSON payloads', () => {
     const fallback = { error: 'fallback' };
     expect(parseJsonSafe('{"__proto__":{"polluted":true}}', fallback)).toBe(fallback);
     expect(parseJsonSafe('{"constructor":{"prototype":{"x":1}}}', fallback)).toBe(fallback);
+    expect(parseJsonSafe('{"a":1,"a":2}', fallback)).toBe(fallback);
     expect(parseJsonSafe('{"ok":true,"count":3}', fallback)).toEqual({ ok: true, count: 3 });
   });
 

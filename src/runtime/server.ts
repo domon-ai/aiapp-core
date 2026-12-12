@@ -248,7 +248,7 @@ function readKernelId(): string {
   const packageJsonPath = path.resolve(fileURLToPath(new URL('../../package.json', import.meta.url)));
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(packageJsonPath, 'utf8'));
+    parsed = parseSafeJson(readFileSync(packageJsonPath, 'utf8'));
   } catch (err) {
     const code = err instanceof Error && typeof (err as NodeJS.ErrnoException).code === 'string'
       ? (err as NodeJS.ErrnoException).code
@@ -2612,11 +2612,7 @@ function answerStaticRevocationRefusal(
 
 export function parseJsonSafe(text: string, fallback: unknown): unknown {
   try {
-    const parsed: unknown = JSON.parse(text);
-    if (findForbiddenPrototypeKey(parsed) !== null) {
-      return fallback;
-    }
-    return parsed;
+    return parseSafeJson(text);
   } catch {
     return fallback;
   }
@@ -2836,32 +2832,6 @@ function controlPlaneJsonContentType(req: IncomingMessage): { ok: true } | { ok:
     return validateJsonContentTypeCharset(declared);
   }
   return { ok: false, reason: `unsupported Content-Type "${declared}"; control-plane requests accept application/json` };
-}
-
-const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-function findForbiddenPrototypeKey(value: unknown): string | null {
-  const stack: Array<{ readonly node: unknown; readonly depth: number }> = [{ node: value, depth: 0 }];
-  const seen = new Set<object>();
-  while (stack.length > 0) {
-    const current = stack.pop()!;
-    const { node, depth } = current;
-    if (node === null || typeof node !== 'object') continue;
-    if (depth > 64) return '__max_depth__';
-    if (seen.has(node)) continue;
-    seen.add(node);
-    if (Array.isArray(node)) {
-      for (const item of node) {
-        stack.push({ node: item, depth: depth + 1 });
-      }
-      continue;
-    }
-    for (const key of Object.getOwnPropertyNames(node)) {
-      if (FORBIDDEN_PROTO_KEYS.has(key)) return key;
-      stack.push({ node: Reflect.get(node, key), depth: depth + 1 });
-    }
-  }
-  return null;
 }
 
 /**
